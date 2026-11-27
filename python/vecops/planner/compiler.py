@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
 import heapq
 import importlib
+import os
 import itertools
 import json
 import math
@@ -818,6 +819,7 @@ class GraphMemoryCompiler:
         if shared_read_cost is not None and not callable(shared_read_cost):
             raise TypeError('shared_read_cost must be callable')
         self.shared_read_cost = shared_read_cost
+        self._ddr_stripe_fallback = os.environ.get('VECOPS_GRAPH_DDR_STRIPE_FALLBACK') == '1'
         self.queries = getattr(queries, 'native', queries)
         self.view, self.budgets = view, budgets
         self.native = native_module or importlib.import_module('vecops.memory').native
@@ -1107,6 +1109,28 @@ class GraphMemoryCompiler:
         # Exact user plans can be mutable. Automatic striping can depend on
         # remaining capacity and a caller-supplied cost function.
         return self._rank_candidates(requirement, allowed, demands)
+
+    def _packing_candidates(self, requirement, demands):
+        singles = self._candidates(requirement, demands)
+        yield from singles
+        if (not self._ddr_stripe_fallback or not requirement.allocated or requirement.bytes < (1 << 30)
+                or requirement.placement is not None or requirement.backing is not None
+                or requirement.sharing_contract is not None or requirement.shared_stripe_bytes is not None
+                or requirement.independent_mapping or requirement.export_to):
+            return
+        ddr = [(None, plan, resolved, mode) for plan, resolved, _, mode in singles
+               if len(plan.weights) == 1 and "/ddr[" in next(iter(plan.weights))]
+        if len(ddr) < 2:
+            return
+        # Use larger stripes for larger buffers while bounding the number of mappings.
+        stripe = min(1 << 30, max(128 << 20, 1 << ((requirement.bytes // 8).bit_length() - 1)))
+        geometry = replace(requirement, shared_stripe_bytes=stripe)
+        for plan in self._shared_stripe_plans(geometry, ddr, demands):
+            mode = self._backing_mode(requirement, plan)
+            resolved = self._placement(plan, requirement.bytes, mode)
+            if len({segment.pool for segment in resolved.segments}) >= 2:
+                unknown, _ = self._score(requirement, resolved)
+                yield plan, resolved, unknown, mode
 
     def _single_pool_plan(self, pool_id):
         plan = self._single_pool_plans.get(pool_id)
@@ -1405,7 +1429,9 @@ class GraphMemoryCompiler:
         current_fits = False
         spilled = False
         for requirement in allocated:
-            for index, (plan, resolved, unknown, backing) in enumerate(self._candidates(requirement, demands)):
+            candidates = (self._packing_candidates(requirement, demands) if self._ddr_stripe_fallback
+                          else self._candidates(requirement, demands))
+            for index, (plan, resolved, unknown, backing) in enumerate(candidates):
                 if index == 0 and spill_candidates is not None:
                     preferred = (resolved, unknown, backing)
                 candidate,key = self._append(slabs,requirement,plan,resolved,unknown,backing,
@@ -1865,6 +1891,8 @@ class GraphMemoryCompiler:
         _integer(quantum, 'cached layout budget quantum')
         identity = (self._LAYOUT_CACHE_VERSION, cache.identity, stage, self.participant,
                     self.preferred_alignment_bytes, self._resource_signature())
+        if self._ddr_stripe_fallback:
+            identity += ('ddr-stripe-fallback',)
         try:
             receipt = request_encoding.get('requirements') if request_encoding is not None else None
             if receipt is not None and receipt[0] is requirements:

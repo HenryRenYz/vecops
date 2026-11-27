@@ -361,6 +361,14 @@ extra copy merely to change a cache from one memory tier to another. The
 Framework-owned outputs remain separately budgeted framework allocations; a
 budget declaration does not claim that these outputs were physically relocated.
 
+The opt-in `VECOPS_GRAPH_DDR_STRIPE_FALLBACK=1` policy gives eligible graph
+buffers of at least 1 GiB a second chance after single-pool placement fails.
+It uses the remaining capacities of the allowed DDR pools and an existing
+remappable backing to preserve one continuous virtual address range. Explicit
+placements and backing modes, independently mapped buffers, and cross-process
+exports retain their own contracts. Capacity and visibility checks still apply
+to every segment.
+
 For a separately chosen destination, a Torch executable exposes cold
 `fixed_output_values(values)` descriptors and an explicit copy preparation API:
 
