@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Cold shared-page lowering for ordinary, private graph collectives."""
+"""Cold shared-page lowering for private graph collectives."""
 from collections import defaultdict
 from dataclasses import dataclass
 import hashlib
@@ -12,6 +12,7 @@ import statistics
 
 
 _OPERATION = 'vecops_comm::run'
+_BORROWED = 'vecops_comm::consume'
 _VIEW = {
     'aten::alias', 'aten::detach', 'aten::view', 'aten::_unsafe_view',
     'aten::reshape', 'aten::reshape_as', 'aten::slice', 'aten::narrow',
@@ -96,7 +97,7 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
   import torch
   from vecops import _schema_bridge
   from vecops.graph._pointwise import contiguous_layout
-  from vecops.graph._replay import _Ref
+  from vecops.graph._replay import _Ref, _is_identity_tensor_instruction
   tape = plan.capture._torch_replay_tape
   execution = plan.execution
   item = tape.instructions[ordinal]
@@ -106,8 +107,13 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
   options = recipe['options']
   if world < 2 or options['copy_levels'] is not None or options['root']:
     return reject('group or explicit collective options')
-  operation = 'all_to_all' if kind.startswith('all_to_all') else 'all_gather'
-  if (not inputs or not outputs or
+  borrowed = kind == 'borrowed_all_gather'
+  if borrowed:
+    outputs, inputs = (), (inputs,)
+    operation = 'borrowed_all_gather'
+  else:
+    operation = 'all_to_all' if kind.startswith('all_to_all') else 'all_gather'
+  if (not inputs or (not borrowed and not outputs) or
       not all(isinstance(x, _Ref) for x in (*inputs, *outputs))):
     return reject('tensor arity')
 
@@ -163,49 +169,72 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
     return root, block, metadata[0].dtype, stripe
 
   source = blocks(inputs, world if operation == 'all_to_all' else 1, options['input_splits'])
-  target = blocks(outputs, world, options['output_splits'])
-  if source is None or target is None or source[1:3] != target[1:3] or source[0] == target[0]:
+  target = blocks(outputs, world, options['output_splits']) if not borrowed else None
+  if source is None or (not borrowed and (
+      target is None or source[1:3] != target[1:3] or source[0] == target[0])):
     return reject('rank blocks do not partition distinct page-aligned storages')
-  if source[3] and target[3] and source[3] != target[3]:
+  target_stripe = target[3] if target else 0
+  if source[3] and target_stripe and source[3] != target_stripe:
     return reject('incompatible interleaved stripe sizes')
   src, block_bytes, dtype, source_stripe = source
-  dst = target[0]
-  stripe_layout = (source_stripe or target[3],bool(source_stripe),bool(target[3]))
-  for storage_id in (src, dst):
+  dst = target[0] if target else src
+  stripe_layout = (source_stripe or target_stripe,bool(source_stripe),bool(target_stripe))
+  for storage_id in ((src,) if borrowed else (src,dst)):
     storage = execution.storages[storage_id]
     if (storage.external or storage.persistent or storage_id not in plan._owned_storages or
         any(execution.tensors[x].escapes or x in plan.replacements for x in storage.tensors)):
       return reject('collective storage is not private and graph-owned')
 
   src_uses = [(n,u) for n,u in uses[src] if n != ordinal]
-  dst_uses = [(n,u) for n,u in uses[dst] if n != ordinal]
-  if (len(src_uses) != 1 or not dst_uses or
+  dst_uses = [(n,u) for n,u in uses[dst] if n != ordinal] if not borrowed else ()
+  writers = [(n,u) for n,u in src_uses if u.access.writes]
+  if (len(writers) != 1 or (not borrowed and not dst_uses) or
       any(n <= ordinal or u.access.value != 'read' for n,u in dst_uses)):
     return reject('requires one producer and invocation-local read-only consumers')
-  first, writer = src_uses[0]
-  last = max(n for n,_ in dst_uses)
+  last = ordinal if borrowed else max(n for n,_ in dst_uses)
+  first, writer = writers[0]
+  if any(not first <= n < ordinal for n,_ in src_uses):
+    return reject('collective source accessed outside its write lease')
   m = execution.tensors[writer.tensor_id].metadata
-  if (first >= ordinal or not writer.access.writes or m.storage_offset or
+  if (first >= ordinal or m.storage_offset or
       m.logical_bytes != execution.storages[src].bytes or not contiguous_layout(m.shape,m.strides)):
     return reject('producer does not define the full contiguous storage')
 
   # Require recorded native effects between the producer and last consumer.
   # View-only instructions are allowed and preserve the captured byte geometry.
-  # Keeping other dispatch and collectives outside this interval also prevents
-  # a failed opaque operation from stranding a shared lease on the peers.
+  # Only native effects on the same resident team can run with an open lease.
+  # Opaque dispatch could fail without notifying the waiting peers.
+  source_placement = [prepared_endpoints(ref) for ref in inputs]
+  target_placement = [prepared_endpoints(ref) for ref in outputs]
   interval, references, addresses = [], set(), [plan.prepared_cache[ordinal][0].abi_address]
   for index in range(first,last+1):
     if index == ordinal:
       interval.append({'collective':kind})
+      if borrowed:
+        lease = plan.prepared_cache[ordinal][0]
+        consumer = lease.consumer
+        workspace = workspaces(ordinal,lease)
+        endpoints = [prepared_endpoints(item.arguments[1]),source_placement[0]]
+        if consumer is None or lease.consumer_contract is None or workspace is None or not all(endpoints):
+          return reject('borrowed consumer placement or native contract unavailable')
+        addresses.append(consumer[0].abi_address)
+        interval[-1].update(consumer=lease.consumer_contract,workspace=workspace,
+                            arguments=[{'placement':endpoint} for endpoint in endpoints],
+                            kernel='borrowed consumer')
+        references.add(inputs[0].id)
       continue
     instruction = tape.instructions[index]
     name = instruction.function._schema.name
     args = plan.native_rewrites.get(index,instruction.arguments)
+    if plan.options['native_pointwise'] and _is_identity_tensor_instruction(instruction):
+      continue
     if index in plan.pointwise:
       compiled,a,b,result,alpha = plan.pointwise[index]
       function,specs = compiled.explicit_torch_binding()
       name,args = function._schema.name,(a,b,result,alpha,*specs)
-    elif (index in ordinals and index in alias_nodes) or (name in {'aten::empty','aten::empty_strided','aten::empty_like'}
+    elif index in ordinals and index not in alias_nodes:
+      return reject('runtime view interrupts the resident interval: '+name)
+    elif index in alias_nodes or (name in {'aten::empty','aten::empty_strided','aten::empty_like'}
         and (result := tuple(_refs(instruction.result)))
         and all(ref.id in plan.static_factories for ref in result)):
       continue
@@ -213,6 +242,14 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
       return reject('unfused operator in producer-consumer interval: '+name)
     prepared = plan.prepared_cache.get(index)
     registration = _schema_bridge._registrations.get(tuple(name.split('::',1)))
+    if prepared is not None and name in {_OPERATION,_BORROWED}:
+      if any(execution.tensors[ref.id].storage_id in (src,dst) for ref in _refs(args)):
+        return reject('intervening collective uses shared storage')
+      addresses.append(prepared[0].abi_address)
+      interval.append({'kernel':name,'route':list(prepared[0].native.route_modes),
+                       'shares_publication':prepared[0].native.capacity_provider_id ==
+                           plan.prepared_cache[ordinal][0].native.capacity_provider_id})
+      continue
     if prepared is None or registration is None or registration.library_path is None:
       return reject('operator has no native plan in producer-consumer interval: '+name)
     addresses.append(prepared[0].abi_address)
@@ -221,13 +258,15 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
       if not any(isinstance(ref,_Ref) and ref.id == writer.tensor_id and flag == 2
                  for ref,flag in zip(args,prepared[1])):
         return reject('producer lacks a write-only ABI operand')
-    if any(isinstance(ref,_Ref) and execution.tensors[ref.id].storage_id == dst and flag != 1
+    if not borrowed and any(isinstance(ref,_Ref) and execution.tensors[ref.id].storage_id == dst and flag != 1
            for ref,flag in zip(args,prepared[1])):
       return reject('consumer ABI does not grant read-only access')
     workspace = workspaces(index,prepared[0])
     if workspace is None:
       return reject('native workspace placement unavailable')
-    def contract(arg):
+    unobserved_read_bytes = 0
+    def contract(arg, flag):
+      nonlocal unobserved_read_bytes
       if isinstance(arg,_Ref):
         tensor = execution.tensors[arg.id]
         m = tensor.metadata
@@ -240,8 +279,16 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
           if (m.storage_offset+span)*m.element_size > execution.storages[tensor.storage_id].bytes:
             raise ValueError('shared tensor alias extends beyond its storage')
         references.add(arg.id)
+        endpoint = prepared_endpoints(arg)
+        # An invocation input can have no durable NUMA identity. Permit at most
+        # one page worth of unchanged read operands per kernel in the measured
+        # interval. All rebound tensors and large operands require placement.
+        if endpoint is None and role == 'other' and flag == 1 and type(m.logical_bytes) is int:
+          unobserved_read_bytes += m.logical_bytes
+          if 0 < m.logical_bytes and unobserved_read_bytes <= page and contiguous_layout(m.shape,m.strides):
+            endpoint = {'unchanged_read_bytes':m.logical_bytes}
         return {'tensor':[m.shape,m.strides,m.dtype,m.storage_offset], 'role':role,
-                'placement':prepared_endpoints(arg)}
+                'placement':endpoint}
       if arg is None or type(arg) in (bool,int,str) or (type(arg) is float and math.isfinite(arg)):
         return arg
       if isinstance(arg, torch.dtype):
@@ -250,7 +297,8 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
     try:
       interval.append({'kernel':name,'bridge_binary':_artifact_hash(registration.library_path),
                        'workspace':workspace,
-                       'arguments':[contract(arg) for arg in args]})
+                       'arguments':[contract(arg,prepared[1][i] if i < len(prepared[1]) else None)
+                                    for i,arg in enumerate(args)]})
     except (ValueError,OSError):
       return reject('non-static kernel arguments')
 
@@ -265,25 +313,28 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
     return reject('native artifact could not be identified')
   return _Candidate(operation,ordinal,first,last,src,dst,block_bytes,dtype,stripe_layout,tuple(sorted(references)),
       {'kind':kind,'operation':operation,'bytes':block_bytes,'dtype':dtype,
+       'source_placement':source_placement,'target_placement':target_placement,
        'interval':interval,'stripe_layout':stripe_layout,
        'copy_route':list(plan.prepared_cache[ordinal][0].native.route_modes)})
 
 
 def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
   """Return selected cold leases; keys cover all ranks' geometry and placement."""
-  from . import PageExchange, backend
+  from . import PageExchange, backend, load_communication
   from ._routing import for_backend
   from ._template import live_group
   from .tuning import profile_context, _complete_performance_context
+  from vecops.graph._replay import _is_identity_tensor_instruction
   import torch
 
   audit = os.environ.get('VECOPS_SHARED_PAGE_AUDIT')
   tape = plan.capture._torch_replay_tape
   execution = plan.execution
-  indexed = [(index,i) for index,i in enumerate(tape.instructions) if i.function._schema.name == _OPERATION]
+  indexed = [(index,i) for index,i in enumerate(tape.instructions)
+             if i.function._schema.name in {_OPERATION,_BORROWED}]
   if not indexed:
     return (), {}
-  groups = {i.arguments[0]:live_group(_OPERATION,i.arguments[0]) for _,i in indexed}
+  groups = {i.arguments[0]:live_group(i.function._schema.name,i.arguments[0]) for _,i in indexed}
   groups = {handle:(group,backend(group)) for handle,group in groups.items() if group is not None}
   planners = {handle:for_backend(native) for handle,(_,native) in groups.items()}
   if not audit and not any(p and p.shared_profile for p in planners.values()):
@@ -291,6 +342,8 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
   view_ordinals, uses = set(), defaultdict(list)
   events = {event.id:event for event in execution.events}
   for index,instruction in enumerate(tape.instructions):
+    if plan.options['native_pointwise'] and _is_identity_tensor_instruction(instruction):
+      continue
     event = events[instruction.event_id]
     if instruction.function._schema.name in {'aten::empty','aten::empty_strided','aten::empty_like'}:
       outputs = tuple(_refs(instruction.result))
@@ -315,9 +368,14 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
     if planner is None:
       continue
     from ._template import _plans
-    recipe = _plans[(_OPERATION,handle)][1]
+    if instruction.function._schema.name == _BORROWED:
+      recipe = dict(kind='borrowed_all_gather',
+                    options=dict(input_splits=(),output_splits=(),root=0,copy_levels=None))
+    else:
+      recipe = _plans[(_OPERATION,handle)][1]
     recipe = {**recipe,'ranks':range(planner.size)}
-    if recipe['kind'] not in {'all_gather','all_gather_into_tensor','all_gatherv','all_to_all','all_to_all_single'}:
+    if recipe['kind'] not in {'all_gather','all_gather_into_tensor','all_gatherv','all_to_all',
+                              'all_to_all_single','borrowed_all_gather'}:
       continue
     group,native = groups[handle]
     reasons = []
@@ -327,13 +385,22 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
     row = None
     if candidate is not None and candidate.first > last:
       row = {**candidate.contract, 'payload_pool':native.payload_pool}
+      scopes = [scope.removeprefix('vecops.calibration:')
+                for scope in events[instruction.event_id].scope
+                if scope.startswith('vecops.calibration:')]
+      if scopes:
+        row['calibration_scope'] = scopes
     if planner.shared_profile or planner.shared_audit:
       step = planner.shared_ordinal
       planner.shared_ordinal += 1
       key = f'vecops/shared-lowering/{step}/'
-      planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'candidate':row}))
+      # Check the stable graph location without putting it into the empirical
+      # route fingerprint, which is reusable across equivalent graph sites.
+      site = prepared[0].logical_site if prepared is not None else 0
+      planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'site':site,'candidate':row}))
+
       peers = [json.loads(planner.store.get(key+str(rank))) for rank in range(planner.size)]
-      if any(p['kind'] != recipe['kind'] for p in peers):
+      if any(p['kind'] != recipe['kind'] for p in peers) or len({p['site'] for p in peers if p['site']}) > 1:
         raise ValueError('shared-page collective preparation order differs between ranks')
       rows = [p['candidate'] for p in peers]
     else:
@@ -341,48 +408,61 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
     complete = (all(rows) and len({(r['bytes'],r['dtype'],tuple(r['stripe_layout'])) for r in rows}) == 1 and
                 all(all(arg.get('placement') is not None for entry in r['interval'] for arg in entry.get('arguments',[])
                         if isinstance(arg,dict)) for r in rows))
+    reuse_publication = (complete and candidate.operation in {'borrowed_all_gather','all_to_all'} and
+        plan._communication_finalized and all(not entry.get('shares_publication')
+        for row in rows for entry in row['interval']))
     context = profile_context(native) if complete else None
-    case = (hashlib.sha256(_json({'context':context,'rows':rows}).encode()).hexdigest()
+    case = (hashlib.sha256(_json({'context':context,'rows':rows,'reuse_publication':bool(reuse_publication)}).encode()).hexdigest()
             if context and _complete_performance_context(context) else None)
     route = (_choose(planner.shared_profile.get(case),candidate.operation,
                      planner.policy.get('minimum_gain',.05)) if case is not None else None)
     measure = planner.shared_measure
-    recording = bool(measure and case and (not planner.shared_cases or case in planner.shared_cases))
+    recording = bool(measure and case and
+        (not planner.shared_kinds or candidate.operation in planner.shared_kinds) and
+        (not planner.shared_cases or case in planner.shared_cases))
     if recording:
       route = measure if measure in {'source','destination'} and (
           measure == 'source' or candidate.operation == 'all_to_all') else None
       measurements[ordinal] = (candidate,case,'copy',planner.rank,planner.size)
       last = candidate.last
+    if route and candidate.operation in {'borrowed_all_gather','all_to_all'}:
+      owner = 'source_placement' if route == 'source' else 'target_placement'
+      if not all(row[owner] and all(endpoint and set(endpoint)=={row['payload_pool']}
+                                    for endpoint in row[owner]) for row in rows):
+        reasons.append('shared backing would change the owning endpoint placement')
+        route = None
     def record(selected=None, observed=None, backing=None):
       if audit:
         with open(f'{audit}.{planner.rank}.jsonl','a') as stream:
           print(_json({'graph':plan.capture.name,'ordinal':ordinal,'kind':recipe['kind'],
                        'local_candidate':candidate is not None,'case':case,'rows':rows,
                        'selected':selected,'observed_shared_pages':observed,
-                       'shared_backing':backing,'reasons':reasons}),file=stream)
+                       'shared_backing':backing,'reuses_publication':bool(reuse_publication),'reasons':reasons}),file=stream)
     if route is None:
       record()
       continue
+    # A finalized communicator owns a publication window for the copy path.
+    # When the interval contains no other user of that window, reuse its
+    # physical backing and synchronize at both ends of the shared lease.
     reuse_key = (planner,candidate.operation,candidate.block_bytes,candidate.dtype,
-                 candidate.stripe_layout,route)
+                 candidate.stripe_layout,route,reuse_publication)
     if reuse_key not in regions:
-      # The copy-path program still owns its admission. Charge each distinct
-      # shared layout once; disjoint windows reuse its bounded lease slot.
-      charged = candidate.block_bytes*(planner.size if candidate.operation == 'all_to_all' else 1)
-      available = next((pool.allocatable_bytes for pool in runtime.snapshot(view,[]).pools
-                        if pool.pool == native.payload_pool),0)
-      if not native.preparation_consensus(available >= charged):
-        reasons.append('insufficient shared backing capacity')
-        record()
-        continue
+      if not reuse_publication:
+        charged = candidate.block_bytes*(planner.size if candidate.operation == 'all_to_all' else 1)
+        available = next((pool.allocatable_bytes for pool in runtime.snapshot(view,[]).pools
+                          if pool.pool == native.payload_pool),0)
+        if not native.preparation_consensus(available >= charged):
+          reasons.append('insufficient shared backing capacity')
+          record()
+          continue
       dtype = getattr(torch,candidate.dtype.removeprefix('torch.'))
       try:
+        operation = 'all_gather' if candidate.operation == 'borrowed_all_gather' else candidate.operation
         region = PageExchange((candidate.block_bytes//torch.empty((),dtype=dtype).element_size(),),
-            dtype,group=group,operation=candidate.operation,placement=route,_stripe_layout=candidate.stripe_layout)
-      except RuntimeError as error:
-        if 'shared-page backing admission failed on a peer' not in str(error):
-          raise
-        reasons.append('shared backing admission failed')
+            dtype,group=group,operation=operation,placement=route,_stripe_layout=candidate.stripe_layout,
+            _reuse_publication=reuse_publication)
+      except load_communication().ExchangeCapacityError as error:
+        reasons.append(str(error))
         record()
         continue
       observed = _observe_pages(runtime,view,region) if audit else None

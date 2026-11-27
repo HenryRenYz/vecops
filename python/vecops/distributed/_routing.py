@@ -6,6 +6,7 @@ import json
 import hashlib
 from pathlib import Path
 import statistics
+import threading
 
 _registry={}
 _binary_hashes={}
@@ -57,7 +58,7 @@ def for_backend(backend):
   # c10d may reconstruct the Python wrapper around its intrusive C++ Backend.
   # Neither Python object identity nor wrapper attributes are lifetime receipts.
   for identity,planner in list(_registry.items()):
-    if not planner.lifetime.alive:del _registry[identity]
+    if not planner.lifetime.alive and not planner.publication_roots:del _registry[identity]
   return _registry.get(backend._routing_id)
 
 
@@ -72,11 +73,18 @@ class RoutePlanner:
     self.consumer_routes={}
     self.shared_profile={}
     self.shared_ordinal=0
+    self.publication_ordinal=0
+    self.publication_lock=threading.RLock()
+    self.metadata_lock=threading.Lock()
+    self.metadata_ordinals={}
+    self.publication_roots=[]
+    self.publication_last=None
     self.shared_audit=False
     self.shared_measure=None
     self.shared_cases=()
+    self.shared_kinds=frozenset()
 
-  def configure(self, native, *, kind, inputs, outputs, input_bytes, consumer=None, previous=None):
+  def configure(self, native, *, kind, inputs, outputs, input_bytes, consumer=None, previous=None, logical_site=0):
     # Explicit per-operation routes and applicable empirical profiles already
     # selected by Backend.prepare are authoritative user performance policy.
     if native.route_modes and (previous is None or previous.get('source')=='explicit-or-calibrated'):
@@ -87,10 +95,12 @@ class RoutePlanner:
     ordinal=self.ordinal;self.ordinal+=1
     local={'kind':kind,'bytes':input_bytes,'inputs':inputs,'outputs':outputs,'consumer':consumer}
     prefix=f'vecops/route-compile/{ordinal}/'
-    self.store.set(prefix+str(self.rank),json.dumps(local,sort_keys=True))
+    self.store.set(prefix+str(self.rank),json.dumps({**local,'logical_site':logical_site},sort_keys=True))
     rows=[json.loads(self.store.get(prefix+str(rank)).decode()) for rank in range(self.size)]
-    if len({row['kind'] for row in rows})!=1:
-      raise ValueError('collective placement compilation order differs between ranks')
+    sites=[(row['kind'],row.pop('logical_site')) for row in rows]
+    if len(set(sites))!=1:
+      raise ValueError(f'collective placement compilation order differs between ranks '
+                       f'at ordinal {ordinal}: {dict(enumerate(sites))}')
     key=json.dumps(rows,sort_keys=True)
     if key not in self._cache:
       if max((row['bytes'] for row in rows),default=0)<self.policy.get('relay_threshold_bytes',1<<20):

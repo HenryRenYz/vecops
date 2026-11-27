@@ -457,11 +457,15 @@ struct ArenaOptions {
   std::uint64_t page_bytes; // fixed Q; 0 = use resolved pool quantum
   BackingMode backing;
   bool allow_growth;
+  bool allow_domain_fallback = true;
 };
 struct AllocateRequest {
   std::uint64_t bytes;
   std::optional<std::string> preferred_pool;
-  bool allow_domain_fallback;
+  bool allow_domain_fallback = true; // request may narrow the arena policy
+  /// Assemble a continuous virtual range from fresh pages in eligible pools.
+  bool allow_split = false;
+  std::vector<std::string> allowed_pools; // empty uses the full arena grant
 };
 struct CompletionToken {
   std::string id;
@@ -567,7 +571,9 @@ public:
   const AllocationInfo& info() const;
   // A successful pointer belongs to address_space and is aligned to page_bytes.
   Result<void*> data() const;
+  /// Export a single backing. Split allocations may export ranges in VA order.
   Result<std::shared_ptr<SharedBacking>> export_backing() const;
+  Result<std::vector<std::shared_ptr<SharedBacking>>> export_backings() const;
 
 private:
   friend struct details::AllocationAccess;
@@ -623,6 +629,8 @@ public:
   virtual ~BackingSet() = default;
   virtual std::span<const AllocationInfo> owned_allocations() const = 0;
   virtual std::vector<std::string> accessible_backings() const = 0;
+  /// Return one local shareable root for publication. Imported roots cannot be re-exported.
+  virtual Result<std::shared_ptr<SharedBacking>> owned_backing(const std::string&) const = 0;
 };
 class MemoryBinding {
 public:
@@ -673,6 +681,12 @@ class MemoryArena {
 public:
   virtual ~MemoryArena() = default;
   virtual const std::string& id() const = 0;
+  /// The pool or allocation-domain identity, independent of the local grant.
+  virtual const std::string& domain() const = 0;
+  /// Pools in the authorized allocation domain, in fallback order.
+  virtual const std::vector<std::string>& allowed_pools() const = 0;
+  /// Resolve the preferred pool and permitted domain fallback for a new allocation.
+  virtual Result<std::vector<std::string>> allocation_pools(const AllocateRequest&) const = 0;
   virtual BudgetSnapshot snapshot() const = 0;
   virtual std::uint64_t page_bytes() const = 0;
   virtual Result<Allocation> allocate(const AllocateRequest&) = 0;

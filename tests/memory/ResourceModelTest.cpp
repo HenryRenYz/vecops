@@ -591,6 +591,39 @@ TEST(ResourceModel, RepeatedSegmentsDoNotMultiplyAnAccessPathCap) {
   ASSERT_TRUE(result);
   EXPECT_NEAR(result.value().total_us, 6250, 1e-7); // each path reads half at 80 GiB/s
 }
+TEST(ResourceModel, CalibratedAccessCapsDoNotMutateOrShadowPhysicalResources) {
+  auto g = hardware();
+  g.resources[0].id = "query-cap/0";
+  for (auto& pool : g.pools)
+    if (pool.read_service == "controller")
+      pool.read_service = pool.write_service = "query-cap/0";
+  for (auto& route : g.methods[0].routes)
+    for (auto& demand : route.demands)
+      if (demand.resource == "controller")
+        demand.resource = "query-cap/0";
+  for (auto& edge : g.access)
+    edge.rule = "path";
+  ResourceModel base(g);
+  const auto v = all(base);
+  auto overlay = parse_calibration(R"(
+schema='memory-calibration/0.4'
+name='calibrated access path'
+[units]
+bandwidth='GiB/s'
+[models]
+'access:path'='p'
+[profiles.p]
+read={size=['256 MiB','512 MiB'],bandwidth=[20,40]}
+)", base.graph(), {});
+  ASSERT_TRUE(overlay);
+  CalibratedCostModel calibrated(base, overlay.value());
+  const AccessQuery query{"uma", {"host", {{0, GiB / 4, "a"}, {GiB / 4, GiB / 2, "c"}, {3 * GiB / 4, GiB / 4, "a"}}},
+                          AccessMode::read, GiB, {}};
+  auto result = calibrated.estimate_access(v, query, context(v));
+  ASSERT_TRUE(result);
+  EXPECT_NEAR(result.value().total_us, 25000, 1e-7);
+  EXPECT_NEAR(base.estimate_access(v, query, context(v)).value().total_us, 6250, 1e-7);
+}
 TEST(ResourceModel, CopyToIndependentControllersStillRespectsTheMeasuredAccessPath) {
   ResourceModel m(hardware());
   auto v = all(m);

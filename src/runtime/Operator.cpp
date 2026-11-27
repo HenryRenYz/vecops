@@ -97,8 +97,14 @@ nint_t effective_parallelism(const VecopsExecutionContext* context) noexcept {
 void specialize_parallelism_in_place(BoundKernelRecipe& bound, nint_t parallelism) {
   if (bound.source == nullptr)
     return;
+  const auto resolved_parallelism = bound.source->definition && bound.source->definition->runtime_parallelism()
+    ? 1 : std::max<nint_t>(1, parallelism);
+  const auto old_suffix = ";$Parallelism=i:" + std::to_string(bound.source->parallelism);
+  if (resolved_parallelism == bound.source->parallelism &&
+      bound.source->binding.specialization_key.ends_with(old_suffix) &&
+      bound.specialization_key.ends_with(old_suffix) && bound.artifact_key.ends_with(old_suffix))
+    return;
   auto source = std::make_shared<BoundKernelRecipe::SourceInstantiation>(*bound.source);
-  const auto old_suffix = ";$Parallelism=i:" + std::to_string(source->parallelism);
   auto remove_suffix = [&](std::string& value) {
     if (value.ends_with(old_suffix))
       value.resize(value.size() - old_suffix.size());
@@ -106,8 +112,7 @@ void specialize_parallelism_in_place(BoundKernelRecipe& bound, nint_t parallelis
   remove_suffix(source->binding.specialization_key);
   remove_suffix(bound.specialization_key);
   remove_suffix(bound.artifact_key);
-  source->parallelism =
-    source->definition && source->definition->runtime_parallelism() ? 1 : std::max<nint_t>(1, parallelism);
+  source->parallelism = resolved_parallelism;
   const auto suffix = ";$Parallelism=i:" + std::to_string(source->parallelism);
   source->binding.specialization_key += suffix;
   bound.specialization_key += suffix;
@@ -161,36 +166,86 @@ BoundKernelRecipe specialize_parallelism(BoundKernelRecipe recipe, nint_t parall
 SourceKernelRecipe::SourceKernelRecipe(std::string id, std::filesystem::path kernel_file,
                                        std::shared_ptr<const KernelDef> definition, std::string source_fingerprint,
                                        SpecializationValues default_values, std::function<bool()> validate_inputs)
+  : SourceKernelRecipe(std::move(id), std::move(kernel_file), std::move(definition), std::move(source_fingerprint),
+                       std::move(default_values), std::move(validate_inputs), {}) {
+}
+
+SourceKernelRecipe::SourceKernelRecipe(std::string id, std::filesystem::path kernel_file,
+                                       std::shared_ptr<const KernelDef> definition, std::string source_fingerprint,
+                                       SpecializationValues default_values, std::function<bool()> validate_inputs,
+                                       std::vector<std::filesystem::path> translation_units)
   : id_(std::move(id))
   , kernel_file_(std::move(kernel_file))
   , definition_(std::move(definition))
-  , source_fingerprint_(source_fingerprint.empty() ? fingerprint_file(kernel_file_) : std::move(source_fingerprint))
+  , source_fingerprint_(source_fingerprint.empty() ? fingerprint_file(kernel_file_) : source_fingerprint)
   , default_values_(std::move(default_values))
-  , validate_inputs_(std::move(validate_inputs)) {
+  , validate_inputs_(std::move(validate_inputs))
+  , translation_units_(std::move(translation_units)) {
+  for (auto& unit : translation_units_)
+    unit = std::filesystem::weakly_canonical(kernel_file_.parent_path() / unit);
+  if (source_fingerprint.empty() && !translation_units_.empty()) {
+    auto fingerprints = [](const auto& units) {
+      std::string result;
+      for (const auto& unit : units)
+        result += ";" + fingerprint_file(unit);
+      return result;
+    };
+    auto snapshot = fingerprints(translation_units_);
+    source_fingerprint_ += ";translation-units" + snapshot;
+    validate_inputs_.append([units = translation_units_, snapshot = std::move(snapshot), fingerprints] {
+      return fingerprints(units) == snapshot;
+    });
+  }
 }
 
-Status SourceKernelRecipe::match(const KernelCall& call) const {
-  if (definition_ == nullptr || id_.empty() || kernel_file_.empty())
+Result<BoundKernelRecipe> KernelRecipe::bind_if_applicable(const KernelCall& call) const {
+  if (auto status = match(call); !status.ok())
+    return status;
+  return bind(call);
+}
+
+Result<BoundKernel> SourceKernelRecipe::bind_arguments(const KernelCall& call) const {
+  if (definition_ == nullptr)
     return Status(StatusCode::InternalError, "source kernel recipe is incomplete");
   auto values = default_values_;
   for (const auto& [name, value] : call.values())
     values.insert_or_assign(name, value);
-  auto binding = bind_kernel_call(*definition_, KernelCall(call.arguments(), std::move(values)));
+  return bind_kernel_call(*definition_, KernelCall(call.arguments(), std::move(values)));
+}
+
+Result<BoundKernel> SourceKernelRecipe::match_arguments(const KernelCall& call) const {
+  if (definition_ == nullptr || id_.empty() || kernel_file_.empty())
+    return Status(StatusCode::InternalError, "source kernel recipe is incomplete");
+  auto binding = bind_arguments(call);
   if (!binding)
     return Status(StatusCode::NotApplicable, binding.status().message());
-  return Status::success();
+  return binding;
+}
+
+Status SourceKernelRecipe::match(const KernelCall& call) const {
+  auto binding = match_arguments(call);
+  return binding ? Status::success() : binding.status();
 }
 
 Result<BoundKernelRecipe> SourceKernelRecipe::bind(const KernelCall& call) const {
-  auto values = default_values_;
-  for (const auto& [name, value] : call.values())
-    values.insert_or_assign(name, value);
-  auto binding = bind_kernel_call(*definition_, KernelCall(call.arguments(), std::move(values)));
+  auto binding = bind_arguments(call);
   if (!binding)
     return binding.status();
+  return make_recipe(std::move(binding).value());
+}
+
+Result<BoundKernelRecipe> SourceKernelRecipe::bind_if_applicable(const KernelCall& call) const {
+  auto binding = match_arguments(call);
+  if (!binding)
+    return binding.status();
+  return make_recipe(std::move(binding).value());
+}
+
+BoundKernelRecipe SourceKernelRecipe::make_recipe(BoundKernel binding) const {
   auto source = std::make_shared<BoundKernelRecipe::SourceInstantiation>(
-    BoundKernelRecipe::SourceInstantiation{kernel_file_, definition_, std::move(binding).value()});
+    BoundKernelRecipe::SourceInstantiation{kernel_file_, definition_, std::move(binding)});
   source->validate_inputs = validate_inputs_;
+  source->translation_units = translation_units_;
   source->binding.specialization_key += ";$Parallelism=i:1";
   return BoundKernelRecipe{id_, source->binding.specialization_key,
                            id_ + ";source=" + source_fingerprint_ + ";" + definition_->canonical() + ";" +
@@ -263,15 +318,7 @@ Result<std::shared_ptr<Executable>> Operator::resolve_normalized(const KernelCal
     if (index >= recipes_.size() || recipes_[index] == nullptr)
       return Status(StatusCode::InternalError, "dispatch policy returned an invalid recipe index");
     const auto& recipe = recipes_[index];
-    auto status = recipe->match(call);
-    if (!status.ok()) {
-      if (status.code() == StatusCode::NotApplicable) {
-        last_status = status;
-        continue;
-      }
-      return status;
-    }
-    auto bound = recipe->bind(call);
+    auto bound = recipe->bind_if_applicable(call);
     if (!bound) {
       if (bound.status().code() == StatusCode::NotApplicable) {
         last_status = bound.status();

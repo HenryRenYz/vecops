@@ -19,9 +19,10 @@ import time
 from pathlib import Path
 
 
-def compiler_cpus(allowed_cpus):
+def compiler_cpus(allowed_cpus, *, configured=None):
   """Validate the explicit pool without widening the launcher's current grant."""
-  configured = os.environ.get("VECOPS_BUILD_CPU_LIST")
+  if configured is None:
+    configured = os.environ.get("VECOPS_BUILD_CPU_LIST")
   if configured is None:
     return None
   if allowed_cpus is None:

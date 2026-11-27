@@ -159,9 +159,16 @@ def _field_names(cls):
 
 
 def _plain(value: Any) -> Any:
+  kind = type(value)
+  if value is None or kind is str or kind is int or kind is float or kind is bool:
+    return value
+  if kind is dict:
+    return {str(key): _plain(item) for key, item in value.items()}
+  if kind is tuple or kind is list:
+    return [_plain(item) for item in value]
   if isinstance(value, Enum):
     return value.value
-  if value is None or isinstance(value, (str, int, float, bool)):
+  if isinstance(value, (str, int, float, bool)):
     return value
   if isinstance(value, (tuple, list)):
     return [_plain(item) for item in value]
@@ -187,10 +194,25 @@ def _frozen_type(cls):
   return type(f"_Frozen{cls.__name__}", (_FrozenNode, cls), {"__module__": __name__})
 
 
+@cache
+def _frozen_decode_schema(cls):
+  return _frozen_type(cls), {item.name: item for item in fields(cls)}
+
+
+_EMPTY_FROZEN_MAPPING = MappingProxyType({})
+
+
 def _freeze(value):
-  if isinstance(value, Enum) or value is None or isinstance(value, (str, int, float, bool)):
+  kind = type(value)
+  if value is None or kind in (str, int, float, bool):
     return value
-  if isinstance(value, _FrozenNode):
+  if kind is dict:
+    if not value:
+      return _EMPTY_FROZEN_MAPPING
+    return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
+  if kind in (tuple, list):
+    return tuple(_freeze(item) for item in value)
+  if isinstance(value, (_FrozenNode, Enum, str, int, float, bool)):
     return value
   if isinstance(value, (tuple, list)):
     return tuple(_freeze(item) for item in value)
@@ -223,25 +245,37 @@ class ExecutionGraph:
   def state_access_summary(self) -> "ExecutionGraph":
     """Project state-only planning without dropping aliases or loop geometry.
 
-    Retain original event indexes/scopes and loop-carried storage, so weighted
-    accesses, first/last use and boundary checks keep their exact meaning. The
-    summary deliberately cannot be used for factory/temporary replay. It does
-    not change model tracing or execution, and must be frozen independently.
+    Preserve event indexes/scopes, loop-carried storage, provenance and the
+    final clock tick. Events with no retained tensor effects or references are
+    omitted. The summary covers state placement and must be frozen
+    independently of the full execution trace.
     """
     from vecops.planner.core import _metadata_only_event
     keep = {key for key,storage in self.storages.items() if storage.external or storage.persistent}
     keep.update(self.tensors[key].storage_id for loop in self.loops for sample in loop.samples
                 for key in (*sample.input_tensors,*sample.output_tensors))
     tensors = {key:value for key,value in self.tensors.items() if value.storage_id in keep}
+    storages = {key:value for key,value in self.storages.items() if key in keep}
+    anchors = {value.producer_event for value in tensors.values()}
+    anchors.update(value.allocation_event for value in storages.values())
+    for loop in self.loops:
+      anchors.update((loop.begin_event, loop.end_event))
+      for sample in loop.samples:
+        anchors.update((sample.begin_event, sample.end_event))
+    if self.events:
+      # Tensor lifetimes are checked against the last retained event's index.
+      anchors.add(self.events[-1].id)
     events = []
     for event in self.events:
+      uses = [use for use in event.uses if use.tensor_id in tensors]
+      outputs = [key for key in event.outputs if key in tensors]
+      if not uses and not outputs and event.id not in anchors:
+        continue
       # Removing an untracked output may otherwise turn a payload operator
       # into an apparent view. Preserve the original alias/metadata decision.
       attributes = {'state_summary_metadata_only': _metadata_only_event(self,event)}
-      events.append(replace(event,uses=[x for x in event.uses if x.tensor_id in tensors],
-          outputs=[x for x in event.outputs if x in tensors],attributes=attributes))
-    return replace(self,events=events,tensors=tensors,
-        storages={key:value for key,value in self.storages.items() if key in keep},
+      events.append(replace(event,uses=uses,outputs=outputs,attributes=attributes))
+    return replace(self,events=events,tensors=tensors,storages=storages,
         inputs=[x for x in self.inputs if x in tensors],outputs=[x for x in self.outputs if x in tensors],
         attributes={**self.attributes,'state_access_summary':True})
 
@@ -293,11 +327,19 @@ class ExecutionGraph:
           raise ValueError(f"event {event.id} produces unknown tensor {output}")
 
     graph_end = self.events[-1].index if self.events else 0
+    large_memberships = {}
     for tensor_id, tensor in self.tensors.items():
       storage = self.storages.get(tensor.storage_id)
       if storage is None:
         raise ValueError(f"tensor {tensor_id} references unknown storage {tensor.storage_id}")
-      if tensor_id not in storage.tensors:
+      members = storage.tensors
+      if len(members) > 32:
+        # One storage can back many views. Index those groups once so
+        # validating membership does not scan them for every tensor.
+        if (cached := large_memberships.get(tensor.storage_id)) is None:
+          cached = large_memberships[tensor.storage_id] = set(members)
+        members = cached
+      if tensor_id not in members:
         raise ValueError(f"storage {storage.id} does not list tensor {tensor_id}")
       if tensor.alias_of is not None:
         base = self.tensors.get(tensor.alias_of)
@@ -308,42 +350,46 @@ class ExecutionGraph:
       if not 0 <= tensor.lifetime_start <= tensor.lifetime_end <= graph_end:
         raise ValueError(f"tensor {tensor_id} has an invalid lifetime")
       metadata = tensor.metadata
-      if (
-        isinstance(storage.bytes, int)
-        and isinstance(metadata.element_size, int)
-        and isinstance(metadata.storage_offset, int)
-        and all(isinstance(item, int) for item in metadata.shape)
-        and all(isinstance(item, int) for item in metadata.strides)
-        and len(metadata.shape) == len(metadata.strides)
-        and all(item >= 0 for item in metadata.shape)
-      ):
-        if any(item == 0 for item in metadata.shape):
-          required_bytes = 0
+      offset, element_size = metadata.storage_offset, metadata.element_size
+      if (not isinstance(storage.bytes, int) or not isinstance(element_size, int)
+          or not isinstance(offset, int) or len(metadata.shape) != len(metadata.strides)):
+        continue
+      low = high = offset
+      empty = False
+      for extent, stride in zip(metadata.shape, metadata.strides):
+        if not isinstance(extent, int) or not isinstance(stride, int) or extent < 0:
+          # Symbolic layouts do not supply a concrete byte bound.
+          break
+        empty |= extent == 0
+        distance = (extent - 1) * stride
+        if distance < 0:
+          low += distance
         else:
-          low = metadata.storage_offset
-          high = metadata.storage_offset
-          for extent, stride in zip(metadata.shape, metadata.strides):
-            distance = (extent - 1) * stride
-            low += min(distance, 0)
-            high += max(distance, 0)
-          if low < 0:
-            raise ValueError(f"tensor {tensor_id} addresses before its storage")
-          required_bytes = (high + 1) * metadata.element_size
+          high += distance
+      else:
+        if not empty and low < 0:
+          raise ValueError(f"tensor {tensor_id} addresses before its storage")
+        required_bytes = 0 if empty else (high + 1) * element_size
         if required_bytes > storage.bytes:
           raise ValueError(
             f"tensor {tensor_id} requires {required_bytes} bytes from storage {storage.id}, "
             f"which has only {storage.bytes}; shape={metadata.shape}, "
-            f"strides={metadata.strides}, storage_offset={metadata.storage_offset}, "
-            f"element_size={metadata.element_size}, dtype={metadata.dtype}, "
+            f"strides={metadata.strides}, storage_offset={offset}, "
+            f"element_size={element_size}, dtype={metadata.dtype}, "
             f"producer_event={tensor.producer_event}, alias_of={tensor.alias_of}"
           )
 
     for storage_id, storage in self.storages.items():
       if not storage.tensors:
         raise ValueError(f"storage {storage_id} has no tensor members")
-      starts = [self.tensors[item].lifetime_start for item in storage.tensors]
-      ends = [self.tensors[item].lifetime_end for item in storage.tensors]
-      if storage.lifetime_start != min(starts) or storage.lifetime_end != max(ends):
+      start, end = graph_end, 0
+      for identity in storage.tensors:
+        tensor = self.tensors[identity]
+        if tensor.lifetime_start < start:
+          start = tensor.lifetime_start
+        if tensor.lifetime_end > end:
+          end = tensor.lifetime_end
+      if storage.lifetime_start != start or storage.lifetime_end != end:
         raise ValueError(f"storage {storage_id} lifetime is not the union of its aliases")
 
     for tensor_id in [*self.inputs, *self.outputs]:
@@ -380,16 +426,22 @@ class ExecutionGraph:
     def node(node_type, **items):
       if not frozen:
         return node_type(**items)
-      result=object.__new__(_frozen_type(node_type))
-      names=_field_names(node_type)
-      if items.keys()-set(names):
-        raise ValueError(f'unknown {node_type.__name__} fields')
-      for definition in fields(node_type):
-        if definition.name in items:value=items[definition.name]
-        elif definition.default is not MISSING:value=definition.default
-        elif definition.default_factory is not MISSING:value=definition.default_factory()
-        else:raise ValueError(f'missing {node_type.__name__}.{definition.name}')
-        object.__setattr__(result,definition.name,_freeze(value))
+      result_type, definitions = _frozen_decode_schema(node_type)
+      result = object.__new__(result_type)
+      for name, value in items.items():
+        if name not in definitions:
+          raise ValueError(f'unknown {node_type.__name__} fields')
+        object.__setattr__(result, name, _freeze(value))
+      if len(items) != len(definitions):
+        for name in definitions.keys() - items.keys():
+          definition = definitions[name]
+          if definition.default is not MISSING:
+            value = definition.default
+          elif definition.default_factory is not MISSING:
+            value = definition.default_factory()
+          else:
+            raise ValueError(f'missing {node_type.__name__}.{name}')
+          object.__setattr__(result, name, _freeze(value))
       return result
     def metadata(item):
       item = dict(item)

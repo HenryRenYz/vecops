@@ -2,11 +2,11 @@
 <!-- SPDX-License-Identifier: MIT -->
 # NUMA-group dynamic-library loader
 
-`libvecops_numa_loader.so` is an optional Linux/glibc `LD_AUDIT` module. Members
-of a configured NUMA group share an independent file-cache inode for each DSO;
-different groups get separate files. It does not change page policies, force
-physical placement, run a separate prefault pass, modify executable mappings, or enter
-kernel/replay dispatch. It depends only on glibc (libc and the runtime loader), not Torch/Python/hwloc/OpenMP.
+`libvecops_numa_loader.so` is an optional Linux/glibc `LD_AUDIT` module. Each
+selected DSO gets a full-file copy per configured NUMA group, including code
+and read-only data. Members of a group share the copy's file-cache inode.
+The module relies on the caller's memory policy and Linux page-cache behavior
+for placement. It runs at load time and depends only on glibc.
 
 ## Build and install
 
@@ -31,44 +31,43 @@ also install the DSO into `vecops/_sdk/lib` (component `python`).
 |---|---|
 | `LD_BIND_NOW` | Set `1` on old AArch64 audit ABI v1 (including 920f-4 glibc 2.34); eager symbol binding bypasses its broken PLT trampoline |
 | `LD_AUDIT` | Absolute loader DSO path, or glibc's colon-separated audit list |
-| `VECOPS_NUMA_PLACEMENT` | Semicolon-separated node sets, e.g. `0-3;4-7;8-11;12-15` |
-| `VECOPS_NUMA_GROUP` | Optional exact node-set selection from placement; does not bind CPUs |
-| `VECOPS_NUMA_INCLUDE`, `VECOPS_NUMA_EXCLUDE` | POSIX ERE search on original canonical basename |
-| `VECOPS_NUMA_INCLUDE_PATH`, `VECOPS_NUMA_EXCLUDE_PATH` | POSIX ERE search on original resolved absolute path |
+| `VECOPS_NUMA_RULES` | Ordered lines of `scope<TAB>POSIX ERE<TAB>groups`. Scope is `basename` or `path`. Groups are semicolon-separated CPU NUMA sets, or `-` to retain the original file. |
 | `VECOPS_NUMA_CACHE_DIR` | Absolute private cache root; otherwise absolute XDG_CACHE_HOME + `vecops/numa-loader`, then HOME + `.cache/vecops/numa-loader` |
 | `VECOPS_NUMA_VERBOSE` | `1` logs selection, source/copy association, hash, hit/publish, file/text bytes and preparation milliseconds; default warnings only |
 
-Without an explicit group, **all CPUs in the initial affinity** must belong to
-one valid group. A later Python `sched_setaffinity` cannot change this decision;
-bind before exec, or exec again after establishing rank binding. Fork alone
-inherits existing objects. Changes to environment do not retarget loaded code.
-Empty/invalid/uncovered selection uses original files. Node IDs are OS NUMA IDs;
-online memory-only nodes are invalid CPU group members. Entire malformed groups
-are skipped, exact duplicates merged, and all partially overlapping groups
-invalidated, independent of order. Parsing is bounded (4096 node IDs, 128 unique
-groups, 262144 CPU IDs); out-of-range configuration falls back.
+The first matching rule determines placement, using the original
+canonical basename or absolute path after symlink resolution. Unmatched DSOs,
+`-`, and matching rules with no valid group for this affinity use the original
+file. An unset or empty rules value, a malformed line or an invalid regular
+expression disables redirection. Bootstrap libc, ld-linux and the audit module
+always use their original files.
 
-Exclusion wins. If any include is set, at least one include must match. Unset
-includes select all eligible DSOs; an empty include matches nothing. An empty
-exclude excludes nothing. Any invalid regex disables redirection with one warning.
-Bootstrap libc/ld-linux and the audit module are always left at their originals.
+**All CPUs in the initial affinity** must belong to one valid group in the
+matching rule. Bind before exec, or exec again after binding. The launcher or
+configuration supplies the partitions for per-NUMA, per-die or per-socket
+placement. The loader only knows OS CPU NUMA IDs. It validates each partition
+independently, skipping invalid or memory-only groups, merging duplicate groups
+and invalidating all partially overlapping groups within that partition.
+Different rules may use overlapping partitions. Limits are 4096 node IDs,
+128 unique groups per partition, 128 rules and 262144 CPU IDs.
 
-Example for verified standalone kernels and Torch's compute DSO:
+Example with four CPU NUMA nodes per die (the keys are examples of DSO names):
 
 ```bash
+rules=$(printf '%s\t%s\t%s\n' \
+  basename '^(kernel|executor)\.so$' '0;1;2;3;4;5;6;7' \
+  basename '^libdispatch\.so$' '0-3;4-7')
 numactl --cpunodebind=4 env \
   LD_AUDIT="$HOME/.local/lib/libvecops_numa_loader.so" \
   LD_BIND_NOW=1 \
-  VECOPS_NUMA_PLACEMENT='0-3;4-7;8-11;12-15' \
-  VECOPS_NUMA_INCLUDE='^(kernel\.so|executor\.so|libvecops.*\.so|libtorch_cpu\.so)$' \
+  VECOPS_NUMA_RULES="$rules" \
   python inference.py
 ```
 
-AF3's direct profile uses a broader selection and excludes interpreter,
-compiler, and CUDA plugin runtimes. Its worker binds then execs once before
-creating console threads or importing Torch. Preparation loads kernels and
-executors; formal inference only replays them. No `prepare_code_locality` call
-is needed; that older manual COW API has been removed.
+AF3's direct profile selects hot vecops library families per NUMA and leaves
+Torch and other runtimes at their original paths. Its worker binds then execs
+once before creating console threads or importing Torch. Preparation loads
+kernels and executors for inference replay.
 
 Old AArch64 glibc audit ABI v1 does not preserve the x8 indirect-result register
 on lazy PLT calls, **even without function audit callbacks**. This is upstream
@@ -121,8 +120,8 @@ patterns are left alone. libc/loader bootstrap dependencies are excluded.
 
 `dladdr` may report a copy path or retain glibc's original/search-candidate
 spelling; it is not a stable promise of the original pathname. A library that finds
-adjacent data/plugins using its own path needs an exclusion rule: arbitrary
-resource accesses cannot be intercepted by LD_AUDIT. This release does not
+adjacent data/plugins using its own path needs to stay at its original path.
+Arbitrary resource accesses cannot be intercepted by LD_AUDIT. This release does not
 claim transparent resource relocation. The regression fixture verifies such
 libraries keep their original adjacent resource when excluded; `$ORIGIN`
 DT_NEEDED dependencies are separately covered. Mixing different hard-link

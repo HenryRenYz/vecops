@@ -686,7 +686,7 @@ TEST(AttentionTest, SparseFlashSupportsDifferentBlocksAndTailBlocks) {
 
 TEST(AttentionTest, CachedSparsePackingPreservesMaskedTailsAndDuplicateOrder) {
   ASSERT_TRUE(vecops::test::matmul::MatmulTestArchTraits::enable());
-  constexpr nint_t Lq = 33, Lkv = 69, Dqk = 24, Dv = 19;
+  constexpr nint_t Lq = 65, Lkv = 101, Dqk = 24, Dv = 19;
   using Plain = ops::AttentionConfig<ops::MatmulConfig<TestAtom>, 32, 32,
       ops::AttentionCausalMode::none, ops::SDPAStrategy::automatic,
       vec::Accuracy::Estimate, false>;
@@ -706,14 +706,14 @@ TEST(AttentionTest, CachedSparsePackingPreservesMaskedTailsAndDuplicateOrder) {
     bias[i] = float((i * 11) % 29 - 14) / 8;
   for (nint_t i = 0; i < Lq; i += 7) qm[i] = 0;
   for (nint_t i = 0; i < Lkv; i += 5) km[i] = 0;
-  std::array<int32_t, 8> indices{0, 2, 2, -1, 1, 0, 2, -1};
+  std::array<int32_t, 12> indices{0, 3, 3, -1, -1, 0, 2, -1, 1, 0, 3, -1};
   auto qt = tensor::make_tensor(q.data(), tensor::make_shape(meta::Any{Lq}, meta::Any{Dqk}));
   auto kt = tensor::make_tensor(k.data(), tensor::make_shape(meta::Any{Lkv}, meta::Any{Dqk}));
   auto vt = tensor::make_tensor(v.data(), tensor::make_shape(meta::Any{Lkv}, meta::Any{Dv}));
   auto bt = tensor::make_tensor(bias.data(), tensor::make_shape(meta::Any{Lq}, meta::Any{Lkv}));
   auto qmt = tensor::make_tensor(qm.data(), tensor::make_shape(meta::Any{Lq}));
   auto kmt = tensor::make_tensor(km.data(), tensor::make_shape(meta::Any{Lkv}));
-  auto it = tensor::make_tensor(indices.data(), tensor::make_shape(meta::cint<2>, meta::cint<4>));
+  auto it = tensor::make_tensor(indices.data(), tensor::make_shape(meta::cint<3>, meta::cint<4>));
   auto run = [&](auto config, auto& values) {
     auto out = tensor::make_tensor(values.data(), tensor::make_shape(meta::Any{Lq}, meta::Any{Dv}));
     auto op = ops::sparse_flash_attention(config);
@@ -727,7 +727,7 @@ TEST(AttentionTest, CachedSparsePackingPreservesMaskedTailsAndDuplicateOrder) {
     for (nint_t d = 0; d < Dv; ++d) {
       const nint_t i = row * Dv + d;
       EXPECT_EQ(cached[i], plain[i]) << "row=" << row << ", d=" << d;
-      if (!qm[row]) EXPECT_EQ(cached[i], 0.0f);
+      if (!qm[row] || (row >= 32 && row < 64)) EXPECT_EQ(cached[i], 0.0f);
     }
   }
 }
@@ -827,6 +827,25 @@ TEST(AttentionTest, IBSIndexerRanksTailBlocksAndUsesStableTieBreak) {
     EXPECT_EQ(weight[static_cast<std::size_t>(row * S + 1)], -1.0f);
     EXPECT_EQ(weight[static_cast<std::size_t>(row * S + 2)], -1.0f);
   }
+
+  // A masked key tile between two live tiles must not renumber the tail.
+  // A masked query tile must overwrite the entire output row with sentinels.
+  const std::array<uint8_t, Lq> qm{1, 1, 1, 1, 0};
+  std::array<uint8_t, Lkv> km{1, 1, 1, 1, 0, 0, 0, 0, 1};
+  auto qmt = tensor::make_tensor(qm.data(), tensor::make_shape(meta::dyn<1, 1, 64>(Lq)));
+  auto kmt = tensor::make_tensor(km.data(), tensor::make_shape(meta::dyn<1, 1, 64>(Lkv)));
+  config.minimum_probability = 0.01f;
+  auto masked = ops::ibs_attention_indexer(config);
+  kernel::Workspace masked_storage(masked.required_workspace(
+      qt, kt, qmt, kmt, tensor::nullopt, tensor::nullopt, it, wt));
+  auto masked_workspace = masked_storage.view();
+  masked(masked_workspace, qt, kt, qmt, kmt, tensor::nullopt, tensor::nullopt, it, wt, 0.1f);
+  EXPECT_EQ(index, (std::vector<int32_t>{2, 0, -1, -1, -1, -1}));
+  EXPECT_EQ(weight, (std::vector<float>{-1, -1, 0, 0, 0, 0}));
+  km.fill(0);
+  masked(masked_workspace, qt, kt, qmt, kmt, tensor::nullopt, tensor::nullopt, it, wt, 0.1f);
+  EXPECT_EQ(index, std::vector<int32_t>(Tq * S, -1));
+  EXPECT_EQ(weight, std::vector<float>(Tq * S, 0));
 }
 
 #ifdef VECOPS_DEBUG

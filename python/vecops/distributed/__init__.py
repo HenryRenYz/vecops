@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Optional CPU c10d backend and prepared collective graph integration.
 
-Importing the configuration types does not import Torch. Call register_backend
+Importing the configuration types does not
+import Torch. Call register_backend
 before init_process_group('vecops'). No dependency on another communication
 library is required. Transport progress is cooperative and ordered at wait().
 """
+from contextlib import contextmanager
+
 from .config import Hints, Options, Policy
+from ._mpi_replay import MpiReplay
+from ._p2p_replay import compile_recv, compile_recv_into, compile_send
 
 
 def _payload_runtime():
@@ -103,6 +108,7 @@ def _create(dist_options, pg_options=None):
            'shared_page_profile':shared_digest,'shared_page_error':shared_error,
            'shared_page_audit':bool(os.environ.get('VECOPS_SHARED_PAGE_AUDIT')),
            'shared_page_measure':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE'),
+           'shared_page_measure_kinds':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_KINDS'),
            'shared_page_filter':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_CASES')}
   store.set(f'vecops/identity/{rank}', json.dumps(local))
   members = [json.loads(store.get(f'vecops/identity/{r}').decode()) for r in range(size)]
@@ -124,7 +130,7 @@ def _create(dist_options, pg_options=None):
     raise ValueError('invalid shared-page profile: '+str([x['shared_page_error'] for x in members]))
   if len({x['shared_page_profile'] for x in members}) != 1:
     raise ValueError('shared-page profiles differ across ranks')
-  for key in ('shared_page_audit','shared_page_measure','shared_page_filter'):
+  for key in ('shared_page_audit','shared_page_measure','shared_page_measure_kinds','shared_page_filter'):
     if len({x[key] for x in members}) != 1:
       raise ValueError('shared-page measurement options differ across ranks')
   if local['shared_page_measure'] is not None and (
@@ -148,6 +154,8 @@ def _create(dist_options, pg_options=None):
     pool_address = int(address().value)
   else:
     pool_address = int(_C.native_thread_pool_address(threads))
+  sdma_min_bytes = policy.get('sdma_min_bytes')
+  sdma_cpu = int(os.environ.get('VECOPS_COMM_SDMA_CPU', options.sdma_progress_cpu)) if sdma_min_bytes != 0 else -1
   backend = extension.Backend(store, rank, size, timeout, threads,
       pool_address, runtime.native.export_bridge(), payload_pool, groups,
       int(policy.get('initial_capacity_bytes', 1 << 20)),
@@ -155,15 +163,20 @@ def _create(dist_options, pg_options=None):
       int(policy.get('chunk_bytes', 256 << 10)),
       bool(levels),
       levels, modes,
-      policy.get('copy_schedule','auto')!='peer', bool(policy.get('early_snapshot',False)))
+      policy.get('copy_schedule','auto')!='peer', bool(policy.get('early_snapshot',False)),
+      sdma_min_bytes, sdma_cpu, policy.get('sdma_cross_engine_only', True),
+      policy.get('sdma_numa_nodes', []))
   backend.payload_page=payload_page
   from ._routing import install, for_backend
   install(backend,compiler,store,rank,size,policy)
   shared_planner=for_backend(backend)
+  shared_planner.publication_authority=local["capacity_authority"]
+  shared_planner.publication_page=payload_page
   shared_planner.shared_profile=shared_profile
   shared_planner.shared_audit=local['shared_page_audit']
   shared_planner.shared_measure=local['shared_page_measure']
   shared_planner.shared_cases=tuple(filter(None,(local['shared_page_filter'] or '').split(',')))
+  shared_planner.shared_kinds=frozenset(filter(None,(local['shared_page_measure_kinds'] or '').split(',')))
   signature = context(platform, members, threads, extension.build_id)
   backend.tuning_context = json.dumps(signature, sort_keys=True)
   # Performance portability must not weaken this full live authority context.
@@ -221,7 +234,46 @@ def statistics(group=None):
     result['routing']={'partitions':[list(p) for p in compiler.compiler.topology.partitions],
       'quality':compiler.compiler.topology.quality,'missing_facts':list(compiler.compiler.topology.missing_facts),
       'synchronization':compiler.synchronization,'plans':compiler.records}
+    if compiler.publication_last is not None:
+      result['read_only_publication']=dict(compiler.publication_last)
   return result
+
+
+def prepare_point_to_point(max_payload_bytes, slots, *, group=None):
+  """Collectively reserve this rank's bounded tagged-send staging."""
+  backend(group).prepare_point_to_point(max_payload_bytes, slots)
+
+
+def prepare_point_to_point_edges(edges, *, group=None, graph_payloads=False):
+  """Pair ordered (source, destination, tag, byte count, dtype) descriptors.
+
+  Endpoints are group-relative. Preparation maps bounded snapshots on the two
+  endpoints. A prepared edge can be re-used after both requests complete.
+  Enable graph payloads to bind producer and read-only consumer graphs.
+  """
+  backend(group).prepare_point_to_point_edges(list(edges), graph_payloads)
+
+
+class _PointToPointRequest:
+  def __init__(self, work, tensor):
+    self._work = work
+    self._tensor = tensor
+
+  def wait(self):
+    self._work.wait()
+    return self._tensor
+
+
+def send(tensor, dst, *, tag=0, group=None, async_op=False):
+  """Submit a point-to-point send to a group-relative peer."""
+  work = _PointToPointRequest(backend(group).point_to_point([tensor], dst, tag, True), tensor)
+  return work if async_op else work.wait()
+
+
+def recv(tensor, src, *, tag=0, group=None, async_op=False):
+  """Submit a point-to-point receive into the supplied CPU tensor."""
+  work = _PointToPointRequest(backend(group).point_to_point([tensor], src, tag, False), tensor)
+  return work if async_op else work.wait()
 
 
 def seal(group=None):
@@ -285,6 +337,54 @@ def all_gatherv_into_tensor(output, input, counts, *, group=None, async_op=False
     return work
   work.wait()
   return output
+
+
+def all_gatherv_to(output, input, counts, receivers, *, group=None, async_op=False):
+  """Gather all group shards only on the specified group-relative ranks."""
+  receivers = tuple(sorted(set(receivers)))
+  if not receivers:
+    raise ValueError('directed gather requires at least one receiver')
+  work = backend(group).gatherv_to(output, input, list(counts), list(receivers))
+  if async_op:
+    return work
+  work.wait()
+  return output
+
+
+def broadcast_metadata(value, *, src=0, group=None):
+  """Rendezvous for small JSON metadata, parking readers until it is ready.
+
+  Every member calls with the same source and order. The source may return
+  before its readers finish, with at most one live publication per source.
+  Tensor data uses the ordinary transport.
+  """
+  import json
+  from ._routing import for_backend
+
+  planner = for_backend(backend(group))
+  if planner is None:
+    raise RuntimeError('metadata broadcast requires a live communicator')
+  if type(src) is not int or not 0 <= src < planner.size:
+    raise ValueError('metadata source is outside the communicator')
+  if planner.size == 1:
+    return value
+  with planner.metadata_lock:
+    ordinal = planner.metadata_ordinals.get(src, 0)
+    planner.metadata_ordinals[src] = ordinal + 1
+    prefix = f'vecops/metadata/{src}/{ordinal}/'
+    store = planner.store
+    if planner.rank == src:
+      if ordinal:
+        previous = f'vecops/metadata/{src}/{ordinal - 1}/'
+        store.wait([previous + 'done'])
+        for field in ('value', 'readers', 'done'):
+          store.delete_key(previous + field)
+      store.set(prefix + 'value', json.dumps(value).encode())
+      return value
+    result = json.loads(store.get(prefix + 'value'))
+    if store.add(prefix + 'readers', 1) == planner.size - 1:
+      store.set(prefix + 'done', b'1')
+    return result
 
 
 class Group:
@@ -375,7 +475,10 @@ def group(process_group=None):
   return Group(process_group)
 
 
-__all__ = ['Hints', 'Options', 'Policy', 'all_gatherv_into_tensor', 'backend', 'group',
+__all__ = ['Hints', 'MpiReplay', 'Options', 'Policy', 'all_gatherv_into_tensor', 'all_gatherv_to', 'backend',
+           'broadcast_metadata', 'group',
+           'prepare_point_to_point', 'prepare_point_to_point_edges', 'compile_send', 'compile_recv', 'compile_recv_into',
+           'send', 'recv',
            'launch', 'native_operators', 'register_backend', 'seal', 'statistics']
 
 
@@ -422,6 +525,30 @@ def load_communication():
 __all__ += ['consume_all_gather']
 
 
+@contextmanager
+def calibration_scope(name: str):
+  """Distinguish otherwise identical collective cases in different graph regions.
+
+  Stable, reusable names distinguish performance contexts and compiled
+  collective sites. A scope grants no mapping permissions.
+  """
+  from vecops.graph.capture import current_capture
+  capture = current_capture()
+  if capture is None:
+    yield
+    return
+  if not name or '/' in name:
+    raise ValueError('calibration scope requires a nonempty name without slashes')
+  capture.enter_scope('vecops.calibration:' + name, kind='communication')
+  try:
+    yield
+  finally:
+    capture.leave_scope(kind='communication')
+
+
+__all__ += ['calibration_scope']
+
+
 class PageExchange:
   """Fixed-layout zero-copy AllToAll or AllGather storage, prepared collectively.
 
@@ -438,7 +565,7 @@ class PageExchange:
   aliases. All producer/consumer readers must finish before shutdown.
   """
   def __init__(self, block_shape, dtype, *, slots=1, placement=None, group=None,
-               operation='all_to_all', _stripe_layout=(0,False,False)):
+               operation='all_to_all', _stripe_layout=(0,False,False), _reuse_publication=False):
     import torch.distributed as dist
     from vecops.graph.capture import current_capture
     if current_capture() is not None:
@@ -447,7 +574,7 @@ class PageExchange:
       placement = 'source' if operation == 'all_gather' else 'destination'
     self.group = group or dist.distributed_c10d._get_default_group()
     self.handle, self.producers, self.consumers = backend(self.group).prepare_exchange(
-        list(block_shape), dtype, slots, placement, operation, *_stripe_layout)
+        list(block_shape), dtype, slots, placement, operation, *_stripe_layout, _reuse_publication)
 
   def producer(self, slot=0):
     return self.producers[slot]
@@ -481,3 +608,13 @@ class PageExchange:
     load_communication().abort_exchange(self.handle)
 
 __all__ += ['PageExchange']
+
+from ._publication import (publish_readonly, publish_readonly_allocation,
+                           publish_readonly_chunks, publish_readonly_tensors, reap_readonly_publications)
+
+__all__ += ["publish_readonly", "publish_readonly_allocation", "publish_readonly_chunks",
+            "publish_readonly_tensors", "reap_readonly_publications"]
+
+from ._publication_domains import readonly_domain_page_bytes
+
+__all__ += ['readonly_domain_page_bytes']

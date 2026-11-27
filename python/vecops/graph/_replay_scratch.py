@@ -35,6 +35,7 @@ def allocate(execution, identities, *, runtime=None, view=None, program=None,
       raise ValueError('scratch requires internal storage; retained outputs need explicit ownership')
     groups.setdefault(tensor.storage_id, []).append(identity)
   origins, requirements, zero_storages = {}, [], set()
+  linked = isinstance(program, PreparedProgram)
   for storage_id, refs in groups.items():
     storage = execution.storages[storage_id]
     if storage.bytes == 0:
@@ -43,6 +44,11 @@ def allocate(execution, identities, *, runtime=None, view=None, program=None,
       zero_storages.add(storage_id)
       continue
     origin = min(execution.tensors[x].metadata.storage_offset * execution.tensors[x].metadata.element_size for x in refs)
+    origins[storage_id] = origin
+    if linked:
+      # PreparedProgram.tensor checks the actual logical binding and each
+      # view's byte extent. Only standalone planning needs its own demand.
+      continue
     size = 0
     for identity in refs:
       metadata = execution.tensors[identity].metadata
@@ -50,7 +56,6 @@ def allocate(execution, identities, *, runtime=None, view=None, program=None,
         raise ValueError('negative graph buffer strides are unsupported')
       extent = 0 if 0 in metadata.shape else 1 + sum((d-1)*s for d,s in zip(metadata.shape,metadata.strides))
       size = max(size,metadata.storage_offset*metadata.element_size-origin+extent*metadata.element_size)
-    origins[storage_id] = origin
     requirements.append(BufferRequirement(storage_id,max(1,size),
         lifetimes=((0,1),) if allow_escaping else ((storage.lifetime_start,storage.lifetime_end+1),),
         boundary='external' if allow_escaping else 'internal',external_role='output' if allow_escaping else None))
@@ -65,7 +70,7 @@ def allocate(execution, identities, *, runtime=None, view=None, program=None,
     compiled = GraphMemoryCompiler(native_runtime,view,native_runtime.snapshot(view),native_module=native).compile(requirements)
     prepared = compiled.prepare(native_runtime,view)
     prepared.materialize()
-  elif isinstance(program,PreparedProgram):
+  elif linked:
     prepared = program
   else:
     prepared = program.prepare(native_runtime,view)
@@ -95,6 +100,9 @@ def allocate(execution, identities, *, runtime=None, view=None, program=None,
       delta = metadata.storage_offset*metadata.element_size-origins[storage_id]
       dtype = getattr(torch,metadata.dtype.removeprefix('torch.'))
       views[identity] = prepared.tensor(key,metadata.shape,dtype,metadata.strides,byte_offset=delta)
-    buffers[storage_id] = prepared.tensor(key,(prepared.program.bindings[key].size_bytes,),torch.uint8)
-  capacity = sum(prepared.program.peak_bytes_by_capacity_group.values()) if requirements else 0
+    if allow_escaping:
+      # Only retained outputs have consumers that need the full byte view.
+      # Transient aliases already retain their backing through PreparedProgram.
+      buffers[storage_id] = prepared.tensor(key,(prepared.program.bindings[key].size_bytes,),torch.uint8)
+  capacity = sum(prepared.program.peak_bytes_by_capacity_group.values()) if origins else 0
   return views,ResourceOwners(prepared,buffers,capacity),capacity

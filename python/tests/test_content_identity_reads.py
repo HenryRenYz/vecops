@@ -6,6 +6,7 @@ import hashlib
 import mmap
 import os
 from pathlib import Path
+import sys
 
 import pytest
 import vecops._watch as watch
@@ -29,16 +30,21 @@ def create(root):
   return file
 
 
-def test_shared_mapping_changes_without_close_events(tmp_path):
+@pytest.mark.parametrize("flush", [False, True], ids=["dirty-page", "flushed-page"])
+def test_shared_mapping_changes_without_close_events(tmp_path, flush):
   file = create(tmp_path / "root")
   with file.open("r+b") as stream:
     with mmap.mmap(stream.fileno(), 0) as mapping:
       check(file.parent, file)
       mapping[:] = b"CCCC"
-      mapping.flush()
+      if flush:
+        mapping.flush()
       check(file.parent, file)
       mapping[:] = b"DDDD"
-      mapping.flush()
+      # With the page still dirty, this store can leave mtime and ctime
+      # unchanged even though readers immediately see the new bytes.
+      if flush:
+        mapping.flush()
       check(file.parent, file)
 
 
@@ -144,6 +150,7 @@ def test_child_process_reads_current_bytes(tmp_path):
 def test_each_call_opens_content_again(tmp_path, monkeypatch):
   file = create(tmp_path / "root")
   opening = Path.open
+  open_descriptor = os.open
   calls = []
 
   def open_current(path, *args, **kwargs):
@@ -152,7 +159,150 @@ def test_each_call_opens_content_again(tmp_path, monkeypatch):
     return opening(path, *args, **kwargs)
 
   monkeypatch.setattr(Path, "open", open_current)
+  def open_scanned(path, flags, *args, **kwargs):
+    if path == str(file):
+      calls.append(Path(path))
+    return open_descriptor(path, flags, *args, **kwargs)
+
+  monkeypatch.setattr(os, "open", open_scanned)
   watch.content_hash(file)
   watch.content_hash(file)
   watch.tree_hash(file.parent)
   assert calls == [file, file, file]
+
+
+def test_tree_hash_reads_past_short_raw_chunks(tmp_path, monkeypatch):
+  file = create(tmp_path / "root")
+  expected = digest(file)
+  read_descriptor = os.read
+  chunk_sizes = []
+
+  def short_reads(descriptor, size):
+    chunk = read_descriptor(descriptor, min(size, 1))
+    chunk_sizes.append(len(chunk))
+    return chunk
+
+  monkeypatch.setattr(os, "read", short_reads)
+  assert watch.tree_hash(file.parent) == ((str(file), expected),)
+  assert chunk_sizes == [1, 1, 1, 1, 0]
+
+
+def test_native_batch_preserves_fresh_tree_identity(tmp_path, monkeypatch):
+  native = pytest.importorskip("vecops._content_hash_native")
+  cpus = sorted(os.sched_getaffinity(0))[:2]
+  if len(cpus) < 2:
+    pytest.skip("requires two CPUs")
+  root = tmp_path / "headers"
+  file = create(root)
+  (root / "file-link.h").symlink_to(file)
+  (root / "dangling.h").symlink_to(tmp_path / "absent")
+  (root / "directory").symlink_to(tmp_path, target_is_directory=True)
+  with open(os.fsencode(root) + b"/raw-\xff.h", "wb") as stream:
+    stream.write(b"raw filename")
+  for index in range(3):
+    (root / f"{index}.h").write_bytes(bytes([index]) * (index * 65_537))
+  (root / "excluded.txt").write_text("excluded by suffix")
+  monkeypatch.setattr(watch, "_BULK_FILE_COUNT", 2)
+  calls = []
+  hash_files = native.hash_files
+
+  def record(paths, workers):
+    digests = hash_files(paths, workers)
+    calls.append((paths, workers))
+    return digests
+
+  monkeypatch.setattr(native, "hash_files", record)
+
+  def batch():
+    return watch.tree_hash(root, {".h"}, parallelism=4, cpus=set(cpus))
+
+  before = batch()
+  assert before == watch.tree_hash(root, {".h"})
+  info = file.stat()
+  with file.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    mapping[:] = b"CHNG"
+    mapping.flush()
+    os.utime(file, ns=(info.st_atime_ns, info.st_mtime_ns))
+    after = batch()
+    assert after == watch.tree_hash(root, {".h"})
+    assert after != before
+  assert len(calls) == 2
+  assert all(workers == cpus for _, workers in calls)
+  assert all(len(paths) == len(before) for paths, _ in calls)
+  assert sorted(os.sched_getaffinity(0))[:2] == cpus
+
+  def worker_failure(*args):
+    raise RuntimeError("worker unavailable")
+
+  monkeypatch.setattr(native, "hash_files", worker_failure)
+  assert batch() == after
+
+  monkeypatch.setitem(sys.modules, "vecops._content_hash_native", None)
+  assert batch() == after
+
+
+def test_native_file_error_records_match_portable_reader(tmp_path):
+  native = pytest.importorskip("vecops._content_hash_native")
+  missing = tmp_path / "missing"
+  paths = [missing, tmp_path, tmp_path / "dangling"]
+  paths[-1].symlink_to(missing)
+  expected = [watch._content_hash(path, check_parent=False, raw=True) for path in paths]
+  assert native.hash_files(list(map(os.fsencode, paths)), []) == expected
+
+
+def test_block_tree_is_worker_independent_and_reads_dirty_mappings(tmp_path, monkeypatch):
+  suffixes = {".so"}
+  source = tmp_path / "payload"
+  library = tmp_path / "kernel.so"
+  library.symlink_to(source)
+  empty = tmp_path / "empty.so"
+  empty.touch()
+  body = b"a" * (2 * (8 << 20) + 17)
+  source.write_bytes(body)
+
+  def expected(data):
+    block_size = 8 << 20
+    blocks = [hashlib.sha256(data[start:start + block_size]).digest()
+              for start in range(0, len(data), block_size)]
+    return hashlib.sha256(b"vecops-sha256-blocks-v1\0"
+                          + len(data).to_bytes(8, "little") + b"".join(blocks)).hexdigest()
+
+  def scan(**options):
+    return dict(watch.tree_hash(tmp_path, suffixes, block_hash=True, **options))
+
+  first = scan()
+  assert first == {str(library): expected(body), str(empty): expected(b"")}
+  assert dict(watch.tree_hash(tmp_path, suffixes))[str(library)] == digest(source)
+  try:
+    from vecops._content_hash_native import hash_file_blocks
+  except ImportError:
+    hash_file_blocks = None
+  cpus = sorted(os.sched_getaffinity(0))[:4] if hasattr(os, "sched_getaffinity") else []
+  with source.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    for value in (b"b", b"c"):
+      mapping[-1:] = value
+      current = scan(parallelism=4, cpus=cpus)
+      assert current == scan()
+      assert current[str(library)] == expected(body[:-1] + value)
+      if hash_file_blocks is not None and cpus:
+        assert all(hash_file_blocks(os.fsencode(library), cpus[:count]) == current[str(library)]
+                   for count in range(1, len(cpus) + 1))
+  assert current != first
+
+  monkeypatch.setitem(sys.modules, "vecops._content_hash_native", None)
+  assert scan(parallelism=4, cpus=cpus) == current
+
+
+def test_build_session_rejects_mutated_batch_before_publication(tmp_path, monkeypatch):
+  from vecops import BuildSession
+  from vecops._identity import tree_identity
+
+  file = create(tmp_path / "headers")
+  other = file.parent / "other.h"
+  other.write_bytes(b"other")
+  monkeypatch.setattr(watch, "_BULK_FILE_COUNT", 2)
+  with pytest.raises(RuntimeError, match="build inputs changed during preparation"):
+    with BuildSession(parallelism=2, concurrent=False):
+      original = tree_identity(file.parent)
+      file.write_bytes(b"CHNG")
+      assert tree_identity(file.parent) is original

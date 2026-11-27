@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import gc
+from enum import IntEnum
+import json
+
+import pytest
 
 from vecops import graph
 
@@ -22,8 +26,50 @@ def _metadata(shape=(8, 8)):
   )
 
 
+def test_compact_graph_native_and_python_materialization(monkeypatch):
+  from vecops.graph import _template_ir
+
+  native = pytest.importorskip('vecops._graph_template_native')
+  metadata = _metadata()
+  source = graph.TensorValue('source', metadata, 'storage')
+  view = graph.TensorValue('view', metadata, 'storage', alias_of='source')
+  storage = graph.StorageValue('storage', 256, ['source', 'view'])
+  event = graph.Event('read', 0, 'operator', 'read',
+                      uses=[graph.TensorUse('source', graph.AccessKind.read)], outputs=['view'])
+  original = graph.ExecutionGraph('views', [event], {'source': source, 'view': view},
+                                  {'storage': storage}, inputs=['source'], outputs=['view'])
+  packet = json.loads(json.dumps(_template_ir.pack_graph(original)))
+  calls = []
+
+  def materialize(*args):
+    rows = native.materialize_rows(*args)
+    calls.append(len(rows[1]))
+    return rows
+
+  with monkeypatch.context() as scope:
+    scope.setattr(_template_ir, '_native_rows', materialize)
+    restored = _template_ir.load_graph(packet)
+  assert calls == [2]
+  with monkeypatch.context() as scope:
+    scope.setattr(_template_ir, '_native_rows', None)
+    assert _template_ir.load_graph(packet) == restored == original
+  assert restored.tensors['source'].metadata is not restored.tensors['view'].metadata
+
+  for bad_index in (-1, True, 10 ** 30):
+    packet['tensors'][0][1] = bad_index
+    with pytest.raises(ValueError, match='invalid replay template table index'):
+      _template_ir.load_graph(packet)
+  packet['tensors'][0][1] = 0
+  packet['storages'][0][1] = 1
+  with pytest.raises(ValueError, match='requires 256 bytes'):
+    _template_ir.load_graph(packet)
+
+
 def test_framework_neutral_graph_tracks_alias_storage_lifetime_and_json() -> None:
-  capture = graph.GraphCapture("manual")
+  class Pass(IntEnum):
+    first = 1
+
+  capture = graph.GraphCapture("manual", attributes={"pass": Pass.first})
   source = _Tensor()
   produced = _Tensor()
   view = _Tensor()
@@ -70,6 +116,9 @@ def test_framework_neutral_graph_tracks_alias_storage_lifetime_and_json() -> Non
 
   result = capture.finish()
   result.validate()
+  payload = result.to_dict()
+  assert type(payload["attributes"]["pass"]) is int
+  assert type(payload["tensors"][source_id]["kind"]) is str
   assert (
     result.tensors[capture.tensor_id(produced)].storage_id
     == result.tensors[capture.tensor_id(view)].storage_id
@@ -92,6 +141,20 @@ def test_framework_neutral_graph_tracks_alias_storage_lifetime_and_json() -> Non
 
   restored = graph.ExecutionGraph.loads(result.dumps())
   assert restored.to_dict() == result.to_dict()
+
+
+def test_validate_checks_missing_membership_in_large_alias_groups():
+  import pytest
+
+  metadata = _metadata()
+  tensors = {f't{i}': graph.TensorValue(f't{i}', metadata, 'root',
+      alias_of='t0' if i else None) for i in range(64)}
+  storage = graph.StorageValue('root', 256, tensors=list(tensors))
+  result = graph.ExecutionGraph('large alias group', [], tensors, {'root': storage})
+  result.validate()
+  storage.tensors.remove('t50')
+  with pytest.raises(ValueError, match='storage root does not list tensor t50'):
+    result.validate()
 
 
 def test_loop_trace_preserves_declared_count_and_sampled_iterations() -> None:

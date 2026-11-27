@@ -193,6 +193,7 @@ def test_native_batch_adopts_all_providers_and_validates_each_alias(tmp_path, in
   vecops._C.prepare_batch(requests, parallel_jobs=2)
   assert len(_targets(tmp_path)) == 1
   assert counts == [2, 2]  # Each alias is validated before build and publication.
+  assert not tuple((tmp_path / "build").glob("kernel-batch-*/artifacts/*/*.so"))
   manifests = {path for cache in caches for path in cache.rglob("vecops-cache-identity.txt")}
   assert len(manifests) == 2
   for index, rows in enumerate((2, 19)):
@@ -203,6 +204,34 @@ def test_native_batch_adopts_all_providers_and_validates_each_alias(tmp_path, in
   vecops._C.prepare_batch(requests, parallel_jobs=2)
   assert counts == [2, 2]
   assert len(_targets(tmp_path)) == 1
+
+
+def test_native_batch_keeps_work_output_when_an_alias_is_compile_only(tmp_path):
+  compiler = _compiler(tmp_path)
+  persisted = _operator(compiler, tmp_path / "cache")
+  local = _operator(compiler, tmp_path / "compile-only-cache", mode=vecops._C.ArtifactCacheMode.compile_only)
+  vecops._C.prepare_batch([(persisted, _metadata_call(2)), (local, _metadata_call(19))], parallel_jobs=2)
+  assert len(_targets(tmp_path)) == 1
+  assert len(tuple((tmp_path / "build").glob("kernel-batch-*/artifacts/*/*.so"))) == 1
+  assert not (tmp_path / "compile-only-cache").exists()
+  _assert_executes(persisted, 2)
+  _assert_executes(local, 19)
+
+
+def test_native_batch_preserves_work_output_after_a_later_publish_fails(tmp_path):
+  compiler = _compiler(tmp_path)
+  first = _operator(compiler, tmp_path / "cache")
+  blocked = tmp_path / "unavailable-cache"
+  blocked.write_text("not a directory")
+  second = _operator(compiler, blocked)
+  requests = [(first, _metadata_call(2)), (second, _metadata_call(19))]
+  with pytest.raises(RuntimeError, match="cannot create cache namespace"):
+    vecops._C.prepare_batch(requests, parallel_jobs=2)
+  assert len(_targets(tmp_path)) == 1
+  assert len(tuple((tmp_path / "build").glob("kernel-batch-*/artifacts/*/*.so"))) == 1
+  assert blocked.read_text() == "not a directory"
+  cached = _operator(None, tmp_path / "cache", mode=vecops._C.ArtifactCacheMode.cache_only)
+  _assert_executes(cached, 2)
 
 
 @pytest.mark.parametrize("failure_phase", ["before", "after"])

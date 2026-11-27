@@ -66,6 +66,26 @@ def test_more_than_eight_repeating_metadata_signatures_keep_prepared_plans(sourc
       assert stats['prepares'] == 0 and stats['evictions'] == 0
 
 
+def test_graph_description_reuses_executable_but_allocates_independent_leases(source_call):
+  from types import SimpleNamespace
+  from vecops import _schema_bridge
+  from vecops.graph.torch import tensor_metadata
+
+  cache = vecops._C._GraphExecutables()
+  def describe(length):
+    tensor = torch.empty(length)
+    descriptors = tuple(SimpleNamespace(metadata=tensor_metadata(tensor)) for _ in range(2))
+    return _schema_bridge.prepare_replay_plan(source_call.operation(), descriptors,
+        lambda value: value.metadata, describe_only=True, graph_executables=cache)[0]
+
+  first, second = describe(37), describe(37)
+  assert cache.size == 1 and first.abi_address != second.abi_address
+  assert first.buffer_requirements == second.buffer_requirements
+  third = describe(38)
+  assert cache.size == 2 and third.abi_address not in {first.abi_address, second.abi_address}
+  assert third.buffer_requirements[0]['bytes'] != first.buffer_requirements[0]['bytes']
+
+
 def _described_eager(source_call,x,y):
   from types import SimpleNamespace
   from vecops import _schema_bridge

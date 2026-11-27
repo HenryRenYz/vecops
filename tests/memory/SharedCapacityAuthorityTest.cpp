@@ -215,6 +215,19 @@ TEST(SharedCapacityAuthority, PhysicalFreeSamplesSubtractPendingButNotCommittedA
   EXPECT_FALSE(b->reserve({{"uma", 1}}, take(b->snapshot()).epoch, {}));
   EXPECT_FALSE(b->reserve({{"uma", 1}}, take(b->snapshot()).epoch, {{"uma", 101}}));
 }
+TEST(SharedCapacityAuthority, SharedHeadroomSubtractsPendingAndChecksPolicyIdentity) {
+  Fixture f;
+  f.groups.front().min_free_bytes = 10;
+  f.free["uma"] = 35;
+  auto a = f.open();
+  auto b = f.open("rank-1");
+  auto accepted = f.reserve(a, {{"uma", 20}});
+  const auto epoch = take(b->snapshot()).epoch;
+  EXPECT_FALSE(b->reserve({{"uma", 6}}, epoch, f.free));
+  auto second = take(b->reserve({{"uma", 5}}, epoch, f.free));
+  f.groups.front().min_free_bytes = 0;
+  EXPECT_FALSE(SharedCapacityAuthority::open(f.directory.path, f.groups, f.constraints, "rank-2"));
+}
 TEST(SharedCapacityAuthority, StaleSnapshotsAndDuplicatePhysicalCommitAreRejected) {
   Fixture f; auto a = f.open(); auto b = f.open("rank-1");
   const auto epoch = take(b->snapshot()).epoch;

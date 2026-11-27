@@ -34,6 +34,7 @@ class PrecompileResult:
   ``graph`` always exposes the complete captured IR; an application discovery
   provider may defer decoding until first access. ``planning_graph`` is a
   separate immutable projection and never substitutes for the full graph.
+  Applications may defer decoding that projection too.
   """
 
   collected: int
@@ -43,15 +44,17 @@ class PrecompileResult:
   graph: Any | None = None
   planning_graph: Any | None = None
   _graph_loader: Any | None = field(default=None,repr=False,compare=False)
+  _planning_graph_loader: Any | None = field(default=None,repr=False,compare=False)
 
   def __getattribute__(self,name):
     value=object.__getattribute__(self,name)
-    if name=='graph' and value is None:
-      loader=object.__getattribute__(self,'_graph_loader')
+    if value is None and name in ('graph', 'planning_graph'):
+      loader_name = f'_{name}_loader'
+      loader=object.__getattribute__(self,loader_name)
       if loader is not None:
         value=loader()
-        object.__setattr__(self,'graph',value)
-        object.__setattr__(self,'_graph_loader',None)
+        object.__setattr__(self,name,value)
+        object.__setattr__(self,loader_name,None)
     return value
 
 
@@ -384,6 +387,7 @@ def precompile(
     prepare_world_size: int | None = None,
     prepare_exchange: Callable[[Any], list[Any]] | None = None,
     _discovery_cache: Any | None = None,
+    _discovery_scope: Callable | None = None,
     **kwargs: Any,
 ) -> PrecompileResult:
   """Trace a model's vecops calls, then prepare all unique artifacts in batch.
@@ -487,7 +491,9 @@ def precompile(
           else:
             from .graph._metadata import metadata_mode
             mode = metadata_mode()
-            with mode:
+            # Install application recorders only after cache hit agreement.
+            # A mixed hit can replace the application recorder before tracing.
+            with (_discovery_scope() if _discovery_scope is not None else contextlib.nullcontext()), mode:
               fake_args = _fake_tree(args, mode, torch)
               fake_kwargs = _fake_tree(kwargs, mode, torch)
               run_model(fake_args, fake_kwargs, fake_mode=mode)
@@ -502,7 +508,8 @@ def precompile(
 
   graph_result=dict(graph=captured_graph,
       planning_graph=getattr(_discovery_cache,'planning_graph',None),
-      _graph_loader=getattr(_discovery_cache,'graph_loader',None))
+      _graph_loader=getattr(_discovery_cache,'graph_loader',None),
+      _planning_graph_loader=getattr(_discovery_cache,'planning_graph_loader',None))
 
   from ._build_session import current_build_session
   from ._schema_bridge import compile_pending_torch_bridges
@@ -538,15 +545,16 @@ def precompile(
       raise ValueError("prepare_rank must be in [0, prepare_world_size)")
 
     if prepare_exchange is not None:
-      from ._prepare_exchange import exchange_requests
-      selected, owners, local_complete = exchange_requests(
-          collector.requests, prepare_rank, prepare_exchange, int(torch.get_num_threads()))
+      from ._prepare_exchange import compiler_grant, exchange_requests
+      selected, owners, local_complete, parallel_owners = exchange_requests(
+          collector.requests, prepare_rank, prepare_exchange, int(torch.get_num_threads()),
+          build_grant=None if cache_hit else compiler_grant(session))
       if session := current_build_session():
         session.events.append(dict(kind='distributed-prepare', rank=prepare_rank,
             requests=len(collector), union_requests=len(selected), owners=list(owners),
-            local_complete=local_complete))
-      # Usually one owner prepares the union. Unknown declarations and another
-      # host/ISA/cache policy retain their own owner; no rank's requests vanish.
+            local_complete=local_complete, parallel_owners=parallel_owners))
+      # An operator's owner prepares all its shared specializations. Disjoint
+      # rank-local compiler grants permit one build phase across those owners.
       # Report failures collectively before the next phase can wait forever.
       def finish_phase(error):
         statuses = prepare_exchange(None if error is None else str(error))
@@ -555,9 +563,10 @@ def precompile(
           raise RuntimeError('distributed preparation failed: ' + failed) from error
 
       result = None
-      for owner in owners:
+      phases = (owners,) if owners and parallel_owners else tuple((owner,) for owner in owners)
+      for phase in phases:
         error = None
-        if prepare_rank == owner:
+        if prepare_rank in phase:
           try:
             result = prepare_collected(selected)
           except Exception as caught:

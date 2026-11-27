@@ -101,10 +101,11 @@ def compile(
   source_identity = _source_identity(ir)
   build_identity = compiler_identity(selected)
   input_roots = include_roots(selected)
+  input_dependencies = (*ir.dependencies, *ir.translation_units)
   input_snapshot = source_inputs(
     ir.source,
     input_roots,
-    ir.dependencies,
+    input_dependencies,
     definition_cwd=selected.definition_cwd,
     inventory_excludes=selected._source_include_inventory_excludes,
   )
@@ -118,7 +119,8 @@ def compile(
       recipe = ir.recipe_id or f"{ir.name}:{source_identity[:16]}"
       recipe = f"language-v1:{recipe}:{source_identity[:16]}"
       operation = Operator(
-        ir.source, definition, selected, recipe_id=recipe, dependencies=ir.dependencies, build_identity=build_identity
+        ir.source, definition, selected, recipe_id=recipe, dependencies=ir.dependencies,
+        translation_units=ir.translation_units, build_identity=build_identity
       )
       core = _CompiledCore(operation, definition, indices, values, order, digest)
       _compile_cache[key] = core
@@ -154,7 +156,7 @@ def compile(
     and source_inputs(
       ir.source,
       input_roots,
-      ir.dependencies,
+      input_dependencies,
       definition_cwd=selected.definition_cwd,
       inventory_excludes=selected._source_include_inventory_excludes,
     )

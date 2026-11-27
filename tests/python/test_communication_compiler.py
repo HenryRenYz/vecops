@@ -77,6 +77,19 @@ def test_directed_resources_form_opaque_nested_partition_and_cost_real_writes():
   assert best.service_us > 2 * (1 << 20) / (1 << 30) * 1e6
 
 
+def test_shared_read_cost_accounts_for_actual_readers_and_shared_services():
+  compiler = CommunicationCompiler(facts())
+  size = 2 << 20
+  one, missing_one = compiler.estimate_shared_reads((0,), {'pool-0': size})
+  crowded, missing_crowded = compiler.estimate_shared_reads((0, 1), {'pool-0': size})
+  striped, missing_striped = compiler.estimate_shared_reads((0, 1), {'pool-0': size//2, 'pool-1': size//2})
+  remote, missing_remote = compiler.estimate_shared_reads((2, 3), {'pool-0': size})
+  assert not (missing_one or missing_crowded or missing_striped or missing_remote)
+  assert crowded == pytest.approx(2*one)
+  assert striped == pytest.approx(one)
+  assert remote > crowded
+
+
 def test_renaming_and_vector_order_do_not_change_compiled_topology_or_cost():
   original = facts()
   renamed = deepcopy(original)

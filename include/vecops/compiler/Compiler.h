@@ -197,6 +197,13 @@ struct KernelBuildRequest {
   bool reuse_build_directory = false;
   /** @brief Permit overwriting an existing generated `CMakeLists.txt`. */
   bool reuse_generated_source_directory = false;
+  /**
+   * @brief Optional C++ header prefix shared by compatible tasks in this batch.
+   *
+   * Opt-in targets use the common `VECOPS_PCH_BUILD` definition in place of
+   * CMake's per-target export macro. Their sources must support that convention.
+   */
+  std::optional<std::filesystem::path> precompiled_header;
 };
 
 /** @brief Progress stage reached by a compiler invocation. */

@@ -38,6 +38,7 @@ def _worker(rank, directory):
 
     neg_rows = neg((2,count))
     neg_row = neg((count,))
+    scope = 'first-use'
     for kind in ('all_gather','all_to_all','all_gather_into_tensor','all_to_all_single','all_gatherv'):
       gathered = kind.startswith('all_gather')
       def program():
@@ -53,7 +54,8 @@ def _worker(rank, directory):
         outputs = list(receiver.unbind()) if kind in ('all_gather','all_to_all') else [receiver]
         inputs = list(sender.unbind()) if kind == 'all_to_all' else [sender]
         options = {'output_splits':[count,count]} if kind == 'all_gatherv' else {}
-        vd.launch(kind,outputs,inputs,**options)
+        with vd.calibration_scope(scope):
+          vd.launch(kind,outputs,inputs,**options)
         neg_rows(receiver,result)
         return result
 
@@ -80,6 +82,11 @@ def _worker(rank, directory):
       choice, = shared.allocator_policy['shared_page_collectives']
       assert choice['route'] == ('source' if gathered else 'destination')
       assert max(shared.allocator_policy['native_island_sizes']) >= 5
+      if kind == 'all_to_all_single':
+        scope = 'other-use'
+        other = compile_graph()
+        assert other.allocator_policy['shared_page_collectives'] == []
+        scope = 'first-use'
       for _ in range(3):
         assert torch.equal(original(),expected)
         assert torch.equal(fallback(),expected)
@@ -137,6 +144,69 @@ def _worker(rank, directory):
       for _ in range(3):
         assert all(torch.equal(output,expected+step) for output,step in zip(shared(),(0,1000)))
       assert vd.statistics()['copy_bytes'] == before
+
+    import vecops.language as T
+
+    @T.jit(out_idx=[1])
+    def pack_factory(peers, size, delay):
+      Delay = delay
+      @T.template(source=str(Path(__file__).with_name('ResidentPeerPack.cpp')))
+      def pack(addresses: T.Tensor((peers,), (1,), T.int64),
+               out: T.Tensor((peers, size), (size, 1), T.float32)):
+        Delay
+      return pack
+
+    pack = pack_factory(2, count, 0)
+    sample = torch.full((count,), rank+10, dtype=torch.float32)
+    pack.explicit_torch_function()(torch.tensor([sample.data_ptr()]*2), torch.empty(2,count))
+    operation, specs = pack.explicit_torch_binding()
+
+    def borrowed():
+      inp = torch.empty((count,))
+      inp.fill_(rank+10)
+      sender = torch.empty_like(inp)
+      result = torch.empty((2,count))
+      neg_row(inp,sender)
+      vd.consume_all_gather(sender,result,operation._schema.name,specs,owners=(pack,))
+      return result
+
+    def compile_borrowed():
+      graph = GraphCapture('borrowed-shared-producer')
+      graph.capture_torch(borrowed)
+      return graph.compile_torch(borrow_outputs=True,native_operators=vd.native_operators())
+
+    planner.shared_profile.clear()
+    baseline = compile_borrowed()
+    row = json.loads(audit.read_text().splitlines()[-1])
+    assert row['case'] is not None, row
+    planner.shared_profile[row['case']] = {'copy':[100,101,102], 'source':[50,51,52]}
+    direct = compile_borrowed()
+    choice, = direct.allocator_policy['shared_page_collectives']
+    assert choice['route'] == 'source'
+    for _ in range(3):
+      expected = baseline().clone()
+      before = vd.statistics()['copy_bytes']
+      assert torch.equal(direct(),expected)
+      assert vd.statistics()['copy_bytes'] == before
+
+    # Use the already admitted primary publication between ordinary
+    # collectives, including a reader delayed on one rank before retirement.
+    import time
+    window = vd.PageExchange((count,), torch.float32, operation='all_gather',
+                             _reuse_publication=True)
+    for step in range(3):
+      window.begin()
+      window.producer().fill_(rank+step*10)
+      window.publish()
+      if rank:
+        time.sleep(.02)
+      expected = torch.arange(2,dtype=torch.float32)[:,None].expand(2,count)+step*10
+      assert torch.equal(window.consumer(),expected)
+      window.retire()
+      sender = torch.full((count,),rank+100,dtype=torch.float32)
+      receiver = [torch.empty_like(sender) for _ in range(2)]
+      dist.all_gather(receiver,sender)
+      assert torch.equal(torch.stack(receiver),expected+100-step*10)
   finally:
     dist.destroy_process_group()
 

@@ -30,6 +30,7 @@ from typing import Any
 
 from . import _C as native
 from ._dtype import dtype_name as _dtype_name
+from ._dtype import normalize_dtype
 
 
 @dataclass
@@ -52,6 +53,7 @@ class _BridgeRegistration:
   ready: list[bool] = field(default_factory=lambda: [False])
   torch_op: list[Any] = field(default_factory=lambda: [None])
   declaration: Any = None
+  _replay_contract: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 _registrations: dict[tuple[str, str], _BridgeRegistration] = {}
@@ -123,23 +125,9 @@ class PreparedEagerKernel:
     self.registration.close()
 
 
-def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=False, for_eager=False):
-  """Prepare grids from captured metadata, without executing the operator.
-
-  Produced intermediates need no capture-time storage owner: the graph supplies
-  metadata and replay binds their actual addresses before entering any grid.
-  """
-  if for_eager and not describe_only:
-    raise ValueError('managed eager plans must be described before their buffers are materialized')
-  if provider := _replay_plan_providers.get(function._schema.name):
-    if for_eager:
-      raise ValueError('collective eager adapters require their explicit communication control contract')
-    return provider(function, arguments, describe_tensor, describe_only=describe_only)
-  from ._dtype import normalize_dtype
-  key = tuple(function._schema.name.split('::', 1))
-  registration = _registrations.get(key)
-  if registration is None or not registration.materialized:
-    return None
+def _replay_bridge_contract(registration):
+  # Dispatcher registration pins this context in the DSO. Share the ABI
+  # description across calls, while keeping each call's plan and lease private.
   owner = _loaded_bridge_modules[str(registration.library_path.resolve())][0]
   query = owner.vecops_torch_bridge_pool_v1
   query.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
@@ -147,14 +135,46 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
   pool = query(registration.library.encode(), registration.name.encode())
   if not pool:
     raise RuntimeError('registered Torch bridge has no execution provider')
-  records, flags, dtypes, outputs = [], [], [], []
-  parameters = registration.kernel_def.inputs
-  for index, (parameter, value) in enumerate(zip(parameters, arguments)):
+  parameters = []
+  for parameter in registration.kernel_def.inputs:
     if isinstance(parameter, native.TensorDef):
       access = parameter.access
       flag = 3 if access == native.TensorAccess.inout else 2 if access == native.TensorAccess.output else 1
+      parameters.append((flag, 0, parameter.output))
+    else:
+      parameters.append((0, parameter.dtype, False))
+  definition = registration.kernel_def
+  values = definition.values
+  specializations = tuple((name, int if values[name] == native.ConstInt else normalize_dtype)
+                          for name in _ordered_values(definition, registration.spec_order))
+  return pool, tuple(parameters), specializations
+
+
+def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=False, for_eager=False,
+                        graph_executables=None):
+  """Prepare grids from captured metadata, without executing the operator.
+
+  Produced intermediates need no capture-time storage owner: the graph supplies
+  metadata and replay binds their actual addresses before entering any grid.
+  """
+  if for_eager and not describe_only:
+    raise ValueError('managed eager plans must be described before their buffers are materialized')
+  name = function._schema.name
+  if provider := _replay_plan_providers.get(name):
+    if for_eager:
+      raise ValueError('collective eager adapters require their explicit communication control contract')
+    return provider(function, arguments, describe_tensor, describe_only=describe_only)
+  registration = _registrations.get(tuple(name.split('::', 1)))
+  if registration is None or not registration.materialized:
+    return None
+  if registration._replay_contract is None:
+    registration._replay_contract = _replay_bridge_contract(registration)
+  pool, parameters, specializations = registration._replay_contract
+  records, flags, dtypes, outputs = [], [], [], []
+  for index, ((flag, dtype, output), value) in enumerate(zip(parameters, arguments)):
+    if flag:
       flags.append(flag); dtypes.append(0)
-      if parameter.output:
+      if output:
         outputs.append(index)
       if value is None:
         records.append(None)
@@ -168,14 +188,21 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
           record['device_index'] = -1
         records.append(record)
     else:
-      records.append(dict(kind='scalar', dtype=parameter.dtype, value=value))
-      flags.append(0); dtypes.append(int(parameter.dtype))
+      records.append(dict(kind='scalar', dtype=dtype, value=value))
+      flags.append(0); dtypes.append(int(dtype))
   values = {}
-  for name, value in zip(_ordered_values(registration.kernel_def, registration.spec_order), arguments[len(parameters):]):
+  for (name, convert), value in zip(specializations, arguments[len(parameters):]):
     if value is not None:
-      values[name] = int(value) if registration.kernel_def.values[name] == native.ConstInt else normalize_dtype(value)
-  prepared = native.prepare_operator_plan(registration.operator._handle, records, values, pool,
-                                          describe_only=describe_only)
+      values[name] = convert(value)
+  describe_graph = None
+  if describe_only and not for_eager:
+    describe_graph = (graph_executables.describe if graph_executables is not None
+                      else getattr(native, '_describe_graph_operator_plan', None))
+  if describe_graph is None:
+    prepared = native.prepare_operator_plan(registration.operator._handle, records, values, pool,
+                                            describe_only=describe_only)
+  else:
+    prepared = describe_graph(registration.operator._handle, records, values, pool)
   if prepared is None:
     return None
   if for_eager:
@@ -326,8 +353,7 @@ def _torch_schema(
   return f"{name}({', '.join(arguments)}) -> {returns}"
 
 
-_DYNAMIC_TORCH_BRIDGE_TEMPLATE = Template(r"""// Generated by vecops; do not edit.
-#include <ATen/core/Tensor.h>
+_TORCH_BRIDGE_HEADERS = """#include <ATen/core/Tensor.h>
 #include <ATen/Parallel.h>
 #include <c10/util/ParallelGuard.h>
 #include <torch/library.h>
@@ -345,7 +371,9 @@ _DYNAMIC_TORCH_BRIDGE_TEMPLATE = Template(r"""// Generated by vecops; do not edi
 #include <unordered_map>
 #include <vector>
 #include "vecops/runtime/OperatorBridgeAbi.h"
-namespace {
+"""
+
+_DYNAMIC_TORCH_BRIDGE_TEMPLATE = Template('// Generated by vecops; do not edit.\n' + _TORCH_BRIDGE_HEADERS + r"""namespace {
 using Invoke = decltype(&vecops_operator_bridge_invoke_v1);
 using GompParallel = void (*)(void (*)(void*), void*, unsigned int, unsigned int);
 using OmpInt = int (*)();
@@ -896,7 +924,7 @@ def _uncached_torch_bridge_inputs():
   torch_identity += _torch_content_identity((
     tree_identity(include_root),
     tuple(tree_identity(path) for path in torch_includes),
-    tuple(tree_identity(path, {".so", ".a", ".dylib"}) for path in torch_libraries),
+    tuple(tree_identity(path, {".so", ".a", ".dylib"}, block_hash=True) for path in torch_libraries),
     file_identity(native_library),
   ))
   return torch, include_root, torch_includes, torch_libraries, torch_parallel_info, native_library, torch_identity
@@ -1220,9 +1248,9 @@ def _dladdr_library(address: int) -> Path:
   logical = Path(os.fsdecode(info.dli_fname)).resolve()
   # glibc can retain the requested/original l_name after audit redirection.
   # The VMA containing the FUNCTION ADDRESS proves which inode was mapped.
-  if os.environ.get('VECOPS_NUMA_PLACEMENT'):
-    from ._numa_loader import is_loader_copy
+  from ._numa_loader import is_loader_copy, placement_configured
 
+  if placement_configured():
     for line in Path('/proc/self/maps').read_text().splitlines():
       fields = line.split(maxsplit=5)
       if len(fields) != 6 or 'x' not in fields[1] or not fields[5].startswith('/'):
@@ -1434,6 +1462,7 @@ def _load_bridge(
       f"Torch bridge registration failed for {registration.library}::{registration.name}: {error.value.decode(errors='replace')}"
     )
   registration.library_path = library_path
+  registration._replay_contract = None
   registration.materialized = True
   packet = getattr(getattr(torch.ops, registration.library), registration.name)
   # Resolve the OverloadPacket to its concrete OpOverload once: packet
@@ -1446,6 +1475,23 @@ def _load_bridge(
 
 class _BridgeCacheMiss(Exception):
   """An optimistic read needs the existing cross-process publication lock."""
+
+
+def _share_bridge_headers(tasks, registrations, toolchain, directory):
+  """Amortize the serial header build over batches with multiple compile waves."""
+  if not hasattr(native.KernelBuildRequest, 'precompiled_header'):
+    return False
+  jobs = toolchain.parallel_jobs
+  if not jobs or len(tasks) <= jobs:
+    return False
+  compatible = [task for task, registration in zip(tasks, registrations) if not registration.extra_cflags]
+  if len(compatible) <= jobs:
+    return False
+  header = directory / 'torch-bridge-headers.hpp'
+  header.write_text(_TORCH_BRIDGE_HEADERS)
+  for task in compatible:
+    task.precompiled_header = header
+  return True
 
 
 def _compile_pending_torch_bridges_impl(
@@ -1606,12 +1652,25 @@ def _compile_pending_torch_bridges_impl(
         validators.append(validate)
 
       if tasks:
+        shared_headers = _share_bridge_headers(tasks, task_registrations, bridge_toolchain, attempt)
         batch.tasks = tasks
         from ._build_session import current_build_session
         session = current_build_session()
         if session is not None:
           session.checkpoint()
         result = first_registration.compiler.build_backend.compile_batch(batch)
+        if shared_headers and not result.success:
+          # Some compiler/configuration pairs cannot reuse a PCH. Retain the
+          # failed logs and rebuild conventionally in separate staging paths.
+          if session is not None:
+            session.checkpoint()
+          batch.generated_source_directory = attempt / 'project-without-pch'
+          batch.build_directory = attempt / 'build-without-pch'
+          for index, task in enumerate(tasks):
+            task.precompiled_header = None
+            task.artifact_directory = attempt / 'artifacts-without-pch' / str(index)
+          batch.tasks = tasks
+          result = first_registration.compiler.build_backend.compile_batch(batch)
         if not result.success:
           detail = result.error
           if result.configure is not None and result.configure.output:
@@ -1625,7 +1684,7 @@ def _compile_pending_torch_bridges_impl(
         current_torch_inputs = _torch_content_identity((
           tree_identity(include_root),
           tuple(tree_identity(path) for path in torch_includes),
-          tuple(tree_identity(path, {".so", ".a", ".dylib"}) for path in torch_libraries),
+          tuple(tree_identity(path, {".so", ".a", ".dylib"}, block_hash=True) for path in torch_libraries),
           file_identity(native_library),
         ))
         changed_torch_inputs = [

@@ -30,8 +30,8 @@ namespace vecops::ops {
  * CPU Matmul tiles and caller-owned workspace.
  * Both vector probabilities and scalar row-rescaling factors use vec::exp_neg
  * with Config::exp_accuracy and the vec module's subnormal-output policy.
- * Config::cache_sparse_packs optionally packs Q once per query block and K/V
- * once per invocation (one logical head). Scratch ownership is unchanged;
+ * Config::cache_sparse_packs optionally packs Q once per nonempty index row
+ * and each selected K/V block on first use (one logical head).
  * packed tails keep their logical extents, and selected-block traversal and
  * BF16 probability conversion points remain unchanged. required_workspace()
  * includes all packed buffers and packing scratch. Disabled by default.
@@ -308,7 +308,8 @@ private:
       const nint_t blocks = ceil_div(lkv, static_cast<nint_t>(Config::key_value_block));
       const nint_t cached = kernel::WorkspaceView::allocation_bytes<typename Atom::TA>(tensor::numel(q_layout))
           + kernel::WorkspaceView::allocation_bytes<typename Atom::TB>(blocks * tensor::numel(k_layout))
-          + kernel::WorkspaceView::allocation_bytes<typename Atom::TB>(blocks * tensor::numel(v_layout));
+          + kernel::WorkspaceView::allocation_bytes<typename Atom::TB>(blocks * tensor::numel(v_layout))
+          + kernel::WorkspaceView::allocation_bytes<uint8_t>(blocks);
       auto q_packed = tensor::make_tensor(static_cast<typename Atom::TA*>(nullptr),
           matmul::packed_layout<Atom, matmul::Operand::A>(q_block.input_layout()));
       auto k_packed = tensor::make_tensor(static_cast<typename Atom::TB*>(nullptr),
@@ -392,6 +393,7 @@ private:
     typename Atom::TA* cached_q = nullptr;
     typename Atom::TB* cached_k = nullptr;
     typename Atom::TB* cached_v = nullptr;
+    uint8_t* ready_kv = nullptr;
     nint_t k_capacity = 0, v_capacity = 0;
     if constexpr (CacheSparsePacks) {
       const auto q_layout = matmul::packed_layout<Atom, matmul::Operand::A>(
@@ -405,20 +407,8 @@ private:
       cached_q = workspace.template allocate_tensor<typename Atom::TA>(tensor::make_shape(meta::Any{tensor::numel(q_layout)}), attention_details::WorkspacePart::PackedQ).data();
       cached_k = workspace.template allocate_tensor<typename Atom::TB>(tensor::make_shape(meta::Any{blocks * k_capacity}), attention_details::WorkspacePart::PackedK).data();
       cached_v = workspace.template allocate_tensor<typename Atom::TB>(tensor::make_shape(meta::Any{blocks * v_capacity}), attention_details::WorkspacePart::PackedV).data();
-      const auto pack_b = ops::matmul_pack(ops::MatmulPackConfig<Atom, matmul::Operand::B>{});
-      for (nint_t block = 0; block < blocks; ++block) {
-        const nint_t begin = block * Config::key_value_block;
-        attention_details::with_block_extent<Config::key_value_block>(
-            lkv, begin, [&](auto width) {
-        const auto kb = tensor::narrow_view<0>(k, begin, width);
-        const auto vb = tensor::transpose_view<0,1>(tensor::narrow_view<0>(v, begin, width));
-        auto kp = tensor::make_tensor(cached_k + block * k_capacity,
-            matmul::packed_layout<Atom, matmul::Operand::B>(kb.input_layout()));
-        auto vp = tensor::make_tensor(cached_v + block * v_capacity,
-            matmul::packed_layout<Atom, matmul::Operand::B>(vb.input_layout()));
-        run_pack(pack_b, kb, kp); run_pack(pack_b, vb, vp);
-        });
-      }
+      ready_kv = workspace.template allocate_tensor<uint8_t>(tensor::make_shape(meta::Any{blocks})).data();
+      std::fill_n(ready_kv, blocks, uint8_t{0});
     }
     const int32_t* index_data = index.data();
     tensor::with_optional_unordered_access(
@@ -438,6 +428,7 @@ private:
                      ++block_row, begin += Config::query_block) {
                   const nint_t rows = std::min<nint_t>(
                       Config::query_block, lq - begin);
+                  const auto* selected = index_data + block_row * selected_capacity;
                   attention_details::with_block_extent<Config::query_block>(
                       lq, begin, [&](auto row_extent) {
                   auto q_block = tensor::narrow_view<0>(
@@ -446,8 +437,10 @@ private:
                     if constexpr (CacheSparsePacks) {
                       auto qp = tensor::make_tensor(cached_q,
                           matmul::packed_layout<Atom, matmul::Operand::A>(q_block.input_layout()));
-                      auto pack_a = ops::matmul_pack(ops::MatmulPackConfig<Atom, matmul::Operand::A>{});
-                      run_pack(pack_a, q_block, qp);
+                      if (selected_capacity && selected[0] >= 0) {
+                        const auto pack_a = ops::matmul_pack(ops::MatmulPackConfig<Atom, matmul::Operand::A>{});
+                        run_pack(pack_a, q_block, qp);
+                      }
                       return qp;
                     } else return q_block;
                   }();
@@ -464,8 +457,7 @@ private:
                       uqm, begin, rows, query_active.data());
 
                   for (nint_t slot = 0; slot < selected_capacity; ++slot) {
-                    const int32_t block_index =
-                        index_data[block_row * selected_capacity + slot];
+                    const int32_t block_index = selected[slot];
                     if (block_index < 0) break;
                     const nint_t key_begin =
                         static_cast<nint_t>(block_index) *
@@ -494,6 +486,14 @@ private:
                           matmul::packed_layout<Atom, matmul::Operand::B>(v_transposed.input_layout()));
                       else return v_transposed;
                     }();
+                    if constexpr (CacheSparsePacks) {
+                      if (!ready_kv[block_index]) {
+                        const auto pack_b = ops::matmul_pack(ops::MatmulPackConfig<Atom, matmul::Operand::B>{});
+                        run_pack(pack_b, k_block, k_operand);
+                        run_pack(pack_b, v_transposed, v_operand);
+                        ready_kv[block_index] = 1;
+                      }
+                    }
                     run_matmul(
                         scope, row_extent, column_extent, dqk,
                         q_operand, k_operand, score_tensor);

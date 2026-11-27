@@ -5,22 +5,42 @@ import hashlib
 import os
 
 
-def contract(tape, execution, parallelism, vector_token, borrow_outputs, native_donation):
+def _policy(parallelism, vector_token, borrow_outputs, native_donation, registry):
   from vecops._identity import implementation_identity
   from vecops.language._compiler.environment import registry_fingerprint
-  def arguments(instruction):
-    name = instruction.function._schema.name
+  return (parallelism, vector_token, borrow_outputs, native_donation,
+          os.environ.get('VECOPS_GRAPH_SHORT_REDUCTION', '1'),
+          os.environ.get('VECOPS_GRAPH_INTEGER_SCALARS', '1'), implementation_identity(),
+          registry_fingerprint() if registry is None else registry)
+
+
+def policy_digest(policy):
+  return hashlib.sha256(repr((1, policy)).encode()).hexdigest()
+
+
+def contract(tape, execution, parallelism, vector_token, borrow_outputs, native_donation, *,
+             registry=None, _resolved_policy=None):
+  policy = (_policy(parallelism, vector_token, borrow_outputs, native_donation, registry)
+            if _resolved_policy is None else _resolved_policy)
+  def arguments(instruction, name):
     if name in {'vecops_comm::run','vecops_comm::consume'}:
       from vecops.distributed._template import describe
       return (describe(name,instruction.arguments[0]),*instruction.arguments[1:])
     return instruction.arguments
-  instructions=[(str(x.function._schema),arguments(x),x.result,x.matmul_precision) for x in tape.instructions]
+  schemas = {}
+  instructions = []
+  for instruction in tape.instructions:
+    function = instruction.function
+    if (row := schemas.get(function)) is None:
+      schema = function._schema
+      row = schemas[function] = (schema.name, str(schema))
+    name, schema_text = row
+    instructions.append((schema_text,arguments(instruction,name),instruction.result,instruction.matmul_precision))
+  # Tape ordinals are significant. Tensor table insertion order is not, and
+  # the persistent JSON envelope may sort those keys when saving a template.
   tensors=[(key,x.metadata.shape,x.metadata.strides,x.metadata.dtype,x.metadata.device,
-            x.metadata.layout,x.escapes)for key,x in execution.tensors.items()]
-  return hashlib.sha256(repr((1,instructions,tensors,parallelism,vector_token,
-      borrow_outputs,native_donation,os.environ.get('VECOPS_GRAPH_SHORT_REDUCTION','1'),
-      os.environ.get('VECOPS_GRAPH_INTEGER_SCALARS','1'),implementation_identity(),
-      registry_fingerprint())).encode()).hexdigest()
+            x.metadata.layout,x.storage_id,x.escapes)for key,x in sorted(execution.tensors.items())]
+  return hashlib.sha256(repr((2, instructions, tensors, *policy)).encode()).hexdigest()
 
 
 class _Binding:
@@ -46,7 +66,7 @@ def export(key, pointwise, inplace):
 
 
 def restore(payload, key, instruction_count):
-  if payload is None or payload.get('version')!=1 or payload.get('contract')!=key:
+  if not isinstance(payload,dict) or payload.get('version')!=1 or payload.get('contract')!=key:
     return None
   from ._template import decode
   from ._replay import _native_owners

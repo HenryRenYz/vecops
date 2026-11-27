@@ -45,6 +45,8 @@ def export_requests(collector):
           compiler=_compiler_record(declaration.compiler),recipe_id=declaration._recipe_id,
           dependencies=list(map(str,declaration._dependencies)),source_identity=declaration._source_identity,
           bridges=[])
+      if declaration._translation_units:
+        record['translation_units'] = list(map(str, declaration._translation_units))
       for registration in bridge._registrations.values():
         if registration.operator._handle!=handle:continue
         # Every entry here is attached to the validated, persistently
@@ -131,7 +133,8 @@ def restore_requests(collector,payload):
     definition=SimpleNamespace(name=native.name,parameters=native.inputs,
         _native=lambda native=native:native,_discovery_key=record['definition'])
     declaration=Operator(record['source'],definition,compiler,recipe_id=record['recipe_id'],
-                         dependencies=record['dependencies'],build_identity=policy['identity'])
+                         dependencies=record['dependencies'],translation_units=record.get('translation_units', ()),
+                         build_identity=policy['identity'])
     if declaration._source_identity!=record['source_identity']:
       raise ValueError('discovery operator source inputs changed')
     declarations.append(declaration)

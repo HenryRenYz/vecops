@@ -24,14 +24,31 @@ const AllocationInfo& Allocation::info() const {
 Result<void*> Allocation::data() const {
   return details::protect([&] {
     details::require(impl_ != nullptr, "empty allocation");
-    return details::take(impl_->storage->mapping->data());
+    const auto& storage = *impl_->storage;
+    return details::take((storage.mapping ? storage.mapping : storage.split_mappings.front())->data());
   });
 }
 Result<std::shared_ptr<SharedBacking>> Allocation::export_backing() const {
   return details::protect([&] {
     details::require(impl_ && impl_->info.shareable && impl_->info.remappable,
                      "allocation is not shareable/remappable");
-    return impl_->storage->backing;
+    auto& storage = *impl_->storage;
+    if (storage.backing)
+      return storage.backing;
+    details::require(storage.split_mappings.size() == 1, "allocation has multiple backing ranges");
+    return storage.split_backings.front();
+  });
+}
+Result<std::vector<std::shared_ptr<SharedBacking>>> Allocation::export_backings() const {
+  return details::protect([&] {
+    details::require(impl_ && impl_->info.shareable && impl_->info.remappable,
+                     "allocation is not shareable/remappable");
+    std::vector<std::shared_ptr<SharedBacking>> result;
+    if (impl_->storage->backing)
+      result.push_back(impl_->storage->backing);
+    else
+      result = impl_->storage->split_backings;
+    return result;
   });
 }
 namespace details {

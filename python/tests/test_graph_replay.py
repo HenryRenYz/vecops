@@ -16,6 +16,41 @@ def _compile(function, *args, **kwargs):
   return capture, capture.compile_torch(), expected
 
 
+@pytest.mark.parametrize('protocol', ['exchange', 'mpi'])
+def test_prepare_rejects_an_unretired_communication_lease(protocol):
+  from types import SimpleNamespace
+  from vecops.graph._replay import _Instruction, _Ref
+  from vecops.graph.ir import Event, ExecutionGraph, StorageValue, TensorMetadata, TensorValue
+
+  capture = graph.GraphCapture('unretired-lease')
+  execution = ExecutionGraph(capture.name, [], {}, {})
+  for index, name in enumerate(('slot', 'source', 'output')):
+    storage = 'shared' if protocol == 'mpi' else name
+    execution.storages.setdefault(storage, StorageValue(storage, 24, external=True))
+    metadata = TensorMetadata((2,), (1,), 'torch.float32', 'cpu',
+                              element_size=4, storage_offset=2*index, logical_bytes=8)
+    execution.tensors[name] = TensorValue(name, metadata, storage)
+  execution.events.append(Event('begin', 0, 'operator', protocol))
+
+  def operation():
+    raise AssertionError('metadata preparation cannot execute a collective')
+
+  if protocol == 'mpi':
+    operation._schema = torch._C.parse_schema('vecops_comm::mpi_start(Tensor slot) -> ()')
+    arguments = (_Ref('slot'), _Ref('source'), _Ref('output'), (8, 8, 16, 8), 5000)
+    error = 'MPI replay must retire'
+  else:
+    operation._schema = torch._C.parse_schema('vecops_comm::exchange(Tensor slot) -> ()')
+    arguments = (13, 0, 0, (_Ref('source'), _Ref('output')))
+    error = 'page exchange lease must be retired'
+  capture._torch_execution_graph = execution
+  capture._torch_replay_tape = SimpleNamespace(
+      instructions=[_Instruction('begin', operation, arguments, None, 'highest')],
+      input_refs=[], output_leaves=[])
+  with pytest.raises(ValueError, match=error):
+    capture.prepare_torch()
+
+
 def test_native_interpreter_mixed_aten_views_copies_and_static_guards():
   value = torch.arange(24.).reshape(4, 6).t()
   def model(x, factor=2):
@@ -36,6 +71,22 @@ def test_native_interpreter_mixed_aten_views_copies_and_static_guards():
   with pytest.raises(RuntimeError, match='metadata'):
     replay(value.to(torch.float64), factor=2)
   torch.testing.assert_close(expected['view'], expected['full'][:, 1:3])
+
+
+def test_dynamic_input_view_is_emitted_only_if_referenced():
+  def model(x):
+    x.view(6)  # Unused view of an input. No runtime view is needed.
+    return x.transpose(0, 1), x + 1
+
+  value = torch.arange(6., dtype=torch.float32).reshape(2, 3)
+  _, replay, _ = _compile(model, value)
+  rebound = value.clone()
+  actual_view, actual_sum = replay(rebound)
+  expected_view, expected_sum = model(rebound)
+  torch.testing.assert_close(actual_view, expected_view, rtol=0, atol=0)
+  torch.testing.assert_close(actual_sum, expected_sum, rtol=0, atol=0)
+  assert actual_view.untyped_storage()._cdata == rebound.untyped_storage()._cdata
+  assert replay.ir.count('::static_view(') == 1
 
 
 def test_default_cpu_rng_is_preserved_by_capture_and_advanced_by_replay():
@@ -491,6 +542,45 @@ def test_python_tensor_data_escapes_are_rejected_before_becoming_constants(metho
   assert graph.current_capture() is None
 
 
+@pytest.mark.parametrize('profile', ['native', 'python', 'older-sdk', 'declined-native'])
+def test_storage_identity_escape_rejects_nested_calls_and_restores_profile(monkeypatch, profile):
+  import sys
+  from vecops import _C
+  from vecops.graph._replay import _reject_tensor_data_escapes
+
+  if profile == 'native' and not hasattr(_C, '_install_graph_alias_check'):
+    pytest.skip('native alias check requires the current SDK')
+  if profile == 'older-sdk':
+    monkeypatch.delattr(_C, '_install_graph_alias_check', raising=False)
+  if profile == 'declined-native':
+    monkeypatch.setattr(_C, '_install_graph_alias_check', lambda _state: None, raising=False)
+  original = sys.getprofile()
+  events = []
+
+  def observe(_frame, event, _argument):
+    events.append(event)
+
+  previous = observe if profile == 'python' else None
+  value = torch.ones(1)
+  try:
+    sys.setprofile(previous)
+    with _reject_tensor_data_escapes():
+      outer = sys.getprofile()
+      with _reject_tensor_data_escapes():
+        pass
+      assert sys.getprofile() is outer
+      if profile == 'native':
+        assert type(outer) is tuple
+      with pytest.raises(ValueError, match='storage identity observation'):
+        torch._C._is_alias_of(value, value)
+    assert sys.getprofile() is previous
+    assert torch._C._is_alias_of(value, value)
+  finally:
+    sys.setprofile(original)
+  if previous is not None:
+    assert 'c_call' in events
+
+
 def test_distinct_storage_pointer_alias_of_produced_tensor_is_rejected():
   import ctypes
   def model(x):
@@ -556,3 +646,39 @@ def test_tensor_build_without_named_tensor_property(monkeypatch):
   monkeypatch.setattr(torch.Tensor, 'names', property(unavailable))
   _, replay, _ = _compile(lambda x: x + 1, torch.arange(7.))
   torch.testing.assert_close(replay(torch.arange(7.) + 3), torch.arange(7.) + 4)
+def test_executor_recipe_relocates_only_the_recorded_operands():
+  from types import SimpleNamespace
+  from vecops.graph import _executor_recipe
+
+  text = """graph(%input : Tensor):
+  %1 : int = prim::Constant[value=42]()
+  %2 : int = prim::Constant[value=42]()
+   = vecops_comm::run[vecops_plan_address=810](%1, %input)
+   = vecops_language::example[other_vecops_plan_address=821, vecops_plan_address=820](%2, %input)
+  return ()
+"""
+  def plans(first, second):
+    return {ordinal:(SimpleNamespace(abi_address=address), [1], [0], [])
+            for ordinal,address in ((7,first),(9,second))}
+
+  source = plans(810,820)
+  packet = _executor_recipe.export(text,'guard',source,[7,9],{'1':7},{7:42},0)
+  assert packet['ir'].count('vecops_plan_address=0') == 2
+  assert '%1 : int = prim::Constant[value=0]' in packet['ir']
+  assert '%2 : int = prim::Constant[value=42]' in packet['ir']
+  target = plans(910,920)
+  restored, _ = _executor_recipe.restore(packet,'guard',target,{7:71},12)
+  assert restored == text.replace('address=810','address=910').replace(
+      'address=820','address=920').replace('%1 : int = prim::Constant[value=42]',
+      '%1 : int = prim::Constant[value=71]')
+  assert _executor_recipe.restore(packet,'other-guard',target,{7:71},12) is None
+  assert _executor_recipe.restore(packet,'guard',target,{8:71},12) is None
+  for invalid in (
+      packet['ir'].replace('vecops_plan_address=0', 'vecops_plan_address=1', 1),
+      packet['ir'].replace('vecops_plan_address=0', 'other_vecops_plan_address=0', 1),
+      packet['ir'].replace('%2 : int', '%1 : int'),
+      packet['ir'].replace('%1 : int', '%missing : int'),
+  ):
+    assert _executor_recipe.restore(dict(packet, ir=invalid), 'guard', target, {7:71}, 12) is None
+  target[9][1].append(2)
+  assert _executor_recipe.restore(packet,'guard',target,{7:71},12) is None

@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+#include <stdexcept>
 #include "vecops/runtime/CallAbi.h"
 
 namespace vecops::memory::model { class MemoryRuntime; }
@@ -33,6 +35,9 @@ struct Specification {
   // Optional cold plan override, not alias permission. Must match the number
   // of configured levels and agree across ranks. Empty uses platform modes.
   std::vector<int> copy_levels;
+  // For materialized AllGather, optionally deliver only to these ranks.
+  // All ranks publish their local input. Nonreceivers declare zero outputs.
+  std::vector<int> gather_receivers;
 };
 struct Options {
   uint32_t threads = 1;
@@ -54,7 +59,7 @@ struct Options {
   bool relay = true;
   // Auto recognizes equal interleaved AllGather outputs and gives complete
   // destination rows to one worker. Other layouts retain the generic path.
-  // Every scheduling path uses vec byte transport with cold ISA selection.
+  // CPU copies use vec byte transport with cold ISA selection.
   bool row_owned_copy = true;
   /** AllGather may copy its own snapshot before peers arrive, then validate
    * descriptors after the ready acquire. Previous readers must still retire
@@ -62,17 +67,54 @@ struct Options {
    * This overlaps local publication with peer computation, not background DMA.
    */
   bool early_snapshot = false;
+  // Unset selects SDMA from the bound hardware configuration and its default
+  // threshold. Zero disables it. Positive values select an explicit threshold.
+  std::optional<size_t> sdma_min_bytes;
+  // Optional dedicated communication core. It must resolve to the same
+  // engine as the rank's compute thread. -1 uses the caller for progress.
+  int sdma_progress_cpu = -1;
+  // Only offload copies to/from a peer served by another SDMA engine.
+  // Keep local publication and local receive copies on the CPU in this mode.
+  bool sdma_cross_engine_only = true;
+  // Optional placement contract for a controlled run. Under this policy a
+  // transfer is eligible only when its sampled endpoint NUMA IDs are listed.
+  // Automatic mode may use the backend binding's eligible endpoints. An
+  // explicit threshold with no list permits all placements on bound devices.
+  std::vector<unsigned> sdma_numa_nodes;
 };
 struct Statistics {
   // Logical explicit-copy payload, not read+write traffic or fabric bytes.
   uint64_t calls = 0, plans = 0, capacity_growths = 0, copy_bytes = 0;
   // Subset of copy_bytes processed with row ownership. Consumer kernels and
-  // implicit loads are not counted here. All explicit copies use vec.
+  // implicit loads are not counted here. SDMA bytes are a subset of copy_bytes.
   uint64_t row_copy_calls = 0, row_copy_bytes = 0;
+  uint64_t sdma_batches = 0, sdma_bytes = 0, sdma_fallbacks = 0;
+  uint64_t sends = 0, receives = 0, p2p_send_bytes = 0, p2p_receive_bytes = 0;
+  uint64_t p2p_staging_slots = 0, p2p_dynamic_allocations = 0;
+  uint64_t p2p_prepared_edges = 0, p2p_prepared_sends = 0, p2p_prepared_receives = 0;
+  uint64_t p2p_graph_sends = 0, p2p_graph_receives = 0;
+  int sdma_device = -1;
 };
 using Exchange = std::function<std::vector<std::string>(const std::string&)>;
+struct Mailbox {
+  std::function<void(const std::string&, const std::string&)> publish;
+  std::function<std::optional<std::string>(const std::string&)> poll;
+  std::function<void(const std::string&)> erase;
+};
 class Plan;
 class ExchangeBuffer;
+struct PointToPointEdge {
+  int source, destination, tag;
+  size_t bytes;
+  uint64_t type;
+  bool operator==(const PointToPointEdge&) const = default;
+};
+// Collectively rejected capacity admission. Other preparation failures retain
+// their phase/rank and must not be treated as a copy fallback.
+class ExchangeCapacityError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
 enum class PagePlacement : uint32_t { Source, Destination };
 enum class PageExchangeKind : uint32_t { AllToAll, AllGather };
 struct PageExchangeLayout {
@@ -88,7 +130,7 @@ class Communicator : public std::enable_shared_from_this<Communicator> {
 public:
   /** All participants must call exchange in the same bootstrap order. */
   static std::shared_ptr<Communicator> create(int rank, int size, Options options,
-      Exchange exchange, const VecopsThreadPoolV1* executor = nullptr);
+      Exchange exchange, const VecopsThreadPoolV1* executor = nullptr, Mailbox mailbox = {});
   ~Communicator();
   /** A deferred plan registers demand without growing backing, even before
    * the first invocation. The cold provisioner must close its capacity before
@@ -105,6 +147,8 @@ public:
    * all previous readers stopped, removes every imported publication alias,
    * and only then retires/rebuilds roots. Existing publication contents and
    * borrowed addresses are invalidated; user input/output tensors are not.
+   * Rebuilt publication capacity is rounded to a mapping page and retains
+   * at least the previous capacity.
    * New descriptors are published and all peer mappings acknowledged before
    * return. With growth allowed, returns the SAME bool on every rank: true if
    * any rank allocated publication/relay roots. With growth disabled, returns
@@ -127,11 +171,48 @@ public:
    * Blocks are page padded, so callers must honor block_stride(). No payload
    * copy or mmap occurs in begin/publish/retire. Explicit producer/consumer
    * lifetime and read-only consumption are required; this is not a c10d output.
+   * With reuse_publication, callers must serialize the lease against every
+   * collective on this communicator. Begin acquires prior collective
+   * completion, and retire waits for every rank before releasing the window.
    */
   std::shared_ptr<ExchangeBuffer> prepare_exchange(size_t block_bytes,
       uint32_t slots = 1, PagePlacement placement = PagePlacement::Destination,
-      PageExchangeKind kind = PageExchangeKind::AllToAll, PageExchangeLayout layout = {});
+      PageExchangeKind kind = PageExchangeKind::AllToAll, PageExchangeLayout layout = {},
+      bool reuse_publication = false);
   Statistics statistics() const;
+  /** Collectively provision rank-local staging for bounded tagged sends.
+   * Peers may reserve different bounds. Pass zero slots on ranks that only
+   * receive. A successful call fixes the send contract until the next cold
+   * preparation, and slots stay occupied until receiver ACK. A sealed group
+   * only accepts prepared sends. An unsealed group without a staging contract
+   * may still allocate staging per send.
+   */
+  void prepare_point_to_point(size_t max_payload_bytes, uint32_t slots);
+  /** Pair fixed-size tagged endpoints and map each snapshot before execution.
+   * All ranks pass the same ordered edges. Each edge admits one outstanding
+   * send and receive; use different tags for concurrently live generations.
+   * Unlisted tags retain the ordinary point-to-point behavior. With graph
+   * payloads enabled, receiver graphs additionally bind a read-only mapping. */
+  void prepare_point_to_point_edges(const std::vector<PointToPointEdge>& edges,
+                                    bool graph_payloads = false);
+  enum class PointToPointPhase { acquire, send, send_wait, recv, recv_ready, recv_retire };
+  // Bound cold. Access to data is restricted to the compiler-validated lease
+  // between acquire/send or recv_ready/recv_retire, respectively.
+  struct PointToPointBinding { void* data; uint64_t generation; };
+  PointToPointBinding bind_point_to_point(int peer, int tag, bool sending,
+                                         size_t bytes, uint64_t type);
+  void point_to_point_phase(int peer, int tag, bool sending, PointToPointBinding binding,
+                            PointToPointPhase phase);
+  /** Snapshot contiguous data and publish a tagged send. The returned operation
+   * waits for the receiver to release its mapping. A posted receive only
+   * accesses its destination while waited. Progress is independent of the
+   * collective queue; repeated peer/tag pairs match in submission order.
+   * The embedding must retain buffers until wait and complete work before close.
+   * Dropping the last wait handle without invoking it aborts the communicator.
+   * A published backing remains owned until the stopped handshake completes.
+   */
+  std::function<void()> send(int peer, int tag, const void* data, size_t bytes, uint64_t type);
+  std::function<void()> recv(int peer, int tag, void* data, size_t bytes, uint64_t type);
   /** Freeze capacity and plan registration after explicit model preparation.
    * Existing prepared plans remain reusable with new buffer addresses. */
   void seal();
@@ -151,6 +232,8 @@ private:
   struct State;
   std::unique_ptr<State> state_;
   explicit Communicator(std::unique_ptr<State>);
+  std::function<void()> paired_work(int peer,int tag,const void* source,void* destination,
+                                   size_t bytes,uint64_t type,bool sending);
   friend class Plan;
   friend class ExchangeBuffer;
 };
@@ -177,10 +260,13 @@ public:
    * join every reader before return; it may use the same team's barriers.
    * Exceptions poison the communicator; the embedding must cancel its team
    * when a lane throws. Arrays/consumer and their owners outlive all lanes.
+   * A nonzero logical_site identifies a graph instruction independently of a
+   * shared shape/route plan. Every peer must supply the same site for an epoch.
    */
   using TeamConsumer = std::function<void(const void* const*, size_t, const VecopsTeamContextV1&)>;
   void execute_on_team(void* const* outputs, const void* const* inputs,
-      const VecopsTeamContextV1& team, const TeamConsumer* consumer = nullptr);
+      const VecopsTeamContextV1& team, const TeamConsumer* consumer = nullptr,
+      uint64_t logical_site = 0);
   /** The retained provider and maximum width used by this plan. */
   const VecopsThreadPoolV1* thread_pool() const noexcept;
   uint32_t workers() const noexcept;
@@ -190,7 +276,7 @@ private:
   std::unique_ptr<State> state_;
   explicit Plan(std::unique_ptr<State>);
   void execute_impl(void* const*, const void* const*, const Consumer*,
-      const VecopsTeamContextV1* = nullptr, const TeamConsumer* = nullptr);
+      const VecopsTeamContextV1* = nullptr, const TeamConsumer* = nullptr, uint64_t logical_site = 0);
   friend class Communicator;
 };
 class ExchangeBuffer {
@@ -208,9 +294,11 @@ public:
    * Different slots may remain live together; no unbounded version creation.
    * Distinct slots have independent phase locks; a wait on one slot cannot
    * prevent retirement of another. Same-slot phase calls remain serialized.
+   * A nonzero logical_site identifies a compiled collective. Publish verifies
+   * the corresponding peer sites before allowing any consumer access.
    * Protocol misuse or timeout poisons the buffer; abort wakes peer waiters.
    */
-  void begin(uint32_t slot);
+  void begin(uint32_t slot, uint64_t logical_site=0);
   void publish(uint32_t slot);
   void retire(uint32_t slot);
   /** Cold all-participant stopped handshake, including after abort. Active

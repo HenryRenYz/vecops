@@ -21,6 +21,10 @@ std::vector<PoolBudget> budgets(const LinuxDiscovery& d, const LinuxRuntimeOptio
       require(it->second <= limit, "group hard limit exceeds physical capacity");
       limit = it->second;
     }
+    if (const auto it = o.group_min_free_bytes.find(g.id); it != o.group_min_free_bytes.end()) {
+      require(it->second <= *g.capacity_bytes, "group free headroom exceeds physical capacity");
+      free = free > it->second ? free - it->second : 0;
+    }
     PoolBudget b{};
     b.capacity_group = g.id;
     b.hard_limit_bytes = limit;
@@ -28,6 +32,10 @@ std::vector<PoolBudget> budgets(const LinuxDiscovery& d, const LinuxRuntimeOptio
     result.push_back(b);
   }
   for (const auto& [id, n] : o.group_hard_limits) {
+    (void)n;
+    find(d.graph.capacity_groups, id);
+  }
+  for (const auto& [id, n] : o.group_min_free_bytes) {
     (void)n;
     find(d.graph.capacity_groups, id);
   }
@@ -49,7 +57,9 @@ Core::Core(LinuxDiscovery d, LinuxRuntimeOptions o)
     std::vector<SharedCapacityGroup> groups;
     for (const auto& b : ledger->snapshot().groups)
       groups.push_back({b.capacity_group, *find(model.graph().capacity_groups, b.capacity_group).capacity_bytes,
-                        b.hard_limit_bytes});
+                        b.hard_limit_bytes,
+                        options.group_min_free_bytes.contains(b.capacity_group)
+                            ? options.group_min_free_bytes.at(b.capacity_group) : 0});
     authority = take(SharedCapacityAuthority::open(*options.capacity_directory, std::move(groups),
                                                    options.shared_limits, options.participant));
   }
@@ -123,7 +133,8 @@ std::unique_ptr<PoolQuota> Core::reserve_pools(const std::vector<BackingRequest>
     const auto& p = find(model.graph().pools, pool);
     require(p.capacity_bytes.has_value(), "unknown pool capacity");
     const U used = add(committed[pool], pool_pending[pool]);
-    require(used <= *p.capacity_bytes && n <= *p.capacity_bytes - used, "pool capacity exhausted");
+    if (used > *p.capacity_bytes || n > *p.capacity_bytes - used)
+      throw Failure{Error{"capacity_exhausted", "pool capacity exhausted"}};
   }
   auto q = std::make_unique<PoolQuota>();
   q->core = shared_from_this();
@@ -146,7 +157,8 @@ void PoolQuota::consume(const BackingRequest& r) {
   it->second -= r.bytes;
 }
 std::shared_ptr<SharedBacking> Core::materialize(const BackingRequest& request, RootGrant& grant, PoolQuota& quota,
-                                                 CapacityState initial, std::shared_ptr<CapacityCharge>* charge) {
+                                                 CapacityState initial, std::shared_ptr<CapacityCharge>* charge,
+                                                 std::shared_ptr<void> lifetime) {
   std::lock_guard lock(admission);
   for (auto it = observed.begin(); it != observed.end();)
     if (it->second.expired()) {
@@ -156,7 +168,11 @@ std::shared_ptr<SharedBacking> Core::materialize(const BackingRequest& request, 
       ++it;
   require(request.owner == options.participant, "cannot materialize another participant's backing");
   const auto& p = find(model.graph().pools, request.pool);
+  if (options.group_min_free_bytes.contains(p.capacity_group) &&
+      request.bytes > available_after_headroom(p.capacity_group, physical_free().at(p.capacity_group)))
+    throw Failure{Error{"capacity_exhausted", "physical free capacity exceeded"}};
   auto owner = std::make_shared<ChargeSlot>();
+  owner->lifetime = std::move(lifetime);
   auto b = take(pages.allocate(request, owner));
   owner->charge = take(grant.local->commit(p.capacity_group, request.bytes, initial));
   auto identity = take(LinuxPageStore::physical_identity(*b));
@@ -176,8 +192,11 @@ std::map<std::string, U> Core::physical_free(bool require_bindings) const {
                                      [](const auto& b) { return !b.numa_nodes.empty(); });
   std::map<std::string, U> free;
   if (!has_nodes && !require_bindings) {
-    for (const auto& group : ledger->snapshot().groups)
-      free[group.capacity_group] = add(group.system_available_bytes, group.unbacked_reserved_bytes);
+    for (const auto& group : ledger->snapshot().groups) {
+      const U net = add(group.system_available_bytes, group.unbacked_reserved_bytes);
+      const auto floor = options.group_min_free_bytes.find(group.capacity_group);
+      free[group.capacity_group] = floor == options.group_min_free_bytes.end() ? net : add(net, floor->second);
+    }
     return free;
   }
   const auto physical = take(probe_linux_topology());
@@ -205,6 +224,10 @@ std::map<std::string, U> Core::physical_free(bool require_bindings) const {
   }
   return free;
 }
+U Core::available_after_headroom(const std::string& group, U free) const {
+  const auto floor = options.group_min_free_bytes.find(group);
+  return floor == options.group_min_free_bytes.end() ? free : (free > floor->second ? free - floor->second : 0);
+}
 std::unique_ptr<RootGrant> Core::reserve_capacity(const std::map<std::string, U>& bytes,
                                                  std::optional<U> shared_epoch) {
   std::lock_guard lock(admission);
@@ -230,7 +253,7 @@ BudgetSnapshot Core::snapshot(const ResourceView& input) const {
     for (auto& group : result.groups) {
       const auto& global = find(shared.groups, group.capacity_group);
       group.shared_remaining_bytes = global.hard_remaining_bytes;
-      const U sample = free.at(group.capacity_group);
+      const U sample = available_after_headroom(group.capacity_group, free.at(group.capacity_group));
       const U remaining = sample > global.pending_bytes ? sample - global.pending_bytes : 0;
       group.system_available_bytes = std::min(group.system_available_bytes, remaining);
     }

@@ -89,6 +89,32 @@ def test_real_collectives(tmp_path, size):
   mp.spawn(_worker, args=(size, str(tmp_path/'store')), nprocs=size, join=True)
 
 
+def test_native_template_context_invalidates_when_reassigned(tmp_path):
+  import json
+  import torch.distributed as dist
+  from vecops import distributed
+  from vecops.distributed._template import group_contract
+
+  distributed.register_backend()
+  dist.init_process_group('vecops', init_method='file://'+str(tmp_path/'store'),
+                          rank=0, world_size=1)
+  try:
+    native = distributed.backend()
+    contract = group_contract()
+    revision, digest, raw = native._template_context_snapshot()
+    assert digest == contract['context'] and raw is None
+
+    context = json.loads(native.tuning_context)
+    context['members'][0]['host'] += '-different'
+    native.tuning_context = json.dumps(context)
+    native._remember_template_context(revision, digest)
+    next_revision, digest, raw = native._template_context_snapshot()
+    assert next_revision != revision and digest is None and raw == native.tuning_context
+    assert group_contract()['context'] != contract['context']
+  finally:
+    dist.destroy_process_group()
+
+
 def test_policy_excludes_hardware_topology(tmp_path):
   from vecops.distributed import Policy
   path=tmp_path/'policy.toml'

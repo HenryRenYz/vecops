@@ -9,26 +9,39 @@ this module neither recognizes CPU hierarchy names nor ranks memory tiers.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
 from pathlib import Path
 from hashlib import sha256
+from threading import RLock
 
 from .. import _C
 
 native = _C.memory
 
 
-def _contract_value(item):
+def _contract_value(item, native_fields=None):
   """Encode public native value fields without addresses, epochs or owners."""
   if item is None or type(item) in (str, bool, int, float):
     return item
+  if native_fields is None:
+    native_fields = {}
   if isinstance(item, dict):
-    return {key: _contract_value(value) for key, value in sorted(item.items())}
+    return {key: _contract_value(value, native_fields) for key, value in sorted(item.items())}
   if isinstance(item, (tuple, list)):
-    return [_contract_value(value) for value in item]
+    return [_contract_value(value, native_fields) for value in item]
   if isinstance(getattr(item, 'name', None), str):
     return [type(item).__name__, item.name]
-  fields = {name: getattr(item, name) for name in dir(item) if not name.startswith('_')}
-  return {name: _contract_value(value) for name, value in sorted(fields.items()) if not callable(value)}
+  cls = type(item)
+  # Native graph rows have fixed public attributes per type. Discover the
+  # names once per contract, and read each row's values independently.
+  if cls.__module__ == native.__name__ and not hasattr(item, '__dict__'):
+    names = native_fields.get(cls)
+    if names is None:
+      names = native_fields[cls] = tuple(name for name in dir(item) if not name.startswith('_'))
+  else:
+    names = (name for name in dir(item) if not name.startswith('_'))
+  return {name: _contract_value(value, native_fields) for name in names
+          if not callable(value := getattr(item, name))}
 
 
 def value(type_name: str, **fields):
@@ -52,6 +65,11 @@ class Runtime:
       raise TypeError('Runtime requires a native MemoryRuntime')
     self.native = runtime
     self._configuration = {}
+    self._fixed_scope_runtime = None
+    self._fixed_contract = None
+    self._fixed_contract_fingerprint = None
+    self._arena_selection = RLock()
+    self._automatic_pools = {}
 
   @classmethod
   def discover(cls, hardware_file: str | Path | None = None, *, options=None,
@@ -61,6 +79,7 @@ class Runtime:
       native.LinuxCpuProfile.generic_cpu if profile is None else profile,
       native.LinuxRuntimeOptions() if options is None else options))
     result._configuration = {'hardware': None if hardware_file is None else sha256(Path(hardware_file).read_bytes()).hexdigest()}
+    result._fixed_scope_runtime = result.native
     return result
 
   @classmethod
@@ -71,7 +90,13 @@ class Runtime:
       native.LinuxRuntimeOptions() if options is None else options))
     result._configuration = {name: None if path is None else sha256(Path(path).read_bytes()).hexdigest()
       for name, path in [('hardware', hardware_file), ('policy', policy_file), ('calibration', calibration_file)]}
+    result._fixed_scope_runtime = result.native
     return result
+
+  @property
+  def policy_configured(self) -> bool:
+    """Whether an application policy file was used to open this runtime."""
+    return self._configuration.get('policy') is not None
 
   def contract(self):
     """Stable cache identity for resources, process grants and configured limits.
@@ -80,14 +105,44 @@ class Runtime:
     not describe program semantics and are excluded. Admission still uses a
     fresh snapshot when a cached graph is instantiated.
     """
+    if self.native is not self._fixed_scope_runtime:
+      contract, limits = self._resource_contract()
+    else:
+      # The Linux factories bind the graph, grants and hard limits for the
+      # runtime's lifetime. Free capacity still comes from live snapshots.
+      with self._arena_selection:
+        if self._fixed_contract is None:
+          contract, limits = self._resource_contract()
+          self._fixed_contract = json.dumps(contract), tuple(limits)
+        else:
+          encoded, limits = self._fixed_contract
+          contract = json.loads(encoded)
+    return dict(contract, limits=list(limits), configuration=dict(self._configuration))
+
+  def contract_fingerprint(self):
+    """Return the SHA-256 of the canonical JSON public resource contract."""
+    with self._arena_selection:
+      fixed = type(self) is Runtime and self.native is self._fixed_scope_runtime
+      cached = self._fixed_contract_fingerprint if fixed else None
+      if cached is not None and cached[0] == self._configuration:
+        return cached[1]
+      data = json.dumps(self.contract(), sort_keys=True, separators=(',', ':'),
+                        allow_nan=False)
+      digest = sha256(data.encode()).hexdigest()
+      # Linux factories bind this scope and its configuration before exposing
+      # the runtime. Dynamic runtimes keep taking a fresh contract.
+      if fixed:
+        self._fixed_contract_fingerprint = dict(self._configuration), digest
+      return digest
+
+  def _resource_contract(self):
     view = self.view()
-    return {'graph': _contract_value(view.graph),
+    return ({'graph': _contract_value(view.graph),
       'executable_agents': list(view.executable_agents),
       'allocatable_pools': list(view.allocatable_pools),
       'accessible_pools': list(view.accessible_pools),
-      'execution_slots': dict(view.execution_slots),
-      'limits': sorted((group.capacity_group, group.hard_limit_bytes) for group in self.snapshot(view).groups),
-      'configuration': dict(self._configuration)}
+      'execution_slots': dict(view.execution_slots)},
+      sorted((group.capacity_group, group.hard_limit_bytes) for group in self.snapshot(view).groups))
 
   def __getattr__(self, name):
     return getattr(self.native, name)
@@ -101,14 +156,53 @@ class Runtime:
   def create_arena(self, domain: str, *, view=None, allowed_pools: Sequence[str] = (),
                    hard_limit: int | float = 1.0, initial: int | float = 0,
                    grow_by_bytes: int = 16 << 20, retain_idle_bytes: int = 64 << 20,
-                   page_bytes: int = 0, remappable: bool = True, allow_growth: bool = True):
+                   page_bytes: int = 0, remappable: bool = True, allow_growth: bool = True,
+                   allow_domain_fallback: bool = True):
     options = value('ArenaOptions', domain=domain, allowed_pools=list(allowed_pools),
       hard_limit=value('Limit', bytes_or_capacity_fraction=hard_limit),
       initial=value('Preallocate', bytes_or_limit_fraction=initial),
       grow_by_bytes=grow_by_bytes, retain_idle_bytes=retain_idle_bytes, page_bytes=page_bytes,
       backing=native.BackingMode.shareable_remappable if remappable else native.BackingMode.private_memory,
-      allow_growth=allow_growth)
+      allow_growth=allow_growth, allow_domain_fallback=allow_domain_fallback)
     return self.native.create_arena(self.view() if view is None else view, options)
+
+  def configured_pool(self, preferred_pool):
+    """Return the uniquely registered explicit arena for this pool, if present."""
+    with self._arena_selection:
+      matching = []
+      automatic = {pool.native.id for pool in self._automatic_pools.values()}
+      for identity in self.arena_ids():
+        if identity in automatic:
+          continue
+        arena = self.arena(identity)
+        if preferred_pool in arena.allowed_pools:
+          matching.append(arena)
+      if len(matching) > 1:
+        raise ValueError('multiple registered arenas cover the preferred pool')
+      return Pool(matching[0]) if matching else None
+
+  def pool_for(self, preferred_pool, *, allowed_pools=(), require_configured=False):
+    """Find a registered arena, or create one for the unconfigured pool/domain."""
+    view = self.view()
+    if preferred_pool not in view.allocatable_pools:
+      raise ValueError('preferred pool is outside the allocation grant')
+    pools = set(allowed_pools)
+    if pools and (preferred_pool not in pools or pools.difference(view.allocatable_pools)):
+      raise ValueError('requested pools must include the preference and stay within the allocation grant')
+    with self._arena_selection:
+      existing = self.configured_pool(preferred_pool)
+      if existing is not None:
+        return existing
+      if require_configured:
+        raise ValueError('configured memory policy has no arena for the preferred pool')
+      domains = [domain for domain in view.graph.domains if preferred_pool in domain.members]
+      if len(domains) > 1:
+        raise ValueError('multiple allocation domains contain the preferred pool; select an arena')
+      domain = domains[0].id if domains else preferred_pool
+      if domain not in self._automatic_pools:
+        self._automatic_pools[domain] = Pool(self.create_arena(domain, view=view,
+            grow_by_bytes=0, retain_idle_bytes=0, remappable=False))
+      return self._automatic_pools[domain]
 
   def import_tensor(self, tensor, *, symbol: str, pool: str | None = None, read_only=False, view=None):
     """Import a CPU storage owner without inferring placement from its address.
@@ -239,12 +333,18 @@ class Pool:
   def snapshot(self):
     return self.native.snapshot()
 
-  def allocate(self, bytes, *, preferred_pool=None, allow_domain_fallback=True):
+  def allocation_pools(self, *, preferred_pool=None, allow_domain_fallback=True, allowed_pools=()):
+    """Resolve allocation candidates with the same policy as native allocation."""
+    return tuple(self.native.allocation_pools(value('AllocateRequest', bytes=0, preferred_pool=preferred_pool,
+      allow_domain_fallback=allow_domain_fallback, allowed_pools=list(allowed_pools))))
+
+  def allocate(self, bytes, *, preferred_pool=None, allow_domain_fallback=True,
+               allow_split=False, allowed_pools=()):
     return self.native.allocate(value('AllocateRequest', bytes=bytes, preferred_pool=preferred_pool,
-      allow_domain_fallback=allow_domain_fallback))
+      allow_domain_fallback=allow_domain_fallback, allow_split=allow_split, allowed_pools=list(allowed_pools)))
 
   def empty(self, shape, *, dtype=None, preferred_pool=None, allow_domain_fallback=True,
-            strides=None, requires_grad=False):
+            allow_split=False, allowed_pools=(), strides=None, requires_grad=False):
     import math
     import torch
     dtype = torch.get_default_dtype() if dtype is None else dtype
@@ -265,7 +365,7 @@ class Pool:
       if count * element_bytes >= 1 << 64:
         raise OverflowError('tensor size exceeds uint64 byte range')
       allocation = self.allocate(count*element_bytes,preferred_pool=preferred_pool,
-        allow_domain_fallback=allow_domain_fallback)
+        allow_domain_fallback=allow_domain_fallback, allow_split=allow_split, allowed_pools=allowed_pools)
       result = tensor_view(allocation,shape=shape,dtype=dtype,strides=strides)
     return result.requires_grad_(requires_grad)
 

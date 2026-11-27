@@ -37,6 +37,7 @@ else()
     set(_VECOPS_COMM_DEFAULT OFF)
 endif()
 option(VECOPS_BUILD_COMMUNICATION "Build Linux coherent shared-memory collectives" ${_VECOPS_COMM_DEFAULT})
+option(VECOPS_BUILD_MPI "Build the MPI network progress engine when available" ON)
 if(VECOPS_BUILD_COMMUNICATION AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "vecops::comm currently requires Linux")
 endif()
@@ -46,7 +47,11 @@ option(VECOPS_BUILD_BENCHMARKS "Build Vecops benchmarks" OFF)
 set(VECOPS_BUILD_MEMORY "AUTO" CACHE STRING
     "Build heterogeneous-memory support: AUTO, ON, or OFF")
 set_property(CACHE VECOPS_BUILD_MEMORY PROPERTY STRINGS AUTO ON OFF)
-option(VECOPS_BUILD_MEMORY_TOOLS "Build memory inspection and measurement tools" ON)
+set(_VECOPS_MEMORY_TOOLS_DEFAULT OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/memory/CMakeLists.txt")
+    set(_VECOPS_MEMORY_TOOLS_DEFAULT ON)
+endif()
+option(VECOPS_BUILD_MEMORY_TOOLS "Build memory inspection and measurement tools" ${_VECOPS_MEMORY_TOOLS_DEFAULT})
 if(NOT VECOPS_BUILD_MEMORY MATCHES "^(AUTO|ON|OFF)$")
     message(FATAL_ERROR "VECOPS_BUILD_MEMORY must be AUTO, ON, or OFF")
 endif()
@@ -143,6 +148,8 @@ if(VECOPS_BUILD_PYTHON)
         DESTINATION vecops/distributed RENAME _copy.cpp COMPONENT python)
     install(FILES src/comm/CopyDispatch.cpp
         DESTINATION vecops/distributed RENAME _copy_dispatch.cpp COMPONENT python)
+    install(FILES src/comm/MpiSharedSlot.cpp
+        DESTINATION vecops/distributed RENAME _mpi_slot.cpp COMPONENT python)
     install(DIRECTORY configs/communication/
         DESTINATION vecops/_sdk/share/vecops/communication COMPONENT python)
     if(TARGET vecops_comm)
@@ -234,6 +241,21 @@ install(
     NAMESPACE vecops::
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops"
 )
+set(VECOPS_MPI_AVAILABLE OFF)
+if(TARGET vecops_mpi)
+    set(VECOPS_MPI_AVAILABLE ON)
+    # Load the MPI export separately so core-only consumers have no MPI dependency.
+    install(TARGETS vecops_mpi
+        EXPORT VecopsMpiTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+    install(EXPORT VecopsMpiTargets
+        FILE VecopsMpiTargets.cmake
+        NAMESPACE vecops::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops")
+    export(EXPORT VecopsMpiTargets
+        FILE "${CMAKE_CURRENT_BINARY_DIR}/VecopsMpiTargets.cmake"
+        NAMESPACE vecops::)
+endif()
 install(
     FILES
         cmake/VecopsKernelTargets.cmake

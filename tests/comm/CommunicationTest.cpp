@@ -234,14 +234,8 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       if(rank==2)store->cold_reader_stopped.store(1,std::memory_order_release);
     });
     if(!rank)store->cold_provision_entered.store(1,std::memory_order_release);
-    const auto before_probe=cold->statistics().capacity_growths;
-    check(cold->provision_registered_capacity(false));
-    check(cold->statistics().capacity_growths==before_probe);
-    check(cold->provision_registered_capacity());
-    check(store->cold_reader_stopped.load(std::memory_order_acquire)==1);
-    check(!cold->provision_registered_capacity());
-    // A correct fixed point charges one source plus exactly the union of its
-    // registered relay segments. Previous generations/imports have all retired.
+    // Leave enough room for the registered publication/relay union and one
+    // page, even though geometric publication growth would exceed the limit.
     uint64_t expected=0;
     for(int owner=0;owner<ranks;++owner) {
       std::vector<bool> needed(ranks,false);
@@ -249,21 +243,28 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
         const auto targets=detail::balanced_relay_targets(partition,owner,std::vector<uint64_t>(ranks,bytes));
         for(int source=0;source<ranks;++source)needed[source]=needed[source] || targets[source]==owner;
       }
-      size_t publication=page;while(publication<ranks*exchange_bytes)publication*=2;
+      const size_t publication=(ranks*exchange_bytes+page-1)/page*page;
       const size_t relay_bytes=(bytes+page-1)/page*page;
       expected+=publication+relay_bytes*std::count(needed.begin(),needed.end(),true);
     }
-    exchange("cold-exact-union-observed");check(charged()==expected);
     std::shared_ptr<mm::Allocation> filler;
     if(!rank) {
       const auto remaining=take(authority->snapshot()).groups.front().hard_remaining_bytes;
-      check(remaining>page);
+      const auto committed=charged();
+      check(expected>=committed && remaining>expected-committed+page);
       auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
-      mm::BackingRequest request{"cold-near-capacity",memory_options.participant,"opaque-payload",remaining-page,
-          page,mm::BackingMode::private_memory,{}};
+      mm::BackingRequest request{"cold-near-capacity",memory_options.participant,"opaque-payload",
+          remaining-(expected-committed)-page,page,mm::BackingMode::private_memory,{}};
       filler=std::make_shared<mm::Allocation>(take(options.memory_runtime->allocate(view,request)));
     }
-    exchange("cold-budget-nearly-full");check(take(authority->snapshot()).groups.front().hard_remaining_bytes==page);
+    exchange("cold-budget-nearly-full");
+    const auto before_probe=cold->statistics().capacity_growths;
+    check(cold->provision_registered_capacity(false));
+    check(cold->statistics().capacity_growths==before_probe);
+    check(cold->provision_registered_capacity());
+    check(store->cold_reader_stopped.load(std::memory_order_acquire)==1);
+    check(!cold->provision_registered_capacity());
+    exchange("cold-exact-union-observed");check(take(authority->snapshot()).groups.front().hard_remaining_bytes==page);
     cold->seal();check(!cold->provision_registered_capacity(false));
     const auto growths=cold->statistics().capacity_growths;
     std::vector<uint8_t> input(bytes),output(bytes*ranks);
@@ -294,6 +295,9 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     check(snapshot.groups.front().committed_bytes==0 && snapshot.groups.front().pending_bytes==0);
   }
   auto comm=Communicator::create(rank,ranks,options,exchange,&executor);
+  // This CPU-only hardware fixture leaves the threshold unset. Automatic
+  // discovery must leave SDMA disabled without a bound device.
+  check(comm->statistics().sdma_device==-1);
   exchange("initial-source-roots");
   // Bootstrap allocates one real source root/rank. Potential relay address
   // space is sparse until a registered route actually requires its segment.
@@ -336,6 +340,31 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     check(size==ranks);for(int r=0;r<ranks;++r)for(int i=0;i<17;++i)check(static_cast<const float*>(sources[r])[i]==r+1);
   };
   on_team([&](const auto& team){plan->execute_on_team(nullptr,inputs,team,&consumer);});
+  const auto before_rejection=charged();
+  try {
+    (void)comm->prepare_exchange(64ULL<<20,1,PagePlacement::Source,PageExchangeKind::AllGather);
+    check(false);
+  } catch(const ExchangeCapacityError& error) {
+    const std::string text=error.what();
+    check(text.find("backing admission")!=std::string::npos && text.find("rank 0")!=std::string::npos);
+  }
+  try {
+    (void)comm->prepare_exchange(64ULL<<20,1,PagePlacement::Source,PageExchangeKind::AllGather,{},true);
+    check(false);
+  } catch(const ExchangeCapacityError&) {
+    check(false);
+  } catch(const std::runtime_error& error) {
+    check(std::string(error.what()).find("publication backing is too small")!=std::string::npos);
+  }
+  try {
+    (void)comm->prepare_exchange(17*sizeof(float),1,PagePlacement::Source,PageExchangeKind::AllGather,
+        rank==0?PageExchangeLayout{1,false,true}:PageExchangeLayout{});
+    check(false);
+  } catch(const std::invalid_argument& error) {
+    check(std::string(error.what()).find("metadata mismatch")!=std::string::npos);
+  }
+  exchange("all-rejections-refunded");
+  check(charged()==before_rejection);
   std::vector<std::shared_ptr<ExchangeBuffer>> buffers;
   for(auto placement:{PagePlacement::Source,PagePlacement::Destination}) {
     auto buffer=comm->prepare_exchange(17*sizeof(float),2,placement);
@@ -386,13 +415,34 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   if(rank==1)std::this_thread::sleep_for(std::chrono::milliseconds(40));
   idle->close();exchange("idle-aborted-roots-refunded");
   check(charged()==0);
+  auto mismatched=Communicator::create(rank,ranks,options,exchange,&executor);
+  auto same_shape=mismatched->prepare(spec);
+  VecopsTeamContextV1 single{};
+  single.worker_count=1;
+  std::array<std::array<float,17>,ranks> mismatched_outputs{};
+  for(auto& block:mismatched_outputs)block.fill(-1);
+  std::array<void*,ranks> pointers;
+  for(int peer=0;peer<ranks;++peer)pointers[peer]=mismatched_outputs[peer].data();
+  try {
+    same_shape->execute_on_team(pointers.data(),inputs,single,nullptr,rank==0?1:2);
+    check(false);
+  } catch(const std::runtime_error& error) {
+    const std::string text=error.what();
+    check(text.find("logical site mismatch")!=std::string::npos || text.find("peer aborted")!=std::string::npos);
+  }
+  for(auto& block:mismatched_outputs)
+    check(std::all_of(block.begin(),block.end(),[](float value){return value==-1;}));
+  mismatched->close();exchange("site-mismatch-refunded");
+  check(charged()==0);
   auto failing=Communicator::create(rank,ranks,options,exchange,&executor);
   auto bad=failing->prepare_exchange(17*sizeof(float),1,PagePlacement::Destination);
-  if(rank==0) {
-    bad->begin(0);
-    try{bad->begin(0);check(false);}catch(const std::runtime_error&){}
-  } else {
-    try{bad->begin(0);bad->publish(0);check(false);}catch(const std::runtime_error&){}
+  bad->begin(0,rank==0?1:2);
+  try {
+    bad->publish(0);
+    check(false);
+  } catch(const std::runtime_error& error) {
+    const std::string text=error.what();
+    check(text.find("logical collective site mismatch")!=std::string::npos || text.find("peer aborted")!=std::string::npos);
   }
 }
 }

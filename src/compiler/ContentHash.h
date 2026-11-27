@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <span>
+#include <string>
+#include <vector>
+
+namespace vecops::compiler::internal {
+
+// Read each path to EOF and return its lowercase SHA-256 or a filesystem error
+// record in input order. Each selected CPU runs one reader. An empty CPU list
+// uses a single reader with the caller's affinity.
+std::vector<std::string> hash_file_contents(std::span<const std::string> paths,
+                                           std::span<const int> cpu_list);
+
+// SHA-256 of the version tag (including NUL), little-endian uint64 byte
+// length, and the ordered SHA-256 digests of fixed 8 MiB blocks. All bytes
+// are read from one descriptor. Worker count does not enter the format.
+std::string hash_file_blocks(const std::string& path, std::span<const int> cpu_list);
+
+} // namespace vecops::compiler::internal

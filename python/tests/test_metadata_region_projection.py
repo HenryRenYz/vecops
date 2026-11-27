@@ -105,6 +105,46 @@ def test_projection_rejects_overlapping_capture_and_changed_state():
     bind_projected_sources(capture,(x,))
 
 
+@pytest.mark.parametrize('repeat', [False, True])
+def test_projected_partition_reindexes_deferred_collective_recipe(repeat):
+  from types import SimpleNamespace
+  from vecops.graph._metadata_repeat import MetadataInvocation
+
+  owner = torch.nn.Identity()
+  parent = GraphCapture('deferred-collective-partition')
+  with torch.inference_mode(), metadata_mode():
+    x = torch.empty(4)
+    with parent:
+      register_inputs(parent, (x,))
+      projection = MetadataRegionProjection(parent, owner, (x,))
+      with record_torch(parent):
+        _unused = x + 1
+        tape = projection.tape
+        boundary = len(parent.events), len(tape.instructions), len(parent.loops), parent.scope
+        output = torch.empty_like(x)
+        schema = torch._C.parse_schema('vecops_comm::consume(int handle, Tensor(a!) output, Tensor source) -> ()')
+        function = SimpleNamespace(_schema=schema)
+        event = parent.record_operator(schema.name,
+            inputs=[(output, 'read_write', 'output'), (x, 'read', 'source')], outputs=[])
+        ordinal = len(tape.instructions)
+        tape.record(function, (None, output, x), {}, None, event)
+        recipe = {'operation': schema.name, 'operator_name': 'test::consumer', 'specs': []}
+        tape._collective_relocations = {str(ordinal): recipe}
+        ordinals = [ordinal]
+        if repeat:
+          recording = MetadataInvocation.from_interval(parent, *boundary, output)
+          output = recording.instantiate(parent, {})
+          ordinals.append(len(tape.instructions) - 1)
+        kept = {item.event_id for item in tape.instructions[1:]}
+        del parent._torch_replay_tape
+        partition = projection._project_events(kept, (x,), output, ':body')
+    parent.finish()
+  projected = partition._torch_replay_tape
+  assert tape._collective_relocations == {str(index): recipe for index in ordinals}
+  assert all(projected.instructions[index - 1].arguments[0] is None for index in ordinals)
+  assert projected._collective_relocations == {str(index - 1): recipe for index in ordinals}
+
+
 def test_projection_keeps_sampled_loop_timeline_dense_after_factory_filtering():
   from vecops.planner.core import storage_traffic
   owner=torch.nn.Identity();x=torch.arange(4,dtype=torch.float32)

@@ -272,3 +272,29 @@ packaging rules, or prove that artifact-level requirements have been met.
 - Local changes to the imported header and license: none. The project-owned
   adapter is `src/memory/Serialization.cpp`; it uses the upstream parser and
   formatter and enforces the vecops recipe/layout schema separately.
+
+## AF3-torchneo prepared-model infrastructure
+
+The following Python modules were moved from the AF3-torchneo working tree
+based on commit `35ec5bc5bab3f26e02faf8e1054ee7a3b65b468c`. The import includes
+working-tree changes following that commit. All files retain their original
+`Copyright 2026 HenryRenYz and af3-torchneo contributors` notice.
+
+| AF3-torchneo source under `src/alphafold3/torch/` | Local module under `python/vecops/` | License |
+|---|---|---|
+| `prepared_graph.py` | `graph/prepared.py` | CC-BY-NC-SA-4.0 |
+| `metadata_prepare.py` | `graph/metadata_regions.py` | CC-BY-NC-SA-4.0 |
+| `prepared_cache.py` | `graph/template_cache.py`, `graph/state_contract.py` | CC-BY-NC-SA-4.0 |
+| `layer_capture.py` | `graph/layer_capture.py` | CC-BY-NC-SA-4.0 |
+| `discovery_cache.py` | `graph/discovery_cache.py` | CC-BY-NC-SA-4.0 |
+| `framework_budget.py` | `planner/framework_budget.py` | MIT |
+| `memory_state.py` | `graph/resident_state.py`, `graph/_resident_state.py` | MIT |
+| `memory_policy.py` | `memory/placement.py` | MIT |
+| `prepared_publication.py` | `distributed/torch_publication.py` | MIT |
+
+Local adaptations extract application policy into parameters and reuse the
+existing VecOps graph, allocator, and communication APIs. The CC-BY-NC-SA-4.0
+modules retain the upstream license reproduced in
+[LICENSES/AF3-torchneo-CC-BY-NC-SA-4.0.txt](LICENSES/AF3-torchneo-CC-BY-NC-SA-4.0.txt).
+The upstream source is the AF3-torchneo repository at
+`ssh://git@gitlab.creatio.vip:10019/HenryRenYz/af3-torch.git`.

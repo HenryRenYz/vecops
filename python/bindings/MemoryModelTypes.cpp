@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "MemoryModelBindings.h"
+#include "MemoryPacking.h"
 #include "vecops/memory/HardwareTemplate.h"
 #include "vecops/memory/ResourceModel.h"
 #include <pybind11/stl.h>
@@ -53,6 +54,7 @@ py::dict facts_to_python(const HardwareFacts& values) {
 // than mutating a temporary list/dict returned by a property getter.
 void bind_memory_model_types(py::module_& m) {
   using namespace vecops::memory::model;
+  vecops::python::detail::bind_memory_packing(m);
   py::enum_<AccessMode>(m, "AccessMode")
     .value("read", AccessMode::read)
     .value("write", AccessMode::write);
@@ -477,12 +479,15 @@ void bind_memory_model_types(py::module_& m) {
     MEMORY_FIELD(ArenaOptions, retain_idle_bytes)
     MEMORY_FIELD(ArenaOptions, page_bytes)
     MEMORY_FIELD(ArenaOptions, backing)
-    MEMORY_FIELD(ArenaOptions, allow_growth);
+    MEMORY_FIELD(ArenaOptions, allow_growth)
+    MEMORY_FIELD(ArenaOptions, allow_domain_fallback);
   py::class_<AllocateRequest>(m, "AllocateRequest")
     .def(py::init<>())
     MEMORY_FIELD(AllocateRequest, bytes)
     MEMORY_FIELD(AllocateRequest, preferred_pool)
-    MEMORY_FIELD(AllocateRequest, allow_domain_fallback);
+    MEMORY_FIELD(AllocateRequest, allow_domain_fallback)
+    MEMORY_FIELD(AllocateRequest, allow_split)
+    MEMORY_FIELD(AllocateRequest, allowed_pools);
   py::class_<CompletionToken>(m, "CompletionToken")
     .def(py::init<>())
     MEMORY_FIELD(CompletionToken, id)

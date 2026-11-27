@@ -79,6 +79,17 @@ TEST(RuntimePolicy, DocumentationPoliciesParseWithExplicitZeroAndEnums) {
       EXPECT_EQ(result.value().arena.backing, BackingMode::private_memory);
   }
 }
+TEST(RuntimePolicy, DomainFallbackDefaultsOnAndCanBeDisabled) {
+  Fixture f;
+  EXPECT_TRUE(f.policy().arena.allow_domain_fallback);
+  const auto policy = take(parse_runtime_policy(policy_text(f.q) + "allow_domain_fallback = false\n"));
+  EXPECT_FALSE(policy.arena.allow_domain_fallback);
+  auto options = f.options();
+  auto arenas = take(apply_runtime_policy(f.discovery(), options, policy));
+  ASSERT_EQ(arenas.size(), 2u);
+  EXPECT_FALSE(arenas.front().allow_domain_fallback);
+  EXPECT_FALSE(parse_runtime_policy(policy_text(f.q) + "allow_domain_fallback = 1\n"));
+}
 TEST(RuntimePolicy, RejectsUnknownFieldsTypesFractionsAndAmbiguousAlternatives) {
   Fixture f;
   const auto valid = policy_text(f.q);
@@ -136,6 +147,31 @@ TEST(RuntimePolicy, PhysicalDomainCapsDoNotDependOnEachParticipantsAllocationVie
   EXPECT_EQ(b.shared_limits[0].remaining_bytes,6*f.q);
   EXPECT_EQ(std::get<U>(arenas_a[0].hard_limit.bytes_or_capacity_fraction),6*f.q);
   EXPECT_EQ(std::get<U>(arenas_b[0].hard_limit.bytes_or_capacity_fraction),4*f.q);
+}
+TEST(RuntimePolicy, ReservesPhysicalHeadroomPerBankAndBorrowsWithinDomain) {
+  Fixture f;
+  auto d = f.discovery();
+  d.graph.domains = {{"combined", "custom-rule", {"a", "b"}}};
+  d.pool_available_bytes["a"] = d.pool_available_bytes["alias-a"] = 5 * f.q;
+  const auto policy = take(parse_runtime_policy(policy_text(f.q, "hard_limit_fraction = 1.0") +
+                                                "group_min_free_fraction = 0.5\n"));
+  auto options = f.options();
+  take(apply_runtime_policy(d, options, policy));
+  EXPECT_EQ(options.group_min_free_bytes.at("physical-bank"), 4 * f.q);
+  EXPECT_EQ(options.group_min_free_bytes.at("other-bank"), 2 * f.q);
+  auto runtime = take(make_policy_linux_runtime(std::move(d), policy, f.options()));
+  auto view = f.view(*runtime);
+  const auto ids = runtime->arena_ids();
+  ASSERT_EQ(ids.size(), 1u);
+  auto arena = take(runtime->arena(ids.front()));
+  EXPECT_EQ(arena->allowed_pools(), (std::vector<std::string>{"a", "b"}));
+  auto local = take(arena->allocate({f.q, "a", true}));
+  ASSERT_EQ(local.info().segments.front().pool, "a");
+  EXPECT_FALSE(runtime->allocate(view, f.request("alias-bypass", "alias-a", 1)));
+  EXPECT_FALSE(arena->allocate({f.q, "a", false}));
+  auto borrowed = take(arena->allocate({2 * f.q, "a", true}));
+  EXPECT_EQ(borrowed.info().segments.front().pool, "b");
+  EXPECT_FALSE(arena->allocate({f.q, "a", true}));
 }
 TEST(RuntimePolicy, DirectAllocationAndAdditionalArenasCannotBypassDomainCap) {
   Fixture f;

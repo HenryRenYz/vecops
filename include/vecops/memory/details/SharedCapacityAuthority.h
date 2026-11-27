@@ -11,6 +11,7 @@ struct SharedCapacityGroup {
   std::string id;
   std::uint64_t capacity_bytes;
   std::uint64_t hard_limit_bytes;
+  std::uint64_t min_free_bytes = 0;
 };
 enum class SharedCapacityOwnerState { alive, owner_dead, unknown };
 struct SharedCapacityOwner {

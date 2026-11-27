@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT
 // Optional c10d adapter. Shared-memory protocol and copy execution live in the
 // framework-neutral core. Prepared graph nodes bypass c10d Work construction.
-#include <ATen/ATen.h>
+#include <ATen/core/Tensor.h>
+#include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/EmptyTensor.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/ops/add.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/from_blob.h>
 #include <ATen/record_function.h>
 #include <torch/library.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
@@ -11,6 +17,7 @@
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
 #include "vecops/comm/Communication.h"
+#include "vecops/comm/Copy.h"
 #include "vecops/memory/Model.h"
 #include "vecops/memory/RuntimeBridge.h"
 #include "vecops/runtime/KernelPlanAbi.h"
@@ -82,6 +89,71 @@ struct Prepared {
 std::mutex registry_mutex;
 std::unordered_map<int64_t,std::weak_ptr<Prepared>> registry;
 std::atomic<int64_t> next_id{1};
+struct PreparedPointToPoint {
+  std::shared_ptr<vc::Communicator> communicator;
+  vc::Communicator::PointToPointBinding binding;
+  int64_t id;
+  int peer,tag;
+  bool sending;
+};
+std::mutex p2p_mutex;
+std::unordered_map<int64_t,std::weak_ptr<PreparedPointToPoint>> p2p_bindings;
+void p2p_phase(int64_t id,int64_t phase,const at::Tensor& slot) {
+  std::shared_ptr<PreparedPointToPoint> endpoint;
+  {
+    std::lock_guard lock(p2p_mutex);
+    if(auto it=p2p_bindings.find(id);it!=p2p_bindings.end())endpoint=it->second.lock();
+  }
+  TORCH_CHECK(endpoint && endpoint->binding.data==slot.const_data_ptr(),
+              "point-to-point graph changed its prepared payload binding");
+  using Phase=vc::Communicator::PointToPointPhase;
+  TORCH_CHECK(phase>=0 && phase<=static_cast<int64_t>(Phase::recv_retire),
+              "invalid point-to-point graph phase");
+  endpoint->communicator->point_to_point_phase(
+      endpoint->peer,endpoint->tag,endpoint->sending,endpoint->binding,static_cast<Phase>(phase));
+}
+void meta_p2p_phase(int64_t,int64_t,const at::Tensor&) {}
+void check_p2p_tensor(const at::Tensor& tensor) {
+  constexpr c10::DispatchKeySet allowed({c10::DispatchKey::CPU, c10::DispatchKey::ADInplaceOrView,
+                                        c10::DispatchKey::AutogradCPU, c10::DispatchKey::AutocastCPU});
+  const auto keys=tensor.key_set();
+  TORCH_CHECK(tensor.defined() && (keys & allowed)==keys && tensor.device().is_cpu() &&
+              tensor.layout()==at::kStrided && !tensor.is_quantized() && !tensor.is_nested() &&
+              !tensor.is_conj() && !tensor.is_neg(),
+              "point-to-point graph requires a plain dense-strided CPU tensor");
+}
+void p2p_copy(const at::Tensor& output,const at::Tensor& slot) {
+  check_p2p_tensor(output);
+  TORCH_CHECK(output.is_contiguous() && slot.is_contiguous() &&
+              output.sizes().equals(slot.sizes()) && output.scalar_type()==slot.scalar_type(),
+              "point-to-point export requires an identical contiguous output layout");
+  vc::detail::copy_backend().bytes(output.mutable_data_ptr(),slot.const_data_ptr(),slot.nbytes());
+}
+void meta_p2p_copy(const at::Tensor&,const at::Tensor&) {}
+void p2p_send_add(int64_t id,at::Tensor slot,const at::Tensor& left,const at::Tensor& right) {
+  check_p2p_tensor(left);
+  check_p2p_tensor(right);
+  const auto matches=[&](const at::Tensor& value) {
+    return value.is_contiguous() &&
+        value.sizes().equals(slot.sizes()) && value.scalar_type()==slot.scalar_type();
+  };
+  TORCH_CHECK(matches(left) && matches(right),"point-to-point producer layout changed");
+  at::assert_no_overlap(slot,left);
+  at::assert_no_overlap(slot,right);
+  c10::InferenceMode inference;
+  using Phase=vc::Communicator::PointToPointPhase;
+  p2p_phase(id,static_cast<int64_t>(Phase::acquire),slot);
+  at::add_out(slot,left,right);
+  p2p_phase(id,static_cast<int64_t>(Phase::send),slot);
+}
+void p2p_recv_copy(int64_t id,const at::Tensor& slot,const at::Tensor& output) {
+  check_p2p_tensor(output);
+  at::assert_no_overlap(slot,output);
+  using Phase=vc::Communicator::PointToPointPhase;
+  p2p_phase(id,static_cast<int64_t>(Phase::recv_ready),slot);
+  p2p_copy(output,slot);
+  p2p_phase(id,static_cast<int64_t>(Phase::recv_retire),slot);
+}
 void run(int64_t id,at::TensorList outputs,at::TensorList inputs) {
   std::shared_ptr<Prepared> p;
   {std::lock_guard lock(registry_mutex);auto it=registry.find(id);if(it!=registry.end())p=it->second.lock();}
@@ -97,6 +169,8 @@ struct PreparedConsumer {
   at::Tensor addresses;
   vc::Layout source_layout, destination_layout;
   at::ScalarType source_type, destination_type;
+  const size_t source_bytes;
+  const bool source_contiguous;
   c10::OperatorHandle operation;
   std::vector<int64_t> specs;
   c10::Stack stack;
@@ -107,6 +181,7 @@ struct PreparedConsumer {
     :publication(std::move(p)),addresses(at::empty({size},at::kLong)),
      source_layout(layout(source)),destination_layout(layout(output)),
      source_type(source.scalar_type()),destination_type(output.scalar_type()),
+     source_bytes(source.nbytes()),source_contiguous(source.is_contiguous()),
      operation(c10::Dispatcher::singleton().findSchemaOrThrow(name.c_str(),"")),specs(std::move(values)) {
     auto& schema=operation.schema();
     TORCH_CHECK(schema.arguments().size()==2+specs.size() && schema.returns().empty(),
@@ -159,8 +234,8 @@ struct PreparedExchange {
   const VecopsThreadPoolV1* pool=nullptr;
   std::vector<at::Tensor> producers,consumers;
   int64_t id=0;
-  void phase(int64_t phase, uint32_t slot) {
-    if(phase==0)buffer->begin(slot);
+  void phase(int64_t phase, uint32_t slot,uint64_t logical_site=0) {
+    if(phase==0)buffer->begin(slot,logical_site);
     else if(phase==1)buffer->publish(slot);
     else if(phase==2)buffer->retire(slot);
     else TORCH_CHECK(false,"invalid exchange phase");
@@ -272,6 +347,32 @@ void drain_queue(const std::weak_ptr<Queue>& weak) {
 void abort_queue(const std::weak_ptr<Queue>& weak) noexcept {
   if(auto q=weak.lock())q->communicator->abort();
 }
+class PointToPointWork final : public c10d::Work {
+  std::shared_ptr<vc::Communicator> communicator_;
+  at::Tensor tensor_;
+  std::function<void()> operation_;
+  std::mutex wait_mutex_;
+  int source_;
+public:
+  PointToPointWork(int rank,int source,std::shared_ptr<vc::Communicator> communicator,
+                   at::Tensor tensor,std::function<void()> operation,bool sending)
+      :Work(rank,sending?c10d::OpType::SEND:c10d::OpType::RECV),
+       communicator_(std::move(communicator)),tensor_(std::move(tensor)),
+       operation_(std::move(operation)),source_(source) {}
+  bool wait(std::chrono::milliseconds timeout=kNoTimeout) override {
+    TORCH_CHECK(timeout==kNoTimeout,"point-to-point Work uses the communicator timeout");
+    std::lock_guard guard(wait_mutex_);
+    if(operation_) {
+      try {operation_();finish();} catch(...) {finish(std::current_exception());}
+      operation_={};
+    }
+    if(auto error=exception())std::rethrow_exception(error);
+    return true;
+  }
+  int sourceRank() const override {return source_;}
+  std::vector<at::Tensor> result() override {return {tensor_};}
+  void abort() override {communicator_->abort();}
+};
 // Per-graph-node bindings, not per-shape backend cache state. Several identical
 // collectives in one resident island are bound before any of them executes.
 struct ResidentKernel {
@@ -296,7 +397,40 @@ struct ResidentKernel {
   bool consumer_entered=false;
   size_t outputs=0;
   bool entered_once=false;
+  uint64_t logical_site=0;
   std::vector<int> configured_modes;
+  std::shared_ptr<PreparedExchange> direct_source;
+
+  void bind_shared_source(int64_t handle) {
+    std::unique_lock execution_lock(mutex,std::try_to_lock);
+    TORCH_CHECK(execution_lock.owns_lock() && !entered_once && borrowed && !direct_source,
+        "shared source requires a cold borrowed consumer");
+    std::lock_guard registry_lock(registry_mutex);
+    const auto at=exchanges.find(handle);
+    auto exchange=at==exchanges.end()?nullptr:at->second.lock();
+    TORCH_CHECK(exchange && exchange->queue.lock()==queue &&
+        exchange->producers.size()==1 && exchange->consumers.size()==1,
+        "shared source belongs to a different communicator or slot layout");
+    const auto& producer=exchange->producers[0];
+    const auto& gathered=exchange->consumers[0];
+    TORCH_CHECK(producer.dim()==1 && gathered.dim()==2 && gathered.is_contiguous() &&
+        gathered.size(0)==addresses.size() && gathered.size(1)==producer.numel() &&
+        producer.scalar_type()==borrowed->source_type &&
+        gathered.scalar_type()==producer.scalar_type() &&
+        borrowed->source_contiguous && producer.nbytes()==borrowed->source_bytes,
+        "shared source does not match the borrowed tensor geometry");
+    const auto* base=static_cast<const char*>(gathered.const_data_ptr());
+    for(size_t peer=0;peer<addresses.size();++peer)
+      addresses[peer]=reinterpret_cast<int64_t>(base+peer*producer.nbytes());
+    direct_source=std::move(exchange);
+  }
+
+  void set_logical_site(uint64_t site) {
+    std::unique_lock lock(mutex,std::try_to_lock);
+    TORCH_CHECK(lock.owns_lock() && !entered_once && site && (!logical_site || site==logical_site),
+        "logical communication site must be set once before first execution");
+    logical_site=site;
+  }
 
   void configure_route(std::vector<int> modes) {
     std::unique_lock lock(mutex,std::try_to_lock);
@@ -364,16 +498,21 @@ struct ResidentKernel {
       auto& self=*static_cast<ResidentKernel*>(c);
       TORCH_CHECK(self.mutex.try_lock(),"concurrent resident communication instance use");
       try{self.entered_once=true;self.queue->drain();if(self.borrowed){TORCH_CHECK(self.consumer.enter(self.consumer.context,error)==VECOPS_STATUS_OK,"consumer enter failed");self.consumer_entered=true;}}
-      catch(...){self.queue->communicator->abort();self.mutex.unlock();throw;}
+      catch(...){if(self.direct_source)self.direct_source->buffer->abort();self.queue->communicator->abort();self.mutex.unlock();throw;}
     });};
     abi.run_lane=[](void* c,const VecopsTeamContextV1* team,VecopsError* error){return guard(error,[&]{
       auto& self=*static_cast<ResidentKernel*>(c);
+      if(self.direct_source) {
+        TORCH_CHECK(self.consumer.run_lane(self.consumer.context,team,error)==VECOPS_STATUS_OK,
+                    "shared source consumer failed");
+        return;
+      }
       if(team->worker_id==0) {
         RECORD_FUNCTION(self.borrowed?"vecops_comm::resident_consume":"vecops_comm::resident_run",c10::ArrayRef<c10::IValue>());
-        self.publication->plan->execute_on_team(self.out.data(),self.in.data(),*team,self.borrowed?&self.team_consumer:nullptr);
-      } else self.publication->plan->execute_on_team(self.out.data(),self.in.data(),*team,self.borrowed?&self.team_consumer:nullptr);
+        self.publication->plan->execute_on_team(self.out.data(),self.in.data(),*team,self.borrowed?&self.team_consumer:nullptr,self.logical_site);
+      } else self.publication->plan->execute_on_team(self.out.data(),self.in.data(),*team,self.borrowed?&self.team_consumer:nullptr,self.logical_site);
     });};
-    abi.leave=[](void* c,uint32_t success){auto& self=*static_cast<ResidentKernel*>(c);if(!success)self.queue->communicator->abort();if(self.consumer_entered){self.consumer.leave(self.consumer.context,success);self.consumer_entered=false;}self.mutex.unlock();};
+    abi.leave=[](void* c,uint32_t success){auto& self=*static_cast<ResidentKernel*>(c);if(!success){if(self.direct_source)self.direct_source->buffer->abort();self.queue->communicator->abort();}if(self.consumer_entered){self.consumer.leave(self.consumer.context,success);self.consumer_entered=false;}self.mutex.unlock();};
     abi.replay=[](void* c,VecopsError* error){auto& self=*static_cast<ResidentKernel*>(c);
       auto status=self.abi.enter(c,error);if(status)return status;
       status=self.abi.thread_pool->team_executor->run(self.abi.thread_pool->context,self.abi.workers,c,
@@ -393,6 +532,8 @@ struct ResidentKernel {
     for(size_t i=0;i<in.size();++i){auto r=publication->in_refs[i];auto* p=static_cast<const char*>(data[outputs+r.argument]);in[i]=p?p+r.offset:nullptr;}
     if(!borrowed)for(size_t i=0;i<out.size();++i){auto r=publication->out_refs[i];auto* p=static_cast<char*>(data[r.argument]);out[i]=p?p+r.offset:nullptr;}
     if(borrowed) {
+      TORCH_CHECK(!direct_source || in[0]==direct_source->producers[0].const_data_ptr(),
+                  "borrowed input does not match its shared source");
       consumer_values[0].value.tensor.data=addresses.data();consumer_values[1].value.tensor.data=data[0];
       VecopsCall frame{sizeof(VecopsCall),2,consumer_values.data(),nullptr,0,consumer.execution_context};
       char message[512]{};VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
@@ -406,6 +547,7 @@ struct ResidentLease {
   ~ResidentLease(){kernel->abi.destroy(kernel);}
   uint64_t address()const{return reinterpret_cast<uintptr_t>(&kernel->abi);}
   void configure_route(std::vector<int> modes){kernel->configure_route(std::move(modes));}
+  void bind_shared_source(int64_t handle){kernel->bind_shared_source(handle);}
   std::vector<int> route_modes()const{return kernel->configured_modes;}
   std::string capacity_provider_id()const{return "comm-capacity/"+std::to_string(kernel->queue->capacity_provider_id);}
   bool provision_capacity(bool allow_growth){std::lock_guard lock(kernel->mutex);return kernel->queue->provision_capacity(allow_growth);}
@@ -422,9 +564,10 @@ struct ResidentExchangePhase {
   VecopsPreparedKernelV1 abi{};
   int64_t phase;
   uint32_t slot;
+  uint64_t logical_site;
 
-  ResidentExchangePhase(std::shared_ptr<PreparedExchange> owner,int64_t operation,uint32_t index)
-      :exchange(std::move(owner)),phase(operation),slot(index) {
+  ResidentExchangePhase(std::shared_ptr<PreparedExchange> owner,int64_t operation,uint32_t index,uint64_t site)
+      :exchange(std::move(owner)),phase(operation),slot(index),logical_site(site) {
     execution.struct_size=sizeof(execution);
     execution.requested_threads=1;
     execution.thread_pool=exchange->pool;
@@ -472,7 +615,7 @@ struct ResidentExchangePhase {
         // releases ready / retired. On begin and publish all lanes must also
         // observe lane zero's acquire before accessing the shared aliases.
         if(self.phase!=0)barrier();
-        if(team->worker_id==0)self.exchange->phase(self.phase,self.slot);
+        if(team->worker_id==0)self.exchange->phase(self.phase,self.slot,self.logical_site);
         if(self.phase!=2)barrier();
       });
     };
@@ -483,21 +626,21 @@ struct ResidentExchangePhase {
       auto& self=*static_cast<ResidentExchangePhase*>(c);
       auto status=self.abi.enter(c,error);
       if(status!=VECOPS_STATUS_OK)return status;
-      status=ResidentKernel::guard(error,[&]{self.exchange->phase(self.phase,self.slot);});
+      status=ResidentKernel::guard(error,[&]{self.exchange->phase(self.phase,self.slot,self.logical_site);});
       self.abi.leave(c,status==VECOPS_STATUS_OK);
       return status;
     };
   }
 };
 std::shared_ptr<ResidentExchangePhase> resident_exchange(int64_t id,int64_t phase,int64_t slot,
-    const std::vector<at::Tensor>& meta) {
+    const std::vector<at::Tensor>& meta,uint64_t logical_site) {
   std::shared_ptr<PreparedExchange> p;
   {std::lock_guard lock(registry_mutex);auto it=exchanges.find(id);if(it!=exchanges.end())p=it->second.lock();}
   TORCH_CHECK(p && phase>=0 && phase<=2 && slot>=0 && slot<p->producers.size(),"invalid resident exchange phase");
   const auto& producer=p->producers[slot];
   const auto& consumer=p->consumers[slot];
   check_metadata(meta,{layout(producer),layout(consumer)},{producer.scalar_type(),consumer.scalar_type()});
-  return std::shared_ptr<ResidentExchangePhase>(new ResidentExchangePhase(std::move(p),phase,slot),
+  return std::shared_ptr<ResidentExchangePhase>(new ResidentExchangePhase(std::move(p),phase,slot,logical_site),
       [](ResidentExchangePhase* plan){plan->abi.destroy(plan);});
 }
 std::shared_ptr<ResidentLease> resident_plan(int64_t id,const std::vector<at::Tensor>& out,const std::vector<at::Tensor>& in,std::vector<uint32_t> types,uint64_t consumer_address) {
@@ -540,8 +683,28 @@ class Backend final:public c10d::Backend {
   std::unordered_map<std::string,std::shared_ptr<Prepared>> plans_;
   std::shared_ptr<RoutingLifetime> routing_lifetime_=std::make_shared<RoutingLifetime>();
   uint64_t routing_id_=next_routing_id.fetch_add(1,std::memory_order_relaxed);
+  // This metadata is accessed only by bindings that hold the Python GIL.
+  std::string tuning_context_;
+  std::string template_context_digest_;
+  uint64_t tuning_context_revision_ = 0;
 public:
-  std::string tuning_context;
+  const std::string& tuning_context() const { return tuning_context_; }
+  void set_tuning_context(std::string context) {
+    tuning_context_ = std::move(context);
+    template_context_digest_.clear();
+    ++tuning_context_revision_;
+  }
+  py::tuple template_context_snapshot() const {
+    if (template_context_digest_.empty())
+      return py::make_tuple(tuning_context_revision_, py::none(), tuning_context_);
+    return py::make_tuple(tuning_context_revision_, template_context_digest_, py::none());
+  }
+  void remember_template_context(uint64_t revision, std::string digest) {
+    // Python's digest computation can release the GIL. Never publish a
+    // digest computed from a context superseded during that computation.
+    if (tuning_context_revision_ == revision)
+      template_context_digest_ = std::move(digest);
+  }
   std::string payload_pool;
   uint64_t payload_page=0;
   uint64_t routing_id()const{return routing_id_;}
@@ -551,7 +714,7 @@ public:
       std::string pool,std::vector<int> groups,
       size_t initial,size_t threshold,size_t chunk,bool relay,
       std::vector<std::vector<int>> levels,std::vector<int> modes,
-      bool row_owned=true,bool early_snapshot=false):c10d::Backend(rank,size) {
+      bool row_owned,bool early_snapshot,std::optional<size_t> sdma_min_bytes,int sdma_progress_cpu,bool sdma_cross_engine_only,std::vector<unsigned> sdma_numa_nodes):c10d::Backend(rank,size) {
     auto phase=std::make_shared<size_t>(0);
     vc::Exchange exchange=[store,rank,size,phase](const std::string& own) {
       std::string prefix="vecops-comm/bootstrap/"+std::to_string((*phase)++)+"/";
@@ -568,11 +731,25 @@ public:
     options.chunk_bytes=chunk;options.relay=relay;
     options.replica_levels=std::move(levels);options.copy_levels=std::move(modes);
     options.row_owned_copy=row_owned;options.early_snapshot=early_snapshot;
-    sample_options_=options;sample_options_.initial_capacity=1;sample_options_.relay=false;
+    options.sdma_min_bytes=sdma_min_bytes;options.sdma_progress_cpu=sdma_progress_cpu;
+    options.sdma_cross_engine_only=sdma_cross_engine_only;
+    options.sdma_numa_nodes=std::move(sdma_numa_nodes);
+    sample_options_=options;sample_options_.sdma_min_bytes=0;sample_options_.initial_capacity=1;sample_options_.relay=false;
     sample_options_.replica_levels.clear();sample_options_.copy_levels.clear();
     sample_exchange_=exchange;executor_=reinterpret_cast<const VecopsThreadPoolV1*>(executor);
+    vc::Mailbox mailbox{
+      [store](const std::string& key,const std::string& value) {
+        store->set(key,std::vector<uint8_t>(value.begin(),value.end()));
+      },
+      [store](const std::string& key)->std::optional<std::string> {
+        if(!store->check({key}))return std::nullopt;
+        auto value=store->get(key);
+        return std::string(value.begin(),value.end());
+      },
+      [store](const std::string& key) {store->deleteKey(key);}
+    };
     communicator_=vc::Communicator::create(rank,size,options,std::move(exchange),
-        reinterpret_cast<const VecopsThreadPoolV1*>(executor));
+        reinterpret_cast<const VecopsThreadPoolV1*>(executor),std::move(mailbox));
     queue_->communicator=communicator_;
   }
   ~Backend()override {
@@ -585,13 +762,15 @@ public:
   }
   const std::string getBackendName()const override{return "vecops";}
   std::shared_ptr<Prepared> prepare(const std::string& kind,at::TensorList outputs,
-      at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool materialized_calibration=true) {
+      at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool materialized_calibration=true,
+      std::vector<int> gather_receivers={}) {
     std::ostringstream stream;stream<<kind<<':'<<root;
     for(auto list:{outputs,inputs})for(const auto& t:list) {
       stream<<'/'<<t.scalar_type()<<':'<<t.sizes()<<':'<<t.strides();
     }
     for(auto n:out_splits)stream<<'o'<<n;
     for(auto n:in_splits)stream<<'i'<<n;
+    for(auto receiver:gather_receivers)stream<<'r'<<receiver;
     std::string base_key=stream.str(),key=base_key;
     std::lock_guard lock(plans_mutex_);
     auto modes=requested_modes.empty()?route_override_:requested_modes;
@@ -600,6 +779,7 @@ public:
     for(int mode:modes)key+="@"+std::to_string(mode);
     if(auto found=plans_.find(key);found!=plans_.end())return found->second;
     auto p=std::make_shared<Prepared>();p->queue=queue_;vc::Specification spec;spec.root=root;spec.copy_levels=modes;
+    spec.gather_receivers=std::move(gather_receivers);
     if(!inputs.empty())spec.element_type=static_cast<uint64_t>(inputs[0].scalar_type())+1;
     for(const auto& t:inputs){p->input_metadata.push_back(layout(t));p->input_types.push_back(t.scalar_type());}
     for(const auto& t:outputs){p->output_metadata.push_back(layout(t));p->output_types.push_back(t.scalar_type());}
@@ -684,7 +864,7 @@ public:
   }
   py::tuple prepare_exchange(std::vector<int64_t> shape,at::ScalarType type,uint32_t slots,
       const std::string& placement,const std::string& operation,
-      size_t stripe_bytes,bool interleaved_producer,bool interleaved_consumer) {
+      size_t stripe_bytes,bool interleaved_producer,bool interleaved_consumer,bool reuse_publication) {
     TORCH_CHECK(placement=="source" || placement=="destination","page placement must be source or destination");
     const bool gather=operation=="all_gather";
     TORCH_CHECK(gather || operation=="all_to_all","unsupported page exchange operation");
@@ -704,7 +884,7 @@ public:
     p->buffer=communicator_->prepare_exchange(count*item,slots,
         placement=="source"?vc::PagePlacement::Source:vc::PagePlacement::Destination,
         gather?vc::PageExchangeKind::AllGather:vc::PageExchangeKind::AllToAll,
-        {stripe_bytes,interleaved_producer,interleaved_consumer});
+        {stripe_bytes,interleaved_producer,interleaved_consumer},reuse_publication);
     TORCH_CHECK(p->buffer->block_stride()%item==0 && p->buffer->block_stride()/item<=INT64_MAX,
         "page stride cannot be represented in dtype elements");
     strides[0]=p->buffer->block_stride()/item;
@@ -734,9 +914,9 @@ public:
     consumers_.push_back(p);consumer_cache_[key]=p;return p->id;
   }
   c10::intrusive_ptr<c10d::Work> submit(const std::string& kind,at::TensorList out,at::TensorList in,
-      std::vector<int64_t> os={},std::vector<int64_t> is={},int root=0) {
+      std::vector<int64_t> os={},std::vector<int64_t> is={},int root=0,std::vector<int> gather_receivers={}) {
     std::shared_ptr<Prepared> p;
-    try {p=prepare(kind,out,in,std::move(os),std::move(is),root);}
+    try {p=prepare(kind,out,in,std::move(os),std::move(is),root,{},true,std::move(gather_receivers));}
     catch(...){communicator_->abort();throw;}
     auto work=c10::make_intrusive<Pending>(getRank(),queue_,std::move(p),out,in);
     {std::lock_guard lock(queue_->mutex);queue_->works.push_back(work);queue_->pending.fetch_add(1,std::memory_order_release);}return work;
@@ -752,11 +932,38 @@ public:
     TORCH_CHECK(o.reduceOp==c10d::ReduceOp::SUM,"vecops supports SUM only");return submit("sum",t,t);
   }
   c10::intrusive_ptr<c10d::Work> barrier(const c10d::BarrierOptions&)override{return submit("barrier",{},{});}
+  c10::intrusive_ptr<c10d::Work> point_to_point(std::vector<at::Tensor>& tensors,int peer,int tag,bool sending) {
+    TORCH_CHECK(tensors.size()==1,"vecops point-to-point requires one tensor");
+    const auto& tensor=tensors.front();
+    layout(tensor);
+    TORCH_CHECK(tensor.device().is_cpu() && tensor.is_contiguous(),
+                "vecops point-to-point requires a contiguous CPU tensor");
+    const auto type=static_cast<uint64_t>(tensor.scalar_type())+1;
+    auto operation=sending
+        ?communicator_->send(peer,tag,tensor.const_data_ptr(),tensor.nbytes(),type)
+        :communicator_->recv(peer,tag,tensor.mutable_data_ptr(),tensor.nbytes(),type);
+    return c10::make_intrusive<PointToPointWork>(getRank(),peer,communicator_,tensor,
+                                               std::move(operation),sending);
+  }
+  c10::intrusive_ptr<c10d::Work> send(std::vector<at::Tensor>& tensors,int peer,int tag) override {
+    return point_to_point(tensors,peer,tag,true);
+  }
+  c10::intrusive_ptr<c10d::Work> recv(std::vector<at::Tensor>& tensors,int peer,int tag) override {
+    return point_to_point(tensors,peer,tag,false);
+  }
   py::dict statistics()const {
     std::lock_guard lock(plans_mutex_);
     auto s=communicator_->statistics();py::dict d;d["calls"]=s.calls;d["plans"]=s.plans;
     d["capacity_growths"]=s.capacity_growths;d["copy_bytes"]=s.copy_bytes;
     d["row_copy_calls"]=s.row_copy_calls;d["row_copy_bytes"]=s.row_copy_bytes;
+    d["sdma_batches"]=s.sdma_batches;d["sdma_bytes"]=s.sdma_bytes;
+    d["sdma_fallbacks"]=s.sdma_fallbacks;d["sdma_device"]=s.sdma_device;
+    d["sends"]=s.sends;d["receives"]=s.receives;
+    d["p2p_send_bytes"]=s.p2p_send_bytes;d["p2p_receive_bytes"]=s.p2p_receive_bytes;
+    d["p2p_staging_slots"]=s.p2p_staging_slots;d["p2p_dynamic_allocations"]=s.p2p_dynamic_allocations;
+    d["p2p_prepared_edges"]=s.p2p_prepared_edges;d["p2p_prepared_sends"]=s.p2p_prepared_sends;
+    d["p2p_prepared_receives"]=s.p2p_prepared_receives;
+    d["p2p_graph_sends"]=s.p2p_graph_sends;d["p2p_graph_receives"]=s.p2p_graph_receives;
     d["shutdown_confirmed"]=shutdown_confirmed_;d["shutdown_error"]=shutdown_error_;
     return d;
   }
@@ -772,6 +979,36 @@ public:
       shutdown_error_=error.what();abort();
     }
   }
+  void prepare_point_to_point(size_t max_payload_bytes,uint32_t slots) {
+    std::lock_guard lock(plans_mutex_);communicator_->prepare_point_to_point(max_payload_bytes,slots);
+  }
+  void prepare_point_to_point_edges(
+      const std::vector<std::tuple<int,int,int,size_t,at::ScalarType>>& descriptions,
+      bool graph_payloads) {
+    std::vector<vc::PointToPointEdge> edges;
+    edges.reserve(descriptions.size());
+    for(const auto& [source,destination,tag,bytes,type]:descriptions)
+      edges.push_back({source,destination,tag,bytes,static_cast<uint64_t>(type)+1});
+    std::lock_guard lock(plans_mutex_);
+    communicator_->prepare_point_to_point_edges(edges,graph_payloads);
+  }
+  std::pair<int64_t,at::Tensor> bind_point_to_point_graph(
+      int peer,int tag,bool sending,const std::vector<int64_t>& shape,at::ScalarType type) {
+    TORCH_CHECK(std::all_of(shape.begin(),shape.end(),[](int64_t size){return size>0;}),
+                "point-to-point graph requires positive payload dimensions");
+    const auto bytes=at::detail::computeStorageNbytesContiguous(shape,c10::elementSize(type));
+    auto binding=communicator_->bind_point_to_point(peer,tag,sending,
+        bytes,static_cast<uint64_t>(type)+1);
+    auto endpoint=std::make_shared<PreparedPointToPoint>(
+        PreparedPointToPoint{communicator_,binding,next_id.fetch_add(1),peer,tag,sending});
+    {
+      std::lock_guard lock(p2p_mutex);
+      std::erase_if(p2p_bindings,[](const auto& entry){return entry.second.expired();});
+      p2p_bindings.emplace(endpoint->id,endpoint);
+    }
+    auto tensor=at::from_blob(binding.data,shape,[endpoint](void*){},at::TensorOptions().dtype(type));
+    return {endpoint->id,std::move(tensor)};
+  }
   void seal(){std::lock_guard lock(plans_mutex_);communicator_->seal();sealed_=true;}
   std::string capacity_provider_id()const{return "comm-capacity/"+std::to_string(queue_->capacity_provider_id);}
   bool provision_capacity(bool allow_growth){std::lock_guard lock(plans_mutex_);return queue_->provision_capacity(allow_growth);}
@@ -783,20 +1020,26 @@ TORCH_LIBRARY(vecops_comm,m) {
   m.def("run(int plan, Tensor(a!)[] outputs, Tensor[] inputs) -> ()");
   m.def("consume(int plan, Tensor(a!) output, Tensor input) -> ()");
   m.def("exchange(int plan, int phase, int slot, Tensor(a!)[] storage) -> ()");
+  m.def("p2p(int endpoint, int phase, Tensor(a!) slot) -> ()");
+  m.def("p2p_copy(Tensor(a!) output, Tensor slot) -> ()");
 }
-TORCH_LIBRARY_IMPL(vecops_comm,CPU,m){m.impl("run",run);m.impl("consume",consume);m.impl("exchange",exchange_phase);}
-TORCH_LIBRARY_IMPL(vecops_comm,Meta,m){m.impl("run",meta_run);m.impl("consume",meta_consume);m.impl("exchange",meta_exchange);}
+TORCH_LIBRARY_IMPL(vecops_comm,CPU,m){m.impl("run",run);m.impl("consume",consume);m.impl("exchange",exchange_phase);m.impl("p2p",p2p_phase);m.impl("p2p_copy",p2p_copy);}
+TORCH_LIBRARY_IMPL(vecops_comm,Meta,m){m.impl("run",meta_run);m.impl("consume",meta_consume);m.impl("exchange",meta_exchange);m.impl("p2p",meta_p2p_phase);m.impl("p2p_copy",meta_p2p_copy);}
 // Barrier has no tensor dispatch key. Use an explicit fallback: CatchAll is
 // registered as CompositeImplicitAutograd and FakeTensor decomposes it before
 // considering Meta, which would execute raw communication on fake addresses.
 TORCH_LIBRARY_IMPL(vecops_comm,CompositeExplicitAutograd,m){m.impl("run",run);m.impl("consume",consume);m.impl("exchange",exchange_phase);}
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
+  py::register_exception<vc::ExchangeCapacityError>(m,"ExchangeCapacityError",PyExc_RuntimeError);
+  m.def("p2p_phase",p2p_phase,py::call_guard<py::gil_scoped_release>());
+  m.def("p2p_send_add",p2p_send_add,py::call_guard<py::gil_scoped_release>());
+  m.def("p2p_recv_copy",p2p_recv_copy,py::call_guard<py::gil_scoped_release>());
   m.def("abort_exchange",abort_exchange);
   m.def("resident_plan",resident_plan);
   m.def("resident_consumer_info",resident_consumer_info);
   py::class_<ResidentExchangePhase,std::shared_ptr<ResidentExchangePhase>>(m,"ResidentExchangePhase")
     .def_property_readonly("abi_address",[](const ResidentExchangePhase& plan){return reinterpret_cast<uintptr_t>(&plan.abi);});
-  m.def("resident_exchange",resident_exchange);
+  m.def("resident_exchange",resident_exchange,py::arg("id"),py::arg("phase"),py::arg("slot"),py::arg("meta"),py::arg("logical_site")=0);
   m.def("shared_exchange_artifacts",[](const std::vector<uint64_t>& addresses) -> std::vector<std::string> {
     const VecopsThreadPoolV1* pool=nullptr;
     std::vector<std::string> artifacts;
@@ -818,27 +1061,40 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
   });
   py::class_<ResidentLease,std::shared_ptr<ResidentLease>>(m,"ResidentLease")
     .def_property_readonly("abi_address",&ResidentLease::address)
+    .def("bind_shared_source",&ResidentLease::bind_shared_source)
     .def_property_readonly("route_modes",&ResidentLease::route_modes)
     .def_property_readonly("capacity_provider_id",&ResidentLease::capacity_provider_id)
     .def("provision_capacity",&ResidentLease::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())
     .def("preparation_consensus",&ResidentLease::preparation_consensus,py::call_guard<py::gil_scoped_release>())
-    .def("configure_route",&ResidentLease::configure_route);
+    .def("configure_route",&ResidentLease::configure_route)
+    .def("set_logical_site",[](ResidentLease& lease,uint64_t site){lease.kernel->set_logical_site(site);});
   py::class_<RoutingLifetime,std::shared_ptr<RoutingLifetime>>(m,"_RoutingLifetime")
     .def_property_readonly("alive",[](const RoutingLifetime& state){return state.alive.load(std::memory_order_acquire);});
   py::class_<Backend,c10d::Backend,c10::intrusive_ptr<Backend>>(m,"Backend")
     .def(py::init([](c10::intrusive_ptr<c10d::Store> store,int rank,int size,uint64_t timeout,
         uint32_t threads,uint64_t executor,py::object capsule,std::string pool,std::vector<int> groups,
         size_t initial,size_t threshold,size_t chunk,bool relay,std::vector<std::vector<int>> levels,
-        std::vector<int> modes,bool row_owned,bool early_snapshot) {
+        std::vector<int> modes,bool row_owned,bool early_snapshot,std::optional<size_t> sdma_min_bytes,int sdma_progress_cpu,bool sdma_cross_engine_only,std::vector<unsigned> sdma_numa_nodes) {
       auto runtime=import_runtime_bridge(capsule);
       py::gil_scoped_release release;
       return c10::make_intrusive<Backend>(std::move(store),rank,size,timeout,threads,executor,
           std::move(runtime),std::move(pool),std::move(groups),initial,threshold,chunk,relay,
-          std::move(levels),std::move(modes),row_owned,early_snapshot);
-    }))
+          std::move(levels),std::move(modes),row_owned,early_snapshot,sdma_min_bytes,sdma_progress_cpu,sdma_cross_engine_only,std::move(sdma_numa_nodes));
+    }),py::arg("store"),py::arg("rank"),py::arg("size"),py::arg("timeout"),
+        py::arg("threads"),py::arg("executor"),py::arg("capsule"),py::arg("pool"),py::arg("groups"),
+        py::arg("initial"),py::arg("threshold"),py::arg("chunk"),py::arg("relay"),py::arg("levels"),
+        py::arg("modes"),py::arg("row_owned"),py::arg("early_snapshot"),
+        py::arg("sdma_min_bytes")=py::none(),py::arg("sdma_progress_cpu")=-1,py::arg("sdma_cross_engine_only")=true,py::arg("sdma_numa_nodes")=std::vector<unsigned>{})
     .def("prepare",[](Backend& b,const std::string& kind,const std::vector<at::Tensor>& out,const std::vector<at::Tensor>& in,std::vector<int64_t> os,std::vector<int64_t> is,int root){return b.prepare(kind,out,in,std::move(os),std::move(is),root)->id;})
     .def("gatherv",[](Backend& b,at::Tensor out,at::Tensor in,std::vector<int64_t> counts){return b.submit("all_gatherv",{out},{in},std::move(counts));},py::call_guard<py::gil_scoped_release>())
-    .def_readwrite("tuning_context",&Backend::tuning_context)
+    .def("gatherv_to",[](Backend& b,at::Tensor out,at::Tensor in,std::vector<int64_t> counts,std::vector<int> receivers){
+      if(!std::binary_search(receivers.begin(),receivers.end(),b.getRank()))
+        std::fill(counts.begin(),counts.end(),0);
+      return b.submit("all_gatherv",{out},{in},std::move(counts),{},0,std::move(receivers));
+    },py::call_guard<py::gil_scoped_release>())
+    .def_property("tuning_context",&Backend::tuning_context,&Backend::set_tuning_context)
+    .def("_template_context_snapshot",&Backend::template_context_snapshot)
+    .def("_remember_template_context",&Backend::remember_template_context)
     .def_readonly("payload_pool",&Backend::payload_pool)
     .def_readwrite("payload_page",&Backend::payload_page)
     .def_property_readonly("_routing_id",&Backend::routing_id)
@@ -852,6 +1108,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
     .def("configure_routes",&Backend::configure_routes)
     .def("measure_barriers",&Backend::measure_barriers,py::call_guard<py::gil_scoped_release>())
     .def("prepare_exchange",&Backend::prepare_exchange)
+    .def("prepare_point_to_point",&Backend::prepare_point_to_point,py::call_guard<py::gil_scoped_release>())
+    .def("prepare_point_to_point_edges",&Backend::prepare_point_to_point_edges,
+         py::arg("edges"),py::arg("graph_payloads")=false,
+         py::call_guard<py::gil_scoped_release>())
+    .def("bind_point_to_point_graph",&Backend::bind_point_to_point_graph)
+    .def("point_to_point",&Backend::point_to_point,py::call_guard<py::gil_scoped_release>())
     .def("prepare_consumer",&Backend::prepare_consumer)
     .def("statistics",&Backend::statistics)
     .def("shutdown",&Backend::shutdown,py::call_guard<py::gil_scoped_release>())

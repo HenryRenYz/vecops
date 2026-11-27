@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+"""Additional C++ translation units are linked and attested as recipe inputs."""
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import vecops
+import vecops.language as T
+from vecops import _prepare_cache
+from vecops._precompile import CompileRequestCollector, collect_compile_requests
+
+
+def test_translation_unit_attested_and_restored(tmp_path):
+  entry = tmp_path / "entry.cpp"
+  stage = tmp_path / "stage.cpp"
+  entry.write_text(
+    """float companion(float);
+void __kernel__(auto x, auto y) {
+  for (vecops::nint_t i = 0; i < vecops::spec::N; ++i)
+    y.data()[i] = companion(x.data()[i]);
+}
+#ifndef VECOPS_SOURCE_HAS_TRANSLATION_UNITS
+#include "stage.cpp"
+#endif
+"""
+  )
+  stage.write_text(
+    """#include "vecops_spec.h"
+float companion(float x) { return x + static_cast<float>(vecops::spec::N); }
+"""
+  )
+  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build", jobs=2)
+
+  @T.jit(out_idx=[1])
+  def factory(N):
+    @T.template(source=entry, translation_units=("stage.cpp",), compiler=compiler)
+    def kernel(x: T.Tensor((N,), (1,), vecops.float32), y: T.Tensor((N,), (1,), vecops.float32)):
+      N
+
+    return kernel
+
+  x = np.arange(5, dtype=np.float32)
+  operation = factory(x.size)
+  with collect_compile_requests() as captured:
+    operation(x)
+  saved = json.loads(json.dumps(_prepare_cache.export_requests(captured)))
+  assert saved["operators"][0]["translation_units"] == [str(stage)]
+  _prepare_cache.restore_requests(CompileRequestCollector(), saved)
+
+  np.testing.assert_array_equal(operation(x), x + 5)
+  compile_database = next((tmp_path / "build").glob("kernel-batch-*/build/compile_commands.json"))
+  names = {Path(item["file"]).name for item in json.loads(compile_database.read_text())}
+  assert {"vecops_adapter.cpp", "stage.cpp"} <= names
+
+  stage.write_text(stage.read_text().replace("return x +", "return x -"))
+  with pytest.raises(ValueError, match="source inputs changed"):
+    _prepare_cache.restore_requests(CompileRequestCollector(), saved)
+  np.testing.assert_array_equal(factory(x.size)(x), x - 5)

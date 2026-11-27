@@ -15,3 +15,13 @@ endif()
 target_include_directories(_C PRIVATE "${VECOPS_SOURCE_DIR}/include")
 
 install(TARGETS _C LIBRARY DESTINATION vecops COMPONENT python)
+
+pybind11_add_module(_graph_template_native MODULE GraphTemplateBindings.cpp)
+target_compile_features(_graph_template_native PRIVATE cxx_std_20)
+install(TARGETS _graph_template_native LIBRARY DESTINATION vecops COMPONENT python)
+
+if(TARGET vecops_content_hash)
+    pybind11_add_module(_content_hash_native MODULE ContentHashBindings.cpp)
+    target_link_libraries(_content_hash_native PRIVATE vecops_content_hash)
+    install(TARGETS _content_hash_native LIBRARY DESTINATION vecops COMPONENT python)
+endif()

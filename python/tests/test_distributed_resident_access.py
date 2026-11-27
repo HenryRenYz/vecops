@@ -8,6 +8,36 @@ from vecops import _schema_bridge
 from vecops.distributed import _resident
 
 
+@pytest.mark.parametrize('kind,routes', [('all_gather', True), ('all_to_all', False)])
+def test_resident_routing_uses_live_plan_kind(monkeypatch, kind, routes):
+  from vecops import distributed
+  from vecops.distributed import _routing, _template
+
+  class Group:
+    pass
+
+  group, transport, planner = Group(), object(), object()
+  providers = {}
+  monkeypatch.delenv('VECOPS_GRAPH_RESIDENT_COMM', raising=False)
+  monkeypatch.setattr(_schema_bridge, 'register_replay_plan_provider', providers.__setitem__)
+  monkeypatch.setattr(_template, '_plans', {})
+  monkeypatch.setattr(distributed, 'backend', lambda selected: transport if selected is group else None)
+  monkeypatch.setattr(_routing, 'for_backend', lambda selected: planner if selected is transport else None)
+  monkeypatch.setattr(_template, 'group_contract', lambda _: pytest.fail('serialized group attestation rebuilt'))
+  operation = 'vecops_comm::run'
+  _template.remember(operation, 27, group, kind=kind, options={})
+  module = SimpleNamespace(resident_plan=lambda *_args: SimpleNamespace(abi_address=31))
+  _resident.install(module)
+  metadata = SimpleNamespace(shape=(2, 3), strides=(3, 1), dtype='torch.bfloat16', device='cpu')
+
+  lease, flags, _, _ = providers[operation](
+      SimpleNamespace(_schema=SimpleNamespace(name=operation)),
+      (27, [object()], [object()]), lambda _: metadata, describe_only=True)
+  assert flags == [2, 1]
+  assert lease.kind == kind
+  assert lease.route_planner is (planner if routes else None)
+
+
 @pytest.mark.parametrize('access',[2,3])
 def test_borrowed_output_preserves_declared_access(monkeypatch,access):
   monkeypatch.delenv('VECOPS_GRAPH_RESIDENT_COMM',raising=False)

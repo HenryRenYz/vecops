@@ -24,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -134,6 +135,18 @@ struct Guard {
                 "static metadata guard failed for graph input ", index);
   }
 };
+
+struct StorageIdentity {
+  uintptr_t owner, base;
+  size_t bytes;
+  bool operator==(const StorageIdentity&) const = default;
+};
+
+StorageIdentity storage_identity(const at::Tensor& tensor) {
+  auto* storage = tensor.storage().unsafeGetStorageImpl();
+  return {reinterpret_cast<uintptr_t>(storage), reinterpret_cast<uintptr_t>(storage->data()),
+          storage->nbytes()};
+}
 
 std::vector<int64_t> aliases(const std::vector<at::Tensor>& tensors) {
   std::unordered_map<const c10::StorageImpl*, int64_t> groups;
@@ -289,6 +302,51 @@ class PlanBinding {
   std::vector<c10::IValue> results_;
 };
 
+using PlanColumn = std::vector<std::shared_ptr<PlanBinding>>;
+
+const std::shared_ptr<PlanBinding>& plan_at(const PlanColumn& column, size_t row) {
+  return column.size() == 1 ? column.front() : column.at(row);
+}
+
+// Fixed graph bindings are retained by TorchReplay already. Keep their row
+// packaging once, and preserve the low-level Executor contract if a caller
+// supplies replacements. Invocation inputs never enter this retained table.
+class ScanBindingTable {
+ public:
+  ScanBindingTable(std::vector<std::vector<size_t>> rows, const std::vector<at::Tensor>& examples)
+      : rows_(std::move(rows)), example_(pack([&](size_t i) -> const at::Tensor& { return examples[i]; })) {
+    for (const auto& row : rows_)
+      for (size_t i : row) inputs_.try_emplace(i, examples[i].unsafeGetTensorImpl());
+  }
+
+  c10::IValue get(const torch::jit::Stack& stack) const {
+    for (const auto& [index, tensor] : inputs_) {
+      if (stack[index].toTensor().unsafeGetTensorImpl() != tensor) {
+        return pack([&](size_t i) -> const at::Tensor& { return stack[i].toTensor(); });
+      }
+    }
+    return example_;
+  }
+
+ private:
+  template<class Get>
+  c10::IValue pack(Get get) const {
+    c10::List<c10::List<at::Tensor>> result;
+    result.reserve(rows_.size());
+    for (const auto& row : rows_) {
+      c10::List<at::Tensor> tensors;
+      tensors.reserve(row.size());
+      for (size_t i : row) tensors.push_back(get(i));
+      result.push_back(std::move(tensors));
+    }
+    return result;
+  }
+
+  std::vector<std::vector<size_t>> rows_;
+  c10::IValue example_;
+  std::unordered_map<size_t, const c10::TensorImpl*> inputs_;
+};
+
 // Consecutive out-style kernels have no interpreter-produced intermediate
 // values. Bind them once and let one physical team advance the entire island.
 class PlanSequenceBinding {
@@ -298,10 +356,24 @@ class PlanSequenceBinding {
     Clock::time_point start;
     double elapsed_us = 0;
   };
+  using ProfileRow = std::tuple<int64_t, std::string, int64_t, int64_t, int64_t, int64_t, int64_t>;
+
+  void arm_profile() { lane_samples_.assign(plans_.size() * workers_, {}); }
+  void clear_profile() { lane_samples_.clear(); }
+  std::vector<ProfileRow> profile_rows() const {
+    std::vector<ProfileRow> rows;
+    for (size_t i = 0; i < lane_samples_.size(); ++i) {
+      const auto& sample = lane_samples_[i];
+      if (sample.start)
+        rows.emplace_back(i / workers_, operators_[i / workers_], i % workers_, sample.start,
+                          sample.elapsed, sample.barrier_ns, sample.barrier_calls);
+    }
+    return rows;
+  }
   using Markers = std::pair<std::shared_ptr<Timing>, std::shared_ptr<Timing>>;
   explicit PlanSequenceBinding(std::vector<std::shared_ptr<PlanBinding>> plans,
-                               std::vector<Markers> markers)
-      : plans_(std::move(plans)), markers_(std::move(markers)) {
+                               std::vector<Markers> markers, std::vector<std::string> operators)
+      : plans_(std::move(plans)), markers_(std::move(markers)), operators_(std::move(operators)) {
     for (const auto& plan : plans_) { arguments_ += plan->arguments(); workers_ = std::max(workers_, plan->abi().workers); }
   }
   void call(torch::jit::Stack& stack) {
@@ -322,14 +394,30 @@ class PlanSequenceBinding {
       TORCH_CHECK(pool->team_executor->run(pool->context, workers_, this,
           [](void* opaque, const VecopsTeamContextV1* team) {
             auto& self = *static_cast<PlanSequenceBinding*>(opaque);
-            auto run = [&](const auto& plan) {
-              char message[1024]{}; VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
-              const auto& abi = plan->abi();
-              TORCH_CHECK(abi.run_lane(abi.context, team, &error) == VECOPS_STATUS_OK,
-                          "native sequence worker failed: ", message);
+            auto run = [&](size_t index) {
+              char message[1024]{};
+              VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
+              const auto& abi = self.plans_[index]->abi();
+              if (self.lane_samples_.empty()) {
+                TORCH_CHECK(abi.run_lane(abi.context, team, &error) == VECOPS_STATUS_OK,
+                            "native sequence worker failed: ", message);
+                return;
+              }
+              TORCH_CHECK(team->worker_id < self.workers_,
+                          "profiled team returned a lane outside the requested range");
+              auto& sample = self.lane_samples_[index * self.workers_ + team->worker_id];
+              ProfileBarrier barrier{team, &sample};
+              auto instrumented = *team;
+              instrumented.struct_size = sizeof(instrumented);
+              instrumented.context = &barrier;
+              if (team->barrier) instrumented.barrier = ProfileBarrier::wait;
+              sample.start = monotonic_ns();
+              auto status = abi.run_lane(abi.context, &instrumented, &error);
+              sample.elapsed = monotonic_ns() - sample.start;
+              TORCH_CHECK(status == VECOPS_STATUS_OK, "native sequence worker failed: ", message);
             };
             if (self.markers_.empty()) {
-              for (const auto& plan : self.plans_) run(plan);
+              for (size_t i = 0; i < self.plans_.size(); ++i) run(i);
               return;
             }
             auto sync = [&] {
@@ -345,7 +433,7 @@ class PlanSequenceBinding {
                 if (team->worker_id == 0) begin->start = Timing::Clock::now();
                 sync();
               }
-              run(self.plans_[i]);
+              run(i);
               if (end) {
                 sync();
                 if (team->worker_id == 0)
@@ -361,6 +449,27 @@ class PlanSequenceBinding {
     stack.resize(base);
   }
  private:
+  static int64_t monotonic_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        Timing::Clock::now().time_since_epoch()).count();
+  }
+  struct LaneSample {
+    int64_t start = 0, elapsed = 0, barrier_ns = 0, barrier_calls = 0;
+  };
+  struct ProfileBarrier {
+    const VecopsTeamContextV1* team;
+    LaneSample* sample;
+    static int32_t wait(void* context, VecopsError* error) {
+      auto& trace = *static_cast<ProfileBarrier*>(context);
+      const auto begin = monotonic_ns();
+      auto status = trace.team->barrier(trace.team->context, error);
+      trace.sample->barrier_ns += monotonic_ns() - begin;
+      ++trace.sample->barrier_calls;
+      return status;
+    }
+  };
+  std::vector<LaneSample> lane_samples_;
+  std::vector<std::string> operators_;
   std::vector<std::shared_ptr<PlanBinding>> plans_;
   std::vector<Markers> markers_;
   size_t arguments_ = 0;
@@ -423,6 +532,95 @@ int64_t move_input_views_to_prologue(const std::shared_ptr<torch::jit::Graph>& g
   return count;
 }
 
+// A fully resident scan is a compact binding descriptor for the existing
+// island compiler. Stream its row bindings into the surrounding native
+// sequence before island formation, with no per-row interpreter/team launch.
+void materialize_resident_scan_bindings(const std::shared_ptr<torch::jit::Graph>& graph) {
+  using Value = torch::jit::Value;
+  using Node = torch::jit::Node;
+  const auto resident = c10::Symbol::attr("vecops_scan_resident");
+  const auto addresses = c10::Symbol::attr("vecops_scan_plan_addresses");
+  const auto address = c10::Symbol::attr("vecops_plan_address");
+  const auto select = c10::Symbol::fromQualString("aten::__getitem__");
+  std::vector<Node*> scans;
+  std::vector<Node*> tables;
+  for (auto* node : graph->nodes())
+    if (node->hasAttribute(resident)) scans.push_back(node);
+  for (auto* scan : scans) {
+    TORCH_CHECK(scan->kind() == torch::jit::prim::Loop && scan->inputs().size() == 2
+                    && scan->outputs().empty() && scan->blocks().size() == 1,
+                "resident scan requires only out-style native effects");
+    const auto trip = torch::jit::toIValue(scan->input(0));
+    const auto condition = torch::jit::toIValue(scan->input(1));
+    auto* body = scan->blocks().front();
+    TORCH_CHECK(trip && trip->isInt() && trip->toInt() > 0
+                    && condition && condition->isBool() && condition->toBool()
+                    && body->inputs().size() == 1 && body->outputs().size() == 1
+                    && torch::jit::toIValue(body->outputs().front()) == condition,
+                "invalid resident scan bounds");
+    const auto count = static_cast<size_t>(trip->toInt());
+    std::unordered_map<Value*, std::vector<Value*>> columns;
+    struct Effect { Node* node; std::vector<int64_t> addresses; };
+    std::vector<Effect> effects;
+    for (auto* node : body->nodes()) {
+      if (node->kind() == select) {
+        TORCH_CHECK(node->inputs().size() == 2 && node->input(1) == body->inputs().front(),
+                    "invalid resident scan selection");
+        auto* table = node->input(0)->node();
+        TORCH_CHECK(table->kind() == torch::jit::prim::ListConstruct && table->inputs().size() == count,
+                    "invalid resident scan table");
+        columns.emplace(node->output(), std::vector<Value*>(table->inputs().begin(),table->inputs().end()));
+        tables.push_back(table);
+        continue;
+      }
+      if (node->kind() == torch::jit::prim::ListUnpack) {
+        const auto& source = columns.at(node->input());
+        for (size_t col = 0; col < node->outputs().size(); ++col) {
+          std::vector<Value*> values;
+          for (auto* item : source) {
+            auto* row = item->node();
+            TORCH_CHECK(row->kind() == torch::jit::prim::ListConstruct
+                            && row->inputs().size() == node->outputs().size(), "invalid resident scan row");
+            values.push_back(row->input(col));
+          }
+          columns.emplace(node->output(col), std::move(values));
+        }
+        continue;
+      }
+      TORCH_CHECK(node->outputs().empty() && node->hasAttribute(address) && node->blocks().empty(),
+                  "invalid resident scan effect");
+      auto bindings = node->hasAttribute(addresses) ? plan_indices(node->s(addresses))
+                                                    : std::vector<int64_t>(count, node->i(address));
+      TORCH_CHECK(bindings.size() == count, "invalid resident scan plan count");
+      effects.push_back({node,std::move(bindings)});
+    }
+    for (size_t row = 0; row < count; ++row) {
+      for (const auto& effect : effects) {
+        auto* node = graph->createClone(effect.node, [&](Value* operand) {
+          const auto found = columns.find(operand);
+          if (found != columns.end()) return found->second[row];
+          TORCH_CHECK(operand->node()->owningBlock() != body, "unbound resident scan operand");
+          return operand;
+        });
+        if (node->hasAttribute(addresses)) node->removeAttribute(addresses);
+        node->i_(address, effect.addresses[row]);
+        node->insertBefore(scan);
+      }
+    }
+    scan->destroy();
+  }
+  std::unordered_set<Node*> released(tables.begin(), tables.end());
+  std::unordered_set<Node*> rows;
+  for (auto* table : released) {
+    if (table->hasUses()) continue;
+    for (auto* value : table->inputs())
+      if (value->node()->kind() == torch::jit::prim::ListConstruct) rows.insert(value->node());
+    table->destroy();
+  }
+  for (auto* row : rows)
+    if (!row->hasUses()) row->destroy();
+}
+
 class Executor : public torch::CustomClassHolder {
  public:
   Executor(std::string ir, std::vector<at::Tensor> examples) {
@@ -438,32 +636,100 @@ class Executor : public torch::CustomClassHolder {
     }
     aliases_ = aliases(examples);
     byte_aliases_ = byte_aliases(examples);
+    checked_storages_.reserve(examples.size());
+    for (const auto& tensor : examples) checked_storages_.push_back(storage_identity(tensor));
+    materialize_resident_scan_bindings(graph_);
+    const auto fixed_table = c10::Symbol::attr("vecops_scan_fixed_table");
+    std::unordered_map<torch::jit::Value*, size_t> input_positions;
+    std::vector<torch::jit::Node*> fixed_tables;
+    for (auto* node : graph_->nodes())
+      if (node->hasAttribute(fixed_table)) fixed_tables.push_back(node);
+    if (!fixed_tables.empty())
+      for (size_t i = 0; i < examples.size(); ++i) input_positions.emplace(graph_->inputs()[i],i);
+    for (auto* node : fixed_tables) {
+      TORCH_CHECK(node->kind() == torch::jit::prim::ListConstruct, "invalid fixed scan bindings");
+      const auto user_inputs = node->i(fixed_table);
+      TORCH_CHECK(user_inputs >= 0 && static_cast<size_t>(user_inputs) <= examples.size(),
+                  "invalid fixed scan input boundary");
+      std::vector<std::vector<size_t>> rows;
+      std::unordered_set<torch::jit::Node*> packed;
+      for (auto* row : node->inputs()) {
+        auto* list = row->node();
+        TORCH_CHECK(list->kind() == torch::jit::prim::ListConstruct, "invalid fixed scan row");
+        packed.insert(list);
+        rows.emplace_back();
+        for (auto* value : list->inputs()) {
+          const auto match = input_positions.find(value);
+          TORCH_CHECK(match != input_positions.end() && match->second >= static_cast<size_t>(user_inputs),
+                      "fixed scan rows require retained replay inputs");
+          rows.back().push_back(match->second);
+        }
+      }
+      scan_tables_.emplace_back(std::move(rows), examples);
+      auto* input = graph_->addInput();
+      input->setType(node->output()->type());
+      node->output()->replaceAllUsesWith(input);
+      node->destroy();
+      for (auto* row : packed)
+        if (!row->hasUses()) row->destroy();
+    }
     prologue_views_ = move_input_views_to_prologue(graph_);
-    // No blocks/control flow or indirect/Python calls are accepted, even if a
-    // caller manually bypasses the Python lowering validation.
-    std::vector<torch::jit::Node*> nodes(graph_->nodes().begin(), graph_->nodes().end());
+    // Only statically counted scan blocks enter native lowering. Indirect
+    // calls and arbitrary control flow cannot bypass the operator checks.
+    using Block = torch::jit::Block;
+    using Value = torch::jit::Value;
+    struct Region { Block* block; int64_t count; Value* index; };
+    std::vector<Region> regions{{graph_->block(), 1, nullptr}};
     std::unordered_map<std::string, std::string> bound_names;
-    std::unordered_map<std::string, std::shared_ptr<PlanBinding>> bound_plans;
-    std::unordered_map<torch::jit::Node*, std::shared_ptr<PlanBinding>> recorded_nodes;
+    std::unordered_map<std::string, PlanColumn> bound_plans;
+    std::unordered_map<torch::jit::Node*, PlanColumn> recorded_nodes;
+    std::unordered_map<torch::jit::Node*, std::string> recorded_names;
     const auto timing_begin = c10::Symbol::attr("vecops_shared_measure_begin");
     const auto timing_end = c10::Symbol::attr("vecops_shared_measure_end");
     static std::atomic<uint64_t> sequence{0};
     const std::string prefix = "vecops_bound_" +
         std::to_string(reinterpret_cast<uintptr_t>(this)) + "_" +
         std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + "::op_";
-    for (auto* node : nodes) {
-      TORCH_CHECK(node->blocks().empty(), "replay IR cannot contain control-flow blocks");
+    const auto scan_symbol = c10::Symbol::attr("vecops_scan_plan_addresses");
+    for (size_t region = 0; region < regions.size(); ++region) {
+      auto [block, trips, index] = regions[region];
+      std::vector<torch::jit::Node*> nodes(block->nodes().begin(), block->nodes().end());
+      for (auto* node : nodes) {
+      if (node->kind() == torch::jit::prim::Loop) {
+        TORCH_CHECK(node->inputs().size() >= 2 && node->blocks().size() == 1, "invalid replay scan");
+        const auto count = torch::jit::toIValue(node->input(0));
+        const auto condition = torch::jit::toIValue(node->input(1));
+        TORCH_CHECK(count && count->isInt() && count->toInt() > 0
+                        && condition && condition->isBool() && condition->toBool(),
+                    "invalid replay scan");
+        auto* child = node->blocks().front();
+        TORCH_CHECK(!child->inputs().empty() && !child->outputs().empty()
+                        && torch::jit::toIValue(child->outputs().front()) == condition,
+                    "replay scan must execute every iteration");
+        regions.push_back({child, count->toInt(), child->inputs().front()});
+        continue;
+      }
+      TORCH_CHECK(node->blocks().empty(), "replay IR only supports statically counted control flow");
       const std::string name = node->kind().toQualString();
       TORCH_CHECK(name.rfind("prim::", 0) != 0 || name == "prim::Constant" ||
                       name == "prim::ListConstruct" || name == "prim::TupleConstruct" ||
                       name == "prim::TupleUnpack" || name == "prim::ListUnpack" ||
-                      name == "prim::NumToTensor",
+                      name == "prim::NumToTensor" || name == "prim::unchecked_cast",
                   "unsupported interpreter primitive: ", name);
       if (name.rfind("prim::", 0) == 0) continue;
+      if (index && name == "aten::__getitem__" && node->inputs().size() == 2
+          && node->input(1) == index) {
+        const auto list = node->input(0)->type()->cast<c10::ListType>();
+        if (list) {
+          const auto& element = list->getElementType();
+          if (*element == *c10::ListType::ofTensors() || element == c10::IntType::get()
+              || element == c10::BoolType::get() || element == c10::FloatType::get()) continue;
+        }
+      }
       const auto original = node->schema();
       if (original.name().size() >= 12 &&
           original.name().compare(original.name().size() - 12, 12, "::pool_begin") == 0)
-        ++pool_region_capacity_;
+        pool_region_capacity_ += trips;
       auto signature = c10::toString(original);
       const auto precision_symbol = c10::Symbol::attr("vecops_matmul_precision");
       const auto precision = node->hasAttribute(precision_symbol)
@@ -475,6 +741,9 @@ class Executor : public torch::CustomClassHolder {
           precision == "high" ? at::Float32MatmulPrecision::HIGH : at::Float32MatmulPrecision::MEDIUM);
       const auto plan_symbol = c10::Symbol::attr("vecops_plan_address");
       const auto plan_address = node->hasAttribute(plan_symbol) ? node->i(plan_symbol) : 0;
+      const auto scan_addresses = node->hasAttribute(scan_symbol) ? node->s(scan_symbol) : "";
+      const bool scan_plan = !scan_addresses.empty();
+      TORCH_CHECK(!scan_plan || (plan_address && index), "scan plan column requires a scan body");
       std::vector<torch::jit::Value*> binding_inputs(node->inputs().begin(),node->inputs().end());
       const auto paths_symbol=c10::Symbol::attr("vecops_plan_argument_paths");
       const bool flattened=plan_address && node->hasAttribute(paths_symbol);
@@ -496,7 +765,8 @@ class Executor : public torch::CustomClassHolder {
           binding_inputs.push_back(value);if(end==std::string::npos)break;begin=end+1;
         }
       }
-      const auto key = signature + "|precision=" + precision + "|plan=" + std::to_string(plan_address);
+      const auto key = signature + "|precision=" + precision + "|plan=" + std::to_string(plan_address)
+          + "|scan=" + scan_addresses;
       auto found = bound_names.find(key);
       std::string bound_name;
       if (found == bound_names.end()) {
@@ -510,74 +780,107 @@ class Executor : public torch::CustomClassHolder {
                         debug.find(".cxx:") != std::string::npos,
                     "CPU kernel has no native C++ registration evidence: ", debug);
         auto bound = original.cloneWithName(bound_name, original.overload_name());
-        if(flattened) {
+        if(flattened || scan_plan) {
           std::vector<c10::Argument> flat_arguments;
-          for(size_t i=0;i<binding_inputs.size();++i)flat_arguments.emplace_back("arg"+std::to_string(i),binding_inputs[i]->type());
+          for(size_t i=0;i<binding_inputs.size();++i)
+            flat_arguments.emplace_back("arg"+std::to_string(i),binding_inputs[i]->type());
+          if (scan_plan) flat_arguments.emplace_back("scan_index", c10::IntType::get());
           bound=c10::FunctionSchema(bound_name,"",std::move(flat_arguments),original.returns());
         }
         const auto profile_name = original.name() +
             (original.overload_name().empty() ? "" : "." + original.overload_name());
         const auto arity = binding_inputs.size();
-        std::shared_ptr<PlanBinding> plan;
+        PlanColumn plans;
         if (plan_address) {
           auto outputs = plan_indices(node->s(c10::Symbol::attr("vecops_plan_outputs")));
           TORCH_CHECK(outputs.size() == original.returns().size(), "native plan return count differs from its schema");
-          plan = std::make_shared<PlanBinding>(plan_address, plan_indices(node->s(c10::Symbol::attr("vecops_plan_flags"))),
-              plan_indices(node->s(c10::Symbol::attr("vecops_plan_dtypes"))), std::move(outputs), arity);
-          bound_plans.emplace(bound_name, plan);
+          auto addresses = scan_plan ? plan_indices(scan_addresses) : std::vector<int64_t>{plan_address};
+          TORCH_CHECK(!scan_plan || (addresses.size() == static_cast<size_t>(trips)
+                        && addresses.front() == plan_address), "invalid scan plan column");
+          const auto flags = plan_indices(node->s(c10::Symbol::attr("vecops_plan_flags")));
+          const auto dtypes = plan_indices(node->s(c10::Symbol::attr("vecops_plan_dtypes")));
+          for (size_t row = 0; row < addresses.size(); ++row) {
+            const auto address = addresses[row];
+            TORCH_CHECK(address || (row + 1 == addresses.size() && outputs.empty()),
+                        "only a final out-style scan plan may be absent");
+            plans.push_back(address ? std::make_shared<PlanBinding>(address, flags, dtypes, outputs, arity)
+                                    : nullptr);
+          }
+          bound_plans.emplace(bound_name, plans);
         }
         torch::jit::registerOperator(torch::jit::Operator(
             bound.name(), bound.overload_name(), bound.arguments(), bound.returns(),
-            [kernel = std::move(kernel), handle = std::move(handle), signature, precision_code, plan,
-             profile_name, arity](torch::jit::Stack& stack) {
+            [kernel = std::move(kernel), handle = std::move(handle), signature, precision_code,
+             plans = std::move(plans), profile_name, arity, scan_plan](torch::jit::Stack& stack) {
+              size_t row = 0;
+              if (scan_plan) { row = stack.back().toInt(); stack.pop_back(); }
               RECORD_FUNCTION(profile_name, c10::ArrayRef<c10::IValue>(stack).slice(stack.size() - arity));
               try {
                 if (precision_code >= 0) {
                   TORCH_INTERNAL_ASSERT(active_math_precision != nullptr);
                   active_math_precision->set(static_cast<at::Float32MatmulPrecision>(precision_code));
                 }
-                if (plan) plan->call(stack);
-                else kernel.callBoxed(handle, c10::DispatchKeySet(c10::DispatchKey::CPU), &stack);
+                if (plans.empty()) {
+                  kernel.callBoxed(handle, c10::DispatchKeySet(c10::DispatchKey::CPU), &stack);
+                } else if (const auto& plan = plan_at(plans,row)) {
+                  plan->call(stack);
+                } else {
+                  stack.resize(stack.size() - arity);
+                }
               } catch (c10::Error& error) {
                 error.add_context("vecops replay operator: " + signature);
                 throw;
               }
-            }, flattened?c10::AliasAnalysisKind::CONSERVATIVE:c10::AliasAnalysisKind::FROM_SCHEMA));
+            }, (flattened || scan_plan)?c10::AliasAnalysisKind::CONSERVATIVE:c10::AliasAnalysisKind::FROM_SCHEMA));
         bindings_.schemas.push_back(std::move(bound));
         bound_names.emplace(key, bound_name);
       } else {
         bound_name = found->second;
       }
+      if (scan_plan) binding_inputs.push_back(index);
       auto* replacement = graph_->create(c10::Symbol::fromQualString(bound_name),
                                          binding_inputs, node->outputs().size());
       replacement->insertBefore(node);
       for (auto marker : {timing_begin,timing_end})
         if (node->hasAttribute(marker)) replacement->i_(marker,node->i(marker));
-      if (auto plan = bound_plans.find(bound_name); plan != bound_plans.end()) recorded_nodes.emplace(replacement, plan->second);
+      if (auto plan = bound_plans.find(bound_name); plan != bound_plans.end()) {
+        recorded_nodes.emplace(replacement, plan->second);
+        recorded_names.emplace(replacement, name);
+      }
       for (size_t i = 0; i < node->outputs().size(); ++i) {
         replacement->output(i)->copyMetadata(node->output(i));
         node->output(i)->replaceAllUsesWith(replacement->output(i));
       }
       node->destroy();
+      }
     }
     // Flattening only removes list packaging, never a mutable/void effect.
     // Eliminate now-unused list constructors before finding resident islands.
-    nodes.assign(graph_->nodes().begin(),graph_->nodes().end());
+    for (auto [block, trips, index] : regions) {
+    std::vector<torch::jit::Node*> nodes(block->nodes().begin(),block->nodes().end());
     for(auto it=nodes.rbegin();it!=nodes.rend();++it)
       if((*it)->kind()==torch::jit::prim::ListConstruct && !(*it)->hasUses())(*it)->destroy();
     // Pure Constant nodes may separate source calls. They can be evaluated
     // before the island; every other interpreter operation ends the island.
     std::vector<torch::jit::Node*> island;
     auto flush_island = [&] {
-      if (!island.empty()) native_island_sizes_.push_back(island.size());
-      if (island.size() < 2) { island.clear(); return; }
-      std::vector<std::shared_ptr<PlanBinding>> plans;
+      if (island.size() < 2) {
+        if (!island.empty()) {
+          for (const auto& plan : recorded_nodes.at(island.front()))
+            if (plan) native_island_sizes_.push_back(1);
+        }
+        island.clear();
+        return;
+      }
+      const bool varying = std::any_of(island.begin(), island.end(),
+          [&](auto* node) { return recorded_nodes.at(node).size() > 1; });
       std::vector<torch::jit::Value*> inputs;
       std::vector<c10::Argument> arguments;
       std::vector<PlanSequenceBinding::Markers> markers;
+      std::vector<std::string> operators;
       std::unordered_map<int64_t,std::shared_ptr<PlanSequenceBinding::Timing>> pending;
       for (auto* node : island) {
-        plans.push_back(recorded_nodes.at(node));
+        operators.push_back(recorded_names.at(node));
         PlanSequenceBinding::Markers pair;
         if (node->hasAttribute(timing_begin)) {
           auto id = node->i(timing_begin);
@@ -593,20 +896,57 @@ class Executor : public torch::CustomClassHolder {
           shared_timings_.emplace(id,pair.second);
         }
         if (!markers.empty() || pair.first || pair.second) {
-          if (markers.empty()) markers.resize(plans.size()-1);
+          TORCH_CHECK(!varying, "scan plan cannot contain shared-page measurement");
+          if (markers.empty()) markers.resize(operators.size()-1);
           markers.push_back(std::move(pair));
         }
-        for (auto* input : node->inputs()) {
+        const auto arity = recorded_nodes.at(node).front()->arguments();
+        for (size_t i = 0; i < arity; ++i) {
+          auto* input = node->input(i);
           arguments.emplace_back("arg" + std::to_string(inputs.size()), input->type());
           inputs.push_back(input);
         }
       }
       const auto name = prefix + "island_" + std::to_string(bindings_.schemas.size());
       TORCH_CHECK(pending.empty(),"shared-page measurement crosses a native island");
-      auto sequence = std::make_shared<PlanSequenceBinding>(std::move(plans),std::move(markers));
+      struct IslandRow {
+        std::shared_ptr<PlanSequenceBinding> sequence;
+        std::shared_ptr<PlanBinding> single;
+        size_t unused_arguments = 0;
+      };
+      std::vector<IslandRow> rows;
+      for (int64_t row = 0; row < (varying ? trips : 1); ++row) {
+        std::vector<std::shared_ptr<PlanBinding>> plans;
+        auto& target = rows.emplace_back();
+        for (auto* node : island) {
+          const auto& column = recorded_nodes.at(node);
+          if (const auto& plan = plan_at(column, row)) {
+            TORCH_CHECK(!target.unused_arguments, "absent scan operators must end the island");
+            plans.push_back(plan);
+          } else {
+            target.unused_arguments += column.front()->arguments();
+          }
+        }
+        if (!plans.empty()) native_island_sizes_.push_back(plans.size());
+        if (plans.size() >= 2) {
+          target.sequence = std::make_shared<PlanSequenceBinding>(std::move(plans), markers, operators);
+          sequences_.push_back(target.sequence);
+        } else if (!plans.empty()) target.single = plans.front();
+      }
+      if (varying) {
+        arguments.emplace_back("scan_index", index->type());
+        inputs.push_back(index);
+      }
       c10::FunctionSchema schema(name, "", arguments, {});
       torch::jit::registerOperator(torch::jit::Operator(name, "", schema.arguments(), schema.returns(),
-          [sequence](torch::jit::Stack& stack) { sequence->call(stack); }, c10::AliasAnalysisKind::CONSERVATIVE));
+          [rows = std::move(rows), varying](torch::jit::Stack& stack) {
+            size_t row = 0;
+            if (varying) { row = stack.back().toInt(); stack.pop_back(); }
+            const auto& target = rows.at(row);
+            stack.resize(stack.size() - target.unused_arguments);
+            if (target.sequence) target.sequence->call(stack);
+            else if (target.single) target.single->call(stack);
+          }, c10::AliasAnalysisKind::CONSERVATIVE));
       bindings_.schemas.push_back(std::move(schema));
       auto* replacement = graph_->create(c10::Symbol::fromQualString(name), inputs, 0);
       replacement->insertBefore(island.back());
@@ -614,24 +954,38 @@ class Executor : public torch::CustomClassHolder {
       ++native_islands_;
       island.clear();
     };
-    nodes.assign(graph_->nodes().begin(), graph_->nodes().end());
+    nodes.assign(block->nodes().begin(), block->nodes().end());
     for (auto* node : nodes) {
       if (node->kind() == torch::jit::prim::Constant) continue;
       auto found = recorded_nodes.find(node);
       bool eligible = found != recorded_nodes.end() && node->outputs().empty();
       if (eligible) {
-        const auto& abi = found->second->abi();
-        const auto* pool = abi.thread_pool;
-        eligible = pool && pool->struct_size >= sizeof(VecopsThreadPoolV1) && pool->team_executor &&
-            pool->team_executor->struct_size >= sizeof(VecopsTeamExecutorV1) &&
-            pool->team_executor->abi_major == 1 && pool->team_executor->run &&
-            abi.enter && abi.run_lane && abi.leave;
-        if (eligible && !island.empty() && recorded_nodes.at(island.front())->abi().thread_pool != pool) flush_island();
+        eligible = std::all_of(found->second.begin(), found->second.end(), [](const auto& plan) {
+          if (!plan) return true;
+          const auto& abi = plan->abi();
+          const auto* pool = abi.thread_pool;
+          return pool && pool->struct_size >= sizeof(VecopsThreadPoolV1) && pool->team_executor &&
+              pool->team_executor->struct_size >= sizeof(VecopsTeamExecutorV1) &&
+              pool->team_executor->abi_major == 1 && pool->team_executor->run &&
+              abi.enter && abi.run_lane && abi.leave;
+        });
+        if (eligible && !island.empty()) {
+          const auto& left = recorded_nodes.at(island.front());
+          const auto& right = found->second;
+          for (size_t row = 0; row < std::max(left.size(),right.size()); ++row) {
+            const auto& a = plan_at(left,row);
+            const auto& b = plan_at(right,row);
+            if (a && b && a->abi().thread_pool != b->abi().thread_pool) {
+              flush_island(); break;
+            }
+          }
+        }
       }
       if (!eligible) flush_island();
       else island.push_back(node);
     }
     flush_island();
+    }
     code_ = torch::jit::Code(graph_, "vecops_static_replay");
     pool_exits_.reserve(pool_region_capacity_);
   }
@@ -645,6 +999,20 @@ class Executor : public torch::CustomClassHolder {
     return samples;
   }
   std::vector<at::Tensor> run(std::vector<at::Tensor> tensors) {
+    return run_impl(std::move(tensors), nullptr, -1);
+  }
+
+  std::tuple<std::vector<at::Tensor>, std::vector<PlanSequenceBinding::ProfileRow>>
+  run_profiled(std::vector<at::Tensor> tensors, int64_t island) {
+    std::vector<PlanSequenceBinding::ProfileRow> rows;
+    auto outputs = run_impl(std::move(tensors), &rows, island);
+    return {std::move(outputs), std::move(rows)};
+  }
+
+ private:
+  std::vector<at::Tensor> run_impl(std::vector<at::Tensor> tensors,
+                                 std::vector<PlanSequenceBinding::ProfileRow>* rows,
+                                 int64_t island) {
     RECORD_FUNCTION("vecops::graph_replay", c10::ArrayRef<c10::IValue>());
     TORCH_CHECK(!running_.test_and_set(std::memory_order_acquire),
                 "graph replay is not reentrant or concurrently callable");
@@ -663,8 +1031,15 @@ class Executor : public torch::CustomClassHolder {
     }
     TORCH_CHECK(tensors.size() == guards_.size(), "graph replay input count mismatch");
     for (size_t i = 0; i < tensors.size(); ++i) guards_[i].check(tensors[i], i);
-    TORCH_CHECK(aliases(tensors) == aliases_, "graph input storage-alias guard failed");
-    TORCH_CHECK(byte_aliases(tensors) == byte_aliases_, "graph input byte-overlap alias guard failed");
+    // Most replays revisit the same graph-owned arena bindings. StorageImpl
+    // equality alone is insufficient because a storage can be resized or
+    // rebound. The physical interval must still match the checked signature.
+    if (!std::equal(tensors.begin(), tensors.end(), checked_storages_.begin(),
+                   [](const auto& t, const auto& s) { return storage_identity(t) == s; })) {
+      TORCH_CHECK(aliases(tensors) == aliases_, "graph input storage-alias guard failed");
+      TORCH_CHECK(byte_aliases(tensors) == byte_aliases_, "graph input byte-overlap alias guard failed");
+      std::transform(tensors.begin(), tensors.end(), checked_storages_.begin(), storage_identity);
+    }
     TORCH_CHECK(!at::autocast::is_autocast_enabled(at::kCPU),
                 "graph replay rejects CPU autocast contexts");
     std::unique_lock<std::mutex> math_lock(replay_math_mutex, std::try_to_lock);
@@ -673,9 +1048,22 @@ class Executor : public torch::CustomClassHolder {
     PoolRegions pool_regions(pool_exits_);
     c10::InferenceMode inference;
     torch::jit::Stack stack;
-    stack.reserve(tensors.size());
+    stack.reserve(tensors.size() + scan_tables_.size());
     for (auto& t : tensors) stack.emplace_back(std::move(t));
+    for (const auto& table : scan_tables_) stack.emplace_back(table.get(stack));
+    PlanSequenceBinding* profile = nullptr;
+    if (rows) {
+      TORCH_CHECK(island >= 0 && static_cast<size_t>(island) < sequences_.size(),
+                  "native island index is out of range");
+      profile = sequences_[island].get();
+      profile->arm_profile();
+    }
+    struct ClearProfile {
+      PlanSequenceBinding* target;
+      ~ClearProfile() { if (target) target->clear_profile(); }
+    } clear{profile};
     torch::jit::InterpreterState(code_).run(stack);
+    if (profile) *rows = profile->profile_rows();
     TORCH_CHECK(stack.size() == 1 && stack[0].isTuple(), "invalid replay return stack");
     std::vector<at::Tensor> result;
     for (const auto& value : stack[0].toTupleRef().elements()) result.push_back(value.toTensor());
@@ -689,8 +1077,11 @@ class Executor : public torch::CustomClassHolder {
   std::vector<Guard> guards_;
   std::vector<int64_t> aliases_;
   std::vector<std::vector<uint64_t>> byte_aliases_;
+  std::vector<StorageIdentity> checked_storages_;
+  std::vector<ScanBindingTable> scan_tables_;
   std::atomic_flag running_ = ATOMIC_FLAG_INIT;
   size_t pool_region_capacity_ = 0;
+  std::vector<std::shared_ptr<PlanSequenceBinding>> sequences_;
   int64_t native_islands_ = 0;
   std::vector<int64_t> native_island_sizes_;
   std::unordered_map<int64_t,std::shared_ptr<PlanSequenceBinding::Timing>> shared_timings_;
@@ -730,6 +1121,7 @@ VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
   m.class_<Executor>("Executor")
       .def(torch::init<std::string, std::vector<at::Tensor>>())
       .def("run", &Executor::run)
+      .def("run_profiled", &Executor::run_profiled)
       .def("native_islands", &Executor::native_islands)
       .def("prologue_views", &Executor::prologue_views)
       .def("shared_page_samples", &Executor::shared_page_samples)

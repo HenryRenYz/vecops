@@ -4,11 +4,12 @@
 
 import mmap
 import os
+from types import SimpleNamespace
 
 import pytest
 from vecops import BuildSession
 from vecops._build_session import build_frontier, build_parallelism
-from vecops._identity import file_identity, tree_identity
+from vecops._identity import file_identity, include_roots, tree_identity
 
 
 def test_build_cpu_list_survives_main_thread_pinning(monkeypatch):
@@ -44,6 +45,27 @@ def test_session_revalidates_bytes_and_inventory_before_build(tmp_path, change):
     with build_frontier("must-not-start"):
       entered.append(True)
   assert not entered
+
+
+def test_compiler_include_roots_share_policy_and_recheck_symlink_targets(tmp_path):
+  first = tmp_path / "first"
+  second = tmp_path / "second"
+  first.mkdir()
+  second.mkdir()
+  link = tmp_path / "include"
+  link.symlink_to(first, target_is_directory=True)
+  environment = dict(CXXFLAGS="", CPATH="include", CPLUS_INCLUDE_PATH="", C_INCLUDE_PATH="")
+  compiler = SimpleNamespace(definition_cwd=tmp_path, include_dirs=(), cflags=("-I", "include"),
+                             environment=environment)
+  equivalent = SimpleNamespace(**vars(compiler))
+  with pytest.raises(RuntimeError, match="include-roots"), BuildSession(reuse_sdk=False) as session:
+    roots = include_roots(compiler)
+    assert roots == (first,)
+    assert include_roots(equivalent) is roots
+    link.unlink()
+    link.symlink_to(second, target_is_directory=True)
+    session.checkpoint()
+  assert include_roots(compiler) == (second,)
 
 
 def test_pointwise_artifact_contract_reuses_extents_and_outer_strides():
@@ -358,6 +380,23 @@ def test_request_order_uses_cost_hints_without_dropping_requests(tmp_path, monke
               SimpleNamespace(source='small.cpp')]
   ordered = order_requests(requests)
   assert list(ordered) == [requests[1], requests[2], requests[0]]
+
+
+def test_request_order_estimates_included_local_implementation(tmp_path, monkeypatch):
+  from types import SimpleNamespace
+  from vecops._build_cost import order_requests
+
+  monkeypatch.setenv('VECOPS_BUILD_COST_PROFILE', str(tmp_path / 'absent.json'))
+  wrapper = tmp_path / 'wrapper.cpp'
+  implementation = tmp_path / 'impl.h'
+  short = tmp_path / 'short.cpp'
+  long = tmp_path / 'long.cpp'
+  wrapper.write_text('#include "impl.h"\n#include "./impl.h"\n')
+  implementation.write_text('#include "wrapper.cpp"\n' + ' ' * 400)
+  short.write_text(' ' * 180)
+  long.write_text(' ' * 650)
+  requests = [SimpleNamespace(source=str(path)) for path in (short, wrapper, long)]
+  assert list(order_requests(requests)) == [requests[2], requests[1], requests[0]]
 
 
 def test_launcher_preserves_explicit_compiler_launcher(tmp_path):

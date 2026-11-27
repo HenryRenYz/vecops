@@ -95,3 +95,22 @@ def test_empty_slice_of_nonempty_storage_still_requires_linked_binding(resources
   with pytest.raises(ValueError,match='absent from the linked memory program'):
     allocate(execution,['a'],runtime=runtime,view=view,program=program)
   program.close()
+
+
+@pytest.mark.parametrize('retained', [False, True])
+def test_canonical_byte_view_is_exposed_only_for_retained_storage(resources, retained):
+  runtime,view = resources
+  execution = graph(('a','scratch',16,(4,),(1,),0),
+                    ('b','scratch',16,(2,),(1,),1))
+  program = prepare(resources,[BufferRequirement('scratch',16,
+      allowed_pools=(view.allocatable_pools[0],))])
+  views,owner,_ = allocate(execution,tuple(execution.tensors),runtime=runtime,
+                           view=view,program=program,allow_escaping=retained)
+  if retained:
+    assert owner.buffers['scratch'].numel() == 16
+    assert owner.buffers['scratch'].untyped_storage()._cdata == views['a'].untyped_storage()._cdata
+  else:
+    assert not owner.buffers
+  views['a'].copy_(torch.arange(4.))
+  torch.testing.assert_close(views['b'],torch.tensor([1.,2.]))
+  program.close()

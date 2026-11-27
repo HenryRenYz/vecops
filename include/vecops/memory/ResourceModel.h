@@ -32,6 +32,11 @@ public:
   Result<CostEstimate> estimate_schedule(const ResourceView&, const CostPlan&, const CostContext&) const override;
 
 private:
+  friend class CalibratedCostModel;
+  Result<CostEstimate> estimate_access_with_caps(const ResourceView&, const AccessQuery&, const CostContext&,
+                                                  const std::map<std::string, double>&) const;
+  Result<CostEstimate> estimate_schedule_with_resources(const ResourceView&, const CostPlan&, const CostContext&,
+                                                        std::span<const Resource>) const;
   ResourceGraph graph_;
 };
 

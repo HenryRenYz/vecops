@@ -75,6 +75,10 @@ class GraphCapture:
     self._storage_keys: dict[Any, str] = {}
     self._storage_live_objects: dict[str, int] = {}
     self._storage_versions: dict[str, int] = {}
+    self._cache_epoch = object()
+    self._transfer_cache_bindings: set[Any] = set()
+    self._cache_lifetime_ends: dict[str, int] = {}
+    self._external_scope_cache_entries: dict[Any, Any] = {}
     self._scope: list[str] = []
     self._event_counter = 0
     self._tensor_counter = 0
@@ -100,7 +104,10 @@ class GraphCapture:
     assert self._active_token is not None
     _active_capture.reset(self._active_token)
     self._active_token = None
+    self._external_scope_cache_entries.clear()
     _active_capture_count -= 1
+    from ._value_cache import finish_cache_bindings
+    finish_cache_bindings(self, exc_type is not None)
 
   @property
   def scope(self) -> tuple[str, ...]:
@@ -448,6 +455,17 @@ class GraphCapture:
       tensor.escapes = True
       tensor.annotations["retained"] = reason or True
 
+  def _cache_storage_version(self, tensor_id: str) -> tuple[str, int]:
+    storage_id = self.tensors[tensor_id].storage_id
+    return storage_id, self._storage_versions[storage_id]
+
+  def _keep_cache_result_live(self, value: Any) -> None:
+    if self.events:
+      end = self.events[-1].index
+      for tensor in _tensor_leaves(value, self):
+        tensor_id = self.tensor_id(tensor)
+        self._cache_lifetime_ends[tensor_id] = end
+
   def record_operator(
     self,
     name: str,
@@ -608,6 +626,9 @@ class GraphCapture:
         end = graph_end
       tensor.lifetime_start = start
       tensor.lifetime_end = end
+    for tensor_id, retained_until in self._cache_lifetime_ends.items():
+      tensor = self.tensors[tensor_id]
+      tensor.lifetime_end = max(tensor.lifetime_end, retained_until)
     for storage in self.storages.values():
       storage.lifetime_start = min(self.tensors[item].lifetime_start for item in storage.tensors)
       storage.lifetime_end = max(self.tensors[item].lifetime_end for item in storage.tensors)

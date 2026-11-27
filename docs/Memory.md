@@ -28,8 +28,24 @@ domain. An eager arena can spill among explicitly permitted domain members.
 
 `snapshot()` reports system availability, fixed limits, live/cache/retired roots,
 and pending grants. Capacity groups and cross-group constraints prevent counting
-aliases or shared physical capacity more than once. Same-host participants pass
-one private job-local `capacity_directory` and consistent physical limits; the
+aliases or shared physical capacity more than once. The runtime policy can
+reserve physical headroom in each group of the selected domain with
+`group_min_free_fraction`. This is deducted from sampled free capacity before
+pending grants; the domain's `hard_limit_fraction` separately limits its
+managed capacity. `[arena].allow_domain_fallback` defaults to true. An
+allocation request may restrict the allowed pools or disable fallback.
+`MemoryArena::allocation_pools()` uses the same rule as allocation to put the
+preferred pool first. Only a capacity rejection can advance the allocator to
+another pool.
+
+`Pool.empty(..., allow_split=True)` assembles fresh page-aligned ranges from
+eligible pools at consecutive virtual offsets. The runtime admits all ranges in
+one capacity transaction and charges the owning arena until the last backing
+reference retires. `Allocation::export_backings()` returns shareable backing
+ranges in virtual order. Torch storage and its aliases keep the allocation
+alive. Ordinary arena allocations can reuse cached chunks and keep one
+backing per allocation.
+Same-host participants pass one private job-local `capacity_directory` and consistent physical limits; the
 C++ authority admits their physical roots atomically. `capacity_authority()`
 returns its opaque launch identity, or no identity for independent accounting.
 Same-host sharing participants must agree on this identity before exchanging
@@ -160,6 +176,8 @@ Every physical instantiation still performs fresh admission.
 
 `vecops.planner.GraphMemoryCompiler` is Python graph policy over public runtime
 queries. Its `BufferRequirement` unifies tensor storage and operator workspace.
+Native packing indexes merge address intervals and find aligned gaps using
+the same half-open lifetime and first-fit rules as the Python fallback.
 `CompiledMemoryProgram` contains a native recipe and buffer offsets;
 `PreparedProgram` reserves addresses, materializes the recipe and creates Tensor
 views that pin their actual binding, including escaped outputs.
@@ -205,11 +223,16 @@ shared bandwidth, latency, contention, interleave and SDMA paths. Its
 [tool guide](../tools/memory/README.md) defines placement, timing and byte counts.
 Measured calibration and hardware specifications retain distinct provenance;
 unknown model costs remain unknown.
+Access estimates reference the immutable projected topology and add synthetic
+path caps only to the current cost schedule. Calibrated access estimates with
+concurrent activities still apply their shared-resource calibration to that schedule.
 The graph compiler caches exact access-query costs as primitive values and freezes
 resource-view membership within each compile attempt. Whole successful scores
 also reuse the original ordered-consumer sum for identical endpoints, extents,
 traffic and cost contexts. Every new compilation
 refreshes these cold caches; admission still uses fresh ledger snapshots.
+Within one packing pass, buffers that leave the accepted physical placement
+and charges unchanged reuse its capacity check.
 
 
 ## Inspection

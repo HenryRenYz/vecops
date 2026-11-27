@@ -188,7 +188,8 @@ void __kernel__(execution::KernelBuilder& b, auto x, auto other, auto y) {
 
 
 @pytest.mark.parametrize('other_alias', ['identical', 'view', 'separate'])
-def test_native_donation_excludes_every_other_argument_alias(native_two_input_call, monkeypatch, other_alias):
+@pytest.mark.parametrize('packed', [False, True])
+def test_native_donation_excludes_every_other_argument_alias(native_two_input_call, monkeypatch, other_alias, packed):
   monkeypatch.setenv('VECOPS_THREAD_POOL','native')
   def function(x):
     internal = x + 1
@@ -201,6 +202,20 @@ def test_native_donation_excludes_every_other_argument_alias(native_two_input_ca
     x = torch.arange(37.)
     capture = GraphCapture('cpp-other-argument-alias')
     capture.capture_torch(function,x)
+    if packed:
+      from dataclasses import replace
+      from vecops.graph._template import _instruction_rows,encode,pack_instruction_rows
+      tape=capture._torch_replay_tape
+      rows=pack_instruction_rows([
+          (item.event_id,item.function._schema.name,item.function._schema.overload_name,
+           str(item.function._schema),encode(item.arguments),encode(item.result),item.matmul_precision)
+          for item in tape.instructions])
+      tape.instructions=[replace(item,arguments=args,result=result)
+          for item,(_,_,_,_,args,result,_) in zip(tape.instructions,_instruction_rows(rows),strict=True)]
+      if other_alias=='identical':
+        native=next(item for item in tape.instructions
+                    if not item.function._schema.name.startswith('aten::'))
+        assert native.arguments[0] is native.arguments[1]
     program = capture.compile_torch(native_pointwise=True,native_donation=True,borrow_outputs=True)
     assert program.allocator_policy['native_kernel_donations'] == (1 if other_alias == 'separate' else 0)
     for repeat in range(3):

@@ -252,8 +252,8 @@ class BuildSession:
   def compiler_environment(self, environment=None):
     result = compiler_launcher_environment(environment) if self.concurrent else {}
     if os.environ.get('VECOPS_PRECOMPILE_CPU_LIST'):
-      # An explicitly reserved host-wide compiler pool is independent of each
-      # model rank's execution affinity and native Parallelism specialization.
+      # An explicit compiler pool can be rank-local or externally reserved.
+      # It does not define the native kernel's execution parallelism.
       cpus = self.hash_cpus()
       if not cpus:
         raise ValueError('precompile CPU list must not be empty')

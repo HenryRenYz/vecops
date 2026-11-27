@@ -89,10 +89,9 @@ def is_tensor(value: Any) -> bool:
 def tensor_leaves(value: Any) -> list[Any]:
   """Flatten only Tensor leaves while accepting arbitrary model containers."""
   import torch
-  from torch.utils._pytree import tree_flatten
+  from torch.utils._pytree import tree_iter
 
-  leaves, _spec = tree_flatten(value)
-  return [item for item in leaves if isinstance(item, torch.Tensor)]
+  return [item for item in tree_iter(value) if isinstance(item, torch.Tensor)]
 
 
 def register_tensor(
@@ -211,7 +210,7 @@ class TorchDispatchRecorder:
         kwargs = {} if kwargs is None else kwargs
         schema = getattr(function, "_schema", None)
         input_entries: list[tuple[Any, AccessKind, str | None]] = []
-        input_aliases: list[tuple[Any, set[str]]] = []
+        input_aliases: list[tuple[Any, Any]] = []
         if schema is None:
           argument_values = [(None, args), (None, kwargs)]
         else:
@@ -220,7 +219,6 @@ class TorchDispatchRecorder:
           alias_info = getattr(argument, "alias_info", None) if argument is not None else None
           access = AccessKind.read_write if getattr(alias_info, "is_write", False) else AccessKind.read
           argument_name = getattr(argument, "name", None)
-          aliases = _alias_set(alias_info)
           for tensor in tensor_leaves(value):
             try:
               capture.tensor_id(tensor)
@@ -235,7 +233,7 @@ class TorchDispatchRecorder:
                 external=True,
               )
             input_entries.append((tensor, access, argument_name))
-            input_aliases.append((tensor, aliases))
+            input_aliases.append((tensor, alias_info))
 
         tape = getattr(capture, "_torch_replay_tape", None)
         if tape is not None:
@@ -251,7 +249,7 @@ class TorchDispatchRecorder:
         for tensor in outputs:
           register_tensor(capture, tensor, kind=TensorKind.unknown)
 
-        returns = tuple(getattr(schema, "returns", ())) if schema is not None else ()
+        returns = None
         for index, output in enumerate(outputs):
           # Actual Storage identity is authoritative.  Schema alias sets are a
           # fallback for fake/custom kernels that conservatively manufacture a
@@ -264,6 +262,8 @@ class TorchDispatchRecorder:
             # but may return fresh storage for this invocation.  A concrete or
             # FakeTensor storage identity therefore wins over the schema.
             continue
+          if returns is None:
+            returns = tuple(getattr(schema, "returns", ()))
           if len(returns) == len(outputs):
             return_schema = returns[index]
           elif len(returns) == 1:
@@ -273,8 +273,8 @@ class TorchDispatchRecorder:
           return_aliases = _alias_set(getattr(return_schema, "alias_info", None))
           if not return_aliases:
             continue
-          for input_tensor, aliases in input_aliases:
-            if return_aliases & aliases:
+          for input_tensor, alias_info in input_aliases:
+            if return_aliases & _alias_set(alias_info):
               capture.mark_alias(output, input_tensor, kind="schema")
               break
 

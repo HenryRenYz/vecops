@@ -116,6 +116,20 @@ with torch.inference_mode():
  for i in range(3):
   y=x+i
   torch.testing.assert_close(p(y),((y+1)*2).relu())
+ output, rows = p.run_tensors((x,), profile_native_island=0)
+ torch.testing.assert_close(output, ((x+1)*2).relu())
+ assert len({row[0] for row in rows}) == p.allocator_policy['resident_island_sizes'][0]
+ assert len({row[0] for row in rows}) >= 3
+ assert all(name and start > 0 and 0 <= barrier <= elapsed and calls >= 0
+            for _, name, _, start, elapsed, barrier, calls in rows)
+ assert any(calls > 0 for *_, calls in rows)
+ try:
+  p.run_tensors((x,), profile_native_island=1000)
+ except RuntimeError as error:
+  assert 'island index' in str(error)
+ else:
+  raise AssertionError('invalid island index accepted')
+ torch.testing.assert_close(p(x), ((x+1)*2).relu())
 '''
   env=dict(os.environ,VECOPS_THREAD_POOL='torch',VECOPS_TORCH_RESIDENT_TEAM='1',OMP_DYNAMIC='FALSE')
   if 'OpenMP 201511' in torch.__config__.parallel_info():

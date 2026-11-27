@@ -9,7 +9,7 @@ from dataclasses import replace
 
 
 def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
-               native_contracts=None, native_outputs=None, factories=()):
+               native_contracts=None, native_outputs=None, factories=(), *, decisions=None):
   # Only storage membership, tensor.storage_id and storage lifetime/capacity
   # change below. Events, metadata and annotations are read-only during replay
   # lowering; recursively cloning them dominates large-graph binding time.
@@ -61,7 +61,8 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
       source, output = instruction.arguments[source_index], instruction.arguments[output_index]
       if not hasattr(source, 'id') or not hasattr(output, 'id') or output.id not in factory_ids:
         continue
-      operands = tuple(ref for i, value in enumerate(instruction.arguments) if i != output_index
+      operands = tuple(ref for i, value in enumerate(instruction.arguments)
+                       if i not in (source_index, output_index)
                        for ref in references(value))
       candidates.append((source, output, operands, False))
     for source, output, operands, same_index in candidates:
@@ -81,11 +82,12 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
           or max((last_data_use.get(identity, -1) for identity in storage.tensors), default=-1) != index
           or signature(tensor) != signature(result)):
         continue
-      # Native contracts exclude *all* other aliases. Same-index pointwise
-      # kernels also support an identical second input view, but no broadcasts.
-      alias_operands = [ref for ref in operands if execution.tensors[ref.id].storage_id == storage.id]
-      if any((not same_index and ref is not source) or
-             signature(execution.tensors[ref.id]) != signature(tensor) for ref in alias_operands):
+      # Native contracts exclude all other argument positions, including
+      # positions that refer to the exact same tensor. Same-index pointwise
+      # kernels support an identical second input view, but no broadcasts.
+      if any(not same_index or
+             signature(execution.tensors[ref.id]) != signature(tensor)
+             for ref in operands if execution.tensors[ref.id].storage_id == storage.id):
         continue
       # An out-style buffer may exist earlier, but must still be uninitialized.
       # Even metadata uses stay conservative here: redirecting an out buffer
@@ -105,6 +107,8 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
         first_storage_use[storage.id] = min(first_storage_use.get(storage.id,first),first)
       del execution.storages[result_storage.id]
       replacements[output.id] = source
+      if decisions is not None:
+        decisions.append([ordinal, source.id, output.id, same_index])
       if same_index:
         compiled, a, b, _, alpha = pointwise[ordinal]
         pointwise[ordinal] = compiled, a, b, source, alpha
@@ -118,4 +122,56 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
       original = donations.get(ordinal)
       owned.add(original[0].id if original else pointwise[ordinal][3].id)
     owned.update(ref.id for ref in native_outputs.get(ordinal, ()))
+  return execution, donations, replacements, rewritten, spans
+
+
+def restore_reuse(decisions, execution, instructions, pointwise, protected, spans,
+                  native_contracts, factories):
+  """Apply an attested ownership proof to fresh logical coordinates.
+
+  The caller attests the original tape and current native donation contracts.
+  Only touched internal storage/tensor rows are copied. Address deltas and
+  current instruction arguments are rebuilt locally.
+  """
+  from ._replay import _Ref
+
+  execution = replace(execution, tensors=dict(execution.tensors), storages=dict(execution.storages))
+  spans = dict(spans)
+  selected, donations, replacements, rewritten = dict(pointwise), {}, {}, {}
+  previous = -1
+  for ordinal, source_id, output_id, same_index in decisions:
+    if (type(ordinal) is not int or not previous < ordinal < len(instructions)
+        or type(same_index) is not bool or source_id in protected or output_id in protected):
+      raise ValueError('invalid cached donation site')
+    previous = ordinal
+    source, output = _Ref(source_id), _Ref(output_id)
+    if same_index:
+      compiled, a, b, result, alpha = selected[ordinal]
+      if output != result or source not in (a,b):
+        raise ValueError('pointwise donation operands changed')
+    else:
+      args = instructions[ordinal].arguments
+      if output_id not in factories or not any(
+          args[i] == source and args[o] == output for i,o in native_contracts[ordinal]):
+        raise ValueError('native donation operands changed')
+    tensor, result = execution.tensors[source_id], execution.tensors[output_id]
+    storage, removed = execution.storages[tensor.storage_id], execution.storages[result.storage_id]
+    if (storage.id == removed.id or storage.external or storage.persistent or
+        removed.external or removed.persistent or output_id in replacements):
+      raise ValueError('cached donation storage ownership changed')
+    delta = spans[source_id][0] - spans[output_id][0]
+    for identity in removed.tensors:
+      execution.tensors[identity] = replace(execution.tensors[identity],storage_id=storage.id)
+      low, high = spans[identity]
+      spans[identity] = low + delta, high + delta
+    execution.storages[storage.id] = replace(storage,tensors=storage.tensors+removed.tensors,
+        lifetime_end=max(storage.lifetime_end,removed.lifetime_end),bytes=max(storage.bytes,removed.bytes))
+    del execution.storages[removed.id]
+    replacements[output_id] = source
+    if same_index:
+      selected[ordinal] = compiled,a,b,source,alpha
+      donations[ordinal] = output,source
+    else:
+      rewritten[ordinal] = tuple(source if value == output else value for value in args)
+  pointwise.update(selected)
   return execution, donations, replacements, rewritten, spans

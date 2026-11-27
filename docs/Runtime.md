@@ -114,10 +114,15 @@ positive power of two.
 ## Dispatch and cache policy
 
 `KernelRecipe::match` and `bind` are cheap metadata-only operations. `bind`
-accepts a call that has already passed `match`; `Operator` performs that
-applicability check before binding instead of repeating it inside `bind`. An
-`OrderedDispatchPolicy` tries recipes in declaration order.  Only an
+accepts a call that has already passed `match`. Dispatch uses
+`bind_if_applicable`, which calls both operations by default. Source recipes
+use the successfully bound metadata from applicability checking to construct
+the artifact key. The binder formats tensor and axis diagnostics when a check
+fails. `OrderedDispatchPolicy` tries recipes in declaration order. Only an
 `ExecutableProvider` may perform DSO loading, cache I/O, or compilation.
+Graph preparation can reuse a resolved executable for identical metadata and
+execution settings on its calling thread. Each instruction creates its own
+grid and workspace lease, and communication providers keep their own rules.
 
 `ArtifactExecutableProvider` has three persistent-cache policies:
 

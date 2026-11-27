@@ -146,6 +146,17 @@ void test_binding(const KernelDef& definition, float* input, float* output) {
   auto bad_stride = bind_kernel_call(definition, kernel_call(input, output, 2));
   require(!bad_stride.ok() && bad_stride.status().message().find("Dynamic") != std::string::npos,
           "symbolic Dynamic lower bound");
+  SourceKernelRecipe recipe("match-and-bind", "unused.cpp", std::make_shared<const KernelDef>(definition),
+                            "fixture-source");
+  auto direct = recipe.bind(kernel_call(input, output));
+  auto dispatched = recipe.bind_if_applicable(kernel_call(input, output));
+  require(direct.ok() && dispatched.ok() && direct.value().artifact_key == dispatched.value().artifact_key &&
+            direct.value().specialization_key == dispatched.value().specialization_key,
+          "fused source binding preserves exact artifact identity");
+  auto rejected = recipe.bind_if_applicable(kernel_call(input, output, 2));
+  require(!rejected.ok() && rejected.status().code() == StatusCode::NotApplicable &&
+            rejected.status().message() == bad_stride.status().message(),
+          "fused source binding preserves dispatch status and axis diagnostic");
 
   auto defaults = KernelCall(make_arguments(matrix(input, 2, 4, 4, false), matrix(output, 2, 4, 4, true)),
                              {{"ComputeType", DType::Float32}});

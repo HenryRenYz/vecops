@@ -143,7 +143,7 @@ def test_gomp_symbol_verification_requires_already_loaded_runtime(monkeypatch, t
     mapped.parent.mkdir(parents=True)
     mapped.write_bytes(runtime.read_bytes())
     mapped.chmod(0o500)
-    monkeypatch.setenv('VECOPS_NUMA_PLACEMENT', '0')
+    monkeypatch.setenv('VECOPS_NUMA_RULES', 'basename\t^libgomp\t0')
     monkeypatch.setenv('VECOPS_NUMA_CACHE_DIR', str(cache))
   symbols = {
     name: object()

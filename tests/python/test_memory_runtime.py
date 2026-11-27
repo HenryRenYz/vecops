@@ -108,6 +108,41 @@ def arena(runtime, pages=4):
         allow_growth=True))
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_native_arena_split_respects_domain_policy_and_export_lifetime(runtime, fallback):
+    pool = runtime.create_arena(view(runtime), make("ArenaOptions", domain="domain",
+        hard_limit=make("Limit", bytes_or_capacity_fraction=36 * Q),
+        initial=make("Preallocate", bytes_or_limit_fraction=0),
+        grow_by_bytes=0, retain_idle_bytes=0, page_bytes=Q,
+        backing=m.BackingMode.shareable_remappable, allow_growth=True,
+        allow_domain_fallback=fallback))
+    request = make("AllocateRequest", bytes=36 * Q - 1, preferred_pool="a", allow_split=True)
+    assert pool.allocation_pools(request) == (["a", "b"] if fallback else ["a"])
+    if not fallback:
+        with pytest.raises(RuntimeError, match="capacity_exhausted.*unplaced"):
+            pool.allocate(request)
+        assert committed(runtime) == 0
+        return
+
+    request.allow_domain_fallback = False
+    with pytest.raises(RuntimeError, match="capacity_exhausted.*unplaced"):
+        pool.allocate(request)
+    request.allow_domain_fallback = True
+    allocation = pool.allocate(request)
+    assert [(r.pool, r.offset_bytes, r.size_bytes) for r in allocation.info.segments] == [
+        ("a", 0, 32 * Q), ("b", 32 * Q, 4 * Q)]
+    ctypes.memset(allocation.address + 32 * Q - 2, 0x83, 4)
+    assert ctypes.string_at(allocation.address + 32 * Q - 2, 4) == b"\x83" * 4
+    roots = allocation.export_backings()
+    del allocation
+    assert committed(runtime) == 36 * Q
+    request.bytes = Q
+    with pytest.raises(RuntimeError, match="capacity_exhausted.*hard limit"):
+        pool.allocate(request)
+    del roots
+    assert committed(runtime) == 0
+
+
 def status(state=m.EventState.succeeded, stopped=True):
     return make("EventStatus", state=state, accesses_stopped=stopped)
 

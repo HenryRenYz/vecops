@@ -19,8 +19,9 @@ namespace vecops::ops {
  * @brief Compute the reusable base index and weight maps for IBS Attention.
  *
  * Q/K rows are averaged in `Bq`/`Bkv` blocks, respecting query/key masks.
- * Coarse scores are normalized over every K block before selecting the top-S
- * entries. Entries contributing to `static_probability` receive weight -1;
+ * Fully masked query blocks produce empty maps. Fully masked key blocks
+ * contribute zero probability and the remaining blocks retain their indices.
+ * Entries contributing to `static_probability` receive weight -1;
  * the following probability band up to `random_probability` keeps its true
  * probability for optional sampling; the remaining slots are `(-1, 0)`.
  * Index and weight outputs must be writable, contiguous rank-two Tensor
@@ -252,6 +253,7 @@ private:
       kernel::WorkspaceView::allocation_bytes<Mean>(tq_extent * d_extent) +
       kernel::WorkspaceView::allocation_bytes<Mean>(tkv_extent * d_extent) +
       kernel::WorkspaceView::allocation_bytes<Score>(tq_extent * tkv_extent) +
+      kernel::WorkspaceView::allocation_bytes<nint_t>(tkv_extent) +
       kernel::WorkspaceView::allocation_bytes<Score>(selected_extent) +
       kernel::WorkspaceView::allocation_bytes<int32_t>(selected_extent) +
       tensor::required_workspace(q, MatrixPolicy{}) + tensor::required_workspace(k, MatrixPolicy{}) +
@@ -294,6 +296,7 @@ private:
 
     auto q_access = tensor::bind(q, MatrixPolicy{}, workspace);
     auto k_access = tensor::bind(k, MatrixPolicy{}, workspace);
+    auto active_key_blocks = workspace.template allocate_tensor<nint_t>(tensor::make_shape(tkv_extent));
     auto qm = tensor::bind(query_mask, VectorPolicy{}, workspace);
     auto km = tensor::bind(key_mask, VectorPolicy{}, workspace);
     auto am = tensor::bind(attention_mask, MatrixPolicy{}, workspace);
@@ -360,6 +363,16 @@ private:
 
     tensor::with_optional_unordered_access(
       [&](auto uqm, auto ukm, auto uam, auto ubias) {
+        // A key tile with no unmasked rows cannot contribute to any query.
+        // Precompute the schedule once and keep the original global indices.
+        nint_t active_key_count = 0;
+        for (nint_t kj = 0; kj < tkv; ++kj) {
+          const nint_t begin = kj * Config::key_value_block;
+          const nint_t rows = std::min<nint_t>(Config::key_value_block, lkv - begin);
+          std::array<Score, static_cast<std::size_t>(Config::key_value_block)> activity{};
+          if (attention_details::load_activity_segment<Score>(ukm, begin, rows, activity.data()) > 0)
+            active_key_blocks.data()[active_key_count++] = kj;
+        }
         for (nint_t qi = 0; qi < tq; ++qi) {
           Score maximum = -std::numeric_limits<Score>::infinity();
           bool any_valid = false;
@@ -368,31 +381,38 @@ private:
           std::array<Score, static_cast<std::size_t>(Config::query_block)> query_active{};
           const nint_t active_queries =
             attention_details::load_activity_segment<Score>(uqm, q_begin, q_rows, query_active.data());
+          if (active_queries == 0 || active_key_count == 0) {
+            std::fill_n(index_data + qi * selected, selected, int32_t{-1});
+            std::fill_n(weight_data + qi * selected, selected, Score{});
+            continue;
+          }
           if constexpr (Config::causal_mode == AttentionCausalMode::none && tensor::is_nullopt_v<decltype(ukm)> &&
                         tensor::is_nullopt_v<decltype(uam)> && tensor::is_nullopt_v<decltype(ubias)>) {
-            if (active_queries > 0) {
-              using Tag = vec::ScalableTag<Score, 0>;
-              Tag tag{};
-              kernel::loop::fold<4, 1>(
-                tag, tkv,
-                [&](auto block_tag, nint_t kj, auto active, auto& maximum_v, const auto& scale_v,
-                    const auto& negative_infinity) VECOPS_INLINE_LAMBDA {
-                  const nint_t active_count = std::min<nint_t>(vec::size(block_tag), tkv - kj);
-                  auto value = vec::load(block_tag, coarse + qi * tkv + kj, active, vec::opt::zero);
-                  value = vec::mul(block_tag, value, scale_v);
-                  value =
-                    vec::blend(block_tag, negative_infinity, vec::mwhilelt(block_tag, nint_t{0}, active_count), value);
-                  vec::store(block_tag, coarse + qi * tkv + kj, value, active);
-                  maximum_v = vec::max(maximum_v, value);
-                },
-                kernel::loop::reduce_max(maximum), kernel::loop::invariant(scale),
-                kernel::loop::invariant(-std::numeric_limits<Score>::infinity()));
-              any_valid = true;
-            } else {
-              std::fill(coarse + qi * tkv, coarse + (qi + 1) * tkv, -std::numeric_limits<Score>::infinity());
-            }
+            using Tag = vec::ScalableTag<Score, 0>;
+            Tag tag{};
+            kernel::loop::fold<4, 1>(
+              tag, tkv,
+              [&](auto block_tag, nint_t kj, auto active, auto& maximum_v, const auto& scale_v,
+                  const auto& negative_infinity) VECOPS_INLINE_LAMBDA {
+                const nint_t active_count = std::min<nint_t>(vec::size(block_tag), tkv - kj);
+                auto value = vec::load(block_tag, coarse + qi * tkv + kj, active, vec::opt::zero);
+                value = vec::mul(block_tag, value, scale_v);
+                value =
+                  vec::blend(block_tag, negative_infinity, vec::mwhilelt(block_tag, nint_t{0}, active_count), value);
+                vec::store(block_tag, coarse + qi * tkv + kj, value, active);
+                maximum_v = vec::max(maximum_v, value);
+              },
+              kernel::loop::reduce_max(maximum), kernel::loop::invariant(scale),
+              kernel::loop::invariant(-std::numeric_limits<Score>::infinity()));
+            any_valid = true;
           } else {
-            for (nint_t kj = 0; kj < tkv; ++kj) {
+            nint_t previous = 0;
+            for (nint_t key_task = 0; key_task < active_key_count; ++key_task) {
+              const nint_t kj = active_key_blocks.data()[key_task];
+              if (previous != kj)
+                std::fill(coarse + qi * tkv + previous, coarse + qi * tkv + kj,
+                          -std::numeric_limits<Score>::infinity());
+              previous = kj + 1;
               const nint_t k_begin = kj * Config::key_value_block;
               const nint_t k_rows = std::min<nint_t>(Config::key_value_block, lkv - k_begin);
               Score bias_sum{};
@@ -435,6 +455,9 @@ private:
               }
               coarse[qi * tkv + kj] = value;
             }
+            if (previous != tkv)
+              std::fill(coarse + qi * tkv + previous, coarse + (qi + 1) * tkv,
+                        -std::numeric_limits<Score>::infinity());
           }
 
           Score normalizer{};

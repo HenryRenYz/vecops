@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Version-pinned optional Torch bridge; core itself has no Torch dependency."""
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import importlib.util
@@ -51,6 +52,7 @@ def load():
   from torch.utils.cpp_extension import include_paths, library_paths
   from vecops._compiler import _sdk, default_cache_dir
   from vecops import _C
+  from vecops._build_session import build_parallelism, current_build_session
   from vecops._cache_lock import file_lock
   sdk, _ = _sdk()
   checkout = Path(__file__).resolve().parents[3]
@@ -67,6 +69,11 @@ def load():
   copy_dispatch = sdk / 'src/comm/CopyDispatch.cpp'
   if not copy_dispatch.exists():
     copy_dispatch = Path(__file__).with_name('_copy_dispatch.cpp')
+  slot_source = sdk / 'src/comm/MpiSharedSlot.cpp'
+  if not slot_source.exists():
+    slot_source = Path(__file__).with_name('_mpi_slot.cpp')
+  mpi_replay = Path(__file__).with_name('_mpi_replay.cpp').read_bytes()
+  mpi_slot = slot_source.read_bytes()
   arch = platform.machine().lower()
   variants = [('portable', ['-DCPU_CAPABILITY_GENERIC=1'])]
   if arch in {'x86_64','amd64'}:
@@ -87,7 +94,7 @@ def load():
               (sdk/'include/vecops/runtime/CallAbi.h').read_bytes(),
               torch.__version__, torch.compiled_with_cxx11_abi(), compiler,
               subprocess.check_output(compiler + ['--version']),
-              copy_text, dispatch_text, variants, headers, compile_flags, link_flags,
+              copy_text, dispatch_text, mpi_slot, mpi_replay, variants, headers, compile_flags, link_flags,
               hashlib.sha256(memory_archive).hexdigest())
   key = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
   directory = default_cache_dir() / 'communication' / key
@@ -103,6 +110,8 @@ def load():
       (directory/'core.cpp').write_bytes(identity[1])
       (directory/'copy.cpp').write_bytes(copy_text)
       (directory/'copy_dispatch.cpp').write_bytes(dispatch_text)
+      (directory/'mpi_slot.cpp').write_bytes(mpi_slot)
+      (directory/'mpi_replay.cpp').write_bytes(mpi_replay)
       (directory/'libvecops_memory.a').write_bytes(memory_archive)
       for relative, contents in headers:
         target=directory/'include'/relative
@@ -111,36 +120,56 @@ def load():
       (frozen/'comm/Communication.h').write_bytes(identity[2])
       (frozen/'runtime/CallAbi.h').write_bytes(identity[3])
       import sysconfig
-      command = compiler + compile_flags + ['-std=c++20', '-O3', '-shared', '-fPIC', '-pthread',
+      common = compiler + compile_flags + ['-std=c++20', '-O3', '-fPIC', '-pthread',
           '-DTORCH_EXTENSION_NAME=_vecops_comm',
           f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
           '-I'+str(directory/'include'), '-I'+str(directory/'include/vecops'), '-I'+sysconfig.get_path('include'),
-          *['-I'+p for p in include_paths('cpu')], str(directory/'torch.cpp'), str(directory/'core.cpp'), str(directory/'copy_dispatch.cpp'), '-o', str(temporary),
+          *['-I'+p for p in include_paths('cpu')]]
+      sources = ('torch', 'core', 'copy_dispatch', 'mpi_slot', 'mpi_replay')
+      objects = [str(directory / f'{name}.o') for name in sources]
+      copies = [str(directory / f'copy-{variant}.o') for variant, _ in variants]
+      defines = ['-DVECOPS_COMM_COPY_'+variant.upper()+'=1' for variant, _ in variants
+                 if variant != 'portable']
+      command = common + ['-shared', *objects, '-o', str(temporary),
           *['-L'+p for p in library_paths('cpu')],
           *['-Wl,-rpath,'+p for p in library_paths('cpu')],
           str(directory/'libvecops_memory.a'),
-          '-ltorch_python', '-ltorch_cpu', '-ltorch', '-lc10', '-lrt', '-ldl', *link_flags]
+          '-ltorch_python', '-ltorch_cpu', '-ltorch', '-lc10', '-lrt', '-ldl', *link_flags, *copies]
+      tasks = {name: common + defines + ['-c', str(directory / f'{name}.cpp'), '-o', output]
+               for name, output in zip(sources, objects)}
+      for (variant, flags), output in zip(variants, copies):
+        tasks[f'copy-{variant}'] = compiler + compile_flags + ['-std=c++20','-O3','-fPIC','-Wno-ignored-attributes',
+            '-fvisibility=hidden','-fvisibility-inlines-hidden',
+            f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
+            '-DVECOPS_COMM_COPY_VARIANT='+variant,*flags,
+            '-I'+str(directory/'include'),'-I'+str(directory/'include/vecops'),
+            '-c',str(directory/'copy.cpp'),'-o',output]
+      session = current_build_session()
+      launcher = session.launcher_command() if session is not None and session.concurrent else []
+      environment = {**os.environ, **session.compiler_environment()} if launcher else None
+      cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+      jobs = min(len(tasks), cpus, build_parallelism())
+
+      def build_task(task):
+        name, argv = task
+        (directory / f'{name}-build-command.txt').write_text(shlex.join(argv)+'\n')
+        subprocess.run(launcher + argv, env=environment, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
       try:
-        for variant, flags in variants:
-          copy_command=compiler+compile_flags+['-std=c++20','-O3','-fPIC','-Wno-ignored-attributes',
-              '-fvisibility=hidden','-fvisibility-inlines-hidden',
-              f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
-              '-DVECOPS_COMM_COPY_VARIANT='+variant,*flags,
-              '-I'+str(directory/'include'),'-I'+str(directory/'include/vecops'),
-              '-c',str(directory/'copy.cpp'),'-o',str(directory/f'copy-{variant}.o')]
-          (directory/f'copy-{variant}-build-command.txt').write_text(shlex.join(copy_command)+'\n')
-          subprocess.run(copy_command,check=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
-          command.append(str(directory/f'copy-{variant}.o'))
-          if variant!='portable':
-            command.append('-DVECOPS_COMM_COPY_'+variant.upper()+'=1')
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+          for _ in pool.map(build_task, tasks.items()):
+            pass
         (directory/'build-command.txt').write_text(shlex.join(command)+'\n')
-        subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        subprocess.run(launcher + command, env=environment, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         temporary.replace(library)
       except subprocess.CalledProcessError as error:
         raise RuntimeError('vecops communication build failed:\n'+error.stdout) from error
       finally:
         temporary.unlink(missing_ok=True)
-      (directory/'build-command.txt').write_text(shlex.join(command)+'\n')
+        for output in (*objects, *copies):
+          Path(output).unlink(missing_ok=True)
   spec = importlib.util.spec_from_file_location('_vecops_comm', library)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)

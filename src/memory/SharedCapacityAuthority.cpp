@@ -143,7 +143,8 @@ Config canonical(Config c) {
   std::set<std::string> ids;
   check(!c.groups.empty(), "config", "at least one capacity group is required");
   for (const auto& g : c.groups)
-    check(!g.id.empty() && ids.insert(g.id).second && g.capacity_bytes && g.hard_limit_bytes <= g.capacity_bytes,
+    check(!g.id.empty() && ids.insert(g.id).second && g.capacity_bytes &&
+              g.hard_limit_bytes <= g.capacity_bytes && g.min_free_bytes <= g.capacity_bytes,
           "config", "invalid or duplicate capacity group");
   std::sort(c.constraints.begin(), c.constraints.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
   std::set<std::string> constraint_ids;
@@ -163,7 +164,8 @@ bool equal(const Config& a, const Config& b) {
   if (a.groups.size() != b.groups.size() || a.constraints.size() != b.constraints.size()) return false;
   for (std::size_t i = 0; i < a.groups.size(); ++i) {
     const auto& x = a.groups[i]; const auto& y = b.groups[i];
-    if (x.id != y.id || x.capacity_bytes != y.capacity_bytes || x.hard_limit_bytes != y.hard_limit_bytes) return false;
+    if (x.id != y.id || x.capacity_bytes != y.capacity_bytes || x.hard_limit_bytes != y.hard_limit_bytes ||
+        x.min_free_bytes != y.min_free_bytes) return false;
   }
   for (std::size_t i = 0; i < a.constraints.size(); ++i) {
     const auto& x = a.constraints[i]; const auto& y = b.constraints[i];
@@ -221,9 +223,10 @@ Metadata parse(std::string_view text) {
   m.epoch = integer(required(t, "epoch"));
   check(m.epoch && !m.boot.empty() && !m.host.empty(), "metadata", "invalid host or epoch");
   for (const auto& n : array(required(t, "groups"))) {
-    const auto& g = table(n); fields(g, {"id", "capacity_bytes", "hard_limit_bytes"});
+    const auto& g = table(n); fields(g, {"id", "capacity_bytes", "hard_limit_bytes", "min_free_bytes"});
+    const auto* minimum = g.get("min_free_bytes");
     m.config.groups.push_back({string(required(g, "id")), integer(required(g, "capacity_bytes")),
-                               integer(required(g, "hard_limit_bytes"))});
+                               integer(required(g, "hard_limit_bytes")), minimum ? integer(*minimum) : 0});
   }
   for (const auto& n : array(required(t, "constraints"))) {
     const auto& c = table(n); fields(c, {"id", "capacity_groups", "limit_bytes"});
@@ -256,9 +259,13 @@ toml::table owner_table(const SharedCapacityOwner& owner) {
 }
 std::string serialize(const Metadata& m) {
   toml::array groups, constraints, grants, roots;
-  for (const auto& g : m.config.groups)
-    groups.push_back(toml::table{{"id", g.id}, {"capacity_bytes", std::to_string(g.capacity_bytes)},
-                                 {"hard_limit_bytes", std::to_string(g.hard_limit_bytes)}});
+  for (const auto& g : m.config.groups) {
+    toml::table row{{"id", g.id}, {"capacity_bytes", std::to_string(g.capacity_bytes)},
+                   {"hard_limit_bytes", std::to_string(g.hard_limit_bytes)}};
+    if (g.min_free_bytes)
+      row.insert("min_free_bytes", std::to_string(g.min_free_bytes));
+    groups.push_back(std::move(row));
+  }
   for (const auto& c : m.config.constraints) {
     toml::array members; for (const auto& g : c.capacity_groups) members.push_back(g);
     constraints.push_back(toml::table{{"id", c.id}, {"capacity_groups", std::move(members)},
@@ -460,9 +467,13 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
         check(n <= g->hard_remaining_bytes, "exhausted", "shared group hard capacity exhausted");
         auto free = samples.find(group);
         check(free != samples.end(), "sample", "missing physical free sample");
-        if(g->pending_bytes > free->second || n > free->second - g->pending_bytes)
+        const auto configured = std::find_if(m.config.groups.begin(), m.config.groups.end(),
+                                             [&](const auto& item) { return item.id == group; });
+        const auto minimum = configured->min_free_bytes;
+        const U available = free->second > minimum ? free->second - minimum : 0;
+        if(g->pending_bytes > available || n > available - g->pending_bytes)
           fail("physical_free", "physical free sample minus pending reservations is exhausted: group="+group+
-               ", requested_bytes="+std::to_string(n)+", sampled_free_bytes="+std::to_string(free->second)+
+               ", requested_bytes="+std::to_string(n)+", sampled_free_bytes="+std::to_string(available)+
                ", pending_bytes="+std::to_string(g->pending_bytes));
       }
       for (const auto& constraint : snapshot.constraints) {

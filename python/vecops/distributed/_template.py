@@ -7,9 +7,22 @@ must already exist; restoring a cache never creates a collective process group.
 PageExchange has external mapping lifetime and deliberately remains unsupported.
 """
 from dataclasses import replace
+from functools import lru_cache
+import hashlib
+import json
 import weakref
 
 _plans = {}
+
+
+@lru_cache(maxsize=16)
+def _template_context(tuning_context):
+  signature = json.loads(tuning_context)
+  # The live backend still validates its job-local capacity authority.
+  # Its lock identity has no bearing on a relocatable metadata recipe.
+  for member in signature['members']:
+    member.pop('capacity_authority', None)
+  return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
 def group_contract(group=None):
@@ -22,8 +35,15 @@ def group_contract(group=None):
   context = None
   if name == 'vecops':
     from . import backend
-    import hashlib
-    context = hashlib.sha256(backend(group).tuning_context.encode()).hexdigest()
+    native = backend(group)
+    snapshot = getattr(native, '_template_context_snapshot', None)
+    if snapshot is None:
+      context = _template_context(native.tuning_context)
+    else:
+      revision, context, raw = snapshot()
+      if context is None:
+        context = _template_context(raw)
+        native._remember_template_context(revision, context)
   return dict(ranks=dist.get_process_group_ranks(group), backend=name,
               default=group is dist.distributed_c10d._get_default_group(), context=context)
 
@@ -39,13 +59,15 @@ def live_group(operation, handle):
   return entry[0]() if entry is not None else None
 
 
-def routing_for(operation,handle):
-  """Return the current group's cold compiler; no process handle is persisted."""
-  entry=_plans.get((operation,int(handle)))
-  if entry is None or entry[0]() is None:return None
+def routing_for(operation, handle):
+  """Read the live route planner and operation kind from the same plan."""
+  entry = _plans.get((operation, int(handle)))
+  group = entry[0]() if entry is not None else None
+  if group is None:
+    return None, None
   from . import backend
   from ._routing import for_backend
-  return for_backend(backend(entry[0]()))
+  return for_backend(backend(group)), entry[1].get('kind')
 
 
 def describe(operation, handle):
@@ -57,20 +79,28 @@ def describe(operation, handle):
   return dict(version=1, operation=operation, **group_contract(group), **entry[1])
 
 
-def group_for(recipe):
-  import torch.distributed as dist
+def _group_selector(recipe):
   if recipe.get('version') != 1 or recipe.get('backend') != 'vecops':
     raise ValueError('unsupported collective template contract')
   ranks = recipe['ranks']
   if not isinstance(ranks, list) or not ranks or any(type(x) is not int for x in ranks):
     raise ValueError('invalid collective template membership')
+  context = recipe.get('context')
+  if not isinstance(context, str):
+    raise ValueError('collective template platform/runtime contract changed')
+  return tuple(ranks), recipe.get('default') is True, context
+
+
+def _group_for(selector):
+  import torch.distributed as dist
+  ranks, default, context = selector
   matches = [group for group, membership in dist.distributed_c10d._world.pg_group_ranks.items()
-             if [rank for rank, _ in sorted(membership.items(), key=lambda x:x[1])] == ranks
-             and str(dist.get_backend(group)).lower() == recipe['backend']]
+             if tuple(rank for rank, _ in sorted(membership.items(), key=lambda x:x[1])) == ranks
+             and str(dist.get_backend(group)).lower() == 'vecops']
   # Multiple groups with identical ranks can have different routing/epochs.
   # Default world is unambiguous; subgroups need a unique existing binding.
   world = dist.distributed_c10d._get_default_group()
-  if recipe.get('default') is True:
+  if default:
     if world not in matches:
       raise ValueError('collective template world membership changed')
     selected = world
@@ -79,9 +109,13 @@ def group_for(recipe):
     if len(matches) != 1:
       raise ValueError('collective template requires an unambiguous existing group')
     selected = matches[0]
-  if group_contract(selected)['context'] != recipe.get('context'):
+  if group_contract(selected)['context'] != context:
     raise ValueError('collective template platform/runtime contract changed')
   return selected
+
+
+def group_for(recipe):
+  return _group_for(_group_selector(recipe))
 
 
 def rebind(tape, execution):
@@ -91,12 +125,27 @@ def rebind(tape, execution):
   from vecops import _schema_bridge
   from vecops.graph._replay import _Ref
 
+  # Native prepare reads shape, stride and dtype and resolves the live route.
+  # Share the metadata-only stand-ins, then call prepare for every site.
+  geometries = {}
+
   def meta(value):
     if not isinstance(value, _Ref):
       raise ValueError('collective template tensor reference changed')
     m = execution.tensors[value.id].metadata
-    return torch.empty_strided(m.shape, m.strides, dtype=getattr(torch,m.dtype.removeprefix('torch.')),
-                               device='meta')
+    geometry = (m.shape, m.strides, m.dtype)
+    try:
+      cached = geometries.get(geometry)
+    except TypeError:
+      # Symbolic/nonhashable geometry takes the ordinary validation path.
+      return torch.empty_strided(m.shape, m.strides, dtype=getattr(torch,m.dtype.removeprefix('torch.')),
+                                 device='meta')
+    if cached is None:
+      cached = torch.empty_strided(m.shape, m.strides,
+          dtype=getattr(torch,m.dtype.removeprefix('torch.')), device='meta')
+      if len(geometries) < 256:
+        geometries[geometry] = cached
+    return cached
 
   relocations = []
   seen = set()
@@ -114,10 +163,16 @@ def rebind(tape, execution):
   # Canonical JSON sorts string keys ("10" before "2"). Preparing in that
   # order changes native descriptor/allocation order relative to live capture.
   # Validate indices before creating any plan, then follow instruction order.
+  # A tape can contain hundreds of sites on the same communicator. Keep the
+  # resolution local to this rebind so later calls check the live groups again.
+  groups = {}
   for index, recipe in sorted(relocations, key=lambda item: item[0]):
     instruction = tape.instructions[index]
     operation = instruction.function._schema.name
-    group = group_for(recipe)
+    selector = _group_selector(recipe)
+    group = groups.get(selector)
+    if group is None:
+      group = groups[selector] = _group_for(selector)
     arguments = instruction.arguments
     if operation == 'vecops_comm::run':
       outputs, inputs = [meta(x) for x in arguments[1]], [meta(x) for x in arguments[2]]

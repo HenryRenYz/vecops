@@ -141,7 +141,8 @@ Result<RuntimePolicy> parse_runtime_policy(std::string_view text) {
     check(string(required(root, "schema")) == "memory-runtime/0.1", "unsupported runtime policy schema");
     const auto& a = table(required(root, "arena"));
     fields(a, {"domain_rule", "hard_limit_bytes", "hard_limit_fraction", "preallocate_bytes",
-               "preallocate_fraction", "grow_by", "retain_idle", "page_size", "backing", "allow_growth"});
+               "preallocate_fraction", "grow_by", "retain_idle", "page_size", "backing", "allow_growth",
+               "group_min_free_fraction", "allow_domain_fallback"});
     RuntimeArenaPolicy p;
     p.domain_rule = string(required(a, "domain_rule"));
     check(!p.domain_rule.empty(), "domain_rule cannot be empty");
@@ -157,6 +158,12 @@ Result<RuntimePolicy> parse_runtime_policy(std::string_view text) {
     const auto& grow = required(a, "allow_growth");
     check(grow.is_boolean(), "allow_growth must be boolean");
     p.allow_growth = grow.as_boolean()->get();
+    if (const auto* minimum = a.get("group_min_free_fraction"))
+      p.group_min_free_fraction = fraction(*minimum);
+    if (const auto* fallback = a.get("allow_domain_fallback")) {
+      check(fallback->is_boolean(), "allow_domain_fallback must be boolean");
+      p.allow_domain_fallback = fallback->as_boolean()->get();
+    }
     return RuntimePolicy{std::move(p)};
   });
 }
@@ -170,6 +177,7 @@ Result<std::vector<ArenaOptions>> apply_runtime_policy(const LinuxDiscovery& dis
           "unknown backing mode");
     std::vector<ArenaOptions> arenas;
     auto constraints = options.shared_limits;
+    auto minimum_free = options.group_min_free_bytes;
     std::set<std::string> ids;
     for (const auto& c : constraints)
       check(ids.insert(c.id).second, "duplicate existing budget constraint");
@@ -188,6 +196,9 @@ Result<std::vector<ArenaOptions>> apply_runtime_policy(const LinuxDiscovery& dis
           check(group.capacity_bytes.has_value(), "policy needs discovered unique capacity");
           capacity = add(capacity, *group.capacity_bytes);
           groups.push_back(group.id);
+          const U floor = resolve(rule.group_min_free_fraction, *group.capacity_bytes);
+          if (floor)
+            minimum_free[group.id] = std::max(minimum_free[group.id], floor);
         }
         if (has(discovery.scope.allocatable_pools, id)) {
           check(rule.page_bytes >= quantum(p), "policy page size below pool quantum");
@@ -211,10 +222,11 @@ Result<std::vector<ArenaOptions>> apply_runtime_policy(const LinuxDiscovery& dis
       if (initial) initial = page_charge(initial,rule.page_bytes);
       check(initial <= rounded_hard,"rounded preallocation exceeds domain hard limit");
       arenas.push_back({domain.id, std::move(pools), Limit{rounded_hard}, Preallocate{initial}, rule.grow_by_bytes,
-                        rule.retain_idle_bytes, rule.page_bytes, rule.backing, rule.allow_growth});
+                        rule.retain_idle_bytes, rule.page_bytes, rule.backing, rule.allow_growth, rule.allow_domain_fallback});
     }
     check(!arenas.empty(), "domain_rule matches no allocatable domains");
     options.shared_limits = std::move(constraints);
+    options.group_min_free_bytes = std::move(minimum_free);
     return arenas;
   });
 }

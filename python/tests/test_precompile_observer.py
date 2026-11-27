@@ -43,10 +43,14 @@ def test_storage_free_observer_preserves_memory_graph_and_restores_on_failure(mo
   assert vecops.precompile(model,x).prepared==1
 
 
-def test_discovery_hit_requires_all_rank_agreement(monkeypatch):
+@pytest.mark.parametrize('all_hit',[True,False])
+def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
+  from contextlib import contextmanager
   from torch._subclasses.fake_tensor import is_fake
   observed=[]
+  recording=False
   def model(x):
+    assert recording
     observed.append(is_fake(x));return x+1
   class Cache:
     hit=False
@@ -57,12 +61,28 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch):
     def save(self,collector,graph):self.saved=True
     def stats(self):return dict(hit=self.hit)
   cache=Cache()
-  def exchange(value):return [True,False]if isinstance(value,bool)else[value,value]
+  def exchange(value):
+    assert not recording
+    assert not is_fake(torch.tensor(0))
+    return [True,all_hit]if isinstance(value,bool)else[value,value]
+  @contextmanager
+  def discovery_scope():
+    nonlocal recording
+    assert cache.discarded
+    recording=True
+    try:
+      yield
+    finally:
+      recording=False
   monkeypatch.setattr(_precompile,'compile_batch',lambda requests,**kwargs:
       _precompile.PrecompileResult(len(requests),len(requests),1,0.))
   monkeypatch.setattr(_schema_bridge,'compile_pending_torch_bridges',lambda **kwargs:0)
   result=vecops.precompile(model,torch.ones(2),capture_graph=True,
       prepare_rank=0,prepare_world_size=2,prepare_barrier=lambda:None,
-      prepare_exchange=exchange,_discovery_cache=cache)
+      prepare_exchange=exchange,_discovery_cache=cache,_discovery_scope=discovery_scope)
+  if all_hit:
+    assert cache.hit and not cache.discarded and not cache.saved
+    assert observed==[] and result.graph is None
+    return
   assert cache.discarded and cache.saved and not cache.hit
   assert observed==[True]and result.graph is not None

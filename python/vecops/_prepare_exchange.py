@@ -3,7 +3,9 @@
 """Address-free preparation requests; executable handles stay process local."""
 from dataclasses import replace
 import json
+import os
 import platform
+import sys
 
 from . import _C
 from ._identity import digest
@@ -82,7 +84,74 @@ def _decode_argument(value, signature):
           _C.Scalar.floating(payload, dtype))
 
 
-def exchange_requests(requests, rank, exchange, execution_parallelism):
+def compiler_grant(session):
+  """Advertise only a rank-local compiler pool validated by the launcher."""
+  if session is None or not session.concurrent or not sys.platform.startswith('linux'):
+    return None
+  from ._build_launcher import compiler_cpus
+  try:
+    # BuildSession gives the explicit precompile pool precedence. It may
+    # describe a rank-local or a shared pool. Check it against the actual
+    # launch grant here and against every peer's grant during the exchange.
+    cpus = compiler_cpus(os.sched_getaffinity(0),
+                         configured=os.environ.get('VECOPS_PRECOMPILE_CPU_LIST') or None)
+  except (OSError, ValueError):
+    return None
+  return dict(cpus=cpus, jobs=min(session.parallelism, len(cpus))) if cpus else None
+
+
+def _parallel_build_sizes(gathered):
+  used = set()
+  sizes = []
+  for payload in gathered:
+    grant = payload.get('build_grant')
+    if not isinstance(grant, dict):
+      return ()
+    cpus, jobs = grant.get('cpus'), grant.get('jobs')
+    if (not isinstance(cpus, list) or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+        or type(jobs) is not int or not 0 < jobs <= len(cpus)
+        or len(set(cpus)) != len(cpus) or not used.isdisjoint(cpus)):
+      return ()
+    used.update(cpus)
+    sizes.append(jobs)
+  return tuple(sizes) if len(sizes) > 1 else ()
+
+
+def _assign_owners(gathered, build_sizes):
+  eligible = {}
+  for rank, payload in enumerate(gathered):
+    if payload['version'] != 1:
+      raise ValueError('incompatible preparation exchange version')
+    for key in payload['operators']:
+      eligible.setdefault((payload['parallelism'], key), []).append(rank)
+  if not build_sizes:
+    return {key: ranks[0] for key, ranks in eligible.items()}
+
+  # Keep all shapes of an operator together. Different runtime shapes can
+  # compile to the same specialization and are deduplicated by its provider.
+  requests = {}
+  for payload in gathered:
+    for record in payload['requests']:
+      token = payload['parallelism'], record['operator']
+      requests.setdefault(token, set()).add(record['key'])
+  loads = [0] * len(build_sizes)
+  owners = {}
+  if all(payload.get('stable_owner_order') is True for payload in gathered):
+    # Equal-size requests retain encounter order. The artifact key includes
+    # checkout and cache paths, so sorting by it changes compiler placement
+    # even when the captured work is identical.
+    ordered = sorted(eligible, key=lambda key: -len(requests.get(key, ())))
+  else:
+    # Older peers ignore the capability field and still sort by artifact key.
+    ordered = sorted(eligible, key=lambda key: (-len(requests.get(key, ())), key))
+  for key in ordered:
+    owner = min(eligible[key], key=lambda rank: (loads[rank] / build_sizes[rank], rank))
+    owners[key] = owner
+    loads[owner] += len(requests.get(key, ()))
+  return owners
+
+
+def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_grant=None):
   """Return this process's union slice and shared-owner ranks.
 
   ``exchange`` must return one JSON-compatible record per rank in rank order.
@@ -109,16 +178,20 @@ def exchange_requests(requests, rank, exchange, execution_parallelism):
     records.append(dict(operator=key, signature=signature, values=values, arguments=arguments,
                         key=digest((key, signature, values))))
   shared = {key: request for key, request in local.values() if key is not None}
+  if build_grant is not None:
+    for handle, (key, _) in local.items():
+      declaration = _declarations.get(handle)
+      if key is None or declaration.compiler.cache_mode != _C.ArtifactCacheMode.read_write or (
+          'VECOPS_BUILD_CPU_LIST' in declaration.compiler.environment):
+        build_grant = None
+        break
   gathered = exchange(dict(version=1, parallelism=execution_parallelism,
-                          operators=list(shared), requests=records, private=bool(private)))
+                          operators=list(shared), requests=records, private=bool(private),
+                          build_grant=build_grant, stable_owner_order=True))
   if not gathered or not 0 <= rank < len(gathered):
     raise ValueError('invalid preparation exchange rank order')
-  owners = {}
-  for r, payload in enumerate(gathered):
-    if payload['version'] != 1:
-      raise ValueError('incompatible preparation exchange version')
-    for key in payload['operators']:
-      owners.setdefault((payload['parallelism'], key), r)
+  build_sizes = _parallel_build_sizes(gathered)
+  owners = _assign_owners(gathered, build_sizes)
   selected = list(private)
   active = {r for r, payload in enumerate(gathered) if payload['private']}
   seen = set()
@@ -136,4 +209,4 @@ def exchange_requests(requests, rank, exchange, execution_parallelism):
       call = _C.KernelCall([_decode_argument(x, s) for x, s in zip(record['arguments'], signature)], values)
       selected.append(replace(prototype, call=call, key=(prototype.operator._handle, record['key'])))
   local_complete = all(owners[(execution_parallelism, key)] == rank for key in shared)
-  return tuple(selected), tuple(sorted(active)), local_complete
+  return tuple(selected), tuple(sorted(active)), local_complete, bool(build_sizes)

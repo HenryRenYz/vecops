@@ -48,12 +48,12 @@ semantics, subject only to floating-point reassociation.
 it simply applies the online-softmax recurrence to the selected K/V blocks.
 
 The final `AttentionConfig` template parameter, `CacheSparsePacks` (default
-`false`), enables reusable sparse operand packing. Q is packed once per query
-tile; K and transposed V panels are packed once per logical-head invocation.
-This avoids repacking the same operands for every selected block. The flag
-applies only to Sparse FlashAttention and streaming SDPA; materialized SDPA is
-unchanged. `required_workspace()` includes the Q tile, all K/V panels, and pack
-scratch. All buffers remain private to the invocation/lane, including shortened
+`false`), enables reusable sparse operand packing. Sparse FlashAttention packs
+Q once per query tile with selected blocks and packs each selected K and
+transposed V panel on first use. The flag applies only to Sparse FlashAttention
+and streaming SDPA. For Sparse FlashAttention, `required_workspace()` reserves
+the Q tile, capacity for all K/V panels, their readiness flags, and pack
+scratch. Buffers are private to each invocation and lane, including shortened
 last query/key tiles. Probability rounding and selected-block order are preserved.
 Inputs and their access transforms must remain invariant during the invocation;
 the cached mode does not support transforms with per-query mutable side effects.
@@ -72,6 +72,9 @@ IBS Attention follows the two major phases in the SparseFold algorithm:
 1. `IBSAttentionIndexer` performs base index computation. It average-pools Q/K
    blocks, computes and normalizes a coarse attention map, then writes the
    Top-S index map `I` and weight map `W`.
+   Fully masked query tiles write empty index/weight slots directly. Fully
+   masked key tiles are omitted from scoring without renumbering the remaining
+   tiles or changing normalization order.
 2. `IBSAttention` retains static entries, samples weighted dynamic candidates
    from `I/W`, produces the final selected sequence `J`, and invokes
    `SparseFlashAttention`.

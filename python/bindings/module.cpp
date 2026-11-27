@@ -43,6 +43,7 @@
 #include "vecops/execution/ResourceWorkspace.h"
 #include "vecops/execution/Grid.h"
 #include "vecops/execution/FloatControl.h"
+#include "vecops/execution/VectorLength.h"
 #include "vecops/kernel/Workspace.h"
 #include "vecops/runtime/Executable.h"
 #include "vecops/runtime/OperatorBridgeAbi.h"
@@ -622,6 +623,83 @@ private:
 };
 
 struct BridgeHotEntry;
+
+// Resolving an artifact is independent of binding its workspace and producing
+// a mutable grid instance. One graph preparation can share the former across
+// equal metadata calls. The cache never owns a plan or a tensor address.
+class GraphExecutables {
+  struct Entry {
+    ArgumentMetadata arguments;
+    vecops::runtime::SpecializationValues specialization;
+    const VecopsThreadPoolV1* pool;
+    decltype(VecopsExecutionContext::requested_threads) threads;
+    vecops::execution::ArmVectorLengths vector_lengths;
+    std::shared_ptr<Executable> executable;
+  };
+
+public:
+  std::size_t size() const {
+    return owner_ == std::this_thread::get_id() ? size_ : 0;
+  }
+
+  std::shared_ptr<Executable> lookup(std::uint64_t handle, const ArgumentMetadata& arguments,
+      const vecops::runtime::SpecializationValues& specialization, const VecopsExecutionContext& context,
+      vecops::execution::ArmVectorLengths lengths) const {
+    if (owner_ != std::this_thread::get_id())
+      return {};
+    const auto found = entries_.find(handle);
+    if (found == entries_.end())
+      return {};
+    for (const auto& entry : found->second) {
+      if (entry.threads == context.requested_threads && entry.pool == context.thread_pool &&
+          entry.vector_lengths == lengths && entry.specialization == specialization &&
+          equal_arguments(entry.arguments.values(), arguments.values()))
+        return entry.executable;
+    }
+    return {};
+  }
+
+  void remember(std::uint64_t handle, const ArgumentMetadata& arguments,
+      const vecops::runtime::SpecializationValues& specialization, const VecopsExecutionContext& context,
+      vecops::execution::ArmVectorLengths lengths, const std::shared_ptr<Executable>& executable) {
+    if (owner_ != std::this_thread::get_id() || size_ == 1024)
+      return;
+    for (const auto& value : arguments.values()) {
+      if (const auto* tensor = std::get_if<TensorView>(&value); tensor && tensor->data != nullptr)
+        return;
+    }
+    entries_[handle].push_back({arguments, specialization, context.thread_pool, context.requested_threads,
+                                lengths, executable});
+    ++size_;
+  }
+
+private:
+  static bool equal_arguments(std::span<const Value> a, std::span<const Value> b) {
+    if (a.size() != b.size())
+      return false;
+    for (std::size_t index = 0; index < a.size(); ++index) {
+      if (a[index].index() != b[index].index())
+        return false;
+      if (const auto* tensor = std::get_if<TensorView>(&a[index])) {
+        const auto& other = std::get<TensorView>(b[index]);
+        if (other.data != nullptr || tensor->byte_offset != other.byte_offset || tensor->dtype != other.dtype ||
+            tensor->device_type != other.device_type || tensor->device_index != other.device_index ||
+            tensor->flags != other.flags || tensor->sizes != other.sizes || tensor->strides != other.strides)
+          return false;
+      } else if (const auto* scalar = std::get_if<Scalar>(&a[index])) {
+        const auto& other = std::get<Scalar>(b[index]);
+        if (scalar->dtype != other.dtype || std::memcmp(&scalar->value, &other.value, sizeof(scalar->value)) != 0)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  const std::thread::id owner_ = std::this_thread::get_id();
+  std::map<std::uint64_t, std::vector<Entry>> entries_;
+  std::size_t size_ = 0;
+};
+
 class PyOperator {
 public:
   struct BatchItem {
@@ -632,11 +710,12 @@ public:
   PyOperator(std::filesystem::path kernel_file, KernelDef definition,
              std::shared_ptr<compiler::Compiler> compiler_instance, vecops::runtime::ArtifactCacheMode cache_mode,
              std::filesystem::path cache_directory, std::string namespace_key, std::string recipe_id,
-             std::string source_fingerprint, std::function<bool()> validate_inputs = {})
+             std::string source_fingerprint, std::function<bool()> validate_inputs = {},
+             std::vector<std::filesystem::path> translation_units = {})
     : definition_(std::make_shared<KernelDef>(std::move(definition))) {
     add_operator(std::move(kernel_file), definition_, std::move(compiler_instance), cache_mode,
                  std::move(cache_directory), std::move(namespace_key), std::move(recipe_id),
-                 std::move(source_fingerprint), {}, std::move(validate_inputs));
+                 std::move(source_fingerprint), {}, std::move(validate_inputs), std::move(translation_units));
     register_handle();
   }
 
@@ -692,7 +771,8 @@ public:
                                             vecops::nint_t execution_parallelism);
   static std::shared_ptr<vecops::runtime::PreparedKernelLease> prepare_grid_plan(
       std::uint64_t handle, ArgumentMetadata arguments, vecops::runtime::SpecializationValues specialization,
-      const VecopsThreadPoolV1* pool, bool describe_only = false) {
+      const VecopsThreadPoolV1* pool, bool describe_only = false, bool track_eager_origin = true,
+      GraphExecutables* graph_executables = nullptr) {
     std::shared_ptr<State> state;
     {
       std::lock_guard lock(operator_registry_mutex);
@@ -705,24 +785,34 @@ public:
     context.thread_pool = pool ? pool : vecops_cpu_thread_pool_v1();
     context.defer_buffer_binding = describe_only;
     context.requested_threads = context.thread_pool->max_parallelism(context.thread_pool->context);
-    for (std::size_t i = 0; i < state->operator_instances.size(); ++i) {
-      auto values = state->default_values[i];
-      for (const auto& [name, value] : specialization) values.insert_or_assign(name, value);
-      auto executable = state->operator_instances[i]->resolve(KernelCall(arguments, std::move(values)), &context);
-      if (!executable) {
-        if (executable.status().code() == StatusCode::NotApplicable || executable.status().code() == StatusCode::NotFound)
-          continue;
-        throw_status(executable.status());
+    const auto lengths = graph_executables ? vecops::execution::current_thread_vector_lengths()
+                                          : vecops::execution::ArmVectorLengths{};
+    auto executable = graph_executables
+      ? graph_executables->lookup(handle, arguments, specialization, context, lengths) : nullptr;
+    if (!executable) {
+      for (std::size_t i = 0; i < state->operator_instances.size(); ++i) {
+        auto values = state->default_values[i];
+        for (const auto& [name, value] : specialization) values.insert_or_assign(name, value);
+        auto resolved = state->operator_instances[i]->resolve(KernelCall(arguments, std::move(values)), &context);
+        if (!resolved) {
+          if (resolved.status().code() == StatusCode::NotApplicable || resolved.status().code() == StatusCode::NotFound)
+            continue;
+          throw_status(resolved.status());
+        }
+        executable = std::move(resolved).value();
+        if (graph_executables)
+          graph_executables->remember(handle, arguments, specialization, context, lengths, executable);
+        break;
       }
-      if (!executable.value()->module()->plan_descriptor()) return {};
-      vecops::runtime::CallFrame frame(arguments, nullptr, 0, &context);
-      auto prepared = executable.value()->prepare_prevalidated(frame.abi());
-      if (!prepared) throw_status(prepared.status());
-      auto lease = prepared.value()->export_abi();
-      remember_origin(lease,handle);
-      return lease;
     }
-    return {};
+    if (!executable || !executable->module()->plan_descriptor()) return {};
+    vecops::runtime::CallFrame frame(arguments, nullptr, 0, &context);
+    auto prepared = executable->prepare_prevalidated(frame.abi());
+    if (!prepared) throw_status(prepared.status());
+    auto lease = prepared.value()->export_abi();
+    if (track_eager_origin)
+      remember_origin(lease, handle);
+    return lease;
   }
 
   py::object invoke_values(py::args arguments, py::kwargs values) const {
@@ -787,12 +877,14 @@ private:
                     std::shared_ptr<compiler::Compiler> compiler_instance,
                     vecops::runtime::ArtifactCacheMode cache_mode, std::filesystem::path cache_directory,
                     std::string namespace_key, std::string recipe_id, std::string source_fingerprint,
-                    vecops::runtime::SpecializationValues default_values, std::function<bool()> validate_inputs = {}) {
+                    vecops::runtime::SpecializationValues default_values, std::function<bool()> validate_inputs = {},
+                    std::vector<std::filesystem::path> translation_units = {}) {
     if (state_ == nullptr)
       state_ = std::make_shared<State>();
     auto recipe = std::make_shared<vecops::runtime::SourceKernelRecipe>(std::move(recipe_id), std::move(kernel_file),
                                                                         definition, std::move(source_fingerprint),
-                                                                        default_values, std::move(validate_inputs));
+                                                                        default_values, std::move(validate_inputs),
+                                                                        std::move(translation_units));
     vecops::runtime::ArtifactProviderConfig provider_config;
     provider_config.mode = cache_mode;
     provider_config.cache_directory = std::move(cache_directory);
@@ -864,15 +956,7 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
       for (const auto& [name, value] : item.call->call().values())
         values.insert_or_assign(name, value);
       KernelCall call(item.call->call().arguments(), std::move(values));
-      auto match = operation.state_->recipes[index]->match(call);
-      if (!match.ok()) {
-        if (match.code() == StatusCode::NotApplicable) {
-          last = std::move(match);
-          continue;
-        }
-        return match;
-      }
-      auto bound = operation.state_->recipes[index]->bind(call);
+      auto bound = operation.state_->recipes[index]->bind_if_applicable(call);
       if (!bound) {
         if (bound.status().code() == StatusCode::NotApplicable) {
           last = bound.status();
@@ -931,13 +1015,41 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
     for (const auto& executable : compiled)
       if (!executable)
         return executable.status();
+    struct BuildOutputUses {
+      std::size_t remaining = 0;
+      bool retain = false;
+    };
+    std::vector<BuildOutputUses> uses(compiled.size());
+    for (std::size_t offset = 0; offset < indices.size(); ++offset) {
+      auto& use = uses[batch.input_to_artifact[offset]];
+      ++use.remaining;
+      use.retain |= planned[indices[offset]].provider->mode() != vecops::runtime::ArtifactCacheMode::ReadWrite;
+    }
     for (std::size_t offset = 0; offset < indices.size(); ++offset) {
       auto& plan = planned[indices[offset]];
+      const auto artifact_index = batch.input_to_artifact[offset];
+      auto& built = compiled[artifact_index].value();
       // Copy the shared executable ownership: aliases may use independent
       // providers, namespaces or cache roots, all of which must be populated.
-      auto adopted = plan.provider->adopt(plan.recipe, compiled[batch.input_to_artifact[offset]].value());
+      auto adopted = plan.provider->adopt(plan.recipe, built);
       if (!adopted)
         return adopted.status();
+      auto& use = uses[artifact_index];
+      const bool last_use = --use.remaining == 0;
+      if (!use.retain) {
+        std::error_code error;
+        const auto& output = built->module()->path();
+        // Keep paths on which a provider still relies, even if an existing
+        // cache entry resolves through a file alias.
+        use.retain = std::filesystem::equivalent(output, adopted.value()->module()->path(), error) || error;
+        if (last_use && !use.retain) {
+          // The generated attempt owns this file. All persistent consumers
+          // have published and re-opened their validated library by now.
+          std::filesystem::remove(output, error);
+        }
+      }
+      if (last_use)
+        built.reset();
     }
   }
   return Status::success();
@@ -1013,7 +1125,8 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
   // buffers were included in its model memory program. No second instance or
   // allocator is consulted, even on the first real invocation.
   if(auto it=managed_eager_plans.find(handle);it!=managed_eager_plans.end()) {
-    bool active=false;
+    const auto context=BridgePlanContext::capture(*call);
+    bool active=false, matching_context=false;
     for(auto record=it->second.begin();record!=it->second.end();) {
       auto plan=record->lock();
       if(!plan) { record=it->second.erase(record); continue; }
@@ -1021,15 +1134,18 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
       std::lock_guard lock(plan->mutex);
       if(!plan->lease || !plan->selected) continue;
       active=true;
-      if(!(plan->context==BridgePlanContext::capture(*call)) || !plan->signature.matches(*call,num_specs,specs))
-        continue;
+      if(!(plan->context==context)) continue;
+      matching_context=true;
+      if(!plan->signature.matches(*call,num_specs,specs)) continue;
       const auto& abi=plan->lease->abi();
       std::array<char,2048> message{};VecopsError error{sizeof(error),0,message.data(),message.size(),0};
       auto code=abi.bind(abi.context,call,&error);
       if(code==VECOPS_STATUS_OK) code=abi.replay(abi.context,&error);
       return code==VECOPS_STATUS_OK ? Status::success() : Status(StatusCode::ExecutionError,message.data());
     }
-    if(active) return Status(StatusCode::InvalidArgument,"managed eager operator metadata/context was not prepared");
+    if(active) return Status(StatusCode::InvalidArgument,matching_context
+        ? "managed eager operator signature was not prepared"
+        : "managed eager operator execution context was not prepared");
   }
 
   // Carry the selected authority across the generated-DSO ABI boundary.
@@ -1383,6 +1499,24 @@ const VecopsAllocationObserverV1* active_allocation_observer() {
   return g_workspace_collector.enabled.load(std::memory_order_relaxed) ? &observer : nullptr;
 }
 
+int reject_graph_alias_observation(PyObject* state, PyFrameObject*, int event, PyObject* argument) {
+  if (event == PyTrace_C_CALL && argument == PyTuple_GET_ITEM(state, 1)) {
+    PyErr_SetString(PyExc_ValueError, "unsupported tensor data escape: storage identity observation");
+    return -1;
+  }
+  return 0;
+}
+
+void install_graph_alias_check(const py::tuple& state) {
+  // CPython retains the profile state on the current thread. The marker is
+  // used by the Python scope to recognize its own nested captures.
+  if (state.size() != 2 || !PyCFunction_Check(state[1].ptr()))
+    throw py::value_error("graph alias check requires a marker and a builtin function");
+  PyEval_SetProfile(reject_graph_alias_observation, state.ptr());
+  if (PyErr_Occurred())
+    throw py::error_already_set();
+}
+
 } // namespace
 
 ArgumentMetadata memory_operator_arguments(const py::list& records) {
@@ -1426,6 +1560,7 @@ PYBIND11_MODULE(_C, module) {
     .def("close", &NativeRuntimeScope::close);
 #endif
   module.def("_clear_eager_workspace_cache",&clear_eager_workspace_cache);
+  module.def("_install_graph_alias_check", &install_graph_alias_check);
   module.doc() = R"doc(Expert-level bindings for the vecops C++ runtime.
 
 Most applications should use :mod:`vecops`, whose Python wrappers normalize
@@ -1513,6 +1648,27 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
                                          reinterpret_cast<const VecopsThreadPoolV1*>(pool), describe_only);
   }, py::arg("handle"), py::arg("records"), py::arg("values"), py::arg("pool"),
      py::arg("describe_only") = false);
+  module.def("_describe_graph_operator_plan", [](std::uint64_t handle, py::list records, py::dict values,
+                                                  std::uintptr_t pool) {
+    auto arguments = memory_operator_arguments(records);
+    auto specialization = specialization_values(std::move(values));
+    py::gil_scoped_release release;
+    // Graph executors own these leases directly. Only managed eager plans
+    // need the origin registry used by register_prepared_operator_plan.
+    return PyOperator::prepare_grid_plan(handle, std::move(arguments), std::move(specialization),
+        reinterpret_cast<const VecopsThreadPoolV1*>(pool), true, false);
+  }, py::arg("handle"), py::arg("records"), py::arg("values"), py::arg("pool"));
+  py::class_<GraphExecutables>(module, "_GraphExecutables")
+    .def(py::init<>())
+    .def_property_readonly("size", &GraphExecutables::size)
+    .def("describe", [](GraphExecutables& self, std::uint64_t handle, py::list records, py::dict values,
+                         std::uintptr_t pool) {
+      auto arguments = memory_operator_arguments(records);
+      auto specialization = specialization_values(std::move(values));
+      py::gil_scoped_release release;
+      return PyOperator::prepare_grid_plan(handle, std::move(arguments), std::move(specialization),
+          reinterpret_cast<const VecopsThreadPoolV1*>(pool), true, false, &self);
+    }, py::arg("handle"), py::arg("records"), py::arg("values"), py::arg("pool"));
   py::class_<ManagedEagerPlan,std::shared_ptr<ManagedEagerPlan>>(module,"ManagedEagerPlan")
     .def("close",[](ManagedEagerPlan& self) {py::gil_scoped_release release;self.close();})
     .def("unselect",&ManagedEagerPlan::unselect)
@@ -2001,6 +2157,7 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("include_directories", &compiler::KernelBuildRequest::include_directories)
     .def_readwrite("compile_definitions", &compiler::KernelBuildRequest::compile_definitions)
     .def_readwrite("compile_options", &compiler::KernelBuildRequest::compile_options)
+    .def_readwrite("precompiled_header", &compiler::KernelBuildRequest::precompiled_header)
     .def_readwrite("link_directories", &compiler::KernelBuildRequest::link_directories)
     .def_readwrite("link_libraries", &compiler::KernelBuildRequest::link_libraries)
     .def_readwrite("link_options", &compiler::KernelBuildRequest::link_options)
@@ -2080,12 +2237,13 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
                          "Raw native source operator; public vecops.Operator adds dtype and call conveniences.")
     .def(py::init<std::filesystem::path, KernelDef, std::shared_ptr<compiler::Compiler>,
                   vecops::runtime::ArtifactCacheMode, std::filesystem::path, std::string, std::string, std::string,
-                  std::function<bool()>>(),
+                  std::function<bool()>, std::vector<std::filesystem::path>>(),
          py::arg("kernel_file"), py::arg("kernel_def"), py::arg("compiler") = nullptr,
          py::arg("cache_mode") = vecops::runtime::ArtifactCacheMode::CacheOnly,
          py::arg("cache_directory") = std::filesystem::path{}, py::arg("namespace_key") = std::string{},
          py::arg("recipe_id") = std::string("source-kernel-v1"), py::arg("source_fingerprint") = std::string{},
-         py::arg("validate_inputs") = std::function<bool()>{})
+         py::arg("validate_inputs") = std::function<bool()>{},
+         py::arg("translation_units") = std::vector<std::filesystem::path>{})
     .def_property_readonly("_handle", &PyOperator::handle)
     .def(
       "invoke",

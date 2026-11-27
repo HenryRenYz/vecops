@@ -231,6 +231,13 @@ TEST(LinuxDiscovery, Lx2FlatWholePhysicalGraphAndPartialCpuScope) {
   EXPECT_TRUE(d.scope.execution_slots.empty());
   for (const auto& descriptor : d.descriptors)
     EXPECT_EQ(descriptor.labels.at("layout_profile"), "lx2_flat");
+  const auto& engine = *descriptor(d, "node[0]/dma[2]");
+  EXPECT_EQ(engine.labels.at("collective_min_bytes"), "8388608");
+  auto sdma_nodes = parse_linux_id_list(engine.labels.at("collective_numa_nodes"));
+  ASSERT_TRUE(sdma_nodes);
+  EXPECT_EQ(sdma_nodes.value().size(), 16u);
+  EXPECT_EQ(sdma_nodes.value().front(), 16u);
+  EXPECT_EQ(sdma_nodes.value().back(), 31u);
   EXPECT_EQ(descriptor(d, cpu7)->labels.at("raw_cpu_model"), s.raw_cpu_model);
   EXPECT_EQ(d.inventory.bindings.size(), hardware.binding_requests.size());
   EXPECT_EQ(d.inventory.facts.at("cpu_model"), HardwareFact{std::string("LX2")});

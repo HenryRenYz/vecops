@@ -93,6 +93,7 @@ inline void wait_stopped(EventService& events, const CompletionToken& token) {
 void quarantine_transfer(std::shared_ptr<HostEventService>, CompletionToken,
                            std::shared_ptr<LinuxTransferOperation>);
 struct ChargeSlot {
+  std::shared_ptr<void> lifetime;
   std::shared_ptr<CapacityCharge> charge;
   std::shared_ptr<SharedCapacityCharge> shared_charge;
 };
@@ -133,11 +134,13 @@ struct Core : std::enable_shared_from_this<Core> {
   ResourceView authorize(const ResourceView&) const;
   std::shared_ptr<const ResourceView> authorize_shared(const ResourceView&) const;
   std::shared_ptr<SharedBacking> materialize(const BackingRequest&, RootGrant&, PoolQuota&, CapacityState,
-                                             std::shared_ptr<CapacityCharge>* charge = nullptr);
+                                             std::shared_ptr<CapacityCharge>* charge = nullptr,
+                                             std::shared_ptr<void> lifetime = {});
   std::unique_ptr<PoolQuota> reserve_pools(const std::vector<BackingRequest>&);
   std::unique_ptr<RootGrant> reserve_capacity(const std::map<std::string, U>&,
                                               std::optional<U> shared_epoch = std::nullopt);
   std::map<std::string, U> physical_free(bool require_bindings = false) const;
+  U available_after_headroom(const std::string& group, U free) const;
   BudgetSnapshot snapshot(const ResourceView&) const;
 };
 struct PoolQuota {
@@ -149,7 +152,9 @@ struct PoolQuota {
 struct AllocationStorage {
   std::shared_ptr<SharedBacking> backing;
   std::unique_ptr<VirtualReservation> reservation;
-  std::unique_ptr<MappedRange> mapping; // destroyed first
+  std::unique_ptr<MappedRange> mapping;
+  std::vector<std::shared_ptr<SharedBacking>> split_backings;
+  std::vector<std::unique_ptr<MappedRange>> split_mappings; // destroyed before the reservation
 };
 struct AllocationAccess {
   static Allocation make(AllocationInfo, std::shared_ptr<AllocationStorage>, std::shared_ptr<HostEventService>,

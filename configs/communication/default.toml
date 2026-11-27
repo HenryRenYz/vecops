@@ -15,3 +15,9 @@ sync_warmup = 3
 sync_rounds = 7
 # stage_us = 3.0 # optional measured synchronization cost override
 # calibration = "routes.json" # exact workload/profile context is checked
+# Omit sdma_min_bytes to try SDMA when the hardware binding supplies an automatic copy policy.
+# sdma_min_bytes = 0 # explicitly disable SDMA
+# sdma_min_bytes = 8388608 # override the minimum bytes per contiguous copy
+# sdma_cross_engine_only = true
+# Optional Linux NUMA allowlist, checked at both endpoints.
+# sdma_numa_nodes = []

@@ -9,36 +9,58 @@ they are not substitutes for reading content. A scan is not an atomic snapshot
 of a concurrently mutating filesystem.
 """
 
+import errno
+import hashlib
 import os
 from pathlib import Path
+import stat
+
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+_BULK_FILE_COUNT = 256
+_BLOCK_BYTES = 8 << 20
 
 
 def content_hash(path):
   return _content_hash(path, check_parent=True)
 
 
-def _content_hash(path, *, check_parent):
-  import hashlib
-
-  path = Path(path)
+def _content_hash(path, *, check_parent, raw=False):
   if check_parent:
+    path = Path(path)
     try:
       path.parent.resolve()
     except FileNotFoundError:
       return "missing"
     except OSError as error:
       return f"unreadable:resolve_parent:{error.errno}"
+  if check_parent:
+    try:
+      path.is_symlink()
+    except FileNotFoundError:
+      return "missing"
+    except OSError as error:
+      return f"unreadable:lstat_symlink:{error.errno}"
   try:
-    path.is_symlink()
-  except FileNotFoundError:
-    return "missing"
-  except OSError as error:
-    return f"unreadable:lstat_symlink:{error.errno}"
-  try:
-    with path.open("rb") as stream:
-      hasher = hashlib.sha256()
-      for chunk in iter(lambda: stream.read(1048576), b""):
-        hasher.update(chunk)
+    if raw:
+      # Most headers fit in one read. Seed the digest with that chunk and
+      # keep reading through short reads until the descriptor reaches EOF.
+      descriptor = os.open(path, _READ_FLAGS)
+      try:
+        hasher = hashlib.sha256(os.read(descriptor, 64 << 10))
+        while chunk := os.read(descriptor, 64 << 10):
+          hasher.update(chunk)
+        return hasher.hexdigest()
+      finally:
+        os.close(descriptor)
+    with (path.open("rb") if check_parent else open(path, "rb")) as stream:
+      prefix_size = 64 << 10
+      initial = stream.read(prefix_size)
+      hasher = hashlib.sha256(initial)
+      # A short read from this blocking buffered file already reached EOF.
+      # Avoid a second read for the common case of small compiler headers.
+      if len(initial) == prefix_size:
+        for chunk in iter(lambda: stream.read(1048576), b""):
+          hasher.update(chunk)
       return hasher.hexdigest()
   except FileNotFoundError:
     return "missing"
@@ -47,61 +69,113 @@ def _content_hash(path, *, check_parent):
     return f"unreadable:open:{error.errno}"
 
 
-def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None):
-  root = Path(root)
+def _block_content_hash(path, workers):
+  if workers:
+    try:
+      from ._content_hash_native import hash_file_blocks
+      return hash_file_blocks(os.fsencode(path), workers)
+    except (ImportError, RuntimeError):
+      # Older extensions or unavailable worker affinities retain the same
+      # content identity. The portable reader also reads to EOF on a size race.
+      pass
+
+  def open_regular(name, flags):
+    return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+  try:
+    with open(path, "rb", opener=open_regular) as stream:
+      if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        return f"unreadable:open:{errno.EINVAL}"
+      length, blocks = 0, []
+      while chunk := stream.read(_BLOCK_BYTES):
+        length += len(chunk)
+        blocks.append(hashlib.sha256(chunk).digest())
+    digest = hashlib.sha256(b"vecops-sha256-blocks-v1\0" + length.to_bytes(8, "little"))
+    for block in blocks:
+      digest.update(block)
+    return digest.hexdigest()
+  except FileNotFoundError:
+    return "missing"
+  except OSError as error:
+    return f"unreadable:open:{error.errno}"
+
+
+def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False):
+  root = Path(root).absolute()
   try:
     root.resolve()
   except FileNotFoundError:
-    return ((str(root.absolute()), "missing"),)
+    return ((str(root), "missing"),)
   except OSError as error:
-    return ((str(root.absolute()), f"unreadable:resolve_root:{error.errno}"),)
+    return ((str(root), f"unreadable:resolve_root:{error.errno}"),)
   records = []
   large_files = []
+  bulk_files = []
+  # Small files mostly wait on open/read, so use at most two readers. Keep
+  # one CPU per reader on isolated Linux cores and within the build grant.
+  bulk_cpus = sorted(cpus)[:min(parallelism, 2)] if cpus is not None else []
+  can_batch = len(bulk_cpus) == 2
+  # Process large libraries one at a time on the same bounded CPU grant.
   pending = [root]
   while pending:
     directory = pending.pop()
     try:
-      directory.resolve()
-      directory.is_symlink()
       with os.scandir(directory) as entries:
         children = sorted(entries, key=lambda entry: entry.name)
     except FileNotFoundError:
-      records.append((str(directory.absolute()), "missing"))
+      records.append((str(directory), "missing"))
       continue
     except OSError as error:
-      records.append((str(directory.absolute()), f"unreadable:scandir:{error.errno}"))
+      records.append((str(directory), f"unreadable:scandir:{error.errno}"))
       continue
     for entry in children:
       if entry.name == "__pycache__":
         continue
-      path = Path(entry.path)
       try:
-        entry.is_symlink()
         # Directory links are never followed; file links retain content semantics.
         if entry.is_dir(follow_symlinks=False):
-          pending.append(path)
-        elif entry.is_file() and (suffixes is None or path.suffix in suffixes):
-          # This directory was resolved before scandir. Repeating that full
-          # ancestor walk for every header dominates large toolchain trees.
-          # Still lstat and read every leaf afresh; no timestamp/hash cache.
+          pending.append(entry.path)
+        elif entry.is_file():
+          if suffixes is not None and Path(entry.name).suffix not in suffixes:
+            continue
+          # scandir already classified the leaf. A fresh open follows a file
+          # symlink and reads its current target without another metadata probe.
           # Large Torch libraries are independent SHA256 streams. Parallelize
           # their reads, retaining the exact serial identity and a fresh scan
-          # on every call. Small header inventories stay on the serial path.
+          # on every call.
           size = 0
-          if parallelism > 1 and path.suffix in {".so", ".a", ".dylib"}:
+          if parallelism > 1 and entry.name.endswith((".so", ".a", ".dylib")):
             try:
               size = entry.stat().st_size
             except OSError:
               pass
-          if size >= 16 << 20:
-            large_files.append(path)
+          if block_hash:
+            workers = bulk_cpus if can_batch and size >= 16 << 20 else []
+            records.append((entry.path, _block_content_hash(entry.path, workers)))
+          elif size >= 16 << 20:
+            large_files.append(entry.path)
+          elif can_batch:
+            bulk_files.append(entry.path)
           else:
-            records.append((str(path.absolute()), _content_hash(path, check_parent=False)))
+            records.append((entry.path, _content_hash(entry.path, check_parent=False, raw=True)))
       except OSError as error:
-        records.append((str(path.absolute()), f"unreadable:stat:{error.errno}"))
+        records.append((entry.path, f"unreadable:stat:{error.errno}"))
+  if bulk_files:
+    digests = None
+    if len(bulk_files) >= _BULK_FILE_COUNT:
+      try:
+        from ._content_hash_native import hash_files
+        digests = hash_files([os.fsencode(path) for path in bulk_files], bulk_cpus)
+      except (ImportError, RuntimeError):
+        # Wheels without the optional reader and hosts that cannot run its
+        # workers still read and hash the same bytes via the portable path.
+        pass
+    if digests is None:
+      digests = (_content_hash(path, check_parent=False, raw=True) for path in bulk_files)
+    records.extend(zip(bulk_files, digests))
   if large_files:
     def read(path):
-      return str(path.absolute()), _content_hash(path, check_parent=False)
+      return path, _content_hash(path, check_parent=False)
     if len(large_files) == 1 or parallelism <= 1:
       records.extend(map(read, large_files))
     else:

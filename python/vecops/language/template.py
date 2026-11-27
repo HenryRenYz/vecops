@@ -132,6 +132,7 @@ class TemplateIR:
   recipe_id: str | None
   origin: str
   body: Any = None
+  translation_units: tuple[Path, ...] = ()
 
   def canonical(self):
     parameters = []
@@ -152,7 +153,7 @@ class TemplateIR:
         )
       else:
         parameters.append((parameter.name, "scalar", repr(annotation), repr(parameter.default), parameter.kind.name))
-    return (
+    canonical = (
       self.name,
       tuple(parameters),
       tuple(_canonical_value(value) for value in self.captures),
@@ -161,6 +162,7 @@ class TemplateIR:
       self.recipe_id,
       self.body.identity if self.body is not None else None,
     )
+    return (*canonical, tuple(map(str, self.translation_units))) if self.translation_units else canonical
 
 
 def _canonical_value(value: Any):
@@ -206,11 +208,15 @@ def template(
   compiler: Any = None,
   recipe_id: str | None = None,
   dependencies=(),
+  translation_units=(),
 ):
   """Capture a kernel without executing it: C++ source or source-parsed DSL.
 
   Explicit body references to aliased Const/DType values export every referenced
   name to source kernels, without renaming the shared annotation symbol.
+  With explicit C++ source, translation_units are additional files compiled
+  beside the adapter and linked into the same kernel artifact. Like dependencies,
+  relative paths are resolved beside the main source.
   """
   caller = inspect.currentframe().f_back
   local_scope = dict(caller.f_locals) if caller is not None else {}
@@ -286,7 +292,10 @@ def template(
       else Path(item).expanduser().resolve()
       for item in dependencies
     )
-    missing = [path for path in dependency_paths if not path.is_file()]
+    if translation_units and resolved is None:
+      raise ValueError("translation_units require an explicit C++ template source")
+    units = tuple((resolved.parent / Path(item).expanduser()).resolve() for item in translation_units) if resolved else ()
+    missing = [path for path in (*dependency_paths, *units) if not path.is_file()]
     if missing:
       raise FileNotFoundError(f"template dependency does not exist: {missing[0]}")
     origin = inspect.getsourcefile(target) or target.__code__.co_filename
@@ -305,6 +314,7 @@ def template(
       recipe_id,
       origin,
       body,
+      units,
     )
     return TemplateFunction(target, ir, compiler)
 

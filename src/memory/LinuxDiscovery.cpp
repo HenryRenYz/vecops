@@ -359,8 +359,21 @@ LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physic
                               {"cpu_groups", U{16}},
                               {"cores_per_group", U{38}},
                               {"hbm_mode", std::string("flat")}};
-    for (auto& d : result.descriptors)
-      d.labels.emplace("layout_profile", "lx2_flat");
+    std::string collective_nodes;
+    for (const auto node : hbm_nodes) {
+      if (!collective_nodes.empty())
+        collective_nodes += ',';
+      collective_nodes += std::to_string(node);
+    }
+    for (auto& descriptor : result.descriptors) {
+      descriptor.labels.emplace("layout_profile", "lx2_flat");
+      if (descriptor.backend == "linux_sdma") {
+        // The calibrated automatic copy policy applies to large flat-HBM
+        // transfers. Other placements may be selected explicitly by policy.
+        descriptor.labels.emplace("collective_min_bytes", std::to_string(8U << 20));
+        descriptor.labels.emplace("collective_numa_nodes", collective_nodes);
+      }
+    }
   } else {
     result.inventory.facts = {{"cpu_groups", static_cast<U>(p.cpu.size())}};
   }

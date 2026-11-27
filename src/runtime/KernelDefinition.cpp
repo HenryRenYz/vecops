@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 
@@ -99,11 +100,34 @@ std::string value_text(const SpecializationValue& value) {
   return dtype_name(std::get<DType>(value));
 }
 
+// Most bindings are valid. Retain enough information for an exact diagnostic
+// without building tensor/axis strings for every metadata check.
+struct BindingLocation {
+  std::string_view tensor;
+  std::string_view part;
+  std::optional<std::size_t> axis;
+
+  std::string text() const {
+    auto result = "tensor '" + std::string(tensor) + "' " + std::string(part);
+    if (axis)
+      result += "[" + std::to_string(*axis) + "]";
+    return result;
+  }
+};
+
+using RuntimeDimensions = std::map<std::string_view, std::int64_t, std::less<>>;
+
+bool same_expression(const ConstExpr& left, const ConstExpr& right) {
+  if (left.is_symbol() != right.is_symbol())
+    return false;
+  return left.is_symbol() ? left.symbol() == right.symbol() : left.fixed_value() == right.fixed_value();
+}
+
 Status bind_named(const KernelDef& definition, SpecializationValues& values, std::string_view name,
-                  SpecializationValue observed, std::string_view location) {
+                  SpecializationValue observed, const BindingLocation& location) {
   const auto declared = definition.values().find(name);
   if (declared == definition.values().end())
-    return invalid(std::string(location) + " references undeclared specialization value '" + std::string(name) + "'");
+    return invalid(location.text() + " references undeclared specialization value '" + std::string(name) + "'");
   const bool correct_type = declared->second == SpecializationType::ConstInt
                               ? std::holds_alternative<std::int64_t>(observed)
                               : std::holds_alternative<DType>(observed);
@@ -116,34 +140,36 @@ Status bind_named(const KernelDef& definition, SpecializationValues& values, std
   }
   if (existing->second != observed)
     return invalid("specialization value '" + std::string(name) + "' is " + value_text(existing->second) + ", but " +
-                   std::string(location) + " observed " + value_text(observed));
+                   location.text() + " observed " + value_text(observed));
   return Status::success();
 }
 
-Status validate_expr(const KernelDef& definition, const ConstExpr& expression, std::string_view location) {
+Status validate_expr(const KernelDef& definition, const ConstExpr& expression, const BindingLocation& location,
+                     std::string_view detail) {
   if (!expression.is_symbol())
     return Status::success();
   const auto found = definition.values().find(expression.symbol());
   if (found == definition.values().end() || found->second != SpecializationType::ConstInt)
-    return invalid(std::string(location) + " references undeclared or non-ConstInt symbol '" +
+    return invalid(location.text() + std::string(detail) + " references undeclared or non-ConstInt symbol '" +
                    std::string(expression.symbol()) + "'");
   return Status::success();
 }
 
 Result<std::int64_t> resolve_expr(const ConstExpr& expression, const SpecializationValues& values,
-                                  std::string_view location) {
+                                  const BindingLocation& location, std::string_view detail) {
   if (!expression.is_symbol())
     return expression.fixed_value();
   const auto found = values.find(expression.symbol());
   if (found == values.end())
-    return invalid(std::string(location) + " requires unresolved symbol '" + std::string(expression.symbol()) + "'");
+    return invalid(location.text() + std::string(detail) + " requires unresolved symbol '" +
+                   std::string(expression.symbol()) + "'");
   if (const auto* value = std::get_if<std::int64_t>(&found->second))
     return *value;
-  return invalid(std::string(location) + " requires an integer symbol");
+  return invalid(location.text() + std::string(detail) + " requires an integer symbol");
 }
 
 Status validate_dimension_expr(const KernelDef& definition, const DimensionExpr& expression,
-                               std::string_view location) {
+                               const BindingLocation& location) {
   std::size_t depth = 0;
   for (const auto& node : expression.nodes()) {
     switch (node.op) {
@@ -152,16 +178,16 @@ Status validate_dimension_expr(const KernelDef& definition, const DimensionExpr&
       break;
     case DimensionExpr::Op::ConstSymbol: {
       if (!identifier(node.symbol))
-        return invalid(std::string(location) + " has invalid ConstInt symbol '" + node.symbol + "'");
+        return invalid(location.text() + " has invalid ConstInt symbol '" + node.symbol + "'");
       const auto found = definition.values().find(node.symbol);
       if (found == definition.values().end() || found->second != SpecializationType::ConstInt)
-        return invalid(std::string(location) + " references undeclared or non-ConstInt symbol '" + node.symbol + "'");
+        return invalid(location.text() + " references undeclared or non-ConstInt symbol '" + node.symbol + "'");
       ++depth;
       break;
     }
     case DimensionExpr::Op::RuntimeSymbol:
       if (!identifier(node.symbol))
-        return invalid(std::string(location) + " has invalid runtime symbol '" + node.symbol + "'");
+        return invalid(location.text() + " has invalid runtime symbol '" + node.symbol + "'");
       ++depth;
       break;
     case DimensionExpr::Op::Add:
@@ -172,31 +198,31 @@ Status validate_dimension_expr(const KernelDef& definition, const DimensionExpr&
     case DimensionExpr::Op::Min:
     case DimensionExpr::Op::Max:
       if (depth < 2)
-        return invalid(std::string(location) + " has a malformed postfix expression");
+        return invalid(location.text() + " has a malformed postfix expression");
       --depth;
       break;
     }
   }
   if (depth != 1)
-    return invalid(std::string(location) + " has an empty or malformed postfix expression");
+    return invalid(location.text() + " has an empty or malformed postfix expression");
   return Status::success();
 }
 
 Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, const SpecializationValues& values,
-                                             const std::map<std::string, std::int64_t, std::less<>>& runtime_values,
-                                             std::string_view location) {
+                                             const RuntimeDimensions& runtime_values,
+                                             const BindingLocation& location) {
   std::vector<std::int64_t> stack;
   stack.reserve(expression.nodes().size());
   constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
   constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
   auto checked_add = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
     if ((right > 0 && left > maximum - right) || (right < 0 && left < minimum - right))
-      return invalid(std::string(location) + " overflows int64");
+      return invalid(location.text() + " overflows int64");
     return left + right;
   };
   auto checked_sub = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
     if ((right > 0 && left < minimum + right) || (right < 0 && left > maximum + right))
-      return invalid(std::string(location) + " overflows int64");
+      return invalid(location.text() + " overflows int64");
     return left - right;
   };
   auto checked_mul = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
@@ -204,7 +230,7 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
       (left > 0 && ((right > 0 && left > maximum / right) || (right < 0 && right < minimum / left))) ||
       (left < 0 && ((right > 0 && left < minimum / right) || (right < 0 && left < maximum / right)));
     if (overflow)
-      return invalid(std::string(location) + " overflows int64");
+      return invalid(location.text() + " overflows int64");
     return left * right;
   };
   for (const auto& node : expression.nodes()) {
@@ -215,19 +241,19 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
     if (node.op == DimensionExpr::Op::ConstSymbol) {
       const auto found = values.find(node.symbol);
       if (found == values.end() || !std::holds_alternative<std::int64_t>(found->second))
-        return invalid(std::string(location) + " requires unresolved ConstInt symbol '" + node.symbol + "'");
+        return invalid(location.text() + " requires unresolved ConstInt symbol '" + node.symbol + "'");
       stack.push_back(std::get<std::int64_t>(found->second));
       continue;
     }
     if (node.op == DimensionExpr::Op::RuntimeSymbol) {
       const auto found = runtime_values.find(node.symbol);
       if (found == runtime_values.end())
-        return invalid(std::string(location) + " requires unresolved runtime symbol '" + node.symbol + "'");
+        return invalid(location.text() + " requires unresolved runtime symbol '" + node.symbol + "'");
       stack.push_back(found->second);
       continue;
     }
     if (stack.size() < 2)
-      return invalid(std::string(location) + " has a malformed postfix expression");
+      return invalid(location.text() + " has a malformed postfix expression");
     const auto right = stack.back();
     stack.pop_back();
     const auto left = stack.back();
@@ -245,16 +271,16 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
       break;
     case DimensionExpr::Op::FloorDiv:
       if (right == 0)
-        return invalid(std::string(location) + " divides by zero");
+        return invalid(location.text() + " divides by zero");
       if (left == minimum && right == -1)
-        return invalid(std::string(location) + " overflows int64");
+        return invalid(location.text() + " overflows int64");
       result = left / right;
       if (left % right != 0 && ((left < 0) != (right < 0)))
         result = result.value() - 1;
       break;
     case DimensionExpr::Op::Mod:
       if (right == 0)
-        return invalid(std::string(location) + " takes modulo zero");
+        return invalid(location.text() + " takes modulo zero");
       if (left == minimum && right == -1) {
         result = std::int64_t{0};
         break;
@@ -279,33 +305,34 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
     stack.push_back(result.value());
   }
   if (stack.size() != 1)
-    return invalid(std::string(location) + " has a malformed postfix expression");
+    return invalid(location.text() + " has a malformed postfix expression");
   return stack.back();
 }
 
 Status observe_dimension(const KernelDef& definition, const DimensionDef& dimension, std::int64_t observed,
                          SpecializationValues& values, std::vector<SpecializationValue>& anonymous,
-                         std::map<std::string, std::int64_t, std::less<>>& dynamic_values, std::string_view location) {
+                         RuntimeDimensions& dynamic_values,
+                         const BindingLocation& location) {
   if (dimension.kind() == DimensionDef::Kind::Symbol)
     return bind_named(definition, values, dimension.symbol(), observed, location);
   if (dimension.kind() == DimensionDef::Kind::Const)
     anonymous.emplace_back(observed);
   if (dimension.kind() == DimensionDef::Kind::Dynamic && !dimension.symbol().empty()) {
-    const auto [position, inserted] = dynamic_values.emplace(dimension.symbol(), observed);
+    const auto [position, inserted] = dynamic_values.try_emplace(dimension.symbol(), observed);
     if (!inserted && position->second != observed)
       return invalid("runtime dimension '" + std::string(dimension.symbol()) + "' is " +
-                     std::to_string(position->second) + ", but " + std::string(location) + " observed " +
+                     std::to_string(position->second) + ", but " + location.text() + " observed " +
                      std::to_string(observed));
   }
   return Status::success();
 }
 
 Status validate_dimension(const DimensionDef& dimension, std::int64_t observed, const SpecializationValues& values,
-                          const std::map<std::string, std::int64_t, std::less<>>& runtime_values,
-                          std::string_view location) {
+                          const RuntimeDimensions& runtime_values,
+                          const BindingLocation& location) {
   if (dimension.kind() == DimensionDef::Kind::Fixed) {
     if (observed != dimension.fixed_value())
-      return invalid(std::string(location) + " must equal " + std::to_string(dimension.fixed_value()));
+      return invalid(location.text() + " must equal " + std::to_string(dimension.fixed_value()));
     return Status::success();
   }
   if (dimension.kind() == DimensionDef::Kind::Expression) {
@@ -313,27 +340,27 @@ Status validate_dimension(const DimensionDef& dimension, std::int64_t observed, 
     if (!expected)
       return expected.status();
     if (observed != expected.value())
-      return invalid(std::string(location) + " must equal " + std::to_string(expected.value()));
+      return invalid(location.text() + " must equal " + std::to_string(expected.value()));
     return Status::success();
   }
   if (dimension.kind() != DimensionDef::Kind::Dynamic)
     return Status::success();
 
-  auto alignment = resolve_expr(dimension.alignment(), values, std::string(location) + " alignment");
+  auto alignment = resolve_expr(dimension.alignment(), values, location, " alignment");
   if (!alignment)
     return alignment.status();
-  auto lower = resolve_expr(dimension.lower_bound(), values, std::string(location) + " lower bound");
+  auto lower = resolve_expr(dimension.lower_bound(), values, location, " lower bound");
   if (!lower)
     return lower.status();
-  auto upper = resolve_expr(dimension.upper_bound(), values, std::string(location) + " upper bound");
+  auto upper = resolve_expr(dimension.upper_bound(), values, location, " upper bound");
   if (!upper)
     return upper.status();
   if (alignment.value() <= 0 || !std::has_single_bit(static_cast<std::uint64_t>(alignment.value())))
-    return invalid(std::string(location) + " alignment must be a positive power of two");
+    return invalid(location.text() + " alignment must be a positive power of two");
   if (lower.value() > upper.value())
-    return invalid(std::string(location) + " lower bound exceeds its upper bound");
+    return invalid(location.text() + " lower bound exceeds its upper bound");
   if (observed < lower.value() || observed > upper.value() || observed % alignment.value() != 0)
-    return invalid(std::string(location) + " violates Dynamic<" + std::to_string(alignment.value()) + ", " +
+    return invalid(location.text() + " violates Dynamic<" + std::to_string(alignment.value()) + ", " +
                    std::to_string(lower.value()) + ", " + std::to_string(upper.value()) + ">");
   return Status::success();
 }
@@ -408,9 +435,9 @@ KernelDef::KernelDef(std::string name, std::vector<KernelParameterDef> parameter
 Status KernelDef::validate() const {
   if (name_.empty())
     return invalid("kernel definition name must not be empty");
-  std::set<std::string, std::less<>> parameter_names;
-  std::map<std::string, std::string, std::less<>> dynamic_symbols;
-  std::set<std::string, std::less<>> referenced_runtime_symbols;
+  std::set<std::string_view, std::less<>> parameter_names;
+  std::map<std::string_view, const DimensionDef*, std::less<>> dynamic_symbols;
+  std::set<std::string_view, std::less<>> referenced_runtime_symbols;
   for (const auto& parameter : parameters_) {
     const auto& parameter_name =
       std::visit([](const auto& item) -> const std::string& { return item.name; }, parameter);
@@ -434,43 +461,39 @@ Status KernelDef::validate() const {
       auto check_dimensions = [&](std::span<const DimensionDef> dimensions, std::string_view part) -> Status {
         for (std::size_t axis = 0; axis < dimensions.size(); ++axis) {
           const auto& dimension = dimensions[axis];
-          const auto location = "tensor '" + tensor->name + "' " + std::string(part) + "[" + std::to_string(axis) + "]";
+          const BindingLocation location{tensor->name, part, axis};
           if (dimension.kind() == DimensionDef::Kind::Symbol) {
             const auto found = values_.find(dimension.symbol());
             if (found == values_.end() || found->second != SpecializationType::ConstInt)
-              return invalid(location + " references undeclared or non-ConstInt symbol '" +
+              return invalid(location.text() + " references undeclared or non-ConstInt symbol '" +
                              std::string(dimension.symbol()) + "'");
           } else if (dimension.kind() == DimensionDef::Kind::Dynamic) {
-            if (auto status = validate_expr(*this, dimension.alignment(), location + " alignment"); !status.ok())
+            if (auto status = validate_expr(*this, dimension.alignment(), location, " alignment"); !status.ok())
               return status;
-            if (auto status = validate_expr(*this, dimension.lower_bound(), location + " lower bound"); !status.ok())
+            if (auto status = validate_expr(*this, dimension.lower_bound(), location, " lower bound"); !status.ok())
               return status;
-            if (auto status = validate_expr(*this, dimension.upper_bound(), location + " upper bound"); !status.ok())
+            if (auto status = validate_expr(*this, dimension.upper_bound(), location, " upper bound"); !status.ok())
               return status;
             if (!dimension.alignment().is_symbol() && !dimension.lower_bound().is_symbol() &&
                 !dimension.upper_bound().is_symbol()) {
               const auto alignment = dimension.alignment().fixed_value();
               if (alignment <= 0 || !std::has_single_bit(static_cast<std::uint64_t>(alignment)))
-                return invalid(location + " alignment must be a positive power of two");
+                return invalid(location.text() + " alignment must be a positive power of two");
               if (dimension.lower_bound().fixed_value() > dimension.upper_bound().fixed_value())
-                return invalid(location + " lower bound exceeds its upper bound");
+                return invalid(location.text() + " lower bound exceeds its upper bound");
             }
             if (!dimension.symbol().empty()) {
               if (!identifier(dimension.symbol()))
-                return invalid(location + " has invalid runtime dimension symbol '" + std::string(dimension.symbol()) +
+                return invalid(location.text() + " has invalid runtime dimension symbol '" + std::string(dimension.symbol()) +
                                "'");
               if (values_.contains(dimension.symbol()))
-                return invalid(location + " runtime dimension symbol '" + std::string(dimension.symbol()) +
+                return invalid(location.text() + " runtime dimension symbol '" + std::string(dimension.symbol()) +
                                "' conflicts with a specialization value");
-              const auto expression_text = [](const ConstExpr& value) {
-                return value.is_symbol() ? "@" + std::string(value.symbol())
-                                         : "#" + std::to_string(value.fixed_value());
-              };
-              const auto declaration = expression_text(dimension.alignment()) + "," +
-                                       expression_text(dimension.lower_bound()) + "," +
-                                       expression_text(dimension.upper_bound());
-              const auto [position, inserted] = dynamic_symbols.emplace(std::string(dimension.symbol()), declaration);
-              if (!inserted && position->second != declaration)
+              const auto [position, inserted] = dynamic_symbols.try_emplace(dimension.symbol(), &dimension);
+              const auto& declaration = *position->second;
+              if (!inserted && (!same_expression(declaration.alignment(), dimension.alignment()) ||
+                                !same_expression(declaration.lower_bound(), dimension.lower_bound()) ||
+                                !same_expression(declaration.upper_bound(), dimension.upper_bound())))
                 return invalid("runtime dimension symbol '" + std::string(dimension.symbol()) +
                                "' has conflicting Dynamic declarations");
             }
@@ -505,7 +528,7 @@ Status KernelDef::validate() const {
   }
   for (const auto& name : referenced_runtime_symbols)
     if (!dynamic_symbols.contains(name))
-      return invalid("dimension expression references undeclared runtime symbol '" + name + "'");
+      return invalid("dimension expression references undeclared runtime symbol '" + std::string(name) + "'");
   return Status::success();
 }
 
@@ -630,7 +653,7 @@ Result<BoundKernel> bind_kernel_call(const KernelDef& definition, const KernelCa
 
   // Phase one: infer all named symbols before resolving Dynamic expressions.
   std::vector<SpecializationValue> anonymous;
-  std::map<std::string, std::int64_t, std::less<>> dynamic_values;
+  RuntimeDimensions dynamic_values;
   for (std::size_t index = 0; index < definition.parameters().size(); ++index) {
     const auto* tensor_def = std::get_if<TensorDef>(&definition.parameters()[index]);
     if (tensor_def == nullptr)
@@ -651,7 +674,7 @@ Result<BoundKernel> bind_kernel_call(const KernelDef& definition, const KernelCa
       return invalid("tensor '" + tensor_def->name + "' has the wrong rank");
     if (!tensor_def->dtype.symbol().empty()) {
       auto status = bind_named(definition, values, tensor_def->dtype.symbol(), tensor->dtype,
-                               "tensor '" + tensor_def->name + "' dtype");
+                               {tensor_def->name, "dtype", std::nullopt});
       if (!status.ok())
         return status;
     } else if (tensor_def->dtype.anonymous()) {
@@ -660,12 +683,12 @@ Result<BoundKernel> bind_kernel_call(const KernelDef& definition, const KernelCa
     for (std::size_t axis = 0; axis < tensor->sizes.size(); ++axis) {
       auto status =
         observe_dimension(definition, tensor_def->shape[axis], tensor->sizes[axis], values, anonymous, dynamic_values,
-                          "tensor '" + tensor_def->name + "' shape[" + std::to_string(axis) + "]");
+                          {tensor_def->name, "shape", axis});
       if (!status.ok())
         return status;
       status =
         observe_dimension(definition, tensor_def->strides[axis], tensor->strides[axis], values, anonymous,
-                          dynamic_values, "tensor '" + tensor_def->name + "' stride[" + std::to_string(axis) + "]");
+                          dynamic_values, {tensor_def->name, "stride", axis});
       if (!status.ok())
         return status;
     }
@@ -705,11 +728,11 @@ Result<BoundKernel> bind_kernel_call(const KernelDef& definition, const KernelCa
         return invalid("tensor '" + tensor_def->name + "' has the wrong dtype");
       for (std::size_t axis = 0; axis < tensor.sizes.size(); ++axis) {
         auto status = validate_dimension(tensor_def->shape[axis], tensor.sizes[axis], values, dynamic_values,
-                                         "tensor '" + tensor_def->name + "' shape[" + std::to_string(axis) + "]");
+                                         {tensor_def->name, "shape", axis});
         if (!status.ok())
           return status;
         status = validate_dimension(tensor_def->strides[axis], tensor.strides[axis], values, dynamic_values,
-                                    "tensor '" + tensor_def->name + "' stride[" + std::to_string(axis) + "]");
+                                    {tensor_def->name, "stride", axis});
         if (!status.ok())
           return status;
       }

@@ -38,19 +38,24 @@ class Policy:
       raise ValueError('communication must be a TOML table')
     supported = {'algorithm', 'initial_capacity_bytes', 'relay_threshold_bytes', 'chunk_bytes',
                  'timeout_ms', 'calibration', 'copy_schedule', 'early_snapshot', 'minimum_gain',
-                 'stage_us', 'sync_warmup', 'sync_rounds'}
+                 'stage_us', 'sync_warmup', 'sync_rounds', 'sdma_min_bytes', 'sdma_cross_engine_only', 'sdma_numa_nodes'}
     if unknown := set(comm) - supported:
       raise ValueError(f'unsupported communication policy fields: {sorted(unknown)}')
     if comm.get('algorithm', 'auto') not in {'auto', 'flat'}:
       raise ValueError('unknown communication algorithm; automatic candidates require resource/cost evidence')
     if comm.get('copy_schedule', 'auto') not in {'auto', 'peer'}:
       raise ValueError('copy_schedule must be auto or peer')
-    if type(comm.get('early_snapshot', False)) is not bool:
-      raise ValueError('early_snapshot must be a bool')
+    for key in ('early_snapshot', 'sdma_cross_engine_only'):
+      if key in comm and type(comm[key]) is not bool:
+        raise ValueError(f'{key} must be a bool')
+    nodes = comm.get('sdma_numa_nodes', [])
+    if (not isinstance(nodes, list) or any(type(node) is not int or not 0 <= node <= 0xffffffff
+                                           for node in nodes) or len(set(nodes)) != len(nodes)):
+      raise ValueError('sdma_numa_nodes must be a list of distinct nonnegative Linux NUMA IDs')
     for key in ('initial_capacity_bytes', 'chunk_bytes', 'timeout_ms'):
       if key in comm and (type(comm[key]) is not int or comm[key] <= 0):
         raise ValueError(f'{key} must be a positive integer')
-    for key in ('relay_threshold_bytes', 'sync_warmup'):
+    for key in ('relay_threshold_bytes', 'sync_warmup', 'sdma_min_bytes'):
       if key in comm and (type(comm[key]) is not int or comm[key] < 0):
         raise ValueError(f'{key} must be a nonnegative integer')
     if type(comm.get('sync_rounds', 7)) is not int or not 3 <= comm.get('sync_rounds', 7) <= 31:
@@ -90,6 +95,7 @@ class Options:
   config: str | None = None
   threads: int = 0
   timeout_ms: int | None = None
+  sdma_progress_cpu: int = -1
 
   @classmethod
   def from_file(cls, path, **kwargs):

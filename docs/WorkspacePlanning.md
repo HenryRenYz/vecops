@@ -485,6 +485,9 @@ The native communicator's `provision_registered_capacity()` drains at a caller
 controlled cold boundary, proves that prior readers stopped, removes imported
 aliases, provisions the registered size/relay union, and waits for new peer
 mappings before returning. Its collective bool reports growth on any member.
+A rebuilt publication uses the registered size rounded to its mapping page,
+with the previous capacity as a lower bound. Eager growth still expands
+geometrically when the full set of requests is unknown.
 With `allow_growth=false`, a positive result reports that growth is needed,
 without replacing roots or aliases. A false result closes the existing mappings.
 `preparation_consensus(bool)` exchanges only preparation metadata. Both operations

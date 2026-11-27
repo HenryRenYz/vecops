@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+"""Tagged CPU messages progress independently of the collective queue."""
+from datetime import timedelta
+
+import pytest
+
+
+def _worker(rank, rendezvous, capacity, mode):
+    import torch
+    import torch.distributed as dist
+    from vecops import distributed, memory
+
+    torch.set_num_threads(2)
+    options = memory.native.LinuxRuntimeOptions()
+    options.capacity_directory = capacity
+    options.participant = f"p2p-rank-{rank}"
+    runtime = memory.Runtime.discover(options=options)
+    distributed.register_backend()
+    with memory.use_runtime(runtime):
+        dist.init_process_group("vecops", init_method="file://" + rendezvous,
+                                rank=rank, world_size=2, timeout=timedelta(seconds=20))
+        peer = 1 - rank
+        native = distributed.backend()
+        try:
+            if mode in {"abandon_dynamic", "abandon_prepared"}:
+                if mode == "abandon_prepared":
+                    distributed.prepare_point_to_point(8, 1 - rank)
+                    distributed.seal()
+                store = dist.distributed_c10d._get_default_store()
+                if rank:
+                    work = dist.irecv(torch.empty(2), peer, tag=4)
+                    store.set("p2p-recv-posted", "1")
+                    store.get("p2p-send-abandoned")
+                    with pytest.raises(RuntimeError, match="peer aborted"):
+                        work.wait()
+                else:
+                    store.get("p2p-recv-posted")
+                    work = dist.isend(torch.ones(2), peer, tag=4)
+                    del work
+                    store.set("p2p-send-abandoned", "1")
+                return
+            if mode == "mismatch":
+                if rank:
+                    work = dist.irecv(torch.empty(2), peer, tag=4)
+                    with pytest.raises(RuntimeError, match="dtype or size mismatch"):
+                        work.wait()
+                else:
+                    work = dist.isend(torch.ones(2, dtype=torch.int32), peer, tag=4)
+                    with pytest.raises(RuntimeError, match="peer aborted"):
+                        work.wait()
+                return
+            messages = [(7, 0), (9, 113), (7, 11), (7, 7)]
+            if mode == "graph":
+                from vecops.distributed import compile_recv, compile_recv_into, compile_send
+
+                shape = (32, 3)
+                edges = [(0, 1, 7, 384, torch.float32), (1, 0, 7, 384, torch.float32)]
+                distributed.prepare_point_to_point_edges(edges, graph_payloads=True)
+                x, y = torch.ones(shape), torch.ones(shape)
+
+                def produce(slot, a, b):
+                    torch.add(a, b, out=slot)
+
+                bridge = distributed.load_communication()
+                lowered_calls = {"p2p_send_add": 0, "p2p_recv_copy": 0}
+
+                def track(name):
+                    run = getattr(bridge, name)
+                    def measured(*args):
+                        lowered_calls[name] += 1
+                        return run(*args)
+                    setattr(bridge, name, measured)
+
+                for name in lowered_calls:
+                    track(name)
+
+                with pytest.raises(ValueError, match="outputs cannot alias"):
+                    compile_recv(peer, 7, shape, x.dtype, lambda slot: slot[1:], ())
+                with pytest.raises(ValueError, match="read-only"):
+                    compile_recv(peer, 7, shape, x.dtype, lambda slot: (slot.zero_(), None)[1], ())
+                with pytest.raises(ValueError, match="complete prepared payload"):
+                    compile_send(peer, 7, shape, x.dtype, lambda slot: None, ())
+
+                send, wait = compile_send(peer, 7, shape, x.dtype, produce, (x, y))
+                post, recv = compile_recv(peer, 7, shape, x.dtype, lambda slot: slot * 2, ())
+                distributed.seal()
+                saved = []
+                for value in (10, 20, 30):
+                    post()
+                    send(x.fill_(value + rank), y)
+                    saved.append(recv())
+                    wait()
+                for value, result in zip((10, 20, 30), saved):
+                    assert torch.equal(result, torch.full_like(x, 2 * (value + peer + 1)))
+                output = torch.empty((2, *shape))[1]
+                post_copy, recv_copy = compile_recv_into(peer, 7, output)
+                post_copy()
+                send(x.fill_(40 + rank), y)
+                recv_copy(output)
+                wait()
+                assert torch.equal(output, torch.full_like(x, 41 + peer))
+                assert lowered_calls == {"p2p_send_add": 4, "p2p_recv_copy": 1}
+                stats = distributed.statistics()
+                assert stats["p2p_graph_sends"] == stats["p2p_graph_receives"] == 4
+                assert stats["p2p_dynamic_allocations"] == 0
+                return
+            paired = mode == "paired"
+            prepared = mode == "prepared"
+            if paired:
+                edges = [(0, 1, 7, 8, torch.int32), (1, 0, 7, 8, torch.int32)]
+                with pytest.raises(RuntimeError, match="edge agreement failed"):
+                    distributed.prepare_point_to_point_edges(edges if rank == 0 else edges[:1])
+                distributed.prepare_point_to_point_edges(edges)
+                distributed.seal()
+                for value in (10, 20, 30):
+                    output = torch.empty(2, dtype=torch.int32)
+                    source = torch.full((2,), value + rank, dtype=torch.int32)
+                    receive = distributed.recv(output, peer, tag=7, async_op=True)
+                    send = distributed.send(source, peer, tag=7, async_op=True)
+                    assert receive.wait() is output
+                    assert receive.wait() is output
+                    assert send.wait() is source
+                    assert output.tolist() == [value + peer] * 2
+                stats = distributed.statistics()
+                assert stats["p2p_prepared_edges"] == 2
+                assert stats["p2p_prepared_sends"] == stats["p2p_prepared_receives"] == 3
+                assert stats["p2p_dynamic_allocations"] == 0
+                return
+            if prepared:
+                collective = torch.tensor([rank + 1.0])
+                dist.all_reduce(collective)  # keep the collective plan valid after seal.
+                distributed.prepare_point_to_point(113 * 4, len(messages))
+                distributed.seal()
+            for iteration in range(2 if prepared else 1):
+                received = [torch.empty(count, dtype=torch.int32) for _, count in messages]
+                recvs = [dist.irecv(tensor, peer, tag=tag)
+                         for tensor, (tag, _) in zip(received, messages)]
+                sends = [dist.isend(torch.full((count,), 100 * rank + i + 1000 * iteration,
+                                               dtype=torch.int32), peer, tag=tag)
+                         for i, (tag, count) in enumerate(messages)]
+                for work in reversed(recvs):
+                    work.wait()
+                    work.wait()
+                for work in reversed(sends):
+                    work.wait()
+                for i, tensor in enumerate(received):
+                    assert torch.equal(tensor, torch.full_like(tensor, 100 * peer + i + 1000 * iteration))
+            collective = torch.tensor([rank + 1.0])
+            dist.all_reduce(collective)
+            assert collective.item() == 3
+            stats = distributed.statistics()
+            runs = 2 if prepared else 1
+            assert stats["sends"] == stats["receives"] == len(messages) * runs
+            assert stats["p2p_send_bytes"] == stats["p2p_receive_bytes"] == 4 * 131 * runs
+            assert stats["p2p_staging_slots"] == (len(messages) if prepared else 0)
+            assert stats["p2p_dynamic_allocations"] == (0 if prepared else len(messages))
+        finally:
+            dist.destroy_process_group()
+            assert native.statistics()["shutdown_confirmed"]
+            assert sum(group.committed_bytes for group in runtime.snapshot().groups) == 0
+
+
+@pytest.mark.parametrize("mode", ["dynamic", "prepared", "paired", "graph", "mismatch", "abandon_dynamic", "abandon_prepared"])
+def test_tagged_point_to_point(tmp_path, mode):
+    import torch.multiprocessing as mp
+    from vecops.distributed import load_communication
+
+    load_communication()
+    mp.spawn(_worker, args=(str(tmp_path / "store"), str(tmp_path / "capacity"), mode),
+             nprocs=2, join=True)

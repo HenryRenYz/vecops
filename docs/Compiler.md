@@ -40,6 +40,11 @@ written directly to task artifact directories; no shared install step is
 required. `compile()` delegates to a one-task batch, so single and batch builds
 cannot diverge. Both entry points remain deliberately cache-independent.
 
+An opted-in `precompiled_header` is shared within the batch when the header
+path, architecture, compile properties and linked targets agree. Those
+targets use `VECOPS_PCH_BUILD` as their CMake export definition so they can
+share the same compiler invocation policy.
+
 `compile_kernel(kernel_file, definition, call)` is the source-kernel adapter:
 
 1. it binds the `KernelDef` and call metadata;
@@ -183,6 +188,18 @@ checked by the provider. Generated Torch bridges use the same staged/validated
 publication discipline. Prepared executables remain immutable snapshots; their
 execution path does not re-hash source. Cache-only readers consume existing
 attestations without running native tools or creating a build tree.
+
+A native source recipe can supply additional translation units. They are
+compiled as separate jobs under the existing build budget, with the generated
+`vecops_spec.h` on the same include path as the adapter. The compiler links all
+objects into one executable with one kernel entry and one dispatch registration.
+The compiler defines `VECOPS_SOURCE_HAS_TRANSLATION_UNITS` for such builds.
+
+For a Python batch of source kernels, the compiler releases a work-directory
+library after every consumer has opened its persistent cache entry. Generated
+sources, object files and build logs remain available. Compile-only consumers
+keep their work library. A failed publication keeps its work output for
+diagnosis.
 
 Callback lookup reuses digests of immutable Python code objects through an
 identity-keyed weak cache. Source location remains part of the digest, even

@@ -98,6 +98,42 @@ def test_sparse_event_indexes_and_planner_adapter_use_same_id_weights():
   assert _event_weights(duck) == {event.index: weights[event.id] for event in duck.events}
 
 
+def test_state_summary_drops_only_unreferenced_empty_events():
+  from vecops.planner import requirements_from_graph, storage_traffic
+
+  capture = graph.GraphCapture('state-only')
+  state = object()
+  metadata = graph.TensorMetadata((2,), (1,), 'float32', 'cpu',
+                                  element_size=4, logical_bytes=8)
+  with capture:
+    state_id = capture.tensor(state, metadata, storage_identity=('state', 0),
+                              storage_bytes=8, external=True)
+    discarded = capture.record_marker('operator', 'unrelated')
+    provenance = capture.record_marker('operator', 'state-origin')
+    loop = capture.declare_loop('sampled', 7)
+    for index in range(2):
+      with loop.iteration(index):
+        capture.record_marker('operator', 'independent')
+        capture.record_operator('operation', inputs=[(state, graph.AccessKind.read, 'state')], outputs=[])
+    loop.close()
+    final = capture.record_marker('operator', 'final-tick')
+  original = capture.finish()
+  original.tensors[state_id].producer_event = provenance.id
+  original.validate()
+
+  summary = original.state_access_summary()
+  loaded = graph.ExecutionGraph.from_planning_packet(summary.planning_packet())
+  kept = {event.id for event in loaded.events}
+  assert discarded.id not in kept
+  assert provenance.id in kept
+  assert loaded.events[-1].index == final.index
+  assert len(kept) < len(original.events)
+  weights = graph.event_execution_weights(original)
+  assert graph.event_execution_weights(loaded) == {key: weights[key] for key in kept}
+  assert requirements_from_graph(loaded) == requirements_from_graph(original)
+  assert storage_traffic(loaded) == storage_traffic(original)
+
+
 def test_open_loop_cannot_publish_a_partial_execution_weight_summary():
   capture = graph.GraphCapture('open')
   with capture:

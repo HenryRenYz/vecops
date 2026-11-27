@@ -11,6 +11,10 @@ import os
 from pathlib import Path
 
 
+def placement_configured() -> bool:
+  return bool(os.environ.get('VECOPS_NUMA_RULES'))
+
+
 def is_loader_copy(original: Path, mapped: Path) -> bool:
   """Prove both the v1 source association and byte identity of a mapped DSO.
 
@@ -18,7 +22,7 @@ def is_loader_copy(original: Path, mapped: Path) -> bool:
   caller must additionally prove all function addresses belong to this exact
   mapped object, retaining its NOLOAD handle (not open another runtime).
   """
-  if not os.environ.get('VECOPS_NUMA_PLACEMENT'):
+  if not placement_configured():
     return False
   configured = os.environ.get('VECOPS_NUMA_CACHE_DIR')
   if configured is None:

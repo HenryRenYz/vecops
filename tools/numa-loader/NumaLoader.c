@@ -29,6 +29,7 @@
 #define EXPORT __attribute__((visibility("default")))
 #define MAX_NODES 4096
 #define MAX_GROUPS 128
+#define MAX_RULES 128
 #define MAX_CPUS 262144
 #define WORDS (MAX_NODES / 64)
 typedef struct {
@@ -40,18 +41,17 @@ typedef struct {
 } Group;
 typedef struct {
   regex_t rx;
-  int set, empty;
-} Filter;
+  int match_path;
+  char* group; /* NULL means use the original object. */
+} Rule;
 typedef struct Object {
   char original[PATH_MAX], copy[PATH_MAX], tree[PATH_MAX];
   struct stat identity;
   struct Object* next;
 } Object;
-static Group groups[MAX_GROUPS];
-static unsigned ngroups;
-static Nodes online, cpu_nodes;
-static Filter filters[4]; /* include basename, exclude basename, include path, exclude path */
-static char root[PATH_MAX], group_name[MAX_NODES * 5], host[128];
+static Rule rules[MAX_RULES];
+static size_t nrules;
+static char root[PATH_MAX], host[128];
 static int enabled, verbose;
 static unsigned warnings;
 static Object* objects;
@@ -150,7 +150,7 @@ static int read_text(const char* path, char* out, size_t n) {
   out[r] = 0;
   return 1;
 }
-static int node_cpus(unsigned node, cpu_set_t* aff, size_t bytes, int* hit) {
+static int node_cpus(unsigned node, const cpu_set_t* aff, size_t bytes, unsigned* count) {
   char path[128], text[32768];
   snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpulist", node);
   if (!read_text(path, text, sizeof(text)))
@@ -173,8 +173,7 @@ static int node_cpus(unsigned node, cpu_set_t* aff, size_t bytes, int* hit) {
     any = 1;
     if (aff)
       for (unsigned c = a; c <= b; c++)
-        if (CPU_ISSET_S(c, bytes, aff))
-          *hit = 1;
+        *count += !!CPU_ISSET_S(c, bytes, aff);
     if (!*p)
       break;
     if (*p++ != ',')
@@ -183,52 +182,63 @@ static int node_cpus(unsigned node, cpu_set_t* aff, size_t bytes, int* hit) {
   }
   return any;
 }
-static int choose_group(void) {
+static int discover_cpu_nodes(Nodes* cpu_nodes) {
   char text[32768];
+  Nodes online;
   if (!read_text("/sys/devices/system/node/online", text, sizeof(text)) || !parse_nodes(text, &online))
-    return -1;
+    return 0;
   for (unsigned n = 0; n < MAX_NODES; n++)
     if (has(&online, n) && node_cpus(n, NULL, 0, NULL))
-      put(&cpu_nodes, n);
-  const char* placement = getenv("VECOPS_NUMA_PLACEMENT");
-  if (!placement || !*placement)
-    return -1;
-  if (strlen(placement) > 65536) {
-    warn_once(1, "placement too long");
-    return -1;
+      put(cpu_nodes, n);
+  return nonempty(cpu_nodes);
+}
+static int initial_nodes(const Nodes* cpu_nodes, Nodes* requested) {
+  const size_t bytes = CPU_ALLOC_SIZE(MAX_CPUS);
+  cpu_set_t* aff = CPU_ALLOC(MAX_CPUS);
+  if (!aff)
+    return 0;
+  CPU_ZERO_S(bytes, aff);
+  if (sched_getaffinity(0, bytes, aff)) {
+    CPU_FREE(aff);
+    return 0;
   }
-  char* copy = strdup(placement);
-  if (!copy)
-    return -1;
-  char* p = copy;
-  while (p) {
-    char* next = strchr(p, ';');
-    if (next)
-      *next++ = 0;
-    const char* start = p;
-    space(&start);
-    if (*start) {
-      Nodes set;
-      if (!parse_nodes(start, &set) || !subset(&set, &cpu_nodes))
-        warn_once(1, "invalid or non-CPU NUMA group");
-      else {
-        int duplicate = 0;
-        for (unsigned i = 0; i < ngroups; i++)
-          if (equal(&groups[i].nodes, &set))
-            duplicate = 1;
-        if (!duplicate) {
-          if (ngroups == MAX_GROUPS) {
-            free(copy);
-            warn_once(1, "too many NUMA groups");
-            return -1;
-          }
-          groups[ngroups++] = (Group){.nodes = set, .valid = 1};
-        }
+  unsigned counted = 0;
+  for (unsigned n = 0; n < MAX_NODES; n++)
+    if (has(cpu_nodes, n)) {
+      unsigned count = 0;
+      if (node_cpus(n, aff, bytes, &count) && count) {
+        put(requested, n);
+        counted += count;
       }
     }
-    p = next;
+  const unsigned allowed = CPU_COUNT_S(bytes, aff);
+  CPU_FREE(aff);
+  return counted == allowed && nonempty(requested);
+}
+static int choose_group(char* placement, const Nodes* cpu_nodes, const Nodes* requested,
+                        char group_name[MAX_NODES * 5]) {
+  Group groups[MAX_GROUPS];
+  unsigned ngroups = 0;
+  for (const char* start; (start = strsep(&placement, ";"));) {
+    space(&start);
+    if (!*start)
+      continue;
+    Nodes set;
+    if (!parse_nodes(start, &set) || !subset(&set, cpu_nodes)) {
+      warn_once(1, "invalid or non-CPU NUMA group");
+      continue;
+    }
+    unsigned i = 0;
+    while (i < ngroups && !equal(&groups[i].nodes, &set))
+      ++i;
+    if (i < ngroups)
+      continue;
+    if (ngroups == MAX_GROUPS) {
+      warn_once(1, "too many NUMA groups");
+      return 0;
+    }
+    groups[ngroups++] = (Group){.nodes = set, .valid = 1};
   }
-  free(copy);
   /* Compare all pairs, including already-conflicting groups; no order priority. */
   for (unsigned i = 0; i < ngroups; i++)
     for (unsigned j = i + 1; j < ngroups; j++)
@@ -236,96 +246,76 @@ static int choose_group(void) {
         groups[i].valid = groups[j].valid = 0;
         warn_once(2, "overlapping NUMA groups");
       }
-  const char* explicit_group = getenv("VECOPS_NUMA_GROUP");
-  Nodes requested = {0};
-  if (explicit_group) {
-    if (!parse_nodes(explicit_group, &requested)) {
-      warn_once(4, "invalid explicit group");
-      return -1;
-    }
-    for (unsigned i = 0; i < ngroups; i++)
-      if (groups[i].valid && equal(&requested, &groups[i].nodes))
-        return (int)i;
-    warn_once(4, "explicit group is not a valid placement group");
-    return -1;
-  }
-  size_t bytes = CPU_ALLOC_SIZE(MAX_CPUS);
-  cpu_set_t* aff = CPU_ALLOC(MAX_CPUS);
-  if (!aff)
-    return -1;
-  CPU_ZERO_S(bytes, aff);
-  if (sched_getaffinity(0, bytes, aff)) {
-    CPU_FREE(aff);
-    return -1;
-  }
-  unsigned counted = 0;
-  for (unsigned n = 0; n < MAX_NODES; n++)
-    if (has(&cpu_nodes, n)) {
-      int hit = 0;
-      node_cpus(n, aff, bytes, &hit);
-      if (hit)
-        put(&requested, n);
-      /* Check CPUs missing from readable topology as well as cross-group masks. */
-      if (hit) {
-        char path[128], buf[32768];
-        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/cpulist", n);
-        if (read_text(path, buf, sizeof(buf))) {
-          const char* q = buf;
-          space(&q);
-          while (*q) {
-            unsigned a, b;
-            if (!number(&q, MAX_CPUS, &a))
-              break;
-            b = a;
-            if (*q == '-') {
-              ++q;
-              if (!number(&q, MAX_CPUS, &b))
-                break;
-            }
-            for (unsigned c = a; c <= b; c++)
-              counted += !!CPU_ISSET_S(c, bytes, aff);
-            space(&q);
-            if (*q != ',')
-              break;
-            ++q;
-          }
-        }
-      }
-    }
-  unsigned allowed = CPU_COUNT_S(bytes, aff);
-  CPU_FREE(aff);
-  if (counted != allowed || !nonempty(&requested))
-    return -1;
-  for (unsigned i = 0; i < ngroups; i++)
-    if (groups[i].valid && subset(&requested, &groups[i].nodes))
-      return (int)i;
-  return -1;
-}
-static int setup_filters(void) {
-  const char* names[] = {"VECOPS_NUMA_INCLUDE", "VECOPS_NUMA_EXCLUDE", "VECOPS_NUMA_INCLUDE_PATH",
-                         "VECOPS_NUMA_EXCLUDE_PATH"};
-  for (int i = 0; i < 4; i++) {
-    const char* value = getenv(names[i]);
-    if (!value)
+  for (unsigned i = 0; i < ngroups; i++) {
+    const Nodes* nodes = &groups[i].nodes;
+    if (!groups[i].valid || !subset(requested, nodes))
       continue;
-    filters[i].set = 1;
-    filters[i].empty = !*value;
-    if (*value && regcomp(&filters[i].rx, value, REG_EXTENDED | REG_NOSUB)) {
-      warn_once(8, "invalid POSIX regular expression; redirection disabled");
-      return 0;
+    size_t at = 0;
+    for (unsigned n = 0; n < MAX_NODES; n++)
+      if (has(nodes, n))
+        at += (size_t)snprintf(group_name + at, MAX_NODES * 5 - at, "%s%u", at ? "," : "", n);
+    return 1;
+  }
+  return 0;
+}
+static int setup_rules(const char* text, const Nodes* cpu_nodes, const Nodes* requested) {
+  if (strlen(text) > 65536) {
+    warn_once(512, "placement rules too long");
+    return 0;
+  }
+  char* copy = strdup(text);
+  if (!copy)
+    return 0;
+  int active = 0;
+  char* save;
+  for (char* scope = strtok_r(copy, "\n", &save); scope; scope = strtok_r(NULL, "\n", &save)) {
+    if (nrules == MAX_RULES)
+      goto invalid;
+    char* pattern = strchr(scope, '\t');
+    if (!pattern)
+      goto invalid;
+    *pattern++ = '\0';
+    char* placement = strchr(pattern, '\t');
+    if (!placement)
+      goto invalid;
+    *placement++ = '\0';
+    if (!*pattern || !*placement || strchr(placement, '\t') ||
+        (strcmp(scope, "basename") && strcmp(scope, "path")))
+      goto invalid;
+    Rule* rule = &rules[nrules];
+    if (regcomp(&rule->rx, pattern, REG_EXTENDED | REG_NOSUB))
+      goto invalid;
+    ++nrules;
+    rule->match_path = !strcmp(scope, "path");
+    char group_name[MAX_NODES * 5];
+    if (strcmp(placement, "-") && choose_group(placement, cpu_nodes, requested, group_name)) {
+      rule->group = strdup(group_name);
+      if (!rule->group)
+        goto invalid;
+      active = 1;
     }
   }
-  return 1;
+  free(copy);
+  if (active)
+    return 1;
+  goto clear;
+invalid:
+  free(copy);
+  warn_once(512, "invalid placement rule; redirection disabled");
+clear:
+  while (nrules) {
+    Rule* rule = &rules[--nrules];
+    regfree(&rule->rx);
+    free(rule->group);
+    rule->group = NULL;
+  }
+  return 0;
 }
-static int match(int i, const char* s) {
-  return filters[i].set && !filters[i].empty && !regexec(&filters[i].rx, s, 0, NULL, 0);
-}
-static int selected(const char* path) {
-  const char* base = strrchr(path, '/');
-  base = base ? base + 1 : path;
-  if (match(1, base) || match(3, path))
-    return 0;
-  return !(filters[0].set || filters[2].set) || match(0, base) || match(2, path);
+static const char* object_group(const char* path, const char* base) {
+  for (size_t i = 0; i < nrules; i++)
+    if (!regexec(&rules[i].rx, rules[i].match_path ? path : base, 0, NULL, 0))
+      return rules[i].group;
+  return NULL;
 }
 static int private_dir(const char* path) {
   if (mkdir(path, 0700) && errno != EEXIST)
@@ -401,8 +391,8 @@ EXPORT unsigned int la_version(unsigned int version) {
   if (version == 0)
     return 0;
   verbose = getenv("VECOPS_NUMA_VERBOSE") && !strcmp(getenv("VECOPS_NUMA_VERBOSE"), "1");
-  int chosen = choose_group();
-  if (chosen < 0)
+  const char* policy = getenv("VECOPS_NUMA_RULES");
+  if (!policy || !*policy)
     return 0;
 #if defined(__aarch64__) && LAV_CURRENT < 2
   /* glibc BZ#26643: old AArch64 audit trampolines corrupt the indirect
@@ -414,11 +404,9 @@ EXPORT unsigned int la_version(unsigned int version) {
     return 0;
   }
 #endif
-  size_t at = 0;
-  for (unsigned i = 0; i < MAX_NODES; i++)
-    if (has(&groups[chosen].nodes, i))
-      at += (size_t)snprintf(group_name + at, sizeof(group_name) - at, "%s%u", at ? "," : "", i);
-  if (!setup_filters())
+  Nodes cpu_nodes = {0}, requested = {0};
+  if (!discover_cpu_nodes(&cpu_nodes) || !initial_nodes(&cpu_nodes, &requested) ||
+      !setup_rules(policy, &cpu_nodes, &requested))
     return 0;
   if (!setup_root()) {
     warn_once(16, "cache root is unavailable, non-private, or non-executable");
@@ -426,8 +414,7 @@ EXPORT unsigned int la_version(unsigned int version) {
   }
   enabled = 1;
   if (verbose)
-    dprintf(2, "[vecops-numa-loader] group=%s selection=%s cache=%s\n", group_name,
-            getenv("VECOPS_NUMA_GROUP") ? "explicit" : "initial-affinity", root);
+    dprintf(2, "[vecops-numa-loader] rules=%zu selection=initial-affinity cache=%s\n", nrules, root);
   return LAV_CURRENT;
 }
 static int same_version(const struct stat* a, const struct stat* b) {
@@ -590,7 +577,7 @@ static int valid_copy(const char* path, const struct stat* source, const char* d
   close(fd);
   return ok;
 }
-static Object* prepare(const char* path) {
+static Object* prepare(const char* path, const char* group_name) {
   int source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (source < 0)
     return NULL;
@@ -742,9 +729,10 @@ EXPORT char* la_objsearch(const char* name, uintptr_t* cookie, unsigned int flag
   }
   const char* base = strrchr(original, '/');
   base = base ? base + 1 : original;
-  if (bootstrap(base) || !selected(original))
+  const char* group = bootstrap(base) ? NULL : object_group(original, base);
+  if (!group)
     return translated_path ? stable_or_original(original, name) : (char*)name;
-  Object* o = prepare(original);
+  Object* o = prepare(original, group);
   if (o)
     return o->copy;
   return translated_path ? stable_or_original(original, name) : (char*)name;

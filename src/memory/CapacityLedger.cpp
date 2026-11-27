@@ -38,6 +38,10 @@ U& counter(PoolBudget& b, std::size_t i) {
   }
   throw std::invalid_argument("invalid capacity state");
 }
+class CapacityExhausted : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
 template <class F>
 auto checked(F&& f) -> Result<decltype(f())> {
   using T = decltype(f());
@@ -47,6 +51,8 @@ auto checked(F&& f) -> Result<decltype(f())> {
       return {};
     } else
       return {f()};
+  } catch (const CapacityExhausted& e) {
+    return {Error{"capacity_exhausted", e.what()}};
   } catch (const std::invalid_argument& e) {
     return {Error{"invalid_argument", e.what()}};
   } catch (const std::overflow_error& e) {
@@ -138,7 +144,8 @@ Result<std::shared_ptr<CapacityCharge>> CapacityGrant::commit(const std::string&
     const auto it = remaining_.find(id);
     require(it != remaining_.end() && it->second >= bytes, "commit exceeds grant");
     auto& group = state_->at(id);
-    require(group.system_available_bytes >= bytes, "physical free sample exhausted");
+    if (group.system_available_bytes < bytes)
+      throw CapacityExhausted("physical free sample exhausted");
     const U committed = add(group.committed_bytes, bytes), next = add(counter(group, i), bytes);
     // Construct ownership before changing counters, including shared_ptr's control
     // block. A construction failure must not run a charged destructor or leak a cap.
@@ -207,16 +214,18 @@ Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_impl(const std::m
       require(bytes, "zero capacity reservation");
       const auto& g = state_->at(id);
       const U used = add(g.committed_bytes, g.unbacked_reserved_bytes);
-      require(used <= g.hard_limit_bytes && bytes <= g.hard_limit_bytes - used, "hard capacity limit exceeded");
-      require(g.unbacked_reserved_bytes <= g.system_available_bytes &&
-                bytes <= g.system_available_bytes - g.unbacked_reserved_bytes,
-              "physical free capacity exceeded");
+      if (used > g.hard_limit_bytes || bytes > g.hard_limit_bytes - used)
+        throw CapacityExhausted("hard capacity limit exceeded");
+      if (g.unbacked_reserved_bytes > g.system_available_bytes ||
+          bytes > g.system_available_bytes - g.unbacked_reserved_bytes)
+        throw CapacityExhausted("physical free capacity exceeded");
     }
     for (const auto& c : state_->constraints) {
       U available = state_->remaining(c);
       for (const auto& id : c.capacity_groups)
         if (auto it = requests.find(id); it != requests.end()) {
-          require(it->second <= available, "shared domain capacity limit exceeded");
+          if (it->second > available)
+            throw CapacityExhausted("shared domain capacity limit exceeded");
           available -= it->second;
         }
     }

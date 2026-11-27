@@ -244,7 +244,7 @@ class CommunicationCompiler:
                                                 for k in range(levels)))
     return tuple(product((0, 1), repeat=levels))
 
-  def _stage(self, copies):
+  def _stage(self, copies, *, access_modes=('read', 'write')):
     """Project known copies onto the public scheduler, including path caps."""
     if self.native is None:
       from vecops.memory import native
@@ -265,6 +265,8 @@ class CommunicationCompiler:
       demands = []
       latency = 0.0
       for endpoint, mode in ((source, 'read'), (target, 'write')):
+        if mode not in access_modes:
+          continue
         if endpoint is None:
           missing.append(f'unobserved {mode} pool for rank {executor}')
           continue
@@ -308,6 +310,17 @@ class CommunicationCompiler:
       _value(native, 'CostContext', view_epoch=view.epoch, active=[], execution_slots={}, include_preparation=False))
     missing.extend(cost.missing_facts)
     return cost.total_us, tuple(dict.fromkeys(missing))
+
+  def estimate_shared_reads(self, ranks, pool_bytes):
+    """Estimate concurrent full reads of one resident shared placement."""
+    ranks = tuple(ranks)
+    if (not ranks or len(set(ranks)) != len(ranks)
+        or any(type(rank) is not int or not 0 <= rank < len(self.members) for rank in ranks)):
+      raise ValueError('shared placement requires distinct participating readers')
+    if not pool_bytes or any(type(count) is not int or count <= 0 for count in pool_bytes.values()):
+      raise ValueError('shared placement requires positive per-pool byte counts')
+    count = sum(pool_bytes.values())
+    return self._stage([(rank, pool_bytes, None, count) for rank in ranks], access_modes=('read',))
 
   def estimate(self, sizes, modes, *, input_pools=None, output_pools=None):
     size = len(self.members)

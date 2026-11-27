@@ -610,6 +610,9 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
       return fail_all(invalid("bound recipe does not carry a source kernel instantiation"));
     if (!fs::is_regular_file(recipe.source->kernel_file))
       return fail_all(invalid("kernel source does not exist: " + recipe.source->kernel_file.string()));
+    for (const auto& unit : recipe.source->translation_units)
+      if (!fs::is_regular_file(unit))
+        return fail_all(invalid("kernel translation unit does not exist: " + unit.string()));
     if (!recipe.source->validate_inputs.validate(before_build))
       return fail_all(invalid("kernel build inputs changed after elaboration; recreate the kernel"));
     batch_fingerprint = hash_text(batch_fingerprint, recipe.artifact_key);
@@ -647,6 +650,8 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
     fingerprint = hash_text(fingerprint, source.binding.specialization_key);
     fingerprint = hash_text(fingerprint, source.definition->canonical());
     fingerprint = hash_text(fingerprint, read_file(source.kernel_file));
+    if (!source.translation_units.empty())
+      fingerprint = hash_text(fingerprint, recipe.artifact_key);
     const auto identity = hex_hash(fingerprint);
 
     const auto input_directory = attempt / "tasks" / std::to_string(index) / "input";
@@ -671,9 +676,12 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
     if (parallel_jobs != 0)
       request.toolchain.parallel_jobs = parallel_jobs;
     request.sources = {input_directory / "vecops_adapter.cpp"};
+    request.sources.insert(request.sources.end(), source.translation_units.begin(), source.translation_units.end());
     request.include_directories = kernel_config_->include_directories;
     request.include_directories.push_back(input_directory);
     request.compile_definitions = kernel_config_->compile_definitions;
+    if (!source.translation_units.empty())
+      request.compile_definitions.emplace_back("VECOPS_SOURCE_HAS_TRANSLATION_UNITS=1");
     request.compile_options = kernel_config_->compile_options;
     request.link_directories = kernel_config_->link_directories;
     request.link_libraries = kernel_config_->link_libraries;

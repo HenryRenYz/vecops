@@ -118,7 +118,7 @@ def context(policy, members, threads, binary):
   return {'policy':policy.fingerprint,
           'members':[{k:v for k,v in member.items() if k not in {
               'threads','runtime','calibration','shared_page_profile','shared_page_error',
-              'shared_page_audit','shared_page_measure','shared_page_filter'}} for member in members],
+              'shared_page_audit','shared_page_measure','shared_page_measure_kinds','shared_page_filter'}} for member in members],
           'threads':[member.get('threads',threads) for member in members],
           'binary':binary,
           'runtime':[member['runtime'] if 'runtime' in member else runtime_signature() for member in members]}

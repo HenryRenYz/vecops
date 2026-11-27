@@ -174,7 +174,7 @@ def file_identity(path):
                         lambda: (str(path.absolute()), content_hash(path)), leaf=True)
 
 
-def tree_identity(path, suffixes=None):
+def tree_identity(path, suffixes=None, *, block_hash=False):
   from ._build_session import current_build_session, snapshot_value
   from ._watch import tree_hash
   path = Path(path).absolute()
@@ -182,8 +182,12 @@ def tree_identity(path, suffixes=None):
   session = current_build_session()
   parallelism = min(4, session.parallelism) if session is not None else 1
   cpus = session.hash_cpus() if session is not None else None
-  return snapshot_value('tree', (str(path), suffixes),
-      lambda: tree_hash(path, suffixes, parallelism=parallelism, cpus=cpus), leaf=True)
+  key = (str(path), suffixes)
+  if block_hash:
+    key += ('sha256-blocks-v1',)
+  return snapshot_value('tree', key,
+      lambda: tree_hash(path, suffixes, parallelism=parallelism, cpus=cpus,
+                        block_hash=block_hash), leaf=True)
 
 
 def implementation_identity():
@@ -364,22 +368,29 @@ def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=N
 
   sdk, _ = _sdk()
   base = Path(definition_cwd).resolve() if definition_cwd is not None else Path.cwd().resolve()
-  roots = tuple((Path(p) if Path(p).is_absolute() else base / p).resolve() for p in include_dirs)
+  def resolve(path):
+    return (base / path).resolve()
+
   from ._build_session import current_build_session, snapshot_value
   session = current_build_session()
+  paths = (source, *dependencies, *include_dirs)
   if session is not None:
-    paths = (source, *dependencies, *include_dirs)
     def resolutions():
-      return (tuple(str((Path(p) if Path(p).is_absolute() else base / p).resolve()) for p in paths),
+      return (tuple(str(resolve(p)) for p in paths),
               tuple(str(Path(p).resolve()) for p in inventory_excludes))
-    snapshot_value('source-resolution', (str(base), paths, tuple(inventory_excludes)), resolutions, leaf=True)
+    resolved, excluded = snapshot_value(
+        'source-resolution', (str(base), paths, tuple(inventory_excludes)), resolutions, leaf=True)
+    resolved = tuple(map(Path, resolved))
+    excluded = set(map(Path, excluded))
+  else:
+    resolved = tuple(map(resolve, paths))
+    excluded = {Path(path).resolve() for path in inventory_excludes}
+  split = 1 + len(dependencies)
+  roots = resolved[split:]
+  sdk_headers = sdk / "include"
   visited, inputs = set(), []
 
   def visit(path):
-    path = Path(path)
-    if not path.is_absolute():
-      path = base / path
-    path = path.resolve()
     if path in visited:
       return
     visited.add(path)
@@ -391,7 +402,8 @@ def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=N
       # Only quoted includes search the including file's directory. In
       # particular, an unrelated sibling must not hide an angle include
       # selected from the implicit cwd search root whose inventory we omit.
-      search = (path.parent, *roots, sdk / "include") if delimiter == '"' else (*roots, sdk / "include")
+      search = (path.parent, *roots, sdk_headers) if delimiter == '"' else (*roots, sdk_headers)
+      found = None
       if session is not None:
         def resolution(search=search, name=name):
           candidates = []
@@ -402,38 +414,53 @@ def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=N
             if exists:
               break
           return tuple(candidates)
-        snapshot_value('include-search', (tuple(map(str, search)), name), resolution, leaf=True)
-      for include_base in search:
-        candidate = include_base / name
-        if candidate.is_file():
-          if not candidate.resolve().is_relative_to(sdk / "include"):
-            visit(candidate)
-          break
+        candidates = snapshot_value('include-search', (tuple(map(str, search)), name), resolution, leaf=True)
+        if candidates and candidates[-1][1]:
+          found = Path(candidates[-1][2])
+      else:
+        for include_base in search:
+          candidate = include_base / name
+          if candidate.is_file():
+            found = candidate.resolve()
+            break
+      if found is not None and not found.is_relative_to(sdk_headers):
+        visit(found)
 
-  visit(source)
-  for dependency in dependencies:
-    visit(dependency)
-  excluded = {Path(path).resolve() for path in inventory_excludes}
+  for path in resolved[:split]:
+    visit(path)
   inventories = tuple(tree_identity(root) for root in roots if root not in excluded)
   return (tuple(sorted(inputs)), inventories)
 
 
 def include_roots(compiler):
+  """Reuse a compiler policy's search roots until the next build checkpoint."""
+  from ._build_session import snapshot_value
+  from ._compiler import _INCLUDE_PATH_ENV
+
+  base = compiler.definition_cwd
+  directories = tuple(compiler.include_dirs)
+  flags = tuple(compiler.cflags)
+  cxxflags = compiler.environment.get("CXXFLAGS", "")
+  environment_paths = tuple(compiler.environment[name] for name in _INCLUDE_PATH_ENV)
+  key = (base, directories, flags, cxxflags, environment_paths)
+  # Canonical paths can change when a symlink in a search directory changes.
+  # Re-resolve the original policy at every checkpoint, including cache hits.
+  return snapshot_value('include-roots', key, lambda: _include_roots(*key), leaf=True)
+
+
+def _include_roots(base, directories, flags, cxxflags, environment_paths):
   from shlex import split
 
   from ._compiler import _absolute_include_path, _normalize_include_flags
 
-  base = compiler.definition_cwd
-  roots = list(compiler.include_dirs)
-  flags = (*split(compiler.environment.get("CXXFLAGS", "")), *compiler.cflags)
-  arguments = iter(_normalize_include_flags(flags, base))
+  roots = list(directories)
+  arguments = iter(_normalize_include_flags((*split(cxxflags), *flags), base))
   for arg in arguments:
     if arg in ("-I", "-isystem", "-iquote", "-idirafter"):
       roots.append(Path(next(arguments)))
     elif arg.startswith("-I") and len(arg) > 2:
       roots.append(Path(arg[2:]))
-  for variable in ("CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH"):
-    value = compiler.environment[variable]
+  for value in environment_paths:
     if value:
       roots.extend(Path(_absolute_include_path(path, base)) for path in value.split(os.pathsep))
   return tuple(dict.fromkeys(roots))

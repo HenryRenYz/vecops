@@ -35,6 +35,8 @@ struct LinuxRuntimeOptions {
   // Empty selects an independent process runtime. Multi-process launchers must
   // supply the same directory and limits before any root allocation.
   std::optional<std::string> capacity_directory;
+  // Free physical headroom excluded from direct, graph and arena admission.
+  std::map<std::string, std::uint64_t> group_min_free_bytes;
   RuntimeCounts runtime_counts; // explicit template runtime counts; local roots default to one
   std::shared_ptr<const Calibration> calibration; // compiled against the complete physical template
   CalibrationControls calibration_controls; // actual workload controls, never inferred from grants

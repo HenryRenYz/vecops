@@ -99,6 +99,8 @@ struct BoundKernelRecipe {
     /** Cold-build validation before compilation and before cache publication.
      * Never invoked by match/bind or a prepared executable's execution path. */
     BuildInputValidator validate_inputs;
+    /** @brief Sources compiled alongside the generated adapter for this specialization. */
+    std::vector<std::filesystem::path> translation_units;
   };
   /** @brief Present only when a provider can compile this recipe from source. */
   std::shared_ptr<const SourceInstantiation> source;
@@ -141,9 +143,11 @@ public:
    * Must not retain argument references or mutate tensor storage.
    */
   [[nodiscard]] virtual Result<BoundKernelRecipe> bind(const KernelCall& call) const = 0;
+  /** @brief Match and bind a candidate, preserving both operations' status semantics. */
+  [[nodiscard]] virtual Result<BoundKernelRecipe> bind_if_applicable(const KernelCall& call) const;
 };
 
-/** @brief Recipe for one compiler-managed C++ file defining `__kernel__`. */
+/** @brief Recipe for a compiler-managed C++ entry and its optional translation units. */
 class SourceKernelRecipe final : public KernelRecipe {
 public:
   /**
@@ -159,6 +163,14 @@ public:
   SourceKernelRecipe(std::string id, std::filesystem::path kernel_file, std::shared_ptr<const KernelDef> definition,
                      std::string source_fingerprint = {}, SpecializationValues default_values = {},
                      std::function<bool()> validate_inputs = {});
+  /** @brief Compile extra sources with the same specialization and link one artifact.
+   *
+   * Relative translation-unit paths are relative to kernel_file. A supplied
+   * fingerprint and validator must attest the complete ordered source set.
+   */
+  SourceKernelRecipe(std::string id, std::filesystem::path kernel_file, std::shared_ptr<const KernelDef> definition,
+                     std::string source_fingerprint, SpecializationValues default_values,
+                     std::function<bool()> validate_inputs, std::vector<std::filesystem::path> translation_units);
 
   /** @copydoc KernelRecipe::id */
   [[nodiscard]] std::string_view id() const override {
@@ -168,6 +180,8 @@ public:
   [[nodiscard]] Status match(const KernelCall& call) const override;
   /** @copydoc KernelRecipe::bind */
   [[nodiscard]] Result<BoundKernelRecipe> bind(const KernelCall& call) const override;
+  /** @copydoc KernelRecipe::bind_if_applicable */
+  [[nodiscard]] Result<BoundKernelRecipe> bind_if_applicable(const KernelCall& call) const override;
   /** @brief Return the shared immutable declarative interface. */
   [[nodiscard]] const KernelDef& definition() const {
     return *definition_;
@@ -178,12 +192,16 @@ public:
   }
 
 private:
+  [[nodiscard]] Result<BoundKernel> bind_arguments(const KernelCall& call) const;
+  [[nodiscard]] Result<BoundKernel> match_arguments(const KernelCall& call) const;
+  [[nodiscard]] BoundKernelRecipe make_recipe(BoundKernel binding) const;
   std::string id_;
   std::filesystem::path kernel_file_;
   std::shared_ptr<const KernelDef> definition_;
   std::string source_fingerprint_;
   SpecializationValues default_values_;
   BuildInputValidator validate_inputs_;
+  std::vector<std::filesystem::path> translation_units_;
 };
 
 /**

@@ -203,7 +203,9 @@ when the annotation omits it.
 Template annotations and external values referenced in the template body are
 captured as C++ specialization values. A bare reference in the ignored body is
 therefore the explicit way to capture a value which does not occur in an
-annotation. The body is never executed for a source template. `T.compile`
+annotation. The body is never executed for a source template.
+
+`T.compile`
 exports every referenced name when multiple `T.Const`/`T.DType` variables alias
 the same value (for example, `NativeA = NativeB = T.DType("float16")`). These
 names still reference the original value: shared annotation identities and
@@ -227,6 +229,12 @@ The resulting requests use the existing `vecops.compile_batch()` shared CMake
 build graph, so distinct captured configurations remain distinct targets while
 duplicates are removed. This is the supported batch-compilation boundary for
 the first migration stage.
+
+Pass `translation_units=(...)` to a C++ source template to compile companion
+source files with the same specialization and link them into one executable.
+Relative paths are resolved beside the entry source. Each companion and its
+include closure contributes to cache identity, and saved preparation recipes
+retain the list. Use `dependencies` for inputs that should only be tracked.
 
 ### Source-less vector kernels
 
@@ -1840,6 +1848,180 @@ graph facts without repeating the planning algorithm.
 observed operator access. It extends the tensor and its complete alias storage
 group to graph exit without classifying the value as a model output.
 
+### Invocation-scoped value caching
+
+```python
+@graph.cache_scope("forward")
+def forward(x, n):
+  @graph.cacheable(scope="forward")
+  def conditioning():
+    return x.square()
+
+  out = x
+  for _ in range(n):
+    out = out + conditioning()
+  return out
+```
+
+`with graph.cache_scope("forward"):` opens the same kind of scope. A producer
+with no `scope=` uses the innermost active scope, including anonymous scopes,
+and calls through when there is no scope. An explicit name selects the nearest
+active scope of that name. A missing named scope raises. Scopes release
+their values on normal or exceptional exit. A scope can span a loop or
+be opened explicitly inside its body.
+
+Each decorated producer has one last-result slot per scope. Nested Python
+functions recreated at the same declaration share the slot. The default
+dependencies are bound arguments, closure cells and direct globals known at
+decoration. Use `key=("x", "weight")` to name the complete varying dependency
+set explicitly. Unsupported keys call the producer directly. Supported keys
+include immutable scalar values, tuples, frozen dataclasses with supported
+fields, and strided Torch tensors with concrete metadata. A matching inferred
+`self` is covered by an explicit `namespace=self`.
+
+Keep producers pure and cached results read-only. Hidden dependencies, module
+attributes, execution modes, and writes that bypass the graph and Torch version
+counters belong to the caller's scope contract. For example, start a new scope
+after an unrecorded write to a tensor created in inference mode. The graph
+compares recorded writes to the same logical storage, including recognized
+aliases. A capture starts its own empty slots even if it runs inside an
+existing eager scope.
+
+An empty slot goes directly to the producer. A linear trace retains each
+result through the scope or its replacement and records the producer only
+on misses. Native replay executes that recorded tensor program directly.
+Each separately prepared graph specializes its own observed capture path.
+
+`CacheBindings.bind(producer, value, *args, **kwargs)` supplies an already
+prepared read-only result. The arguments are the same ones the decorated
+producer will receive, so cache hits still check the current dependencies
+and captured writes. Enter the consuming scope with those bindings. This
+lets a separate initializer produce a tensor that the body looks up through
+the ordinary `cacheable` API.
+
+`graph.ResidentStateFacts.from_graph(graph)` summarizes the observed
+read-only resident buffers, model-state storage aliases, bytes, and weighted
+accesses. Its versioned packet contains no process-local binding or placement
+decision.
+
+### Prepared Torch models
+
+`vecops.graph.prepared.PreparedSession` owns regional recording, native
+workspace observation, joint capacity admission, current-process bindings,
+executor construction, and teardown. Declare recurrent regions with
+`current_session().call(name, owner, function, *args, ...)` inside the model
+and enter `session.scope(prepare=True)` to call
+`session.prepare_metadata_model(model, example)`. Enter `session.scope()`
+for each inference. The scope owns initializer values for that invocation.
+Named `memory_phase` contexts can bound native workspace leases when both
+recording and inference observe the same order.
+
+`SessionPolicy` supplies application-specific runtime identity, pool
+selection, execution contexts and RNG state. Applications with distributed
+metadata continuation can use `MetadataRegions` and `RegionCapturePolicy`
+from `vecops.graph.metadata_regions` to describe and restore their context
+and communicator symbols. A `TemplateStore` accepts a validated identity
+chosen by the application, so it can save templates and sidecar lowering
+recipes without embedding current addresses. With that identity supplied,
+the same preparation entry point selects cold recording or warm restore.
+
+### Structured CPU loops
+
+`graph.scan(body, carry, xs=None, *, length=None, dim=0, reverse=False, indexed=False)`
+returns the final carry. Supply `length` for a recurrence without inputs. With
+`xs`, each Tensor leaf is sliced along `dim` as a view. The body receives the
+carry and one input row. Set `indexed=True` to prepend the current row index.
+`graph.ScanRows((row0, row1, ...))` supplies existing per-layer Tensor pytrees
+without stacking their storage.
+
+Layer metadata reuse in an active FakeTensor recording binds the tensors used
+by the layer and checks their geometry and storage aliases. Historical
+predecessors referenced only through the alias chain are recorded as metadata
+on the storage bound by a live operand. Their original Tensor objects can expire
+before the layer boundary is recorded. Declared read-only layer state can
+select a different row of packed storage with matching geometry. All bound
+views of that storage must agree on the displacement. Views created by the
+layer must use relative operators such as reshape. The layer contract must
+account for any Python decisions that depend on the physical offset.
+
+The eager adapter runs the body in Python and records loop boundaries in an
+active semantic capture. Use `compile_structured_loop` to stage the body once
+as a native loop. This can also reuse a single captured layer for different
+weights when the layer takes them as explicit operands:
+
+```python
+def build(builder, initial, *weights):
+  def step(carry, weight):
+    result, = builder.call(layer_replay, carry, weight)
+    return result
+
+  return (graph.scan(step, initial, graph.ScanRows(weights)),)
+
+replay = graph.compile_structured_loop(build, inputs=(initial, *weights))
+result, = replay(initial, *weights)
+```
+
+In a managed `GraphCapture`, set `structured_replay=True` on a scan to try
+folding its fully observed tape into one native loop. Lowering compares the
+operator contracts and dataflow of all iterations. The runtime selects the
+existing per-layer tensor and native plan bindings while passing carry in
+the same interpreter. The memory program still owns the original placements
+and storage lifetimes. The folded form retains resident islands inside the
+body and can rotate out-style plans across the iteration boundary so that a
+tail and the next head still run on one resident team. Incompatible rows and
+unsupported island boundaries keep the existing execution.
+`replay.allocator_policy["structured_scans"]` reports whether lowering
+accepted each annotated loop.
+
+Rows bound to the same linear replay need a common pytree and Tensor metadata,
+including storage offsets and extent. Stacked Tensor inputs may have different
+row offsets. In a region without structured cache slots, a TorchScript body
+with individual Tensor operands can consume those views directly.
+
+`graph.compile_structured_loop(build, inputs=N)` stages a single native
+program from linear `TorchReplay` fragments. `build` receives a builder and
+`N` symbolic Tensor arguments and returns a tuple of Tensor values.
+`repeat(count, carry, body)` stages the body once with an integer induction
+variable and a tuple of Tensor carries. `when` stages two alternative
+regions with matching Tensor results. Each invoked fragment retains its
+native input-layout and alias checks.
+
+A fragment may use planned scratch when all its outputs return explicit
+invocation operands. Callers can pass two disjoint destination buffers to
+alternate the carry across iterations. A result from the fragment's own
+scratch or borrowed output arena is rejected. Scan rows can combine fixed
+Tensor state with invocation operands such as these destination buffers.
+
+`builder.cache(producer, *keys)` declares a slot and returns a lookup
+callable. The producer takes Tensor bindings fixed at declaration, returns
+one Tensor, and must be pure. The slot is initially empty and fills at the
+first actual lookup. A slot declared inside a loop body starts empty on
+each entry to that body. Fragment writes to input or captured storage
+invalidate active slots, including writes through aliases. A lookup
+dominated by a fresh declaration or invalidation emits only the producer.
+Slots and their Tensor values belong to one replay invocation.
+
+For example, with one precompiled producer and one precompiled consumer:
+
+```python
+def build(builder, invariant, initial):
+  lookup = builder.cache(producer, invariant)
+
+  def body(i, carry):
+    return builder.when(builder.equal(i, 0),
+                        lambda: carry,
+                        lambda: builder.call(consumer, *carry, lookup()))
+
+  return builder.repeat(4, (initial,), body)
+
+replay = graph.compile_structured_loop(build, inputs=2)
+result, = replay(invariant, initial)
+```
+
+The structured program currently accepts all-Tensor, independently owned
+linear replay fragments. Integrations assemble these regions explicitly
+and keep their effects visible to the fragment captures.
+
 ### Native CPU replay from the same GraphCapture
 
 `GraphCapture` also records a real eager invocation into an executable tensor
@@ -2070,6 +2252,21 @@ Integer-offset packing reuses only compatible placements with nonoverlapping
 lifetimes. Weighted page patterns retain their stripe phase; exported and
 independently mapped buffers receive exclusive page envelopes.
 
+For an explicitly exported, read-only buffer, `BufferRequirement.shared_stripe_bytes`
+opts into automatic striping alongside whole-buffer single-pool candidates. Declare
+the eligible `allowed_pools`, executable `consumers`, full-buffer read traffic,
+`sharing_contract`, and `export_to`. The named participant must be the producer.
+The planner compares the modeled access cost of even and capacity-weighted stripes
+with the whole-buffer choices. It uses distinct physical capacity groups in one
+address space and accounts for each group's limits and overlapping caps. The stripe
+size is a minimum and can grow to meet the backend page quantum or bound mapping
+metadata. Use an explicit `PlacementPlan` to require a fixed stripe cycle. The
+recipe represents one shared allocation; publishing it and retiring peer mappings
+follow the declared sharing protocol. A publication planner can supply
+`shared_read_cost(requirement, placement)` using joint reader facts. A cost model
+can inspect remote readers without adding those readers to the runtime grant.
+The estimate describes the declared access traffic and requires workload calibration.
+
 `compile_model(programs, calls, serialized=True)` jointly compiles multiple graph
 calls. `ProgramCall.bindings` links local storage identities to model identities,
 including producer outputs, consumer inputs and retained state. Transient peaks
@@ -2161,6 +2358,18 @@ resource graph, capacity authority, arenas, mappings and completion service.
 `Runtime.open(hardware_file, policy_file=...)` binds a machine-independent TOML
 template to current backend inventory and process grants. `Runtime.discover()`
 provides a generic Linux CPU topology when no template is selected.
+`Runtime.policy_configured` reports whether the runtime was opened with an
+application policy file. A policy can set `[arena].group_min_free_fraction`
+to exclude free physical headroom independently in each capacity group of its
+configured domains. For example, `0.10` keeps 10% of each group's capacity
+outside new backing admission. The shared authority subtracts outstanding
+reservations from the remaining physical headroom. An arena exposes its
+authorized pools in fallback order through `allowed_pools`; a request can
+prefer one of them and restrict its candidates. `[arena].allow_domain_fallback`
+defaults to true. `Pool.allocation_pools()` exposes the effective candidate
+order, and a request may disable fallback. `Pool.empty(..., allow_split=True)`
+admits fresh ranges under that same policy and maps them as one contiguous
+tensor. `Runtime.pool_for()` resolves the arena for a preferred pool.
 
 ```python
 from vecops import memory
@@ -2176,6 +2385,12 @@ retain already charged roots, and suballocations do not reenter global capacity
 admission. Tensor storage and aliases keep their native allocation alive.
 `Runtime.contract()` returns immutable resource/grant/policy facts for prepared
 artifact guards, excluding addresses, current free capacity and epochs.
+During a model preparation, storage IDs and call lifetimes are linked once.
+Resource-growth and admission retries use the same linked model with freshly
+validated placement and capacity budgets.
+Configuring a graph plan's communication placement returns the storage IDs
+consulted by its transport providers, so applications can keep those
+placements valid until the plan is bound and executed.
 See [Memory](Memory.md) for C++ ownership, sharing and mapping contracts.
 
 ## Kernel inspection, diagnostics and profiling
@@ -3148,6 +3363,16 @@ to select a resident provider; the ordinary Torch provider may expose logical
 tasks only and therefore use synchronous individual grids. Replay keeps native
 plan leases, not Python source callbacks. Unconverted sources continue using
 the existing native boxed path.
+Metadata-only lowering records the ordered external bindings and factory slots.
+Executor construction reuses those logical IDs and binds each graph's live
+storage views. Graph-owned native leases bypass the managed eager registry,
+which continues to validate the operator of origin for eager registrations.
+Persistent metadata templates can use versioned compact graph rows. Tensor
+geometry and lexical scopes are interned on disk, and decoding reconstructs
+and validates the same graph. Legacy dictionary templates remain readable.
+Pointwise recipe keys use logical tensor IDs in canonical order. If a recipe
+needs rebuilding, identical kernel specializations share the factory result
+within that graph while each instruction keeps its own tensor references.
 
 `capture.compile_torch(native_pointwise=True)` optionally lowers supported
 floating `to.dtype`/`_to_copy`/clone, add/sub/mul/div, negation and ReLU intermediates into
@@ -3204,10 +3429,10 @@ attestation and scratch allocation are setup work, outside steady replay.
 
 The independent Linux/glibc `vecops_numa_loader` CMake target is enabled with
 `VECOPS_BUILD_NUMA_LOADER=ON` (default OFF). Set `LD_AUDIT` to its installed DSO
-and configure `VECOPS_NUMA_PLACEMENT` before exec. It selects independent,
-content-verified library files for each configured NUMA group; members share
-one inode. It never changes page policy/protection and does not intercept
-kernel launch/replay. See [the loader guide](NumaLoader.md) for configuration,
+and configure `VECOPS_NUMA_RULES` before exec. Each library matches a rule by
+basename or path and receives a content-verified copy per configured NUMA
+group. Members share one inode. The module runs at load time and uses the
+existing page policy. See [the loader guide](NumaLoader.md) for configuration,
 path compatibility, diagnostics, and deployment.
 
 The former `prepare_code_locality` COW/page-migration API has been removed.
@@ -3226,6 +3451,10 @@ link dependency. The Torch adapter is built lazily against the installed Torch
 headers and ABI; an available C++20 compiler is required. Importing configuration
 types alone does not import Torch. Install the `communication` extra for Torch
 and, on Python <3.11, TOML parsing.
+On a cache miss, independent adapter sources compile within the build-session
+budget and the caller's CPU grant. The adapter is published only after the
+final link succeeds. Each source command and the link command are retained
+under the communication cache entry.
 
 Initialization passes the active runtime through `runtime.native.export_bridge()`.
 Its named capsule retains a native owner and validates the runtime interface and
@@ -3259,6 +3488,27 @@ capabilities; incomplete costs retain deterministic resource order. Runtime
 backend bindings determine physical placement and the page quantum. A separate
 portable communication policy (`VECOPS_COMM_CONFIG`) controls thresholds and
 search; it contains no machine hierarchy or memory-kind definitions.
+
+By default the communicator tries Linux SDMA when the bound hardware model
+declares an executable SDMA engine. The SDK must be present at build and
+runtime. The rank's CPU grant and the SDK locality query select its local
+engine. Automatic mode uses the byte threshold and endpoint eligibility
+advertised by the backend binding. The LX2 Flat binding advertises 8 MiB
+and its bound HBM nodes. Set
+`sdma_min_bytes = 0` to disable SDMA or supply a positive threshold calibrated
+for the intended memory placements and worker count. With
+`sdma_cross_engine_only = true` (the default), only copies with a peer on a
+different engine are candidates. An optional `sdma_numa_nodes` list requires
+both endpoints' sampled Linux NUMA locations to match the calibrated set.
+In automatic mode, omitting the list uses the backend binding’s endpoint set.
+Small or strided copies and shared page borrowing retain their existing routes.
+
+Pass `Options(sdma_progress_cpu=cpu)` or set `VECOPS_COMM_SDMA_CPU` per rank to
+run submissions and completion polling on a reserved communication CPU.
+The CPU must belong to the same engine. With no progress CPU the caller drives
+the device. Collective completion always waits for both CPU and SDMA work.
+`statistics()` exposes the selected device, completed SDMA batches and bytes,
+and recoverable fallback count.
 
 The optional adapter links `libvecops_memory.a`. By default it first checks the
 selected SDK's `lib`, then `_sdk/lib` beside the active `vecops._C` extension.
@@ -3443,6 +3693,33 @@ hierarchy sections, are rejected. Actual page placement and permissions belong
 to `MemoryRuntime` and its Linux backend. `Options.threads` selects participating
 lanes in the existing vecops native pool, not a second communication pool.
 
+Tagged `torch.distributed.isend` and `irecv` move one contiguous CPU tensor to
+an explicit peer on the same host. Shared-memory payloads use the group's
+payload pool and Torch Store carries their descriptors and completion flags.
+Messages to a given peer with the same tag match in submission order.
+Call `prepare_point_to_point(max_payload_bytes, slots, group=...)` collectively
+during preparation to reserve rank-local send slots, before graph memory
+admission. Each send holds one slot until the receiver drops its mapping and
+acknowledges. A sealed group requires prepared staging, and a prepared group
+rejects over-bound messages or too many outstanding sends. Dynamic send-root
+growth remains available on unsealed groups without a staging contract.
+Post sends before waiting on receives in a bidirectional exchange, and wait
+for both requests before shutting down a group. Receive progress occurs in
+`Work.wait()`. Abandoning a request aborts the communicator. The backing stays
+owned until all peers acknowledge stopped access. Payload snapshots use the
+CPU copy backend.
+
+For a known schedule, `prepare_point_to_point_edges(edges, group=...)`
+agrees on the ordered `(src, dst, tag, nbytes, dtype)` descriptors and maps
+the snapshots on both endpoints before execution. Its ranks are relative to
+the selected communicator. Prepared tags use shared sequence counters and
+reuse their backing once both requests finish. Every concurrently live
+transfer needs its own edge. The `send` and `recv` wrappers accept
+`async_op=True` and return a request whose `wait()` returns the input or
+receive tensor. Send submission snapshots the input and receive wait
+materializes the output. Graph replay and borrowed receive views require
+additional lifetime support.
+
 Standard c10d operations include CPU strided AllGather/AllToAll, contiguous
 single-tensor variants, broadcast, barrier, ragged gather through
 `all_gatherv_into_tensor`, and FP32 SUM all-reduce. Local strided outputs cannot
@@ -3450,10 +3727,44 @@ overlap internally, and distinct output regions must be disjoint. Wire dtype,
 counts and sequence are validated across ranks. Inputs may alias outputs because
 publication completes before materialization. All outputs remain private,
 materialized tensors: hints never authorize shared aliases.
+`all_gatherv_to` selects which ranks materialize the joined tensor. All ranks
+publish their shard and ranks outside the receiver list pass an empty output.
+`broadcast_metadata` parks readers in the rendezvous store until small JSON
+metadata is available. It is an eager control operation for inputs such as
+output schemas.
 `Hints(copy_levels=(0,1,0))` explicitly overrides a value AllGather's per-level
 route; other backends ignore it. The number/order matches the generated resource partitions. Other c10d backends ignore these
 performance hints; the value facade uses native functional collectives during
 vecops graph capture, including its Gloo fallback.
+
+For a cold, immutable broadcast inside a vecops process group, use
+`publish_readonly(tensor, src=0, group=None)` or batch multiple tensors with
+`publish_readonly_tensors(tensors, ...)`. Only the group-relative source passes
+contiguous CPU values. Recipients pass `None`. Allocation-domain members share
+one physically backed slab, with even stripes across their authorized preferred
+pools. Each returned tensor keeps its own storage extent and a read-only mapping
+of the common slab. A prepared producer can instead write directly into a
+shareable runtime allocation and call `publish_readonly_allocation`; peers can
+omit shape and dtype. That operation opens source pages without copying payload.
+It requires every reader to have a grant for the source pools.
+When all ranks produce disjoint rows, `publish_readonly_chunks(allocation,
+shape, dtype, group=...)` concatenates their finished shareable allocations
+along dimension 0 in group-rank order, without payload copies. Non-final
+nonempty chunks must fill whole common mapping pages. Empty chunks use
+`None` for the allocation, and the last nonempty chunk may end partway
+through a page.
+
+By default, publication tries even stripes and falls back to an adaptive layout
+within the same authorized pools if the fixed layout exceeds the planning budget.
+`optimize_placement=True` compares single-pool and striped layouts against
+the declared readers' modeled access costs upfront. With the additional option
+`across_domains=True`, one slab may use authorized preferred pools across the
+group. Use a measured end-to-end consumer workload to qualify that placement.
+Both variants are synchronous preparation APIs. Use a private copy when consumer
+code needs writes. After dropping all local tensors and aliases, applications may
+synchronize the group and call `reap_readonly_publications` before closing the
+group to release retired publisher charges. The next publication also performs
+this reaping. All handles are exchanged as allocation identities and offsets.
 
 Eager `async_op=True` is cooperative: submission retains tensors and queues work;
 `wait()` progresses submissions in order. It does not promise background overlap.
@@ -3468,7 +3779,9 @@ unadapted c10d call is not a graph-capture interface.
 For a native execution provider, graph lowering prepares `run` and eligible
 `consume` effects as `VecopsPreparedKernelV1` plans. Their static TensorLists
 are flattened cold; each graph node retains its own pointer bindings even when
-several nodes reuse the same communication descriptor. Consecutive compute,
+several nodes reuse the same communication descriptor. Stable graph scope and
+communication occurrence also identify each resident collective invocation and
+are compared on both the cold route exchange and the hot protocol. Consecutive compute,
 communication and compute plans with the **same physical pool** share one
 resident team. Copy tasks execute directly on its lanes; one lane publishes and
 polls cross-process epochs while the remaining lanes wait at a local cancellable
@@ -3494,8 +3807,9 @@ capacity growths and copied bytes. The initial implementation limits each group
 to 256 ranks and 1024 distinct cached plans. Groups are serialized; concurrent
 execution of one prepared instance is rejected. Errors poison the communicator
 and wake waiting peers; process loss is detected by the group timeout. Per-Work
-finite timeout overrides, multi-host transport and background progress are not
-implemented. Cold initialization uses a Torch Store; the hot payload and control
+finite timeout overrides and multi-host transport are unsupported. The
+communication queue progresses at wait; an optional SDMA thread handles
+device progress within each active copy phase. Cold initialization uses a Torch Store; the hot payload and control
 protocol use shared mappings and acquire/release atomics, without Store traffic.
 
 ### Explicit borrowing and page aliases
@@ -3518,6 +3832,39 @@ while an output-only destination remains write-only. A synchronous consumer may
 pack an initialized owned destination before overwriting it, provided all reads
 finish before returning and it retains no peer address. This does not change the
 snapshot lease, publish/acquire/retire ordering, or read-only peer storage.
+
+The graph compiler can bind a borrowed AllGather's private source directly to
+owner-local shared pages. It requires a native write-only producer that defines
+the entire dense page-aligned storage, a synchronous native consumer, and a
+common resident team. The producer writes the shared backing before publish.
+The consumer's address table refers to the read-only mappings of those same
+pages. Retire follows completion of the consumer's last lane.
+
+For eligible AllToAll, the compiler can bind a producer and its read-only
+consumers to two layouts of the same pages. A peer block may be contiguous or
+consist of regularly interleaved page-aligned stripes. With destination-owned
+pages the producer writes each destination's block directly, and the consumer
+reads local backing. With source-owned pages the producer writes local backing
+and the consumer reads through peer mappings. Preparation reports the failing rank and phase.
+Only explicit backing-capacity rejection permits automatic copy fallback.
+Geometry, permission and other preparation errors propagate.
+
+`VECOPS_SHARED_PAGE_PROFILE` supplies measured producer-to-consumer samples for
+an exact case. The case binds native binaries, layouts, routing and placements.
+Use `with vd.calibration_scope("attention-reshard"):` at capture time to
+distinguish regions that run identical kernels and collective layouts but have
+different readiness or contention. Stable scope names also distinguish logical
+collective sites during preparation and replay. They grant no alias permissions.
+Admission also checks the lease lifetime, owner placement and available backing
+capacity. For a finalized communicator, a nonoverlapping exchange can borrow
+its existing publication backing. Begin acquires the prior collective's
+completion and retire waits for all peer readers before releasing it to the
+ordinary collective path. This avoids adding another HBM allocation.
+Set `VECOPS_SHARED_PAGE_AUDIT` to an output prefix to inspect candidate
+and admission decisions. With auditing enabled, `VECOPS_SHARED_PAGE_CALIBRATE`
+selects `copy`, `source`, or `destination` for a controlled measurement.
+`VECOPS_SHARED_PAGE_CALIBRATE_KINDS` limits measurement to a comma-separated list
+of `borrowed_all_gather`, `all_gather`, and `all_to_all`.
 
 `PageExchange(block_shape, dtype, slots=1, placement="destination")` collectively
 prepares fixed, shared AllToAll storage before capture. Each rank sees a
@@ -3547,8 +3894,7 @@ cover maximum simultaneous versions. There is no hot mmap, layout allocation,
 payload copy or page placement. Copying an existing private Tensor into the
 producer is allowed, but then that copy remains part of the workload; only a
 producer writing this layout directly removes it. Page alias storage is not
-silently substituted for standard writable c10d outputs. HugeTLB aliases and
-automatic graph producer-layout rewriting are not implemented. A consumer clone
+substituted for writable or escaping c10d outputs. A consumer clone
 is needed if its value must remain writable/live after retirement. Call
 `exchange.abort()` if a producer/consumer fails outside a transport effect;
 `vd.backend().abort()` cancels the whole communicator and its exchange regions.
@@ -3575,7 +3921,7 @@ The portable communication policy accepts the `[communication]` scheduling polic
 copy_schedule = "auto"      # default; "peer" selects peer scheduling
 ```
 
-Every explicit payload copy uses the public vec module: contiguous snapshots,
+The CPU backend uses the public vec module for contiguous snapshots,
 strided pack/unpack, hierarchical replicas and destination-row transport. Long
 runs use four independent vector loads before their stores; predication handles
 unaligned short fragments and tails without reading beyond the source. No libc
@@ -3584,6 +3930,15 @@ in baseline code, before worker callbacks: SVE, AVX512, AVX2 or the portable vec
 implementation. The same source implements all variants; older CPUs never enter
 unsupported instructions. Python wheels include both copy and cold-dispatch
 sources and freeze the complete header set in the communication build identity.
+`VECOPS_COMM_PROFILE_PHASES=1` enables diagnostic stderr records for completed
+materialized and borrowed collectives. Set it before the first collective.
+Each record identifies the rank, group size, epoch, logical site, operation,
+and explicit copy payload. Its monotonic timestamps delimit arrival, descriptor
+validation, send, readiness, relaying, and receive or borrowed consumption.
+Copy and consumption intervals include their existing team joins. Use same-host
+timestamps to compare rank arrival skew and separate uninstrumented runs for
+latency measurements.
+
 `backend.statistics()` exposes `row_copy_calls` and `row_copy_bytes`. Byte counters
 count explicit payload, never actual interconnect traffic or consumer-kernel
 reads. Layout/ISA selection does not alter peer synchronization, snapshot
@@ -3717,6 +4072,16 @@ names, metadata, storage sizes, storage aliases and overlapping byte ranges
 before any graph operation. Dynamic input addresses are rebound on each call;
 this is not an unchecked pointer-only entry or an invariant-content promise.
 
+For a diagnostic replay, pass `profile_native_island=<index>` to select a
+zero-based resident island in execution order. Its kernel count is available
+in `allocator_policy['resident_island_sizes'][index]`. This list contains merged
+resident islands of at least two kernels. The existing `native_island_sizes`
+statistic also includes singleton native plans. The call returns the usual
+output and one row per kernel and lane. Rows contain the kernel index,
+operator, lane, monotonic start time, elapsed time, time inside the existing
+team barrier, and barrier count. Time fields use nanoseconds. This mode
+adds clock reads to the selected island and leaves its barriers in place.
+
 ### Resource-backed graph memory compilation
 
 `vecops.planner.BufferRequirement` represents both tensor storage and native
@@ -3724,6 +4089,49 @@ operator workspace. `GraphMemoryCompiler` consumes the runtime's immutable
 resource view, current budget snapshot, placement/mapping capabilities and cost
 queries. Pool and agent names are opaque; the compiler has no tier or CPU
 hierarchy types. Missing consumer/cost information remains unknown.
+
+Within a packing attempt, requirements with the same extent, ordered pools
+and consumers, traffic, and backing constraints reuse their ranked single-pool
+candidates. Explicit placements and automatic shared striping are evaluated
+individually. Every placement still checks current slab capacity. Repeated
+first-fit queries reuse a lower bound on the offset while their slab only
+gains ranges. Repacking after range removal starts with a fresh bound.
+The native memory binding stores transient interval nodes and first-fit
+scratch in slab-owned arrays. Installations without this binding use the same
+half-open interval and placement rules through the Python fallback.
+When page alignment forces a compact retry in the native runtime, both passes
+can reuse exact queries tied to the same resource view and cost context.
+
+`GraphMemoryCompiler.prepare_model(..., layout_cache=cache)` can publish and
+restore address-free layouts for ordinary native buffers. The caller's cache
+identity must attest the model and immutable runtime cost contract. Restoring
+requires the same linked buffer contract, compatible bounds for both accepted
+and rejected packing decisions, and matching estimates for competing recipes.
+Each entry can retain up to three observed capacity variants.
+An optional cache attribute `headroom_slack_bytes` defaults to zero. A positive
+value lets a feasible cached layout survive an increase past an observed
+group or pool rejection bound by less than that many bytes. Exact variants
+take precedence. Lower bounds, shared constraint bounds, and all live
+estimates still apply. This can retain the previous placement when a small
+increase in capacity would change the fresh packing decision.
+The current runtime validates the recipe, closes communication capacity and
+reserves the live grant. A cache miss or rejected restored proposal returns to
+ordinary packing.
+
+When graph packing exhausts a buffer's candidates, the compiler can retry
+with explicitly placed and single-pool buffers first. For a graph with up to
+64 allocated buffers and no automatic shared striping, a spill to a lower-ranked
+modeled pool can trigger one additional packing order based on estimated
+savings per byte. It keeps that alternative only when moved buffers have
+comparable costs, the total modeled cost falls and the complete recipe passes
+capacity and mapping validation.
+
+Larger graphs can try up to four high-cost spills. Each trial considers only
+the spill's selected and preferred slabs and at most eight movable neighbors
+with overlapping lifetimes per slab. The trial preserves the pools and offsets
+of fixed, externally visible, shared and cost-unknown buffers. It reuses the
+first strictly cheaper recipe that passes full validation. Both kinds of trial
+run during preparation.
 
 ```python
 from vecops import memory, planner
@@ -3767,7 +4175,10 @@ not charged again as owned roots. Native workspace descriptions use IDs
 allocation. Native workspace symbols include a stable slot ordinal as well as
 the optional debug label, so two equally named buffers remain distinct.
 Metadata-only kernel plans activate with addresses selected by this same
-program. By default a provider's retained workspace remains live for the whole
+program. Replay reuses the requirements of fixed source-kernel leases and
+checks the live address and capacity when activating buffers. Providers with
+placement-dependent workspaces are described again after placement.
+By default a provider's retained workspace remains live for the whole
 model program; only proven transient workspace can reuse storage across calls.
 
 For multiple serialized graphs, call `compile_model(programs, calls,
@@ -3817,6 +4228,10 @@ The AF3 adapter passes the metadata discovery's full logical eager call count,
 including enclosing recurrence weights, exactly once. This gives eager and
 captured calls the same traffic accounting without treating repetitions as
 additional physical allocations.
+
+Use `Runtime.contract_fingerprint()` for a compact cache key of the public
+resource contract. It covers the resource graph, process grants, configuration
+and hard limits. Use a current snapshot for capacity admission.
 
 Planning caches only exact placement/access queries within one compilation:
 size, mode, page pattern, complete endpoint segments, consumer, payload, view
@@ -3877,6 +4292,16 @@ receipts are rejected. These checks add no query to replay.
 
 Graph templates persist address-free IR, schemas and symbolic model/input
 bindings. Restoring them reacquires current owners, then runs ordinary guards.
+Compact graph rows can be materialized as a batch by the Python extension.
+The resulting graph uses the same record types and structural validation as
+the portable loader. Legacy templates remain readable.
+The extension also decodes the compact instruction operand table in batches.
+The decoder restores logical tensor references and constants. Operator schema,
+current registration ownership, aliases and transport resources are checked
+and bound by the ordinary restoration path in the current process.
+Related metadata tapes can share one state inventory during restoration.
+The model's attribute and registration bindings stay fixed for the batch.
+Each tape validates its own arguments, live tensor geometry and storage aliases.
 Opaque ATen allocation interiors remain owned by the framework.
 
 ## Shared preparation policy
@@ -3984,29 +4409,62 @@ artifact set alone. Observer exceptions propagate and unwind collection.
 Torch bridge v8 identities store content digests of the common Torch input
 inventories. The original file/tree bytes remain BuildSession validation leaves;
 compact manifests do not replace publication/seal checkpoints with timestamps.
+On Linux builds with OpenSSL, large inventories of small files use two native
+readers when the BuildSession grants at least two CPUs. Each reader stays on a
+CPU from the build grant. The same directory traversal, file content digests
+and error records are used with the portable reader when the native reader
+is unavailable.
+Torch library inventories use a versioned digest of ordered fixed 8 MiB
+SHA-256 blocks and the file length. Large libraries can use up to two CPUs
+from the build grant. Serial and parallel readers compute the same fingerprint
+and read every byte at each checkpoint. This digest format changes the bridge
+artifact identity once, and ordinary source and header inventories still use
+their whole-file SHA-256.
 Equivalent registrations check one artifact per batch. Hot bridge loading does
 not take the build-writer lock; a miss retries and rechecks under that lock.
+On a cold multi-wave bridge batch, compatible generated sources share the
+precompiled Torch header prefix. The prefix is staged within the batch and the
+ordinary source build remains the fallback for a failed precompiled-header build.
+
+Collective replay templates resolve each distinct validated group contract once
+per tape binding. Each rebinding checks the current group membership and
+platform context and prepares individual collective sites in instruction order.
+Sites in one tape can share Meta tensors with identical shape, stride and
+dtype. Native preparation still resolves the live plan at every site.
 
 The optional `precompile(..., prepare_exchange=...)` callback returns JSON-safe
 records from all ranks in rank order. Python-declared operator recipes with the
 same host, schema, compiler/source/cache identity and execution parallelism share
 an owner; uneven request geometries are unioned on that owner. Unknown expert
 operators keep their originating owner. Each process still creates its native
-provider and Torch dispatcher bindings. Build failures are exchanged before the
-next phase. Without the callback the previous rank-turn protocol is retained.
+provider and Torch dispatcher bindings. For a cold trace with an active
+BuildSession, ranks with explicit disjoint compiler CPU grants can share the
+build phase. Each operator stays with one compatible owner, and owners are
+balanced by unique request count and their build-job limits. For equal counts,
+participants that support the same scheduling capability preserve discovery
+order so moving a checkout or cache does not by itself change build ownership.
+Groups with older peers keep artifact key order for those ties. Without those
+grants, or when reusing a discovery result, owners retain their original turn
+order. Build failures are exchanged before the next phase. Without the callback
+the previous rank-turn protocol is retained.
 No process-private native handles or Tensor payloads enter the exchanged records.
 
-`VECOPS_PRECOMPILE_CPU_LIST` optionally names an explicitly reserved compiler CPU
-pool, independent of each model rank's affinity. BuildSession's parallelism is
-the shared compile/link limit; native execution parallelism remains the model's
-thread count. Compiler RSS and available memory must bound a larger build pool.
-This scheduling override does not change artifact semantics.
+`VECOPS_PRECOMPILE_CPU_LIST` optionally overrides the compiler CPU list. It can
+name a rank-local pool or a separately reserved shared pool. Parallel owners
+require each effective list to fit the corresponding launch affinity and be
+disjoint from the peer lists. BuildSession's parallelism sets its compile/link
+limit, and native execution parallelism remains the model's thread count.
+Compiler RSS and available memory must bound a larger build pool.
 
 `ExecutionGraph.state_access_summary()` is a projection for state-only planning.
 It retains external/persistent aliases, all loop-carried storage, original event
-indexes/scopes and exact payload/metadata classification. Temporary factory
-replay is outside this projection. Freeze the summary separately and derive
-explicit external state requirements; the full graph remains available for diagnostics.
+indexes/scopes and exact payload/metadata classification. It omits events that
+have no retained tensor effects and are unused by loop ranges, tensor producers,
+storage allocations or the final event index. The summary supports external
+state planning. The full graph remains available for diagnostics and factory replay.
+Discovery caches with a state-only planner summary store the full graph as compact
+rows in a separate entry. The full graph is loaded on demand, including older
+entries with dictionary records. The planner summary keeps its canonical digest.
 
 The private discovery recipe adapter serializes JSON schemas, source/compiler
 attestations and storage-free arguments. Its application must separately attest
@@ -4016,8 +4474,10 @@ and source dependencies. Address-free metadata tapes can also be restored under
 strict FakeTensorMode. Input-dependent initializer values still execute at real
 replay; post-lowering output slot geometry is cached, never output payloads.
 Identical complete compiler policies share one frozen snapshot only within a
-single declaration restoration. Native owner verification checks each distinct
-schema once per verification call. Pointwise tapes can carry address-free
+single declaration restoration. A build session also shares normalized header
+search paths for equivalent include policies and resolves them again at each
+checkpoint to detect a changed search path. Native owner verification checks each
+distinct schema once per verification call. Pointwise tapes can carry address-free
 lowering recipes, guarded by tape/schema/logical geometry, implementation and
 registry identity, execution threads, vector state and borrowing/donation
 policy. Restored recipes require current published native owners; missing or
@@ -4035,6 +4495,8 @@ retains the native registration and communicator, and submits no collective.
 Ambiguous/missing groups, platform changes, unknown owners and PageExchange
 external mappings remain unsupported. Pointwise recipe contracts normalize
 communication through these logical descriptions as well.
+The backend reuses the normalized platform digest until its tuning context
+changes. Membership and default-group selection are read from the live group.
 
 Metadata restoration binds current explicit owners. Final storage/lifetime
 requirements come from the optimized graph plan, not a capture-time allocator

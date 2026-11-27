@@ -15,7 +15,8 @@ if TYPE_CHECKING:
 
 
 def empty(shape: int | Sequence[int], dtype='float32', *, pool: Pool,
-          preferred_pool: str | None = None, allow_domain_fallback: bool = True) -> np.ndarray:
+          preferred_pool: str | None = None, allow_domain_fallback: bool = True,
+          allow_split: bool = False, allowed_pools: Sequence[str] = ()) -> np.ndarray:
   """Allocate a contiguous array from an explicit arena-backed Pool.
 
   Array views keep the native allocation alive. The final base owner returns
@@ -36,7 +37,8 @@ def empty(shape: int | Sequence[int], dtype='float32', *, pool: Pool,
     return np.empty(normalized_shape, dtype=normalized_dtype)
   if bytes >= 1 << 64:
     raise OverflowError('array size exceeds uint64 byte range')
-  owner = pool.allocate(bytes, preferred_pool=preferred_pool, allow_domain_fallback=allow_domain_fallback)
+  owner = pool.allocate(bytes, preferred_pool=preferred_pool, allow_domain_fallback=allow_domain_fallback,
+                        allow_split=allow_split, allowed_pools=allowed_pools)
   return np.ndarray(normalized_shape, dtype=normalized_dtype, buffer=owner)
 
 

@@ -86,6 +86,34 @@ def test_runtime_contract_excludes_live_capacity_and_preserves_opaque_resources(
     assert wrapped.contract() == before
 
 
+def test_discovered_runtime_reuses_a_detached_fixed_scope_contract(runtime, monkeypatch):
+    from vecops.memory import native
+
+    monkeypatch.setattr(native, 'discover_linux_runtime', lambda *_args: runtime)
+    wrapped = Runtime.discover()
+    reference = Runtime(runtime).contract()
+    reference['configuration'] = {'hardware': None}
+    snapshot = wrapped.snapshot
+    calls = []
+
+    def observe(view=None, **kwargs):
+        calls.append(view)
+        return snapshot(view, **kwargs)
+
+    monkeypatch.setattr(wrapped, 'snapshot', observe)
+    first = wrapped.contract()
+    assert first == reference
+    first['graph']['pools'][0]['id'] = 'caller-owned'
+    first['limits'].clear()
+    first['configuration'].clear()
+    pool = Pool(arena(runtime, 4))
+    tensor = pool.empty((64,), dtype=torch.float32)
+    assert wrapped.contract() == reference
+    assert len(calls) == 1
+    del tensor
+    pool.trim()
+
+
 def test_numpy_alias_retains_native_pool_root_and_returns_capacity(runtime):
     import numpy as np
     from vecops.memory import numpy as memory_numpy

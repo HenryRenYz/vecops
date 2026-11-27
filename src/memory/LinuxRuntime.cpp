@@ -34,6 +34,15 @@ struct Backings final : BackingSet {
     }
     return ids;
   }
+  Result<std::shared_ptr<SharedBacking>> owned_backing(const std::string& id) const override {
+    return protect([&] {
+      const auto allocation = std::find_if(owned.begin(), owned.end(),
+                                           [&](const auto& item) { return item.id == id; });
+      require(allocation != owned.end(), "backing is not owned by this participant");
+      require(allocation->shareable && allocation->remappable, "backing is not shareable/remappable");
+      return objects.at(id);
+    });
+  }
 };
 struct Prepared final : PreparedAddresses {
   std::shared_ptr<Core> issuer;
@@ -403,7 +412,9 @@ public:
   Result<void> refresh_available() override {
     return protect([&] {
       std::lock_guard lock(c_->admission);
-      const auto free = c_->physical_free(true);
+      auto free = c_->physical_free(true);
+      for (auto& [group, bytes] : free)
+        bytes = c_->available_after_headroom(group, bytes);
       take(c_->ledger->refresh_available(free));
     });
   }

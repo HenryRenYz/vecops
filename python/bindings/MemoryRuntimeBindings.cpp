@@ -8,6 +8,7 @@
 #include "vecops/memory/RuntimeBridge.h"
 #include <pybind11/stl.h>
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <set>
 #include <tuple>
@@ -83,6 +84,18 @@ std::shared_ptr<T> retain(std::shared_ptr<T> p) {
               owner.reset();
           }};
 }
+// Process-local mappings of an ordered window described by backing handles.
+// A transport may exchange handles and offsets, never a publisher's VA.
+using SharedBackingDescriptor = std::tuple<std::string, std::string, std::string,
+                                          std::string, std::uint64_t, std::uint64_t,
+                                          std::uint64_t>;
+struct SharedTensorWindow {
+  std::unique_ptr<VirtualReservation> reservation;
+  std::vector<std::unique_ptr<MappedRange>> mappings;
+  void* address = nullptr;
+  std::uint64_t bytes = 0;
+};
+
 struct PythonOwner {
   PyObject* object;
   explicit PythonOwner(py::handle h)
@@ -208,6 +221,7 @@ void bind_memory_runtime(py::module_& m) {
     .def(py::init<>())
     .def_readwrite("participant", &LinuxRuntimeOptions::participant)
     .def_readwrite("group_hard_limits", &LinuxRuntimeOptions::group_hard_limits)
+    .def_readwrite("group_min_free_bytes", &LinuxRuntimeOptions::group_min_free_bytes)
     .def_readwrite("shared_limits", &LinuxRuntimeOptions::shared_limits)
     .def_readwrite("cpu_queues", &LinuxRuntimeOptions::cpu_queues)
     .def_readwrite("cpu_copy_methods", &LinuxRuntimeOptions::cpu_copy_methods)
@@ -217,6 +231,67 @@ void bind_memory_runtime(py::module_& m) {
     .def_readwrite("calibration_controls", &LinuxRuntimeOptions::calibration_controls)
     .def_readwrite("capacity_directory", &LinuxRuntimeOptions::capacity_directory);
 
+  py::class_<SharedTensorWindow, std::shared_ptr<SharedTensorWindow>>(m, "_SharedTensorWindow",
+                                                                        py::buffer_protocol())
+    .def_buffer([](SharedTensorWindow& window) {
+      return py::buffer_info(window.address, 1, "B", 1,
+                            {static_cast<py::ssize_t>(window.bytes)}, {1}, true);
+    });
+  m.def("_describe_shared_backing", [](const SharedBacking& backing) -> SharedBackingDescriptor {
+    const auto handle = std::any_cast<LinuxBackingHandle>(unwrap(backing.export_handle()));
+    const auto& info = handle.allocation;
+    if (info.segments.size() != 1 || info.segments.front().offset_bytes != 0 ||
+        info.segments.front().size_bytes != info.mapped_bytes)
+      throw std::invalid_argument("shared tensor backing requires one whole pool range");
+    return {handle.name, handle.physical_identity, info.segments.front().pool, info.address_space,
+            handle.backing_offset_bytes, info.mapped_bytes, info.page_bytes};
+  });
+  m.def("_map_shared_tensor_window",
+        [](MemoryRuntime& runtime, const std::vector<SharedBackingDescriptor>& handles,
+           const std::vector<std::array<std::uint64_t, 3>>& spans,
+           std::uint64_t bytes, std::uint64_t page) {
+    py::gil_scoped_release release;
+    if (!bytes || bytes > std::numeric_limits<py::ssize_t>::max() || !page ||
+        bytes % page || handles.empty() || spans.empty())
+      throw std::invalid_argument("invalid shared tensor window geometry");
+    auto window = std::make_unique<SharedTensorWindow>();
+    window->bytes = bytes;
+    auto view = unwrap(runtime.view(unwrap(runtime.current_scope())));
+    LinuxPageStore pages;
+    std::vector<std::shared_ptr<SharedBacking>> backings;
+    std::string address_space;
+    for (const auto& [name, identity, pool, space, offset, size, quantum] : handles) {
+      const auto pool_info = std::find_if(view.graph.pools.begin(), view.graph.pools.end(),
+                                          [&](const auto& item) { return item.id == pool; });
+      if (pool_info == view.graph.pools.end() || pool_info->address_space != space ||
+          std::find(view.accessible_pools.begin(), view.accessible_pools.end(), pool) ==
+              view.accessible_pools.end())
+        throw std::invalid_argument("shared tensor backing is outside the runtime grant");
+      if (!quantum || page % quantum || !size || size % page || offset % page || space.empty() ||
+          (!address_space.empty() && address_space != space))
+        throw std::invalid_argument("shared tensor backing geometry disagrees with the window");
+      address_space = space;
+      AllocationInfo info{name, space, size, size, quantum, {quantum}, {{0, size, pool}},
+                          true, true, 1, BackingMode::shareable_remappable};
+      backings.push_back(unwrap(pages.import_backing({name, identity, std::move(info), offset})));
+    }
+    window->reservation = unwrap(pages.reserve(bytes, page));
+    window->address = unwrap(LinuxPageStore::address(*window->reservation));
+    const std::array access{AccessMode::read};
+    std::uint64_t target = 0;
+    for (const auto& [index, offset, count] : spans) {
+      if (index >= backings.size() || !count || count % page || offset % page ||
+          count > bytes - target || offset > backings[index]->info().mapped_bytes ||
+          count > backings[index]->info().mapped_bytes - offset)
+        throw std::invalid_argument("shared tensor span leaves its backing or VA range");
+      window->mappings.push_back(unwrap(pages.map(*window->reservation, backings[index],
+                                                 {offset, target, count}, access)));
+      target += count;
+    }
+    if (target != bytes)
+      throw std::invalid_argument("shared tensor window is not completely mapped");
+    return share(std::move(window));
+  });
   py::class_<SharedBacking, std::shared_ptr<SharedBacking>>(m, "SharedBacking")
     .def_property_readonly("info", [](const SharedBacking& b) { return b.info(); })
     .def_property_readonly("physical_identity",
@@ -228,10 +303,16 @@ void bind_memory_runtime(py::module_& m) {
     .def_property_readonly("address",
                            [](const Allocation& a) { return reinterpret_cast<std::uintptr_t>(unwrap(a.data())); })
     .def("export_backing", [](const Allocation& a) { return retain(unwrap(a.export_backing())); })
+    .def("export_backings", [](const Allocation& a) { return unwrap(a.export_backings()); })
     .def_buffer([](Allocation& a) { return buffer_info(unwrap(a.data()), a.info().requested_bytes); });
   py::class_<MemoryArena, std::shared_ptr<MemoryArena>>(m, "MemoryArena")
     .def_property_readonly("id", &MemoryArena::id)
+    .def_property_readonly("domain", &MemoryArena::domain)
+    .def_property_readonly("allowed_pools", &MemoryArena::allowed_pools)
     .def_property_readonly("page_bytes", &MemoryArena::page_bytes)
+    .def("allocation_pools", [](const MemoryArena& a, const AllocateRequest& r) {
+      return unwrap(a.allocation_pools(r));
+    })
     .def("snapshot", &MemoryArena::snapshot)
     .def("allocate",
          [](MemoryArena& a, AllocateRequest r) {
@@ -265,7 +346,10 @@ void bind_memory_runtime(py::module_& m) {
                              auto span = b.owned_allocations();
                              return std::vector<AllocationInfo>(span.begin(), span.end());
                            })
-    .def_property_readonly("accessible_backings", &BackingSet::accessible_backings);
+    .def_property_readonly("accessible_backings", &BackingSet::accessible_backings)
+    .def("owned_backing", [](const BackingSet& b, const std::string& id) {
+      return unwrap(b.owned_backing(id));
+    });
   py::class_<VirtualReservation, std::shared_ptr<VirtualReservation>>(m, "VirtualReservation")
     .def_property_readonly("size_bytes", &VirtualReservation::size_bytes)
     .def_property_readonly("page_bytes", &VirtualReservation::page_bytes);

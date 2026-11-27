@@ -42,6 +42,169 @@ def committed(runtime):
   return sum(group.committed_bytes for group in runtime.snapshot(view).groups)
 
 
+def test_runtime_contract_fingerprint_covers_limits_and_configuration(runtime, monkeypatch):
+  from hashlib import sha256
+  import json
+
+  from vecops.memory import Runtime
+
+  wrapper = Runtime(runtime)
+  graph, _ = wrapper._resource_contract()
+  limits = [('capacity', 8192)]
+  monkeypatch.setattr(wrapper, '_resource_contract', lambda: (graph, list(limits)))
+
+  def expected():
+    data = json.dumps(wrapper.contract(), sort_keys=True, separators=(',', ':'), allow_nan=False)
+    return sha256(data.encode()).hexdigest()
+
+  first = wrapper.contract_fingerprint()
+  assert first == expected()
+  limits[0] = ('capacity', 4096)
+  second = wrapper.contract_fingerprint()
+  assert second == expected() and second != first
+
+  # Match the Linux factories' fixed scope. A returned contract is detached.
+  wrapper._fixed_scope_runtime = runtime
+  wrapper.contract()['limits'].clear()
+  assert wrapper.contract_fingerprint() == expected() == second
+  wrapper._configuration['policy'] = 'changed-policy'
+  assert wrapper.contract_fingerprint() == expected() != second
+
+
+def test_layout_cache_restores_compact_and_legacy_bindings(runtime, monkeypatch):
+  import json
+
+  class Cache:
+    identity = 'layout-round-trip'
+    key = None
+    payload = None
+
+    def load(self, key):
+      return self.payload if key == self.key else None
+
+    def save(self, key, payload):
+      self.key, self.payload = key, json.loads(json.dumps(payload))
+
+  view = runtime.view(runtime.current_scope())
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  cache = Cache()
+  programs = {'p': (BufferRequirement('temporary', 128), BufferRequirement('input', 64,
+      boundary='external', external_role='input', ownership='borrowed'))}
+  calls = (ProgramCall('first', 'p', repeat_count=2),)
+
+  def compile_model():
+    return compiler.compile_model(programs, calls, serialized=True, _layout_cache=cache)
+
+  cold = compile_model()
+  variant, = cache.payload['variants']
+  assert variant['binding_rows_version'] == 2
+  assert all(len(row) == 3 for row in variant['bindings'])
+  for older in (False, True):
+    if older:
+      variant.pop('binding_rows_version')
+      variant['bindings'] = [list(vars(b).values()) for b in cold.bindings.values()]
+    warm = compile_model()
+    assert compiler.query_counts['layout_cache_hits'] == 1
+    assert warm.bindings == cold.bindings and warm.requirements == cold.requirements
+    assert warm.dumps() == cold.dumps()
+
+  # A missing or invalid offset row must use ordinary planning.
+  variant['binding_rows_version'] = 2
+  for rows in ([['first/temporary', cold.bindings['first/temporary'].slot, -64]], [[]]):
+    variant['bindings'] = rows
+    cache.payload = {'variants': [variant]}
+    rebuilt = compile_model()
+    assert compiler.query_counts['layout_cache_misses'] == 1
+    assert rebuilt.bindings == cold.bindings
+
+  from dataclasses import fields
+  from hashlib import sha256
+  fixed = (BufferRequirement('fixed', 128),)
+  encoding = {}
+  cache.budget_quantum_bytes = 64
+  for stage in (0, 1):
+    compiler._compile_with_layout_cache(fixed, cache, stage, request_encoding=encoding)
+    identity = (compiler._LAYOUT_CACHE_VERSION, cache.identity, stage, compiler.participant,
+                compiler.preferred_alignment_bytes, compiler._resource_signature(),
+                [tuple(getattr(fixed[0], f.name) for f in fields(BufferRequirement))], 64)
+    assert cache.key == sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
+    assert encoding['requirements'][0] is fixed
+
+  pools = ['opaque-bank']
+  mutable = (BufferRequirement('mutable', 128, allowed_pools=pools),)
+  encoding = {}
+  compiler._compile_with_layout_cache(mutable, cache, 0, request_encoding=encoding)
+  first = cache.key
+  pools.clear()
+  compiler._compile_with_layout_cache(mutable, cache, 0, request_encoding=encoding)
+  assert not encoding and cache.key != first
+
+  fixed = (BufferRequirement('fixed', 128, consumers=('executor',),
+                            lifetimes=((1, 3), (2, 4))),)
+  caches = (Cache(), Cache())
+  cold = [compiler._compile_with_layout_cache(fixed, cache, stage)
+          for stage, cache in enumerate(caches)]
+  normalizations = []
+  bindings_checked = []
+  normalize = compiler._normalize_requirements
+  check = compiler._checked_layout_bindings
+
+  def counted(requirements):
+    normalizations.append(requirements)
+    return normalize(requirements)
+
+  def counted_bindings(*args):
+    bindings_checked.append(args[0])
+    return check(*args)
+
+  monkeypatch.setattr(compiler, '_normalize_requirements', counted)
+  monkeypatch.setattr(compiler, '_checked_layout_bindings', counted_bindings)
+  encoding = {}
+  for stage, cache in enumerate(caches):
+    warm = compiler._compile_with_layout_cache(fixed, cache, stage, request_encoding=encoding)
+    assert compiler.query_counts['layout_cache_hits'] == 1
+    assert warm.requirements == cold[stage].requirements
+    assert warm.bindings == cold[stage].bindings
+    assert warm.requirements[0].lifetimes == ((1, 4),)
+  assert normalizations == [fixed]
+  assert len(encoding['parsed_recipes']) == 1
+  assert len(bindings_checked) == 1
+  assert warm.bindings is encoding['checked_bindings'][2]
+
+  from types import SimpleNamespace
+  variant, = caches[1].payload['variants']
+  damaged = dict(variant, bindings=[['fixed', warm.bindings['fixed'].slot, -64]])
+  assert compiler._restore_layout(damaged, fixed, request_encoding=encoding) is None
+  assert len(bindings_checked) == 2
+  monkeypatch.setattr(compiler, 'queries', SimpleNamespace(
+      estimate=lambda *_: SimpleNamespace(feasible=False)))
+  assert compiler._restore_layout(variant, fixed, request_encoding=encoding) is None
+  assert len(bindings_checked) == 2
+
+
+def test_shared_slot_owner_pins_each_logical_storage_after_close(runtime):
+  view = runtime.view(runtime.current_scope())
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  layout = compiler.compile((BufferRequirement('a', 64), BufferRequirement('b', 64)))
+  assert layout.bindings['a'].slot == layout.bindings['b'].slot
+  prepared = layout.prepare(runtime, view)
+  a = prepared.tensor('a', (16,), torch.float32).view(4, 4)
+  b = prepared.tensor('b', (16,), torch.float32).narrow(0, 4, 4)
+  assert a.untyped_storage()._cdata != b.untyped_storage()._cdata
+  assert a.untyped_storage().nbytes() == b.untyped_storage().nbytes() == 64
+  prepared.materialize()
+  a.fill_(3)
+  b.fill_(7)
+  prepared.close()
+  assert committed(runtime) > 0
+  torch.testing.assert_close(a, torch.full((4, 4), 3.))
+  del a
+  assert committed(runtime) > 0
+  torch.testing.assert_close(b, torch.full((4,), 7.))
+  del b
+  assert committed(runtime) == 0
+
+
 def test_real_native_workspace_describe_compile_activate_and_replay(runtime,tmp_path,monkeypatch):
   import vecops.language as T
   from dsl_test_utils import make_compiler
@@ -82,7 +245,17 @@ void __kernel__(execution::KernelBuilder& b, auto x, auto y) {
   capture=GraphCapture('resource-native-workspace')
   capture.capture_torch(function,torch.ones(64),torch.empty(64))
   assert committed(runtime)==0
+  from vecops.planner import compiler as planner_compiler
+  describe_workspace = planner_compiler.native_workspace_requirements
+  described_leases = []
+
+  def count_workspace_description(lease, **kwargs):
+    described_leases.append(lease.abi_address)
+    return describe_workspace(lease, **kwargs)
+
+  monkeypatch.setattr(planner_compiler, 'native_workspace_requirements', count_workspace_description)
   executable=capture.compile_torch(runtime=runtime)
+  assert len(described_leases) == 1
   prepared=executable.native_memory_program
   assert prepared is not None
   assert any(requirement.id.startswith('kernel:') for requirement in prepared.program.requirements)
@@ -139,8 +312,15 @@ def test_model_program_call_maps_local_tensor_ids_and_reuses_serial_storage(runt
       captures.append(capture)
     requirements={str(i):capture.memory_requirements(owned_outputs=True) for i,capture in enumerate(captures)}
     view=runtime.view(runtime.current_scope())
-    program=GraphMemoryCompiler(runtime,view,runtime.snapshot(view),native_module=m).compile_model(
+    compiler=GraphMemoryCompiler(runtime,view,runtime.snapshot(view),native_module=m)
+    program=compiler.compile_model(
         requirements,[ProgramCall('a','0'),ProgramCall('b','1')],serialized=True)
+    explicit=compiler.compile_model(requirements, [
+        ProgramCall(call, region, bindings={req.id:f'{call}/{req.id}' for req in requirements[region]})
+        for call,region in (('a','0'),('b','1'))], serialized=True)
+    assert program.requirements==explicit.requirements
+    assert program.call_bindings==explicit.call_bindings
+    assert program.dumps()==explicit.dumps()
     prepared=program.prepare(runtime,view)
     external={req.id:torch.ones(16) for req in program.requirements if not req.allocated}
     prepared.materialize(external=external)
@@ -210,7 +390,8 @@ def test_prepared_pointwise_donation_plan_matches_final_storage_requirements(run
     assert set(prepared.program.bindings)==managed
 
 
-def test_metadata_prepare_precedes_real_payload_or_virtual_binding(runtime):
+def test_metadata_prepare_precedes_real_payload_or_virtual_binding(runtime, monkeypatch):
+  from vecops.graph import _replay
   from vecops.graph._metadata import metadata_mode
   def function(x):
     output=torch.empty_like(x)
@@ -220,7 +401,11 @@ def test_metadata_prepare_precedes_real_payload_or_virtual_binding(runtime):
     fake=torch.empty(16)
     capture=GraphCapture('resource-va-prototype')
     capture.capture_torch_metadata(function,fake)
-  plan=capture.prepare_torch(borrow_outputs=True)
+  with monkeypatch.context() as patches:
+    def fail_executor_load():
+      pytest.fail('metadata-only lowering loaded the executor')
+    patches.setattr(_replay, '_load_executor', fail_executor_load)
+    plan=capture.prepare_torch(borrow_outputs=True)
   assert committed(runtime)==0
   view=runtime.view(runtime.current_scope())
   compiler=GraphMemoryCompiler(runtime,view,runtime.snapshot(view),native_module=m)
@@ -335,13 +520,15 @@ def test_model_transport_provision_deduplicates_without_short_circuit():
   from vecops.graph import provision_communication_capacity
   calls=[]
   def lease(identity,grows):
-    def provision():calls.append(identity);return grows
+    def provision(*, allow_growth):
+      calls.append((identity, allow_growth))
+      return grows
     return SimpleNamespace(capacity_provider_id=identity,provision_capacity=provision)
   a,b=lease('opaque-a',True),lease('opaque-b',False)
   plans=[SimpleNamespace(communication_providers=lambda:(a,b)),
          SimpleNamespace(communication_providers=lambda:(a,))]
   assert provision_communication_capacity(plans) is True
-  assert calls==['opaque-a','opaque-b']
+  assert calls==[('opaque-a',True),('opaque-b',True)]
 
 
 
@@ -349,7 +536,10 @@ def test_eager_transport_is_provisioned_without_any_captured_graph():
   from types import SimpleNamespace
   from vecops.graph import provision_communication_capacity
   calls=[]
+  def provision(*, allow_growth):
+    calls.append(('eager', allow_growth))
+    return True
   provider=SimpleNamespace(capacity_provider_id='default-group',
-      provision_capacity=lambda:(calls.append('eager') or True))
+      provision_capacity=provision)
   assert provision_communication_capacity([],providers=[provider]) is True
-  assert calls==['eager']
+  assert calls==[('eager',True)]

@@ -54,3 +54,84 @@ def test_bulk_precompile_includes_pointwise_before_real_graph_binding(monkeypatc
     executable = capture.compile_torch(native_pointwise=True, borrow_outputs=True)
     assert build_events() == frontiers
     torch.testing.assert_close(executable(x), region(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("borrow_at_lowering", (False, True))
+def test_recorded_artifact_selection_reaches_lowering(monkeypatch, borrow_at_lowering):
+  from vecops.graph import _pointwise_plan
+  from vecops.graph._discovery import discover_recorded_requests
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  x = torch.ones(3, 64)
+  capture = GraphCapture("projected-pointwise")
+
+  def discover(value):
+    capture.capture_torch_metadata(region, value)
+    discover_recorded_requests(capture, borrow_outputs=True)
+
+  with vecops.BuildSession(parallelism=2), torch.inference_mode():
+    with metadata_mode() as mode:
+      with vecops.collect_compile_requests() as collector:
+        collector.discover_graph_artifacts = True
+        discover(mode.from_tensor(x))
+    vecops.compile_batch(collector.requests, execution_parallelism=2)
+    for kernel in collector.graph_kernels.values():
+      kernel._graph_artifact_prepared = True
+    bind_metadata(capture, (x,))
+    calls = []
+    select = _pointwise_plan.select_tape
+
+    def counted(*args):
+      calls.append(args[-1])
+      return select(*args)
+
+    monkeypatch.setattr(_pointwise_plan, "select_tape", counted)
+    replay = capture.compile_torch(native_pointwise=True, borrow_outputs=borrow_at_lowering)
+    assert calls == ([] if borrow_at_lowering else [False])
+    torch.testing.assert_close(replay(x), region(x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("legacy_full_graph", [False, True])
+def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, legacy_full_graph):
+  from vecops.graph.discovery_cache import DiscoveryCache
+  from vecops.graph.metadata_regions import MetadataRegions
+  from vecops.graph.template_cache import TemplateStore
+
+  model = torch.nn.Linear(3, 4)
+  capture = GraphCapture("discovery")
+  capture.capture_torch(model, torch.ones(2, 3))
+  graph = capture._torch_execution_graph
+  store = TemplateStore(tmp_path, identity="discovery")
+  full_key = "discovery-full-rows"
+
+  with vecops.collect_compile_requests() as collector:
+    writer = DiscoveryCache(model, MetadataRegions(), store, planning_summary=True)
+    writer.save(collector, graph)
+  assert store.writes == 2, writer.reason
+  assert store.load(full_key)["graph"]["template_rows"] == 1
+  if legacy_full_graph:
+    payload = store.load("discovery")
+    full_key = "discovery-full"
+    store.save(full_key, {"graph": graph.to_dict()})
+    store.save("discovery", {**payload, "discovery_version": 2, "full_graph_key": full_key})
+
+  reads = []
+  load = store.load
+
+  def record_read(key):
+    reads.append(key)
+    return load(key)
+
+  monkeypatch.setattr(store, "load", record_read)
+  with vecops.collect_compile_requests() as collector:
+    reader = DiscoveryCache(model, MetadataRegions(), store, planning_summary=True,
+                            defer_planning_graph=True)
+    reader.load(collector)
+  assert reader.hit, reader.reason
+  assert reader.planning_graph_loader().content_digest() == graph.state_access_summary().content_digest()
+  assert reads == ["discovery"]
+  restored = reader.graph_loader()
+  assert reads == ["discovery", full_key]
+  assert restored.to_dict() == graph.to_dict()
+  restored.events[0].attributes["local-edit"] = True
+  assert reader.graph_loader().to_dict() == graph.to_dict()

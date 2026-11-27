@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+# Measured on 920f-lx HBM Flat, socket 0, 8 ranks, 36 workers per rank.
+# Assign VECOPS_COMM_SDMA_CPU to a separate, same-engine CPU on each rank.
+schema = "communication-policy/0.1"
+
+[communication]
+algorithm = "auto"
+early_snapshot = true
+timeout_ms = 21600000
+sdma_min_bytes = 8388608
+sdma_cross_engine_only = true
+sdma_numa_nodes = [16, 17, 18, 19, 20, 21, 22, 23]

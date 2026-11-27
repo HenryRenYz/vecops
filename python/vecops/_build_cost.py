@@ -7,14 +7,58 @@ import math
 import os
 import re
 import shlex
+from functools import cache
 from pathlib import Path
 
 
-def order_requests(requests):
-  """Start historically expensive sources first; use source size when unknown.
+_QUOTED_INCLUDE = re.compile(rb'^\s*#\s*include\s*"([^"\r\n]+)"')
 
-  Equal estimates retain collection order. The optional history is only a hint:
-  stale values can affect latency, never cache keys, validation or results.
+
+def _source_sizes():
+  @cache
+  def read(path):
+    if not path.is_file():
+      return 0, ()
+    try:
+      with path.open('rb') as handle:
+        size = 0
+        includes = []
+        for line in handle:
+          size += len(line)
+          if match := _QUOTED_INCLUDE.match(line):
+            include = Path(os.fsdecode(match[1]))
+            if not include.is_absolute():
+              includes.append(path.parent / include)
+    except OSError:
+      return 0, ()
+    return size, tuple(includes)
+
+  @cache
+  def total(source):
+    pending, seen = [source], set()
+    size = 0
+    while pending:
+      try:
+        path = pending.pop().resolve()
+      except (OSError, RuntimeError):
+        continue
+      if path in seen:
+        continue
+      seen.add(path)
+      local, includes = read(path)
+      size += local
+      pending.extend(includes)
+    return size
+
+  return total
+
+
+def order_requests(requests):
+  """Start historically expensive sources first.
+
+  Without history, size includes locally resolved quoted headers. This avoids
+  postponing a small wrapper whose implementation lives in a large header.
+  Equal estimates retain collection order. These are scheduling hints only.
   """
   profile = cost_profile_path()
   try:
@@ -23,6 +67,8 @@ def order_requests(requests):
     costs = {}
   if not isinstance(costs, dict):
     costs = {}
+  source_bytes = _source_sizes()
+
   def estimate(request):
     if not request.source:
       return 0
@@ -30,10 +76,7 @@ def order_requests(requests):
     cost = costs.get(str(path))
     if isinstance(cost, (int, float)) and math.isfinite(cost) and cost >= 0:
       return cost
-    try:
-      return path.stat().st_size / 1000
-    except OSError:
-      return 0
+    return source_bytes(path) / 1000
   return tuple(sorted(requests, key=estimate, reverse=True))
 
 

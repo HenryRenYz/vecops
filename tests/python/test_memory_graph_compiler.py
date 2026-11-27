@@ -28,9 +28,10 @@ def obj(name, **fields):
     return value
 
 
-def packing_runtime(*, page_bytes=(Q,Q), capacity_bytes=8*Q):
+def packing_runtime(*, page_bytes=(Q,Q), capacity_bytes=8*Q, read_rates=(100.0, 20.0),
+                    pools=('uma', 'cowos_superdie')):
     """Logical Linux pools; compilation tests never acquire their large backing."""
-    pools = ['uma', 'cowos_superdie']
+    pools = list(pools)
     graph = obj('ResourceGraph', agents=[obj('Agent', id='compute', capabilities=['host_load_store'], address_space='host')])
     graph.capacity_groups = [obj('CapacityGroup', id=f'capacity:{pool}', capacity_bytes=capacity_bytes) for pool in pools]
     graph.pools = [obj('MemoryPool', id=pool, capacity_bytes=capacity_bytes, address_space='host',
@@ -38,7 +39,7 @@ def packing_runtime(*, page_bytes=(Q,Q), capacity_bytes=8*Q):
                       read_service=f'infinity_fabric:{pool}', write_service=f'infinity_fabric:{pool}')
                    for pool,quantum in zip(pools,page_bytes)]
     graph.resources = [obj('Resource', id=f'infinity_fabric:{pool}', rule='custom-service',
-                          read=100.0 if index == 0 else 20.0, write=50.0,
+                          read=read_rates[index], write=50.0,
                           sharing=native.SharingMode.read_write, kind=native.ResourceKind.bandwidth)
                        for index, pool in enumerate(pools)]
     graph.access = [obj('AccessConnection', id=f'direct:{pool}', rule='opaque', agent='compute', pool=pool,
@@ -155,6 +156,14 @@ def test_page_preference_retries_complete_compact_layout_after_later_fragmentati
     assert yielded==['a','b','c'] and len(program.requirements)==3
     assert program.peak_bytes_by_capacity_group=={'capacity:uma':capacity}
     assert engine.query_counts['packing_retries']==1 and committed(runtime)==0
+
+    counts=engine.query_counts.copy()
+    assert engine.compile(requests).dumps()==program.dumps()
+    assert engine.query_counts==counts
+    reference=compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
+    reference._native_queries=False
+    assert reference.compile(requests).bindings==program.bindings
+    assert counts['placement_queries']<reference.query_counts['placement_queries']
 
 
 def test_page_preference_retries_compact_layout_after_final_physical_estimate_rejection():
@@ -339,6 +348,77 @@ def test_weighted_placement_charges_actual_pages_and_roundtrips(runtime):
     assert native.recipe_to_toml(native.recipe_from_toml(program.dumps())) == program.dumps()
 
 
+def shared_striping_request(size, **overrides):
+    contract = obj('SharingContract', id='shared-stripes', participants=['p0', 'p1'],
+                   producers=['p0'], consumers=['p1'], protocol='publish-acquire-retire')
+    fields = dict(read_only=True, sharing_contract=contract, export_to=('p1',),
+                  allowed_pools=('uma', 'cowos_superdie'), consumers=('compute',),
+                  shared_stripe_bytes=Q, read_bytes=size)
+    return Buffer('shared', size, **(fields | overrides))
+
+
+def test_shared_striping_competes_with_single_pool_access_cost(runtime):
+    request = shared_striping_request(6*Q)
+    local = compile_buffers(runtime, [request])
+    assert {backing.pool: backing.bytes for backing in local.memory.backings} == {'uma': 6*Q}
+    balanced = compile_buffers(packing_runtime(read_rates=(100.0, 100.0)), [request])
+    assert {backing.pool: backing.bytes for backing in balanced.memory.backings} == {
+        'uma': 3*Q, 'cowos_superdie': 3*Q}
+    assert all(backing.export_to == ['p1'] for backing in balanced.memory.backings)
+    assert all(backing.mode == native.BackingMode.shareable_remappable for backing in balanced.memory.backings)
+    assert len(balanced.memory.addresses.slots) == 1
+    assert balanced.memory.addresses.slots[0].sharing_contract == 'shared-stripes'
+    assert not balanced.used_conservative_fallback
+
+
+def test_shared_striping_weights_use_space_left_by_existing_slabs(runtime):
+    request = shared_striping_request(10*Q)
+    hot = Buffer('hot', 6*Q, allowed_pools=('uma',), read_bytes=100*Q, consumers=('compute',))
+    program = compile_buffers(runtime, [hot, request])
+    assert {backing.pool: backing.bytes for backing in program.memory.backings if backing.export_to} == {
+        'uma': 2*Q, 'cowos_superdie': 8*Q}
+    assert sum(program.peak_bytes_by_capacity_group.values()) == 16*Q
+    assert native.recipe_to_toml(native.recipe_from_toml(program.dumps())) == program.dumps()
+    assert committed(runtime) == 0
+    with pytest.raises(MemoryError):
+        compile_buffers(runtime, [hot, shared_striping_request(10*Q+1)])
+
+
+def test_shared_striping_requires_ownership_and_export_contract(runtime):
+    with pytest.raises(ValueError, match='owned read-only storage'):
+        compile_buffers(runtime, [shared_striping_request(Q, read_only=False)])
+    with pytest.raises(ValueError, match='consumer export rights'):
+        compile_buffers(runtime, [shared_striping_request(Q, export_to=('foreign',))])
+    with pytest.raises(ValueError, match='shareable remappable backing'):
+        compile_buffers(runtime, [shared_striping_request(Q, backing=native.BackingMode.private_memory)])
+    assert committed(runtime) == 0
+
+
+def test_shared_striping_can_use_joint_reader_cost_without_importing_remote_grants(runtime):
+    value, view = runtime
+    request = shared_striping_request(6*Q, consumers=())
+    with pytest.raises(ValueError, match='requires consumer access costs'):
+        compile_buffers(runtime, [request])
+    seen = []
+
+    def estimate(requirement, placement):
+        assert requirement is not None and requirement.read_bytes == 6*Q
+        pools = {segment.pool for segment in placement.segments}
+        seen.append(pools)
+        return False, 5.0 if len(pools) == 2 else 10.0
+
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native,
+                                          shared_read_cost=estimate)
+    plan = engine.compile([request])
+    assert tuple(view.executable_agents) == ('compute',)
+    assert {'uma'} in seen and {'cowos_superdie'} in seen and {'uma', 'cowos_superdie'} in seen
+    assert len(plan.memory.backings) == 2
+
+    engine.shared_read_cost = lambda requirement, placement: (False, float('nan'))
+    with pytest.raises(ValueError, match='invalid shared read estimate'):
+        engine.compile([request])
+
+
 def test_shared_or_independent_ranges_get_exclusive_page_envelopes(runtime):
     contract = obj('SharingContract', id='shared', participants=['p0','p1'], producers=['p0'],
                    consumers=['p1'], protocol='publish-acquire-retire')
@@ -354,6 +434,92 @@ def test_real_cost_queries_choose_pool_without_memory_tier_names(runtime):
     program = compile_buffers(runtime, [Buffer('traffic',Q,read_bytes=100*Q,consumers=('compute',))])
     assert program.memory.backings[0].pool == 'uma'
     assert program.used_conservative_fallback is False
+
+
+def test_repack_prioritizes_a_buffer_with_only_one_allowed_pool(runtime):
+    value, view = runtime
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    requests = [
+        Buffer('flexible', 8*Q, read_bytes=80*Q, consumers=('compute',)),
+        Buffer('restricted', 8*Q, read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma',)),
+    ]
+    program = engine.compile_model(
+        {'stage': requests}, [compiler.ProgramCall('call', 'stage')], serialized=True)
+    placements = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
+    bindings = program.call_bindings['call']
+    assert placements[program.bindings[bindings['restricted']].slot] == 'uma'
+    assert placements[program.bindings[bindings['flexible']].slot] == 'cowos_superdie'
+    assert engine.query_counts['restricted_repack_attempts'] == 1
+    assert committed(runtime) == 0
+
+
+@pytest.mark.parametrize('reject_alternative', [False, True])
+@pytest.mark.parametrize('large_graph', [False, True])
+def test_cost_repack_keeps_more_total_savings_in_the_fast_pool(runtime, reject_alternative, large_graph):
+    value, view = runtime
+    class Queries:
+        estimates = 0
+        def __getattr__(self, name):
+            return getattr(value, name)
+        def estimate(self, *args):
+            self.estimates += 1
+            result = value.estimate(*args)
+            if reject_alternative and self.estimates == (1 if large_graph else 2):
+                result.feasible = False
+            return result
+    queries = Queries()
+    engine = compiler.GraphMemoryCompiler(queries, view, value.snapshot(view), native_module=native)
+    requests = [
+        Buffer('large', 8*Q, read_bytes=80*Q, consumers=('compute',)),
+        Buffer('left', 4*Q, read_bytes=56*Q, consumers=('compute',)),
+        Buffer('right', 4*Q, read_bytes=56*Q, consumers=('compute',)),
+    ]
+    if large_graph:
+        requests.extend(Buffer(f'other-call-{i}', Q, lifetimes=((i+1,i+2),), allowed_pools=('uma',))
+                        for i in range(96))
+    program = engine.compile(requests)
+    placements = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
+    large_pool, small_pool = ('uma', 'cowos_superdie') if reject_alternative else ('cowos_superdie', 'uma')
+    assert placements[program.bindings['large'].slot] == large_pool
+    assert placements[program.bindings['left'].slot] == placements[program.bindings['right'].slot] == small_pool
+    if large_graph:
+        assert all(placements[program.bindings[r.id].slot] == 'uma' for r in requests[3:])
+    assert queries.estimates == (1 if large_graph and not reject_alternative else 2)
+    expected = 'local' if large_graph else 'cost'
+    assert engine.query_counts[f'{expected}_repack_attempts'] >= 1
+    assert engine.query_counts[f'{expected}_repacks_selected'] == (not reject_alternative)
+    assert committed(runtime) == 0
+
+
+def test_local_repack_keeps_an_untouched_slab_immutable_when_reusing_it():
+    runtime = packing_runtime(page_bytes=(Q,Q,Q), read_rates=(100.,20.,20.),
+                              pools=('uma', 'cowos_superdie', 'third'))
+    value, view = runtime
+    class Engine(compiler.GraphMemoryCompiler):
+        def _repack_spills(self, requirements, slabs, *args, **kwargs):
+            self.first_slabs = slabs
+            return super()._repack_spills(requirements, slabs, *args, **kwargs)
+    engine = Engine(value, view, value.snapshot(view), native_module=native)
+    requests = [
+        Buffer('large', 8*Q, read_bytes=80*Q, consumers=('compute',), allowed_pools=('uma','third')),
+        Buffer('left', 4*Q, read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
+        Buffer('right', 4*Q, read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
+    ]
+    requests.extend(Buffer(f'sentinel-{i}', Q, allowed_pools=('third',), lifetimes=((i+1,i+2),))
+                    for i in range(65))
+    program = engine.compile(requests)
+    placements = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
+    assert placements[program.bindings['large'].slot] == 'third'
+    for request in requests[3:]:
+        assert placements[program.bindings[request.id].slot] == 'third'
+        assert program.bindings[request.id].view_offset_bytes == 0
+    original_third = next(slab for slab in engine.first_slabs.values()
+                          if slab['placement'].segments[0].pool == 'third')
+    assert original_third['bytes'] == Q
+    assert {request.id for request in original_third['entries']} == {request.id for request in requests[3:]}
+    assert all(entry[0].id != 'large' for entry in original_third['placed'])
+    assert engine.query_counts['local_repacks_selected'] == 1
+    assert committed(runtime) == 0
 
 
 def test_infeasible_request_is_pure_and_does_not_consume_runtime_budget(runtime):
@@ -798,11 +964,257 @@ def test_exact_cold_query_cache_preserves_payload_mode_and_compile_scope(runtime
               Buffer('b',Q,read_bytes=Q,write_bytes=Q,consumers=('compute',)),
               Buffer('c',2*Q,read_bytes=2*Q,consumers=('compute',))]
     engine.compile(requests)
-    assert engine.query_counts['access_hits']>=4
+    assert engine.query_counts['candidate_ranking_hits']>=1
     assert len(queries.costs.calls)==6  # read/write Q + read 2Q, each of two pools
     first=list(queries.costs.calls)
     engine.compile(requests)
     assert queries.costs.calls==first+first  # caches cannot outlive a compilation
+
+
+def test_candidate_rankings_preserve_pool_order_and_backing(runtime):
+    value, view = runtime
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    for pools, mode in [(('uma', 'cowos_superdie'), None),
+                        (('cowos_superdie', 'uma'), None),
+                        (('cowos_superdie', 'uma'), native.BackingMode.shareable_remappable)]:
+        first, repeated = (Buffer(name, Q, allowed_pools=pools, backing=mode)
+                           for name in ('first', 'repeated'))
+        candidates = engine._candidates(first, None)
+        assert engine._candidates(repeated, None) is candidates
+        assert tuple(resolved.segments[0].pool for _, resolved, _, _ in candidates) == pools
+        if mode is not None:
+            assert all(backing == mode for _, _, _, backing in candidates)
+    assert engine.query_counts['candidate_ranking_hits'] == 3
+    engine._reset_queries()
+    assert engine._candidates(repeated, None) is not candidates
+
+
+def test_gap_frontier_resets_when_removing_ranges_for_repack(runtime):
+    value, view = runtime
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    requests = [Buffer(name, Q, allowed_pools=('uma',), lifetimes=((1, 4), (8, 10)))
+                for name in ('a', 'b', 'c', 'd')]
+    slabs, _, _ = engine._pack(requests[:3], prefer_page_alignment=False)
+    key, slab = next(iter(slabs.items()))
+    assert [offset for _, offset, _ in slab['placed']] == [0, Q, 2 * Q]
+    copied = engine._copy_slab(slab, excluded=('a',))
+    trial, trial_key = engine._append({key: copied}, requests[-1], *engine._candidates(requests[-1], None)[0])
+    assert trial_key == key
+    assert trial['_pending'][1] == 0
+    original, _ = engine._append(slabs, requests[-1], *engine._candidates(requests[-1], None)[0])
+    assert original['_pending'][1] == 3 * Q
+
+
+def test_native_interval_copy_keeps_half_open_windows_and_large_alignment():
+    index_type = getattr(native, '_PackingIntervals', None)
+    if index_type is None:
+        pytest.skip('native memory packing binding unavailable')
+    index = index_type()
+    index.add([(0, 3), (8, 10)], 0, 12)
+    index.add([(2, 7)], 12, 20)
+    assert index.first_fit([(3, 7)], [], 0, 12, 4) == 0
+    assert index.first_fit([(2, 3)], [], 0, 12, 8) == 24
+    assert index.first_fit([(7, 8)], [(0, 3)], 0, 12, 0) is None
+    assert index.first_fit([(7, 8)], [], 0, 12, 0) == 0
+    detached = index.copy_excluding([(0, 3, 0, 12)])
+    assert detached.first_fit([(2, 3)], [], 0, 12, 4) == 0
+    assert detached.first_fit([(8, 10)], [], 0, 12, 4) == 12
+    assert index.first_fit([(2, 3)], [], 0, 12, 4) == 20
+
+
+def test_native_packing_ranges_merge_adjacent_spans_and_find_aligned_gaps():
+    range_type = getattr(native, '_PackingRanges', None)
+    if range_type is None:
+        pytest.skip('native packing ranges unavailable')
+    retained = range_type()
+    for start, end in ((8, 12), (16, 24), (12, 16), (0, 3)):
+        retained.add(start, end)
+    assert retained.first_fit(0, 4, 4) == 4
+    assert retained.first_fit(0, 5, 4) == 24
+    assert retained.first_fit(0, 1, 0) is None
+    assert retained.first_fit((1 << 64) - 2, 1, 4) is None
+    index = native._PackingIntervals()
+    index.add([(1, 3)], 24, 28)
+    assert index.first_fit_ranges([(2, 3)], retained, 0, 5, 4) == 28
+    assert index.first_fit_ranges([(3, 5)], retained, 0, 5, 4) == 24
+
+
+class _TestLayoutCache:
+    identity = 'test:fixed-model-and-immutable-cost-policy'
+
+    def __init__(self):
+        self.entries = {}
+
+    def load(self, key):
+        import json
+        return json.loads(self.entries[key]) if key in self.entries else None
+
+    def save(self, key, payload):
+        import json
+        self.entries[key] = json.dumps(payload)
+
+
+def test_layout_cache_hits_and_falls_back_when_placement_becomes_available(runtime):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    request = Buffer('b', 2*Q, allowed_pools=('uma','cowos_superdie'))
+    programs = {'p': (request,)}
+    calls = (compiler.ProgramCall('run','p'),)
+
+    def engine_with_limit(limit):
+        budgets = value.snapshot(view)
+        entries = budgets.pools
+        next(p for p in entries if p.pool=='uma').allocatable_bytes = limit
+        budgets.pools = entries
+        return compiler.GraphMemoryCompiler(value,view,budgets,native_module=native)
+
+    cold = engine_with_limit(Q)
+    first = cold.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    assert first.memory.backings[0].pool == 'cowos_superdie'
+    warm = engine_with_limit(Q)
+    restored = warm.prepare_model(programs,calls,serialized=True,layout_cache=cache)
+    assert restored.program.dumps() == first.dumps()
+    assert restored.program.bindings == first.bindings
+    assert restored.program.call_bindings == first.call_bindings
+    assert restored._lease is not None and committed(runtime) == 0
+    assert warm.query_counts['layout_cache_hits'] == 1
+    assert warm.query_counts['placement_queries'] == 0
+    restored.close()
+
+    changed = engine_with_limit(8*Q)
+    updated = changed.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    assert changed.query_counts['layout_cache_misses'] == 1
+    assert updated.memory.backings[0].pool == 'uma'
+    returned = engine_with_limit(Q)
+    earlier = returned.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    assert earlier.dumps() == first.dumps()
+    assert returned.query_counts == {'layout_cache_hits': 1}
+
+
+def test_layout_cache_small_headroom_reuse_prefers_exact_variant(runtime):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    programs = {'p': (Buffer('b', 2*Q, allowed_pools=('uma','cowos_superdie')),)}
+    calls = (compiler.ProgramCall('run','p'),)
+
+    def plan(limit):
+        budgets = value.snapshot(view)
+        entries = budgets.pools
+        next(pool for pool in entries if pool.pool == 'uma').allocatable_bytes = limit
+        budgets.pools = entries
+        engine = compiler.GraphMemoryCompiler(value, view, budgets, native_module=native)
+        program = engine.compile_model(programs, calls, serialized=True, _layout_cache=cache)
+        return program, engine.query_counts
+
+    fallback, _ = plan(Q)
+    cache.headroom_slack_bytes = Q
+    restored, counts = plan(2*Q)
+    assert restored.dumps() == fallback.dumps()
+    assert counts == {'layout_cache_hits': 1, 'layout_cache_headroom_hits': 1}
+    preferred, counts = plan(3*Q)
+    assert preferred.memory.backings[0].pool == 'uma'
+    assert counts['layout_cache_misses'] == 1
+    restored, counts = plan(2*Q)
+    assert restored.dumps() == preferred.dumps()
+    assert counts == {'layout_cache_hits': 1}
+
+
+def test_layout_cache_reuses_both_stages_and_executes_growth_protocol(runtime, monkeypatch):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    programs = {'p': (Buffer('buf', Q, allowed_pools=('uma',)),)}
+    calls = (compiler.ProgramCall('run','p'),)
+    link = compiler.GraphMemoryCompiler._link_model
+    links = []
+    def count_links(*args, **kwargs):
+        result = link(*args, **kwargs)
+        links.append(result)
+        return result
+    monkeypatch.setattr(compiler.GraphMemoryCompiler, '_link_model', staticmethod(count_links))
+    previous = None
+    for cached in (False, True):
+        engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
+        seen = []
+        def probe(p):
+            assert p._lease is None
+            return not seen
+        def grow(p):
+            assert p._lease is None
+            seen.append(p.program.dumps())
+            return True
+        prepared = engine.prepare_model(programs,calls,serialized=True,probe_resources=probe,
+                                        finalize_resources=grow,layout_cache=cache)
+        try:
+            assert len(seen) == 1
+            assert prepared.program.dumps() == seen[0]
+            assert prepared._lease is not None
+            assert bool(engine.query_counts['layout_cache_hits']) is cached
+            if previous is not None:
+                assert prepared.program.dumps() == previous
+            previous = prepared.program.dumps()
+        finally:
+            prepared.close()
+    assert len(cache.entries) == 2
+    assert len(links) == 2  # One link for each preparation, with two proposals apiece.
+
+
+def test_layout_cache_rechecks_native_estimate_that_triggered_compact_retry(monkeypatch):
+    value, view = packing_runtime(capacity_bytes=4<<20)
+    cache = _TestLayoutCache()
+    programs = {'p': (Buffer('prefix',64,read_bytes=1,allowed_pools=('uma',)),
+                      Buffer('large',(1<<20)+1,allowed_pools=('uma',)))}
+    calls = (compiler.ProgramCall('run','p'),)
+    limit = (1<<20)+Q
+    estimate = native.MemoryRuntime.estimate
+
+    def sample(self,current_view,recipe,caches):
+        result = estimate(self,current_view,recipe,caches)
+        if sum(root.bytes for root in recipe.backings) > limit:
+            result.feasible = False
+        return result
+
+    monkeypatch.setattr(native.MemoryRuntime,'estimate',sample)
+
+    def prepare():
+        engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
+        program = engine.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+        return program,engine.query_counts
+
+    first,_ = prepare()
+    key = first.call_bindings['run']['large']
+    assert first.bindings[key].view_offset_bytes == 64
+    restored,counts = prepare()
+    assert restored.bindings == first.bindings and counts['layout_cache_hits'] == 1
+    limit = 4<<20
+    preferred,counts = prepare()
+    assert preferred.bindings[key].view_offset_bytes == Q
+    assert counts['layout_cache_misses'] == 1
+
+
+def test_failed_cached_admission_replans_even_if_snapshot_is_unchanged(runtime,monkeypatch):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    programs = {'p': (Buffer('buf', Q, allowed_pools=('uma',)),)}
+    calls = (compiler.ProgramCall('run','p'),)
+    engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
+    first = engine.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    admit = compiler.PreparedProgram.admit
+    attempts = []
+
+    def reserve(prepared):
+        attempts.append(dict(engine.query_counts))
+        if len(attempts) == 1:
+            raise RuntimeError('capacity_exhausted: pool capacity exhausted')
+        return admit(prepared)
+
+    monkeypatch.setattr(compiler.PreparedProgram,'admit',reserve)
+    restored = engine.prepare_model(programs,calls,serialized=True,layout_cache=cache)
+    try:
+        assert first.dumps() == restored.program.dumps()
+        assert len(attempts) == 2 and attempts[0]['layout_cache_hits'] == 1
+        assert attempts[1]['placement_queries'] > 0
+    finally:
+        restored.close()
 
 
 def test_explicit_admission_reserves_capacity_without_backing_and_releases_on_close(runtime):
@@ -851,7 +1263,7 @@ def test_model_admission_replans_after_a_competitor_changes_pool_capacity(runtim
 
 
 @pytest.mark.parametrize('message', [
-    'invalid_argument: hard capacity limit exceeded',
+    'capacity_exhausted: hard capacity limit exceeded',
     'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted: '
     'group=capacity:uma, requested_bytes=4096, sampled_free_bytes=0, pending_bytes=0',
 ])
@@ -935,21 +1347,24 @@ def test_external_resource_finalization_precedes_admission_and_replans(runtime):
     value,view=runtime
     competitor=compile_buffers(runtime,[Buffer('transport',Q,allowed_pools=('uma',))]).prepare(value,view)
     seen=[]
+    access_queries=[]
     def finalize(proposed):
         # The graph has addresses/placement only, with no physical charge or
         # pending graph grant that could prevent a transport root admission.
         assert proposed.binding is None and proposed._lease is None
         binding=proposed.program.call_bindings['call']['tensor']
         seen.append(proposed.planned_placement(binding).segments[0].pool)
+        access_queries.append(engine.query_counts['access_queries'])
         if len(seen)==1:
             competitor.admit()
             return True
         return False
     engine=compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
-    prepared=engine.prepare_model({'region':[Buffer('tensor',8*Q,read_bytes=8*Q)]},
+    prepared=engine.prepare_model({'region':[Buffer('tensor',8*Q,read_bytes=8*Q,consumers=('compute',))]},
         [compiler.ProgramCall('call','region')],serialized=True,finalize_resources=finalize)
     try:
         assert seen==['uma','cowos_superdie']
+        assert access_queries[0] > 0 and access_queries[1] == 0
         assert committed(runtime)==0
         assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups)==9*Q
         prepared.materialize()
@@ -958,20 +1373,26 @@ def test_external_resource_finalization_precedes_admission_and_replans(runtime):
     assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups)==0
 
 
-@pytest.mark.parametrize('failure',['exception','nonbool','unstable'])
+@pytest.mark.parametrize('failure',['exception','aborted','nonbool','unstable'])
 def test_external_resource_finalizer_failures_leave_no_graph_grant(runtime,failure):
     value,view=runtime;seen=[]
     def finalize(proposed):
         seen.append(proposed)
         assert proposed.binding is None and proposed._lease is None
-        if failure=='exception':raise RuntimeError('transport registration failed')
+        if failure in ('exception','aborted'):raise RuntimeError('transport registration failed')
         return 1 if failure=='nonbool' else True
+    def consensus(success):
+        if failure=='aborted' and not success:
+            raise RuntimeError('communicator stopped')
+        return success
     engine=compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
     error=TypeError if failure=='nonbool' else RuntimeError
     message='return bool' if failure=='nonbool' else 'stabilize' if failure=='unstable' else 'registration failed'
-    with pytest.raises(error,match=message):
+    with pytest.raises(error,match=message) as raised:
         engine.prepare_model({'region':[Buffer('tensor',Q)]},[compiler.ProgramCall('call','region')],
-            serialized=True,admission_attempts=2,finalize_resources=finalize)
+            serialized=True,admission_attempts=2,finalize_resources=finalize,preparation_consensus=consensus)
+    if failure=='aborted':
+        assert str(raised.value.__cause__)=='communicator stopped'
     assert len(seen)==(2 if failure=='unstable' else 1)
     assert all(p._closed for p in seen)
     assert committed(runtime)==0

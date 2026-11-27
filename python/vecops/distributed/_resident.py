@@ -18,17 +18,25 @@ class _Lease:
   input_paths: tuple[str,...] = ()
   routing: object = None
   consumer_contract: object = None
+  logical_site: int = 0
 
   @property
   def placement_paths(self):
     return self.argument_paths if self.route_planner is not None else ()
+
+  def set_logical_site(self,graph,scope,ordinal,operation):
+    from hashlib import sha256
+    import json
+    encoded=json.dumps([graph,scope,ordinal,operation],separators=(',',':')).encode()
+    self.logical_site=int.from_bytes(sha256(encoded).digest()[:8],'big') or 1
+    self.native.set_logical_site(self.logical_site)
 
   def configure_tensor_placements(self,endpoints):
     if self.route_planner is not None:
       self.routing=self.route_planner.configure(self.native,kind=self.kind,
           inputs=[endpoints.get(path) for path in self.input_paths],
           outputs=[endpoints.get(path) for path in self.output_paths],input_bytes=self.input_bytes,
-          consumer=self.consumer_contract,previous=self.routing)
+          consumer=self.consumer_contract,previous=self.routing,logical_site=self.logical_site)
 
   @property
   def capacity_provider_id(self):
@@ -178,11 +186,11 @@ def install(module):
     paths = ('1', '2') if borrowed else tuple(
         f'{argument}:{i}' for argument, values in ((1, outputs), (2, inputs))
         for i in range(len(values)))
-    from ._template import routing_for,describe as describe_collective
-    planner=routing_for(function._schema.name,identity)
+    from ._template import routing_for
+    planner, recorded_kind = routing_for(function._schema.name, identity)
     kind='borrowed-consumer' if borrowed else None
     if planner is not None and not borrowed:
-      kind=describe_collective(function._schema.name,identity).get('kind')
+      kind=recorded_kind
       if kind not in {'all_gather','all_gather_into_tensor','all_gatherv'}:planner=None
     output_paths=('1',) if borrowed else tuple(f'1:{i}' for i in range(len(outputs)))
     input_paths=('2',) if borrowed else tuple(f'2:{i}' for i in range(len(inputs)))

@@ -966,12 +966,18 @@ Result<CostEstimate> ResourceModel::estimate(const ResourceView& v, const Transf
 
 Result<CostEstimate> ResourceModel::estimate_access(const ResourceView& v, const AccessQuery& q,
                                                     const CostContext& context) const {
+  return estimate_access_with_caps(v, q, context, {});
+}
+
+Result<CostEstimate> ResourceModel::estimate_access_with_caps(const ResourceView& v, const AccessQuery& q,
+                                                             const CostContext& context,
+                                                             const std::map<std::string, double>& caps) const {
   return checked([&] {
     require(q.payload_bytes && q.payload_bytes <= endpoint_size(q.memory, v), "access payload outside endpoint");
     require(contains(v.executable_agents, q.agent), "access agent outside executable scope");
     // Access caps are local query resources. They supplement shared physical
     // services, and do not overwrite them when projecting a smaller process view.
-    ResourceView local = v;
+    std::vector<Resource> query_resources;
     Activity a{"access", q.method.value_or(""), {}, q.payload_bytes, {}, {}, 0, q.agent};
     U done = 0;
     std::size_t cap_id = 0;
@@ -983,15 +989,21 @@ Result<CostEstimate> ResourceModel::estimate_access(const ResourceView& v, const
       const auto& e = access_to(v, q.agent, s.pool, q.access);
       auto demands = access_demands(v, e, q.access);
       const auto mode = q.access == AccessMode::read ? "read" : "write";
-      if (e.bandwidth && e.bandwidth->contains(mode)) {
+      const auto calibrated = caps.find(e.id);
+      std::optional<double> bandwidth;
+      if (calibrated != caps.end())
+        bandwidth = calibrated->second;
+      else if (e.bandwidth && e.bandwidth->contains(mode))
+        bandwidth = e.bandwidth->at(mode);
+      if (bandwidth) {
         auto& id = path_caps[{e.id, q.access}];
         if (id.empty()) {
           do {
             id = "query-cap/" + std::to_string(cap_id++);
-          } while (std::any_of(local.graph.resources.begin(), local.graph.resources.end(),
+          } while (std::any_of(v.graph.resources.begin(), v.graph.resources.end(),
                                [&](const auto& r) { return r.id == id; }));
-          local.graph.resources.push_back(
-            {id, "", e.bandwidth->at(mode), {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}});
+          query_resources.push_back(
+            {id, "", bandwidth, {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}});
         }
         demands.push_back({id, DemandKind::traffic, 1, 0});
       }
@@ -1001,7 +1013,7 @@ Result<CostEstimate> ResourceModel::estimate_access(const ResourceView& v, const
       a.fixed_us = std::max(a.fixed_us, e.latency_ns.value_or(0) / 1000.0);
       done += n;
     }
-    auto cost = estimate_schedule(local, CostPlan{{a}}, context);
+    auto cost = estimate_schedule_with_resources(v, CostPlan{{a}}, context, query_resources);
     if (!cost)
       throw std::invalid_argument(std::get<Error>(cost.state).message);
     return std::move(cost).value();
@@ -1010,9 +1022,17 @@ Result<CostEstimate> ResourceModel::estimate_access(const ResourceView& v, const
 
 Result<CostEstimate> ResourceModel::estimate_schedule(const ResourceView& v, const CostPlan& plan,
                                                       const CostContext& context) const {
+  return estimate_schedule_with_resources(v, plan, context, {});
+}
+
+Result<CostEstimate> ResourceModel::estimate_schedule_with_resources(const ResourceView& v, const CostPlan& plan,
+                                                                   const CostContext& context,
+                                                                   std::span<const Resource> extra) const {
   return checked([&] {
     require(context.view_epoch == v.epoch, "stale cost view");
-    const auto resources = index(v.graph.resources);
+    auto resources = index(v.graph.resources);
+    for (const auto& resource : extra)
+      require(!resource.id.empty() && resources.emplace(resource.id, &resource).second, "duplicate or empty identity");
     const auto methods = index(v.graph.methods);
     std::vector<Activity> activities = context.active;
     activities.insert(activities.end(), plan.activities.begin(), plan.activities.end());

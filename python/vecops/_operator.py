@@ -35,9 +35,15 @@ class Operator:
     *,
     recipe_id: str | None = None,
     dependencies=(),
+    translation_units=(),
     build_identity: str | None = None,
   ) -> None:
     self.source = Path(source).expanduser().resolve()
+    self._translation_units = tuple((self.source.parent / Path(path).expanduser()).resolve() for path in translation_units)
+    if self.source in self._translation_units or len(set(self._translation_units)) != len(self._translation_units):
+      raise ValueError("translation units must be distinct from the entry source and each other")
+    self._dependencies = tuple(dependencies)
+    input_dependencies = (*self._dependencies, *self._translation_units)
     self.kernel_def = kernel_def
     self.compiler = (compiler or Compiler()).snapshot()
     from ._identity import (
@@ -49,14 +55,15 @@ class Operator:
       source_inputs,
     )
 
+    include_dirs = include_roots(self.compiler)
     inputs = source_inputs(
       self.source,
-      include_roots(self.compiler),
-      dependencies,
+      include_dirs,
+      input_dependencies,
       definition_cwd=self.compiler.definition_cwd,
       inventory_excludes=self.compiler._source_include_inventory_excludes,
     )
-    source_identity = digest(inputs)
+    source_identity = digest((inputs, self._translation_units) if self._translation_units else inputs)
     if build_identity is None:
       try:
         build_identity = compiler_identity(self.compiler)
@@ -69,7 +76,7 @@ class Operator:
     namespace = f"{self.compiler.cache_namespace};inputs={build_identity}"
     # Consulted only by the native compiler on a cache miss, never by a
     # prepared invocation's execution path.
-    source_path, include_dirs, selected = self.source, include_roots(self.compiler), self.compiler
+    source_path, selected = self.source, self.compiler
 
     def validate_inputs():
       from ._build_session import current_build_session
@@ -82,8 +89,8 @@ class Operator:
       # mutable ISA state. The generated entry adapter checks invocation state.
       current_inputs = source_inputs(
         source_path,
-        include_dirs,
-        dependencies,
+        include_roots(selected),
+        input_dependencies,
         definition_cwd=selected.definition_cwd,
         inventory_excludes=selected._source_include_inventory_excludes,
       )
@@ -110,6 +117,7 @@ class Operator:
         )
       return bool(source_equal and compiler_equal)
 
+    source_options = {"translation_units": self._translation_units} if self._translation_units else {}
     self._native = _C.Operator(
       self.source,
       kernel_def._native(),
@@ -120,11 +128,11 @@ class Operator:
       recipe_id or f"{kernel_def.name}:{source_identity}",
       source_identity,
       validate_inputs,
+      **source_options,
     )
     self._build_identity = build_identity
     self._source_identity = source_identity
     self._recipe_id = recipe_id
-    self._dependencies = tuple(dependencies)
     _declarations[self._native._handle] = self
 
   @property

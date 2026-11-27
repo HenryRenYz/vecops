@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from bisect import bisect_left
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
+import heapq
 import importlib
 import itertools
 import json
 import math
+from operator import attrgetter
 import re
 from types import MappingProxyType
 import threading
@@ -220,6 +222,10 @@ class _PlanningCapacityError(MemoryError):
         self.shortfalls = tuple(shortfalls)
 
 
+class _PlacementExhausted(_PlanningCapacityError):
+    """The packing order exhausted a buffer's candidate pools."""
+
+
 
 
 def _physical_free_rejection(message):
@@ -334,10 +340,11 @@ def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_modul
     rejected = {
         'invalid_argument: stale budget snapshot',
         'shared_capacity.stale: stale shared capacity snapshot',
-        'invalid_argument: pool capacity exhausted',
-        'invalid_argument: hard capacity limit exceeded',
-        'invalid_argument: physical free capacity exceeded',
-        'invalid_argument: shared domain capacity limit exceeded',
+        'capacity_exhausted: pool capacity exhausted',
+        'capacity_exhausted: hard capacity limit exceeded',
+        'capacity_exhausted: physical free capacity exceeded',
+        'capacity_exhausted: physical free sample exhausted',
+        'capacity_exhausted: shared domain capacity limit exceeded',
         'shared_capacity.exhausted: shared group hard capacity exhausted',
         'shared_capacity.exhausted: overlapping shared capacity constraint exhausted',
         'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted',
@@ -420,7 +427,8 @@ def _align(value: int, quantum: int) -> int:
 
 
 def _integer(value, name, *, positive=False):
-    if isinstance(value, bool) or not isinstance(value, int) or value < int(positive) or value >= 1 << 64:
+    if ((type(value) is not int and (isinstance(value, bool) or not isinstance(value, int)))
+            or value < (1 if positive else 0) or value >= 1 << 64):
         raise ValueError(f"{name} must be an exact {'positive ' if positive else ''}uint64 integer")
     return value
 
@@ -431,6 +439,8 @@ def _overlap(left, right):
 
 def _normal_lifetimes(lifetimes):
     """Union adjacent/overlapping intervals without changing their live set."""
+    if type(lifetimes) is tuple and len(lifetimes) == 1 and type(lifetimes[0]) is tuple:
+        return lifetimes
     result = []
     for begin, end in sorted(lifetimes):
         if result and begin <= result[-1][1]:
@@ -451,22 +461,24 @@ def _sharing_identity(contract):
 
 class _LifetimeIndex:
     """Treap of live intervals; query work follows overlaps, not graph length."""
-    __slots__=('begin','end','offset','size','order','priority','maximum','left','right')
+    __slots__=('begin','end','offset','high','order','priority','maximum','highest','left','right')
     _orders=itertools.count(1)
 
     def __init__(self,begin,end,offset,size):
-        self.begin,self.end,self.offset,self.size=begin,end,offset,size
+        self.begin,self.end,self.offset,self.high=begin,end,offset,offset+size
         self.order=next(self._orders)
         # Deterministic mixed priorities avoid an ordered-event linked list.
         mixed=(self.order+0x9e3779b97f4a7c15)&((1<<64)-1)
         mixed=((mixed^(mixed>>30))*0xbf58476d1ce4e5b9)&((1<<64)-1)
         mixed=((mixed^(mixed>>27))*0x94d049bb133111eb)&((1<<64)-1)
         self.priority=mixed^(mixed>>31)
-        self.maximum=end;self.left=self.right=None
+        self.maximum=end;self.highest=self.high;self.left=self.right=None
 
     def update(self):
         self.maximum=max(self.end,self.left.maximum if self.left else 0,
                          self.right.maximum if self.right else 0)
+        self.highest=max(self.high,self.left.highest if self.left else 0,
+                         self.right.highest if self.right else 0)
         return self
 
     @staticmethod
@@ -483,12 +495,39 @@ class _LifetimeIndex:
         return root.update()
 
     @staticmethod
-    def overlaps(root,begin,end,result):
-        if root is None or root.maximum<=begin:return
-        _LifetimeIndex.overlaps(root.left,begin,end,result)
+    def overlaps(root,begin,end,floor,result):
+        if root is None or root.maximum<=begin or root.highest<=floor:return
+        _LifetimeIndex.overlaps(root.left,begin,end,floor,result)
         if root.begin<end:
-            if root.end>begin:result.add((root.offset,root.offset+root.size))
-            _LifetimeIndex.overlaps(root.right,begin,end,result)
+            if root.end>begin and root.high>floor:result.add((root.offset,root.high))
+            _LifetimeIndex.overlaps(root.right,begin,end,floor,result)
+
+    @staticmethod
+    def _join(left, right):
+        if left is None:
+            return right
+        if right is None:
+            return left
+        if left.priority < right.priority:
+            left.right = _LifetimeIndex._join(left.right, right)
+            return left.update()
+        right.left = _LifetimeIndex._join(left, right.left)
+        return right.update()
+
+    @staticmethod
+    def copy_excluding(root, excluded):
+        """Copy the treap once, deleting ranges only from the detached copy."""
+        if root is None:
+            return None
+        left = _LifetimeIndex.copy_excluding(root.left, excluded)
+        right = _LifetimeIndex.copy_excluding(root.right, excluded)
+        if (root.begin, root.end, root.offset, root.high) in excluded:
+            return _LifetimeIndex._join(left, right)
+        node = _LifetimeIndex.__new__(_LifetimeIndex)
+        node.begin, node.end, node.offset, node.high = root.begin, root.end, root.offset, root.high
+        node.order, node.priority = root.order, root.priority
+        node.left, node.right = left, right
+        return node.update()
 
 
 class _RangeUnion:
@@ -506,6 +545,16 @@ class _RangeUnion:
             high=max(high,self.ranges[right][1])
             right+=1
         self.ranges[left:right]=[(low,high)]
+
+
+def _first_fit(ranges, offset, size, alignment):
+    offset = _align(offset, alignment)
+    for low, high in ranges:
+        if offset + size <= low:
+            break
+        if high > offset:
+            offset = _align(high, alignment)
+    return offset
 
 
 @dataclass(frozen=True)
@@ -537,6 +586,7 @@ class BufferRequirement:
     backing: Any = None  # native BackingMode; None selects a supported local mode
     retained: bool = False  # provider state survives calls until program destruction
     traffic_assumed: bool = False  # one-pass payload fallback, never a hardware measurement
+    shared_stripe_bytes: int | None = None  # minimum stripe for automatic shared placement
 
     @property
     def allocated(self):
@@ -580,6 +630,13 @@ class BufferRequirement:
         _integer(self.write_bytes, 'write traffic')
         if self.read_only and self.write_bytes:
             raise ValueError('read-only buffer has write accesses')
+        if self.shared_stripe_bytes is not None:
+            _integer(self.shared_stripe_bytes, 'shared stripe bytes', positive=True)
+            if (not self.allocated or not self.read_only or not self.allowed_pools
+                    or self.sharing_contract is None or not self.export_to or self.placement is not None):
+                raise ValueError('automatic shared striping requires owned read-only storage, explicit pools and exports')
+            if self.read_bytes < self.bytes:
+                raise ValueError('automatic shared striping requires full-buffer read traffic')
 
 
 @dataclass(frozen=True)
@@ -592,6 +649,47 @@ class BufferBinding:
     alignment: int
     independent_mapping: bool
     placement_key: str | None
+
+
+def _replace_requirement(requirement, /, **changes):
+    # Requirements are copied in large batches during linking and lowering.
+    # The ordinary constructor can reuse the complete dataclass field dict.
+    if type(requirement) is BufferRequirement:
+        try:
+            return BufferRequirement(**(vars(requirement) | changes))
+        except TypeError:
+            pass  # Additional instance attributes are outside the constructor.
+    return replace(requirement, **changes)
+
+
+_layout_requirement_row = attrgetter(*(item.name for item in fields(BufferRequirement)))
+_layout_binding_row = attrgetter('buffer', 'slot', 'view_offset_bytes')
+_LAYOUT_JSON_SCALARS = frozenset({str, int, bool, float, type(None)})
+
+
+def _immutable_layout_rows(rows):
+    """Only plain, immutable JSON values qualify for retry-local reuse."""
+    shared = set()
+
+    def immutable(sequence):
+        for value in sequence:
+            kind = type(value)
+            if kind in _LAYOUT_JSON_SCALARS:
+                continue
+            if kind is not tuple:
+                return False
+            identity = id(value)
+            if identity not in shared:
+                if not immutable(value):
+                    return False
+                shared.add(identity)
+        return True
+
+    return all(immutable(row) for row in rows)
+
+
+def _layout_json(value):
+    return json.dumps(value, separators=(',', ':'), allow_nan=False).encode()
 
 
 @dataclass(frozen=True)
@@ -665,23 +763,71 @@ class CompiledMemoryProgram:
         return PreparedProgram(self, getattr(runtime, 'native', runtime), view, tuple(caches))
 
 
+class _LayoutBudgetTrace:
+    """Bounds that preserve the accepted and rejected paths through packing."""
+
+    def __init__(self):
+        self.minimum = {}
+        self.rejected = {}
+        self.estimates = {}
+        self.stable_estimates = True
+
+    def estimate(self, recipe, feasible):
+        if self.estimates.setdefault(recipe, feasible) != feasible:
+            self.stable_estimates = False
+
+    def accept(self, kind, values):
+        for key, size in values:
+            index = kind, key
+            if size > self.minimum.get(index, 0):
+                self.minimum[index] = size
+
+    def reject(self, kind, key, size):
+        index = kind, key
+        earlier = self.rejected.get(index)
+        if earlier is None or size < earlier:
+            self.rejected[index] = size
+
+    def bounds(self):
+        return [[kind, key, self.minimum.get((kind, key), 0), self.rejected.get((kind, key))]
+                for kind, key in self.minimum.keys() | self.rejected.keys()]
+
+
 class GraphMemoryCompiler:
-    """Greedy placement with exact slab packing/admission for every candidate.
+    """Greedy placement with bounded repacking and exact capacity checks.
 
     Unknown hardware costs remain unknown. If no measured candidate exists,
     explicit pool order supplies a deterministic conservative placement.
     Capacities are checked by unique capacity group and all shared constraints.
     """
+    _MAX_COST_REPACK_BUFFERS = 64
+    _MAX_LOCAL_REPACK_TRIALS = 4
+    _LAYOUT_CACHE_VERSION = 1
+    _LAYOUT_CACHE_VARIANTS = 3
+    _LOCAL_REPACK_PER_SLAB = 8
+    _MAX_CACHED_CANDIDATE_RANKINGS = 4096
+    _MAX_SLAB_GAP_FRONTIERS = 256
+
     def __init__(self, queries, view, budgets, *, native_module=None, participant=None, caches=(),
-                 preferred_alignment_bytes=None):
+                 preferred_alignment_bytes=None, shared_read_cost=None):
         if preferred_alignment_bytes is not None:
             _integer(preferred_alignment_bytes, 'preferred alignment', positive=True)
             if preferred_alignment_bytes & (preferred_alignment_bytes - 1):
                 raise ValueError('preferred alignment must be a power of two')
         self.preferred_alignment_bytes = preferred_alignment_bytes
+        if shared_read_cost is not None and not callable(shared_read_cost):
+            raise TypeError('shared_read_cost must be callable')
+        self.shared_read_cost = shared_read_cost
         self.queries = getattr(queries, 'native', queries)
         self.view, self.budgets = view, budgets
         self.native = native_module or importlib.import_module('vecops.memory').native
+        self._native_intervals = getattr(self.native, '_PackingIntervals', None)
+        self._native_ranges = (getattr(self.native, '_PackingRanges', None)
+                               if self._native_intervals is not None else None)
+        self._range_union = self._native_ranges or _RangeUnion
+        self._native_queries = type(self.queries) is getattr(self.native, 'MemoryRuntime', None)
+        self._reuse_query_facts = False
+        self._layout_budget_trace = None
         self.participant = participant or getattr(self.queries, 'participant', None)
         if not self.participant:
             raise ValueError('a recipe participant must be explicit')
@@ -692,19 +838,26 @@ class GraphMemoryCompiler:
         self._reset_queries()
 
     def _reset_queries(self):
-        # Only exact cold queries are reused, and only within one compile.
-        # Mutable admission/free capacity is always checked against the ledger.
-        self._placement_cache={}
-        self._capability_cache={}
-        self._access_cache={}
-        self._score_cache={}
-        self._endpoint_keys={}
-        self._endpoints={}
-        self._score_context=None
+        # Only exact queries on the same resource view are reused within a
+        # preparation. Fresh admission capacity is always read from the ledger.
+        context_key=(self.view.epoch,tuple(sorted(self.view.execution_slots.items())),False)
+        if not self._reuse_query_facts or context_key != self._score_context_key:
+            self._placement_cache={}
+            self._capability_cache={}
+            self._access_cache={}
+            self._score_cache={}
+            self._candidate_rankings={}
+            self._single_pool_plans={}
+            self._single_pool_patterns={}
+            self._resolved_keys={}
+            self._resolved_charges={}
+            self._pool_groups={pool_id:pool.capacity_group for pool_id,pool in self.pools.items()}
+            self._endpoint_keys={}
+            self._endpoints={}
+            self._score_context=None
         self._executable_agents=frozenset(self.view.executable_agents)
         self._pool_members=frozenset(self.pool_order)
-        self._score_context_key=(self.view.epoch,
-            tuple(sorted(self.view.execution_slots.items())),False)
+        self._score_context_key=context_key
         # Snapshot properties cross the binding boundary. Freeze their scalar
         # values once per compile attempt; prepare_model refreshes self.budgets
         # before recompiling after a rejected/stale admission.
@@ -717,12 +870,30 @@ class GraphMemoryCompiler:
         policy=getattr(self,'_cold_physical_headroom',None)
         if policy is not None:
             policy.apply(self.budgets,self._budget_groups)
+        self._round_layout_budget(self._budget_groups, getattr(self, '_layout_budget_quantum', 0))
         self.query_counts=Counter()
+
+    def _round_layout_budget(self, groups, quantum):
+        if not quantum:
+            return
+        for budget in self.budgets.groups:
+            key = budget.capacity_group
+            available, idle = groups[key]
+            hard = max(0, budget.hard_limit_bytes - budget.committed_bytes - budget.unbacked_reserved_bytes)
+            if budget.shared_remaining_bytes is not None:
+                hard = min(hard, budget.shared_remaining_bytes)
+            if budget.system_available_bytes < hard:
+                # Round only fresh physical headroom. Cache credits, independent
+                # pool limits and shared constraints keep their exact meaning.
+                groups[key] = (idle + (available - idle) // quantum * quantum, idle)
 
     def _placement(self, plan, size, mode=None):
         mode = mode or self.native.BackingMode.shareable_remappable
-        key=(plan.address_space,plan.stripe_bytes,tuple(sorted(plan.weights.items())),
-             tuple(plan.cycle),plan.phase,size,str(mode))
+        pattern = self._single_pool_patterns.get(id(plan))
+        if pattern is None:
+            pattern = (plan.address_space, plan.stripe_bytes, tuple(sorted(plan.weights.items())),
+                       tuple(plan.cycle), plan.phase)
+        key = (*pattern, size, mode)
         if key in self._placement_cache:
             self.query_counts['placement_hits']+=1
             return self._placement_cache[key]
@@ -744,7 +915,7 @@ class GraphMemoryCompiler:
         return resolved
 
     def _mapping_capabilities(self, pools, mode):
-        key = tuple(pools), str(mode)
+        key = tuple(pools), mode
         if key not in self._capability_cache:
             self.query_counts['capability_queries'] += 1
             self._capability_cache[key] = self.queries.mapping_capabilities(self.view, list(pools), mode)
@@ -779,6 +950,11 @@ class GraphMemoryCompiler:
         return mode
 
     def _score(self, requirement, resolved):
+        if requirement.shared_stripe_bytes is not None and self.shared_read_cost is not None:
+            unknown, cost = self.shared_read_cost(requirement, resolved)
+            if type(unknown) is not bool or not math.isfinite(cost) or cost < 0:
+                raise ValueError('invalid shared read estimate')
+            return unknown, cost
         m = self.native
         agents = requirement.consumers
         if not agents or not (requirement.read_bytes or requirement.write_bytes):
@@ -847,9 +1023,104 @@ class GraphMemoryCompiler:
         self._score_cache[score_key]=result
         return result
 
-    def _candidates(self, requirement):
+    def _shared_stripe_plans(self, requirement, singles, demand):
+        """Try even and available-capacity-weighted layouts inside each address space."""
         m = self.native
+        mode = m.BackingMode.shareable_remappable
+        by_space = defaultdict(dict)
+        for _, plan, _, _ in singles:
+            pool = next(iter(plan.weights))
+            group = self.pools[pool].capacity_group
+            # Alternate names for a physical bank do not add bandwidth/capacity.
+            by_space[plan.address_space].setdefault(group, pool)
+        pool_demand, group_demand = demand
+        for space, pools in by_space.items():
+            if len(pools) < 2:
+                continue
+            ordered = tuple(pools.values())
+            quantum = max(max([self.pools[pool].granularity_bytes or 1,
+                               *self.pools[pool].page_sizes_bytes]) for pool in ordered)
+            if hasattr(self.queries, 'mapping_capabilities'):
+                caps = self._mapping_capabilities(ordered, mode)
+                if not (caps.reserve_without_backing and caps.shareable and caps.remappable):
+                    continue
+                quantum = max(quantum, caps.page_bytes)
+            total = _align(requirement.bytes, quantum)
+            # Bound both full-layout scoring and the number of mapping entries.
+            minimum = max(requirement.shared_stripe_bytes, quantum, (total + 4095) // 4096)
+            stripe = 1 << (minimum - 1).bit_length()
+            if total <= stripe:
+                continue
+            yield _object(m, 'PlacementPlan', address_space=space, stripe_bytes=stripe,
+                          weights=dict.fromkeys(ordered, 1), cycle=list(ordered), phase=0)
+
+            # Striping reuses the same physical/group limits as slab packing.
+            # Charge an overlapping constraint only for bytes beyond group idle.
+            free = {p: min(self._budget_pools[p] - pool_demand[p],
+                           self._budget_groups[g][0] - group_demand[g]) for g, p in pools.items()}
+            cuts = [remaining - sum(max(0, group_demand[g] - self._budget_groups[g][1])
+                                    for g in groups if g in self._budget_groups)
+                    for groups, remaining in self._budget_constraints]
+            membership = {g: tuple(i for i, (members, _) in enumerate(self._budget_constraints)
+                                   if g in members) for g in pools}
+            idle = {g: max(0, self._budget_groups[g][1] - group_demand[g]) for g in pools}
+            cycle, cursor = [], 0
+            for offset in range(0, total, stripe):
+                amount = min(stripe, total - offset)
+                for _ in ordered:
+                    pool = ordered[cursor]
+                    cursor = (cursor + 1) % len(ordered)
+                    group = self.pools[pool].capacity_group
+                    fresh = max(0, amount - idle[group])
+                    if free[pool] >= amount and all(cuts[i] >= fresh for i in membership[group]):
+                        cycle.append(pool)
+                        free[pool] -= amount
+                        idle[group] = max(0, idle[group] - amount)
+                        for i in membership[group]:
+                            cuts[i] -= fresh
+                        break
+                else:
+                    break
+            counts = Counter(cycle)
+            if len(cycle) == (total + stripe - 1) // stripe and len(counts) > 1:
+                if any(pool != ordered[i % len(ordered)] for i, pool in enumerate(cycle)):
+                    yield _object(m, 'PlacementPlan', address_space=space, stripe_bytes=stripe,
+                                  weights=dict(counts), cycle=cycle, phase=0)
+
+    def _candidates(self, requirement, demands):
         allowed = requirement.allowed_pools or self.pool_order
+        if requirement.placement is None and requirement.shared_stripe_bytes is None:
+            # Order, extent and traffic are exact inputs to scoring. Sharing
+            # and export affect mode selection only by their presence here.
+            key = (tuple(allowed), requirement.bytes, tuple(requirement.consumers),
+                   requirement.read_bytes, requirement.write_bytes, requirement.backing,
+                   bool(requirement.export_to), requirement.sharing_contract is not None,
+                   bool(requirement.independent_mapping))
+            cached = self._candidate_rankings.get(key)
+            if cached is not None:
+                self.query_counts['candidate_ranking_hits'] += 1
+                return cached
+            ranked = self._rank_candidates(requirement, allowed, demands)
+            if len(self._candidate_rankings) < self._MAX_CACHED_CANDIDATE_RANKINGS:
+                self._candidate_rankings[key] = ranked
+            return ranked
+        # Exact user plans can be mutable. Automatic striping can depend on
+        # remaining capacity and a caller-supplied cost function.
+        return self._rank_candidates(requirement, allowed, demands)
+
+    def _single_pool_plan(self, pool_id):
+        plan = self._single_pool_plans.get(pool_id)
+        if plan is None:
+            pool = self.pools[pool_id]
+            quantum = max([pool.granularity_bytes or 1, *pool.page_sizes_bytes])
+            plan = _object(self.native, 'PlacementPlan', address_space=pool.address_space,
+                           stripe_bytes=quantum, weights={pool_id: 1}, cycle=[], phase=0)
+            self._single_pool_plans[pool_id] = plan
+            self._single_pool_patterns[id(plan)] = (plan.address_space, quantum, ((pool_id, 1),), (), 0)
+        return plan
+
+    def _rank_candidates(self, requirement, allowed, demands):
+        m = self.native
         if any(pool not in self._pool_members for pool in allowed):
             raise ValueError(f'placement contains an unavailable pool for {requirement.id}')
         if requirement.placement is not None:
@@ -857,28 +1128,59 @@ class GraphMemoryCompiler:
             resolved = self._placement(requirement.placement, requirement.bytes, mode)
             if any(segment.pool not in allowed for segment in resolved.segments):
                 raise ValueError('explicit placement violates allowed pools')
-            yield requirement.placement, resolved, self._score(requirement, resolved)[0], mode
-            return
+            return ((requirement.placement, resolved, self._score(requirement, resolved)[0], mode),)
+        if requirement.shared_stripe_bytes is not None:
+            if not requirement.consumers and self.shared_read_cost is None:
+                raise ValueError('automatic shared striping requires consumer access costs')
+            contract = requirement.sharing_contract
+            exports = set(requirement.export_to)
+            if (self.participant not in contract.producers or self.participant in exports
+                    or not exports <= set(contract.consumers)):
+                raise ValueError('automatic shared striping requires producer ownership and consumer export rights')
+            if requirement.backing not in (None, m.BackingMode.shareable_remappable):
+                raise ValueError('automatic shared striping requires shareable remappable backing')
         candidates = []
         for order, pool_id in enumerate(allowed):
-            pool = self.pools[pool_id]
-            quantum = max([pool.granularity_bytes or 1, *pool.page_sizes_bytes])
-            plan = _object(m, 'PlacementPlan', address_space=pool.address_space, stripe_bytes=quantum,
-                           weights={pool_id: 1}, cycle=[], phase=0)
+            plan = self._single_pool_plan(pool_id)
             mode = self._backing_mode(requirement, plan)
             resolved = self._placement(plan, requirement.bytes, mode)
             try:
                 unknown, cost = self._score(requirement, resolved)
             except ValueError:
+                if requirement.shared_stripe_bytes is not None and self.shared_read_cost is not None:
+                    raise
                 continue
             candidates.append(((unknown, cost, order), plan, resolved, mode))
-        for (unknown, _cost, _order), plan, resolved, mode in sorted(candidates, key=lambda x: x[0]):
-            yield plan, resolved, unknown, mode
+        if requirement.shared_stripe_bytes is not None:
+            singles = sorted(candidates, key=lambda item: item[0])
+            for order, plan in enumerate(self._shared_stripe_plans(requirement, singles, demands), len(allowed)):
+                mode = self._backing_mode(requirement, plan)
+                resolved = self._placement(plan, requirement.bytes, mode)
+                if len({segment.pool for segment in resolved.segments}) < 2:
+                    continue
+                try:
+                    unknown, cost = self._score(requirement, resolved)
+                except ValueError:
+                    if self.shared_read_cost is not None:
+                        raise
+                    continue
+                candidates.append(((unknown, cost, order), plan, resolved, mode))
+        candidates.sort(key=lambda candidate: candidate[0])
+        return tuple((plan, resolved, unknown, mode)
+                     for (unknown, _cost, _order), plan, resolved, mode in candidates)
 
     def _key(self, requirement, resolved, backing):
         contract = requirement.sharing_contract.id if requirement.sharing_contract is not None else None
-        return (resolved.key, resolved.address_space, resolved.page_bytes, contract,
-                str(backing), tuple(sorted(requirement.export_to)), requirement.independent_mapping)
+        entry = self._resolved_keys.get(id(resolved)) if self.shared_read_cost is None else None
+        if entry is None:
+            fields = resolved.key, resolved.address_space, resolved.page_bytes
+            if self.shared_read_cost is None:
+                self._resolved_keys[id(resolved)] = resolved, fields
+        else:
+            fields = entry[1]
+        return (*fields, contract, backing,
+                tuple(sorted(requirement.export_to)) if requirement.export_to else (),
+                requirement.independent_mapping)
 
     def _append(self,slabs,requirement,plan,resolved,unknown,backing,*,prefer_page_alignment=False):
         """Trial immutable packing; optional page alignment never changes minima."""
@@ -886,83 +1188,187 @@ class GraphMemoryCompiler:
         previous=slabs.get(key)
         slab=(dict(previous) if previous is not None else
               dict(plan=plan,resolved=resolved,entries=[],placed=[],bytes=0,
-                   permanent=_RangeUnion(),spatial=_RangeUnion(),
+                   permanent=self._range_union(),spatial=self._range_union(),
                    backing=backing,
                    export_to=tuple(sorted(requirement.export_to)),contract=requirement.sharing_contract,
-                   unknown=unknown,lifetime_index=None))
-        q=resolved.page_bytes
-        period=plan.stripe_bytes*(len(plan.cycle) if plan.cycle else sum(plan.weights.values()))
-        uniform=len({segment.pool for segment in resolved.segments})==1 and len(plan.cycle)<=1 and len(plan.weights)<=1
+                   unknown=unknown,lifetime_index=None,live_bounds=None,gap_frontiers={}))
+        q=key[2]
         alignment=max(requirement.alignment,q if requirement.independent_mapping or requirement.export_to else 1)
         preferred=max(q,self.preferred_alignment_bytes or q)
         page_preference=(prefer_page_alignment and requirement.allocated
                          and requirement.bytes>=1<<20 and alignment<preferred)
         if page_preference:
             alignment=max(alignment,preferred)
-        if not uniform:alignment=math.lcm(alignment,period)
+        single_pool = id(plan) in self._single_pool_patterns
+        if not single_pool:
+            cycle, weights = plan.cycle, plan.weights
+            if len(cycle)>1 or len(weights)>1 or len({segment.pool for segment in resolved.segments})!=1:
+                period=plan.stripe_bytes*(len(cycle) if cycle else sum(weights.values()))
+                alignment=math.lcm(alignment,period)
         reserved=_align(requirement.bytes,q) if requirement.independent_mapping or requirement.export_to else requirement.bytes
-        occupied=set(slab['spatial' if requirement.retained else 'permanent'].ranges)
-        if not requirement.retained:
-            for begin,end in requirement.lifetimes:
-                _LifetimeIndex.overlaps(slab['lifetime_index'],begin,end,occupied)
+        offset = 0
+        if requirement.retained:
+            ranges = slab['spatial']
+        else:
+            # For a fixed first-fit query the result can move only forward
+            # while ranges are added. A detached/repacked slab starts afresh.
+            frontiers = slab['gap_frontiers']
+            frontier_key = (requirement.lifetimes, alignment, reserved)
+            offset = frontiers.get(frontier_key, 0)
+            live_bounds = slab['live_bounds']
+            if live_bounds is None:
+                ranges = slab['permanent']
+            elif any(begin < live_bounds[1] and end > live_bounds[0]
+                     for begin, end in requirement.lifetimes):
+                # This query intersects every transient interval. The
+                # existing spatial union already contains all conflicts.
+                ranges = slab['spatial']
+            elif self._native_intervals is not None:
+                index = slab['lifetime_index']
+                permanent = slab['permanent']
+                first_fit = index.first_fit_ranges if self._native_ranges is not None else index.first_fit
+                offset = first_fit(requirement.lifetimes,
+                    permanent if self._native_ranges is not None else permanent.ranges,
+                    offset, min(reserved, (1 << 64) - 1),
+                    alignment if alignment < 1 << 64 else 0)
+                ranges = None
+            else:
+                occupied = {pair for pair in slab['permanent'].ranges if pair[1] > offset}
+                for begin,end in requirement.lifetimes:
+                    _LifetimeIndex.overlaps(slab['lifetime_index'],begin,end,offset,occupied)
+                offset = _first_fit(sorted(occupied), offset, reserved, alignment)
+                ranges = None
         # A retained buffer conflicts with every earlier VA range. Other
         # buffers conflict with the retained union plus overlapping transients.
         # Pool/cost ordering is unchanged: retention never gets priority over
         # a higher-traffic transient competing for the same scarce memory.
-        offset=0
-        for low,high in sorted(occupied):
-            offset=_align(offset,alignment)
-            if offset+reserved<=low:break
-            offset=max(offset,high)
-        offset=_align(offset,alignment)
+        if ranges is not None:
+            if self._native_ranges is None:
+                offset = _first_fit(ranges.ranges, offset, reserved, alignment)
+            else:
+                offset = ranges.first_fit(offset, min(reserved, (1 << 64) - 1),
+                    alignment if alignment < 1 << 64 else 0)
+        if offset is None:
+            offset = 1 << 64
         if page_preference and _align(offset+reserved,q)>=1<<64:
             raise _PlanningCapacityError('page-aligned slab exceeds the uint64 address extent')
         _integer(offset+reserved,'slab extent',positive=True)
-        slab['bytes']=max(slab['bytes'],_align(offset+reserved,q))
-        slab['placement']=self._placement(plan,slab['bytes'],slab['backing'])
+        if not requirement.retained and offset and self._MAX_SLAB_GAP_FRONTIERS:
+            if frontier_key not in frontiers and len(frontiers) == self._MAX_SLAB_GAP_FRONTIERS:
+                del frontiers[next(iter(frontiers))]
+            frontiers[frontier_key] = offset
+        extent=max(slab['bytes'],_align(offset+reserved,q))
+        if single_pool and previous is not None and previous['plan'] is plan and extent == slab['bytes']:
+            # The compiler owns this single-pool plan and the copied slab
+            # already has the exact placement for its unchanged extent.
+            self.query_counts['placement_hits'] += 1
+        else:
+            slab['bytes']=extent
+            slab['placement']=self._placement(plan,extent,slab['backing'])
         slab['_pending']=requirement,offset,reserved
-        candidate=dict(slabs);candidate[key]=slab
-        return candidate,key
+        return slab,key
 
-    @staticmethod
-    def _commit(slabs,key):
-        slab=slabs[key]
+    def _commit(self, slab):
         requirement,offset,reserved=slab.pop('_pending')
+        self._add_packed_range(slab, requirement, offset, reserved)
+
+    def _add_packed_range(self, slab, requirement, offset, reserved):
         slab['entries'].append(requirement)
         slab['placed'].append((requirement,offset,reserved))
         slab['spatial'].add(offset,offset+reserved)
         if requirement.retained:
             slab['permanent'].add(offset,offset+reserved)
         else:
-            for begin,end in requirement.lifetimes:
-                slab['lifetime_index']=_LifetimeIndex.insert(slab['lifetime_index'],
-                    _LifetimeIndex(begin,end,offset,reserved))
+            self._extend_live_bounds(slab, requirement.lifetimes)
+            if self._native_intervals is not None:
+                if slab['lifetime_index'] is None:
+                    slab['lifetime_index'] = self._native_intervals()
+                slab['lifetime_index'].add(requirement.lifetimes, offset, offset+reserved)
+            else:
+                for begin,end in requirement.lifetimes:
+                    slab['lifetime_index']=_LifetimeIndex.insert(slab['lifetime_index'],
+                        _LifetimeIndex(begin,end,offset,reserved))
+
+    @staticmethod
+    def _extend_live_bounds(slab, lifetimes):
+        latest_begin, earliest_end = lifetimes[-1][0], lifetimes[0][1]
+        previous = slab['live_bounds']
+        if previous is not None:
+            latest_begin = max(latest_begin, previous[0])
+            earliest_end = min(earliest_end, previous[1])
+        slab['live_bounds'] = latest_begin, earliest_end
 
     def _demands(self, slabs):
-        by_pool = Counter()
+        demands = Counter(), Counter()
         for slab in slabs.values():
-            for segment in slab['placement'].segments:
-                by_pool[segment.pool] += segment.size_bytes
-        by_group = Counter()
-        for pool, count in by_pool.items():
-            by_group[self.pools[pool].capacity_group] += count
-        return by_pool, by_group
+            self._charge_slab(demands, slab, 1)
+        return demands
 
-    def _fits(self, slabs):
-        by_pool, by_group = self._demands(slabs)
+    def _charge_slab(self, demands, slab, sign):
+        if slab is None:
+            return
+        placement = slab['placement']
+        entry = self._resolved_charges.get(id(placement)) if self.shared_read_cost is None else None
+        if entry is None:
+            charges = tuple((segment.pool, self._pool_groups[segment.pool], segment.size_bytes)
+                            for segment in placement.segments)
+            if self.shared_read_cost is None:
+                self._resolved_charges[id(placement)] = placement, charges
+        else:
+            charges = entry[1]
+        by_pool, by_group = demands
+        for pool, group, size in charges:
+            amount = sign * size
+            by_pool[pool] += amount
+            by_group[group] += amount
+            if not by_pool[pool]:
+                del by_pool[pool]
+            if not by_group[group]:
+                del by_group[group]
+
+    def _fits(self, demands):
+        by_pool, by_group = demands
         groups,pools=self._budget_groups,self._budget_pools
+        trace = self._layout_budget_trace
         for group, count in by_group.items():
             if group not in groups or count > groups[group][0]:
+                if trace is not None:
+                    trace.reject('group', group, count)
                 return False
         for pool, count in by_pool.items():
             if pool not in pools or count > pools[pool]:
+                if trace is not None:
+                    trace.reject('pool', pool, count)
                 return False
-        for members,remaining in self._budget_constraints:
+        constraint_charges = [] if trace is not None else None
+        for index,(members,remaining) in enumerate(self._budget_constraints):
             fresh = sum(max(0, by_group[group] - groups[group][1])
                         for group in members if group in by_group)
             if fresh > remaining:
+                if trace is not None:
+                    trace.reject('constraint', index, fresh)
                 return False
+            if constraint_charges is not None:
+                constraint_charges.append((index, fresh))
+        if trace is not None:
+            trace.accept('group', by_group.items())
+            trace.accept('pool', by_pool.items())
+            trace.accept('constraint', constraint_charges)
         return True
+
+    def _accept_slab(self, demands, previous, candidate, current_fits):
+        """Update accepted charges by replacing exactly one slab."""
+        if previous is not None and previous['placement'] is candidate['placement']:
+            # Successful acceptance already recorded these exact charges in
+            # the budget trace. Within this pack the budget cannot change.
+            return current_fits or self._fits(demands)
+        self._charge_slab(demands, previous, -1)
+        self._charge_slab(demands, candidate, 1)
+        if self._fits(demands):
+            return True
+        self._charge_slab(demands, candidate, -1)
+        self._charge_slab(demands, previous, 1)
+        return False
 
     def compile(self, requirements: Sequence[BufferRequirement]):
         """Prefer page starts for large buffers, with bounded compact fallback.
@@ -980,15 +1386,185 @@ class GraphMemoryCompiler:
             previous_counts=self.query_counts.copy()
         # Leave the handler before compiling again: the preferred traceback
         # otherwise retains its full failed layout during compact preparation.
+        # Native placement and cost queries use the same immutable view. Only
+        # the packing alignment changes; budget and final admission still run.
+        reuse_query_facts = self._reuse_query_facts
+        self._reuse_query_facts = self._native_queries and self.shared_read_cost is None
         try:
             return self._compile(requirements,prefer_page_alignment=False)
         finally:
+            self._reuse_query_facts = reuse_query_facts
             self.query_counts.update(previous_counts)
             self.query_counts['packing_retries']+=1
 
-    def _compile(self,requirements,*,prefer_page_alignment):
-        self._reset_queries()
-        m = self.native
+    def _pack(self, allocated, *, prefer_page_alignment, slabs=None,
+              borrowed_keys=None, spill_candidates=None):
+        choices = []
+        slabs = {} if slabs is None else dict(slabs)
+        demands = self._demands(slabs)
+        current_fits = False
+        spilled = False
+        for requirement in allocated:
+            for index, (plan, resolved, unknown, backing) in enumerate(self._candidates(requirement, demands)):
+                if index == 0 and spill_candidates is not None:
+                    preferred = (resolved, unknown, backing)
+                candidate,key = self._append(slabs,requirement,plan,resolved,unknown,backing,
+                                             prefer_page_alignment=prefer_page_alignment)
+                fits=self._accept_slab(demands, slabs.get(key), candidate, current_fits)
+                if not fits and prefer_page_alignment and requirement.bytes>=1<<20:
+                    # Keep this cost-ordered placement before trying another pool.
+                    candidate,key=self._append(slabs,requirement,plan,resolved,unknown,backing)
+                    fits=self._accept_slab(demands, slabs.get(key), candidate, current_fits)
+                if fits:
+                    current_fits = True
+                    if borrowed_keys is not None and key in borrowed_keys:
+                        # _append shares mutable indexes until commit. A local
+                        # trial may write into a slab outside its neighborhood.
+                        candidate = self._copy_slab(candidate)
+                        borrowed_keys.remove(key)
+                    self._commit(candidate)
+                    slabs[key]=candidate
+                    choices.append((requirement,plan,resolved,unknown))
+                    spilled |= index > 0 and not unknown
+                    if index and spill_candidates is not None and self._can_move(requirement, unknown):
+                        self._remember_spill(spill_candidates, requirement, preferred, resolved, key)
+                    break
+            else:
+                raise _PlacementExhausted(f'no feasible placement for {requirement.id} in the planning budget')
+        return slabs, choices, spilled
+
+    def _fixed_placement(self, request):
+        return request.placement is not None or len(request.allowed_pools or self.pool_order) == 1
+
+    def _can_move(self, request, unknown):
+        # All other bindings keep both their pools and offsets during a trial.
+        return (not unknown and not self._fixed_placement(request)
+                and request.boundary == 'internal' and not request.retained
+                and request.sharing_contract is None and not request.independent_mapping
+                and not request.export_to and request.shared_stripe_bytes is None)
+
+    def _remember_spill(self, candidates, request, preferred, actual, source):
+        resolved, unknown, backing = preferred
+        if unknown:
+            return
+        saving = self._score(request, actual)[1] - self._score(request, resolved)[1]
+        if saving <= 0:
+            return
+        target = self._key(request, resolved, backing)
+        candidates.append((saving, request, source, target))
+        candidates.sort(key=lambda spill: (-spill[0], spill[1].id))
+        del candidates[self._MAX_LOCAL_REPACK_TRIALS:]
+
+    def _copy_slab(self, slab, excluded=()):
+        copy = dict(slab, entries=[], placed=[], permanent=self._range_union(),
+                    spatial=self._range_union(), live_bounds=None, gap_frontiers={})
+        removed_intervals = set()
+        end = 0
+        for request, offset, reserved in slab['placed']:
+            if request.id in excluded:
+                if not request.retained:
+                    removed_intervals.update((begin, finish, offset, offset + reserved)
+                                             for begin, finish in request.lifetimes)
+                continue
+            high = offset + reserved
+            copy['entries'].append(request)
+            copy['placed'].append((request, offset, reserved))
+            copy['spatial'].add(offset, high)
+            if request.retained:
+                copy['permanent'].add(offset, high)
+            else:
+                self._extend_live_bounds(copy, request.lifetimes)
+            end = max(end, high)
+        index = slab['lifetime_index']
+        if self._native_intervals is not None:
+            copy['lifetime_index'] = None if index is None else index.copy_excluding(list(removed_intervals))
+        else:
+            copy['lifetime_index'] = _LifetimeIndex.copy_excluding(index, removed_intervals)
+        if excluded:
+            copy['bytes'] = _align(end, slab['placement'].page_bytes)
+            if end:
+                copy['placement'] = self._placement(slab['plan'], copy['bytes'], slab['backing'])
+        return copy
+
+    @staticmethod
+    def _same_live_window(left, right):
+        i = j = 0
+        while i < len(left) and j < len(right):
+            if left[i][0] < right[j][1] and right[j][0] < left[i][1]:
+                return True
+            if left[i][1] <= right[j][0]:
+                i += 1
+            else:
+                j += 1
+        return False
+
+    def _repack_spills(self, requirements, slabs, choices, sharing, spills, *, prefer_page_alignment):
+        by_id = {choice[0].id: choice for choice in choices}
+        tried = set()
+        for _saving, seed, source, target in spills:
+            move = [seed]
+            for key, direction in ((target, 1), (source, -1)):
+                candidates = (
+                    request for request in slabs.get(key, {}).get('entries', ())
+                    if request.id != seed.id and self._can_move(request, by_id[request.id][3])
+                    and self._same_live_window(seed.lifetimes, request.lifetimes))
+                # Free cheap blockers in the preferred slab and promote hot
+                # neighbors from the fallback slab along with the seed.
+                move.extend(heapq.nsmallest(
+                    self._LOCAL_REPACK_PER_SLAB, candidates,
+                    key=lambda r: (direction * (r.read_bytes + r.write_bytes) / r.bytes, r.id)))
+            if len(move) == 1:
+                continue
+            moved = frozenset(r.id for r in move)
+            if moved in tried:
+                continue
+            tried.add(moved)
+            trial = dict(slabs)
+            for key in {source, target}.intersection(slabs):
+                kept = self._copy_slab(slabs[key], moved)
+                if kept['placed']:
+                    trial[key] = kept
+                else:
+                    del trial[key]
+            order = sorted(move, key=lambda r: (-self._placement_savings_per_byte(r), r.id))
+            self.query_counts['local_repack_attempts'] += 1
+            try:
+                packed, alternative, _spilled = self._pack(
+                    order, prefer_page_alignment=prefer_page_alignment, slabs=trial,
+                    borrowed_keys=set(trial).difference((source, target)))
+                if not self._estimated_improvement((by_id[r.id] for r in move), alternative):
+                    continue
+                all_choices = [choice for choice in choices if choice[0].id not in moved]
+                result = self._build_program(requirements, packed, all_choices + alternative, sharing)
+            except _PlanningCapacityError:
+                continue
+            self.query_counts['local_repacks_selected'] += 1
+            return result
+        return None
+
+    def _placement_savings_per_byte(self, request):
+        first_two = tuple(itertools.islice(self._candidates(request, (Counter(), Counter())), 2))
+        if len(first_two) < 2 or first_two[1][2]:
+            return 0.0
+        best, fallback = (self._score(request, resolved)[1]
+                          for _plan, resolved, _unknown, _backing in first_two)
+        return (fallback - best) / request.bytes
+
+    def _estimated_improvement(self, baseline, alternative):
+        previous = {request.id: (resolved, unknown) for request, _plan, resolved, unknown in baseline}
+        differences = []
+        for request, _plan, resolved, unknown in alternative:
+            old, old_unknown = previous[request.id]
+            if old.key == resolved.key:
+                continue
+            if old_unknown or unknown:
+                return False
+            differences.append(self._score(request, old)[1] - self._score(request, resolved)[1])
+        improvement = math.fsum(differences)
+        return improvement > 0 and not math.isclose(
+            improvement, 0.0, abs_tol=math.fsum(map(abs, differences)) * 1e-12)
+
+    def _normalize_requirements(self, requirements):
         if len({r.id for r in requirements}) != len(requirements):
             raise ValueError('buffer identities must be unique')
         sharing = {}
@@ -1003,32 +1579,67 @@ class GraphMemoryCompiler:
                     raise ValueError('conflicting sharing contract identity')
                 sharing[contract.id] = identity
         finish = max((end for requirement in requirements for _begin,end in requirement.lifetimes), default=1)
-        requirements = tuple(replace(requirement,lifetimes=((0,finish),)) if requirement.retained else
-                             replace(requirement,lifetimes=_normal_lifetimes(requirement.lifetimes))
-                             for requirement in requirements)
-        choices = []
-        slabs = {}
-        allocated = [requirement for requirement in requirements if requirement.allocated]
-        # Long-lived/high-traffic buffers choose first; every trial computes the
-        # actual padded physical demand rather than summing logical tensor bytes.
-        allocated.sort(key=lambda r: (not (r.boundary == 'external'),
-                                     -(r.read_bytes + r.write_bytes), -r.bytes, r.id))
-        for requirement in allocated:
-            for plan, resolved, unknown, backing in self._candidates(requirement):
-                candidate,key = self._append(slabs,requirement,plan,resolved,unknown,backing,
+        normalized = []
+        for requirement in requirements:
+            lifetimes = ((0, finish),) if requirement.retained else _normal_lifetimes(requirement.lifetimes)
+            normalized.append(requirement if lifetimes == requirement.lifetimes else
+                              _replace_requirement(requirement, lifetimes=lifetimes))
+        return tuple(normalized), sharing
+
+    def _compile(self,requirements,*,prefer_page_alignment):
+        self._reset_queries()
+        requirements, sharing = self._normalize_requirements(requirements)
+        allocated = sorted((r for r in requirements if r.allocated),
+                           key=lambda r: (r.boundary != 'external',
+                                          -(r.read_bytes + r.write_bytes), -r.bytes, r.id))
+        large_graph = len(allocated) > self._MAX_COST_REPACK_BUFFERS
+        spills = [] if large_graph and self._MAX_LOCAL_REPACK_TRIALS and len(self.pool_order) > 1 else None
+        try:
+            slabs, choices, spilled = self._pack(
+                allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
+        except _PlacementExhausted:
+            restricted_first = sorted(allocated, key=lambda r: not self._fixed_placement(r))
+            if all(a is b for a, b in zip(allocated, restricted_first)):
+                raise
+        else:
+            restricted_first = None
+        if restricted_first is not None:
+            # Release the failed packing before using the same snapshot again.
+            self.query_counts['restricted_repack_attempts'] += 1
+            allocated = restricted_first
+            if spills is not None:
+                spills.clear()
+            slabs, choices, spilled = self._pack(
+                allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
+        if large_graph:
+            if spills:
+                result = self._repack_spills(requirements, slabs, choices, sharing, spills,
                                              prefer_page_alignment=prefer_page_alignment)
-                fits=self._fits(candidate)
-                if not fits and prefer_page_alignment and requirement.bytes>=1<<20:
-                    # Keep this cost-ordered placement before trying another pool.
-                    candidate,key=self._append(slabs,requirement,plan,resolved,unknown,backing)
-                    fits=self._fits(candidate)
-                if fits:
-                    self._commit(candidate,key)
-                    slabs=candidate
-                    choices.append((requirement,plan,resolved,unknown))
-                    break
-            else:
-                raise _PlanningCapacityError(f'no feasible placement for {requirement.id} in the planning budget')
+                if result is not None:
+                    return result
+            return self._build_program(requirements, slabs, choices, sharing)
+        program = self._build_program(requirements, slabs, choices, sharing)
+        if not spilled or any(r.shared_stripe_bytes is not None for r in allocated):
+            return program
+        # Compare one bounded alternative. Unknown placements stay put and
+        # every capacity and mapping check applies to both complete plans.
+        cost_order = sorted(allocated, key=lambda r: (not self._fixed_placement(r),
+                                                       -self._placement_savings_per_byte(r)))
+        if all(a is b for a, b in zip(allocated, cost_order)):
+            return program
+        self.query_counts['cost_repack_attempts'] += 1
+        try:
+            slabs, alternative, _spilled = self._pack(cost_order, prefer_page_alignment=prefer_page_alignment)
+            if self._estimated_improvement(choices, alternative):
+                result = self._build_program(requirements, slabs, alternative, sharing)
+                self.query_counts['cost_repacks_selected'] += 1
+                return result
+        except _PlanningCapacityError:
+            pass
+        return program
+
+    def _build_program(self, requirements, slabs, choices, sharing):
+        m = self.native
         regions, slots, mappings, backings = [], [], [], []
         contracts = {}
         bindings = {}
@@ -1092,10 +1703,15 @@ class GraphMemoryCompiler:
                          sharing_contracts=[value[1] for value in contracts.values()],
                          addresses=_object(m, 'AddressLayout', regions=regions, slots=slots),
                          backings=list(roots.values()), mappings=mappings)
-        self.queries.validate_recipe(self.view, recipe)
+        # Native estimation validates the recipe under the admission lock.
+        # Preserve separate validation for third-party query adapters.
+        if not self._native_queries:
+            self.queries.validate_recipe(self.view, recipe)
         if hasattr(self.queries, 'snapshot'):
             estimate = self.queries.estimate(self.view, recipe, list(self.caches))
             if not estimate.feasible:
+                if self._layout_budget_trace is not None:
+                    self._layout_budget_trace.estimate(m.recipe_to_toml(recipe), False)
                 details = ', '.join(f'{group}: new={count/(1<<30):.6f} GiB'
                     for group,count in sorted(estimate.new_backing_bytes_by_capacity_group.items()))
                 shortfalls = tuple((getattr(item.kind, 'name', str(item.kind).rsplit('.', 1)[-1]),
@@ -1108,18 +1724,246 @@ class GraphMemoryCompiler:
                     + (f' ({details})' if details else '') + (f'; limits: {limits}' if limits else ''),
                     shortfalls=shortfalls)
         by_pool, by_group = self._demands(slabs)
-        signature = sha256(json.dumps({
+        recipe_text = m.recipe_to_toml(recipe)
+        if self._layout_budget_trace is not None:
+            self._layout_budget_trace.estimate(recipe_text, True)
+        return CompiledMemoryProgram(recipe_text, MappingProxyType(bindings), requirements,
+            tuple(initializations), MappingProxyType(dict(by_group)), self._resource_signature(), self.budgets.epoch,
+            any(choice[3] for choice in choices), m)
+
+    def _resource_signature(self):
+        return sha256(json.dumps({
             'pools': [(p.id, p.capacity_group, p.capacity_bytes, p.address_space, p.granularity_bytes,
                        p.page_sizes_bytes) for p in self.view.graph.pools],
             'agents': list(self.view.executable_agents), 'allocatable': list(self.view.allocatable_pools),
             'slots': self.view.execution_slots,
         }, sort_keys=True).encode()).hexdigest()
-        return CompiledMemoryProgram(m.recipe_to_toml(recipe), MappingProxyType(bindings), requirements,
-            tuple(initializations), MappingProxyType(dict(by_group)), signature, self.budgets.epoch,
-            any(choice[3] for choice in choices), m)
+
+    def _constraint_layout_key(self):
+        # A constraint's fresh charge depends on exactly these group
+        # memberships and idle credits. Its limit has its own trace bounds.
+        return [[list(members), [self._budget_groups.get(group, (0, 0))[1] for group in members]]
+                for members, _ in self._budget_constraints]
+
+    def _layout_budget_matches(self, payload, headroom_slack_bytes, *, groups=None):
+        if payload['constraints'] != self._constraint_layout_key():
+            return False
+        groups = self._budget_groups if groups is None else groups
+        for kind, key, minimum, rejected in payload['bounds']:
+            if kind == 'group':
+                available = groups.get(key, (0, 0))[0]
+            elif kind == 'pool':
+                available = self._budget_pools.get(key, 0)
+            elif kind == 'constraint' and type(key) is int and 0 <= key < len(self._budget_constraints):
+                available = self._budget_constraints[key][1]
+            else:
+                return False
+            slack = headroom_slack_bytes if kind in ('group', 'pool') else 0
+            if available < minimum or (rejected is not None and available >= rejected + slack):
+                return False
+        return True
+
+    def _restore_layout(self, payload, requirements, *, request_encoding=None):
+        parsed = request_encoding.setdefault('parsed_recipes', {}) if request_encoding is not None else {}
+
+        def parse(document):
+            if document not in parsed:
+                parsed[document] = self.native.recipe_from_toml(document)
+            return parsed[document]
+
+        document = payload['recipe']
+        recipe = parse(document)
+        if not self._native_queries:
+            self.queries.validate_recipe(self.view, recipe)
+        if not self.queries.estimate(self.view, recipe, list(self.caches)).feasible:
+            return None
+        for other, feasible in payload['estimates']:
+            candidate = parse(other)
+            if self.queries.estimate(self.view, candidate, list(self.caches)).feasible != feasible:
+                return None
+        memo = request_encoding.get('normalized') if request_encoding is not None else None
+        if (memo is not None and memo[0] is requirements
+                and memo[1] == self._executable_agents):
+            normalized = memo[2]
+        else:
+            normalized, _ = self._normalize_requirements(requirements)
+            if request_encoding is not None:
+                request_encoding['normalized'] = requirements, self._executable_agents, normalized
+        bindings = None
+        proof = None
+        version = payload.get('binding_rows_version', 1)
+        if type(version) is not int or version not in (1, 2):
+            return None
+        if request_encoding is not None:
+            # Versions and row contents are part of the proof. A different
+            # budget variant can retain the recipe and change its bindings.
+            proof = (document, version, _layout_json(payload['bindings']))
+            saved = request_encoding.get('checked_bindings')
+            if saved is not None and saved[0] is normalized and saved[1] == proof:
+                bindings = saved[2]
+        if bindings is None:
+            bindings = self._checked_layout_bindings(payload['bindings'], version, normalized, recipe)
+            if bindings is None:
+                return None
+            if request_encoding is not None:
+                request_encoding['checked_bindings'] = normalized, proof, bindings
+        peak = Counter()
+        for backing in recipe.backings:
+            peak[self._pool_groups[backing.pool]] += backing.bytes
+        return CompiledMemoryProgram(document, bindings, normalized, (),
+            MappingProxyType(dict(peak)), self._resource_signature(), self.budgets.epoch,
+            payload['fallback'], self.native)
+
+    @staticmethod
+    def _checked_layout_bindings(rows, version, normalized, recipe):
+        slots = {slot.id: (slot.size_bytes, slot.placement.key) for slot in recipe.addresses.slots}
+        pending = {req.id: req for req in normalized}
+        bindings = {}
+        row_width = 3 if version == 2 else 8
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != row_width:
+                return None
+            req = pending.pop(row[0])
+            allocated = req.allocated
+            if version == 2:
+                # The key already attests the requirements. Derive sizes,
+                # alignments and placement keys from the current checked inputs.
+                identity, slot, offset = row
+                bind = BufferBinding(identity, slot, None if allocated else identity, offset,
+                    req.bytes, req.alignment, req.independent_mapping, slots[slot][1] if allocated else None)
+            else:
+                bind = BufferBinding(*row)
+                if (bind.size_bytes != req.bytes or bind.alignment != req.alignment
+                        or bind.independent_mapping != req.independent_mapping):
+                    return None
+            if type(bind.view_offset_bytes) is not int:
+                return None
+            if allocated:
+                size, placement_key = slots[bind.slot]
+                if (bind.external is not None or bind.view_offset_bytes < 0
+                        or bind.view_offset_bytes % req.alignment
+                        or bind.view_offset_bytes + req.bytes > size
+                        or bind.placement_key != placement_key):
+                    return None
+            elif bind.slot is not None or bind.external != req.id or bind.view_offset_bytes:
+                return None
+            bindings[req.id] = bind
+        if pending:
+            return None
+        return MappingProxyType(bindings)
+
+    def _compile_with_layout_cache(self, requirements, cache, stage, *, request_encoding=None):
+        if (cache is None or not cache.identity or not self._native_queries
+                or type(self) is not GraphMemoryCompiler
+                or self.shared_read_cost is not None or stage > 1
+                or any(type(req) is not BufferRequirement or req.placement is not None
+                       or req.sharing_contract is not None or req.backing is not None
+                       or req.shared_stripe_bytes is not None or req.export_to or req.may_redirect
+                       for req in requirements)):
+            return self.compile(requirements)
+        quantum = getattr(cache, 'budget_quantum_bytes', 0)
+        _integer(quantum, 'cached layout budget quantum')
+        identity = (self._LAYOUT_CACHE_VERSION, cache.identity, stage, self.participant,
+                    self.preferred_alignment_bytes, self._resource_signature())
+        try:
+            receipt = request_encoding.get('requirements') if request_encoding is not None else None
+            if receipt is not None and receipt[0] is requirements:
+                encoded = receipt[1]
+            else:
+                rows = [_layout_requirement_row(req) for req in requirements]
+                encoded = _layout_json(rows)
+                if request_encoding is not None and _immutable_layout_rows(rows):
+                    request_encoding['requirements'] = requirements, encoded
+            # Keep the same array encoding and cache key as earlier releases.
+            # Only the storage-independent request vector can be reused. The
+            # stage, resource view and all budget/admission checks stay live.
+            digest = sha256(_layout_json(identity)[:-1])
+            digest.update(b',')
+            digest.update(encoded)
+            digest.update(b',' + _layout_json(quantum) + b']' if quantum else b']')
+            key = digest.hexdigest()
+        except (TypeError, ValueError):
+            return self.compile(requirements)
+        # The same immutable call vector may hit both planning stages. Its
+        # validated lifetimes and consumers do not depend on budget changes.
+        # Keep live recipe validation and native estimates for each variant.
+        if (request_encoding is not None
+                and request_encoding.get('requirements', (None,))[0] is not requirements):
+            request_encoding = None
+        payload = cache.load(key)
+        variants = []
+        if isinstance(payload, dict):
+            entries = payload.get('variants', [payload])
+            if isinstance(entries, list):
+                variants = [item for item in entries[:self._LAYOUT_CACHE_VARIANTS] if isinstance(item, dict)]
+        if variants:
+            self._reset_queries()
+        slack = getattr(cache, 'headroom_slack_bytes', 0)
+        _integer(slack, 'cached layout headroom slack')
+        rounded = self._budget_groups.copy()
+        self._round_layout_budget(rounded, quantum)
+        nearby = []
+        for entry in variants:
+            try:
+                entry_quantum = entry.get('budget_quantum_bytes', 0)
+                if entry_quantum and entry_quantum != quantum:
+                    continue
+                groups = rounded if entry_quantum else self._budget_groups
+                if self._layout_budget_matches(entry, 0, groups=groups):
+                    program = self._restore_layout(entry, requirements, request_encoding=request_encoding)
+                    if program is not None:
+                        self.query_counts['layout_cache_hits'] += 1
+                        return program
+                elif slack and self._layout_budget_matches(entry, slack, groups=groups):
+                    nearby.append(entry)
+            except (ValueError, TypeError, KeyError, RuntimeError, OverflowError):
+                continue
+        # Try all exact variants first. Extra headroom can make a previously
+        # rejected placement preferable, so reuse within this band is opt-in.
+        for entry in nearby:
+            try:
+                program = self._restore_layout(entry, requirements, request_encoding=request_encoding)
+            except (ValueError, TypeError, KeyError, RuntimeError, OverflowError):
+                continue
+            if program is not None:
+                self.query_counts['layout_cache_hits'] += 1
+                self.query_counts['layout_cache_headroom_hits'] += 1
+                return program
+        trace = _LayoutBudgetTrace()
+        self._layout_budget_trace = trace
+        try:
+            self._layout_budget_quantum = quantum
+            try:
+                program = self.compile(requirements)
+            except _PlanningCapacityError:
+                if not quantum:
+                    raise
+                # The reserve is a cache policy. A tight fit can still plan
+                # against the exact live budget and produce an exact variant.
+                quantum = self._layout_budget_quantum = 0
+                trace = self._layout_budget_trace = _LayoutBudgetTrace()
+                program = self.compile(requirements)
+        finally:
+            self._layout_budget_quantum = 0
+            self._layout_budget_trace = None
+        self.query_counts['layout_cache_misses'] += 1
+        if trace.stable_estimates:
+            entry = dict(recipe=program.dumps(), bounds=trace.bounds(),
+                budget_quantum_bytes=quantum,
+                constraints=self._constraint_layout_key(), fallback=program.used_conservative_fallback,
+                estimates=[[recipe, feasible] for recipe, feasible in trace.estimates.items()
+                           if recipe != program.dumps()],
+                binding_rows_version=2,
+                bindings=[_layout_binding_row(binding) for binding in program.bindings.values()])
+            # Keep compatible variants for fluctuating capacity, with a
+            # bounded restore and storage cost. The newest one is tried first.
+            retained = [old for old in variants if old != entry]
+            cache.save(key, dict(variants=[entry, *retained[:self._LAYOUT_CACHE_VARIANTS-1]]))
+        return program
 
     def compile_model(self, programs: Mapping[str, Sequence[BufferRequirement]], calls: Sequence[ProgramCall],
-                      *, serialized: bool, scoped_requirements: Sequence[BufferRequirement] = ()):
+                      *, serialized: bool, scoped_requirements: Sequence[BufferRequirement] = (),
+                      _layout_cache=None, _layout_stage=0):
         """Link explicit call bindings before packing, including retained outputs.
 
         Serialized is an execution contract, not a guess from list order. A
@@ -1134,36 +1978,50 @@ class GraphMemoryCompiler:
         may use them only with a real activation/stop contract; local native
         retention alone does not prove that two prepared states may alias.
         """
+        linked = self._link_model(programs, calls, serialized=serialized,
+                                  scoped_requirements=scoped_requirements)
+        return self._compile_linked_model(linked, _layout_cache, _layout_stage)
+
+    @staticmethod
+    def _link_model(programs, calls, *, serialized, scoped_requirements=()):
+        """Resolve model storage identities and lifetimes before reading placement budgets."""
         domains=call_time_domains(programs,calls,serialized=serialized)
         combined={requirement.id:requirement for requirement in scoped_requirements}
         if len(combined)!=len(scoped_requirements):
             raise ValueError('scoped buffer identities must be unique')
         scoped_ids=set(combined)
         call_bindings={}
+        unbound = object()
         for call in calls:
             local = tuple(programs[call.program])
-            if len({requirement.id for requirement in local}) != len(local):
-                raise ValueError('program contains duplicate local buffer identities')
-            duration = max((end for requirement in local for _begin, end in requirement.lifetimes), default=1)
-            cursor=domains[call.id][0]
             names = {requirement.id for requirement in local}
+            if len(names) != len(local):
+                raise ValueError('program contains duplicate local buffer identities')
             if not set(call.bindings) <= names:
                 raise ValueError('call binding names an unknown local buffer')
+            cursor,end=domains[call.id]
+            duration=end-cursor
             call_bindings[call.id] = {}
             for requirement in local:
-                identity = call.bindings.get(requirement.id, f'{call.id}/{requirement.id}')
+                identity = call.bindings.get(requirement.id, unbound)
+                if identity is unbound:
+                    identity = f'{call.id}/{requirement.id}'
                 if identity in scoped_ids:
                     raise ValueError('scoped buffer collides with a call binding')
                 call_bindings[call.id][requirement.id] = identity
                 if serialized:
                     local_live = (((0,duration),) if call.repeat_count > 1 and requirement.boundary == 'external'
                                   else requirement.lifetimes)
-                    lifetimes = tuple((cursor + begin, cursor + end) for begin,end in local_live)
+                    if type(local_live) is tuple and len(local_live) == 1:
+                        begin,end = local_live[0]
+                        lifetimes = ((cursor + begin,cursor + end),)
+                    else:
+                        lifetimes = tuple((cursor + begin,cursor + end) for begin,end in local_live)
                 else:
                     # With no inter-call ordering contract, even different
                     # local phases may execute concurrently in different calls.
                     lifetimes = ((0,1),)
-                item = replace(requirement, id=identity, lifetimes=lifetimes,
+                item = _replace_requirement(requirement, id=identity, lifetimes=lifetimes,
                     read_bytes=requirement.read_bytes*call.repeat_count,
                     write_bytes=requirement.write_bytes*call.repeat_count)
                 if identity not in combined:
@@ -1193,24 +2051,35 @@ class GraphMemoryCompiler:
                     raise ValueError('linked storage has incompatible sharing contracts')
                 if old.backing is not None and item.backing is not None and old.backing != item.backing:
                     raise ValueError('linked storage has incompatible backing modes')
-                combined[identity] = replace(owning, lifetimes=((begin, end),),
+                stripe = old.shared_stripe_bytes or item.shared_stripe_bytes
+                if stripe is not None and (not (old.read_only and item.read_only)
+                        or any(size not in (None, stripe) for size in
+                               (old.shared_stripe_bytes, item.shared_stripe_bytes))):
+                    raise ValueError('linked storage has incompatible shared striping contracts')
+                combined[identity] = _replace_requirement(owning, lifetimes=((begin, end),),
                     alignment=max(old.alignment, item.alignment), retained=old.retained or item.retained,
                     traffic_assumed=old.traffic_assumed or item.traffic_assumed,
                     allowed_pools=allowed, placement=old.placement or item.placement,
                     sharing_contract=old.sharing_contract or item.sharing_contract,
+                    shared_stripe_bytes=stripe,
                     independent_mapping=old.independent_mapping or item.independent_mapping,
                     export_to=tuple(dict.fromkeys(old.export_to + item.export_to)),
                     backing=old.backing if old.backing is not None else item.backing,
                     consumers=tuple(dict.fromkeys(old.consumers + item.consumers)),
                     read_bytes=old.read_bytes + item.read_bytes, write_bytes=old.write_bytes + item.write_bytes)
-        program = self.compile(tuple(combined.values()))
-        return replace(program, call_bindings=MappingProxyType({key: MappingProxyType(value)
-                       for key, value in call_bindings.items()}), call_sequence=tuple(call.id for call in calls))
+        bindings = MappingProxyType({key: MappingProxyType(value) for key, value in call_bindings.items()})
+        return tuple(combined.values()), bindings, tuple(call.id for call in calls)
+
+    def _compile_linked_model(self, linked, layout_cache, stage, *, request_encoding=None):
+        requirements, bindings, sequence = linked
+        program = self._compile_with_layout_cache(requirements, layout_cache, stage,
+                                                  request_encoding=request_encoding)
+        return replace(program, call_bindings=bindings, call_sequence=sequence)
 
 
     def prepare_model(self, programs, calls, *, serialized, admission_attempts=16,
                       configure_resources=None, probe_resources=None,
-                      finalize_resources=None, preparation_consensus=None, **options):
+                      finalize_resources=None, preparation_consensus=None, layout_cache=None, **options):
         """Close cold resource capacity, then admit an offset-only model plan.
 
         ``finalize_resources(prepared)`` inspects proposed placements and may
@@ -1227,6 +2096,20 @@ class GraphMemoryCompiler:
         A finalizer without a probe is treated as potentially allocating.
         Growth invalidates all proposals. Failure closes local proposals and
         grants. No graph backing is acquired.
+
+        Program requirements and call bindings describe one input model for the
+        entire preparation. Resource callbacks can change placement budgets;
+        storage identities and lifetimes are linked once for those retries.
+
+        An optional layout_cache has load(key), save(key, payload), and an
+        identity attesting the model and immutable runtime cost contract.
+        Cached offsets normally require the observed packing decisions to
+        still hold. A cache can opt into an extra `headroom_slack_bytes` band
+        above a group or pool rejection bound. Exact variants take priority.
+        It can also set `budget_quantum_bytes` to round down volatile fresh
+        physical headroom when generating and qualifying a layout variant.
+        Current native estimates, collective growth and reservation run for
+        all restored proposals as for newly packed ones.
 
         A typed fresh-capacity rejection may leave observed physical sampling
         headroom on a later attempt of this call. Learning requires identical
@@ -1259,10 +2142,10 @@ class GraphMemoryCompiler:
         if 'scoped_requirements' in options:
             options['scoped_requirements'] = tuple(options['scoped_requirements'])
         capacity_errors = {
-            'invalid_argument: pool capacity exhausted',
-            'invalid_argument: hard capacity limit exceeded',
-            'invalid_argument: physical free capacity exceeded',
-            'invalid_argument: shared domain capacity limit exceeded',
+            'capacity_exhausted: pool capacity exhausted',
+            'capacity_exhausted: hard capacity limit exceeded',
+            'capacity_exhausted: physical free capacity exceeded',
+            'capacity_exhausted: shared domain capacity limit exceeded',
             'shared_capacity.exhausted: shared group hard capacity exhausted',
             'shared_capacity.exhausted: overlapping shared capacity constraint exhausted',
             'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted',
@@ -1280,16 +2163,36 @@ class GraphMemoryCompiler:
         self._cold_physical_headroom=_cold_policy
         prepared=None
         held=False
+        restored=False
+        linked_model = None
+        request_encoding = {} if layout_cache is not None else None
+        reuse_query_facts = self._reuse_query_facts
+        self._reuse_query_facts = False
+        can_reuse_queries = (type(self) is GraphMemoryCompiler and self._native_queries
+                             and self.shared_read_cost is None)
         try:
             for attempt in range(admission_attempts):
                 planned_budget=available(self.budgets)
                 error=None
                 if prepared is None:
+                    restored = False
                     try:
-                        prepared=self.compile_model(programs,calls,serialized=serialized,**options).prepare(
-                            self.queries,self.view,caches=self.caches)
+                        if type(self) is GraphMemoryCompiler:
+                            if linked_model is None:
+                                linked_model = self._link_model(programs, calls, serialized=serialized, **options)
+                            program = self._compile_linked_model(linked_model, layout_cache, attempt,
+                                                                 request_encoding=request_encoding)
+                        else:
+                            # Keep custom compile_model implementations in the retry path.
+                            args = options if layout_cache is None else dict(
+                                options, _layout_cache=layout_cache, _layout_stage=attempt)
+                            program = self.compile_model(programs, calls, serialized=serialized, **args)
+                        restored = layout_cache is not None and bool(self.query_counts['layout_cache_hits'])
+                        prepared=program.prepare(self.queries,self.view,caches=self.caches)
                     except Exception as failure:
                         error=failure
+                    finally:
+                        self._reuse_query_facts = can_reuse_queries
                 if agree(error is None):
                     changed=False
                     if configure_resources is not None:
@@ -1324,7 +2227,15 @@ class GraphMemoryCompiler:
                                 raise TypeError('finalize_resources must return bool')
                         except Exception as failure:
                             error=failure
-                        if not agree(error is None):
+                        try:
+                            finalized = agree(error is None)
+                        except Exception as consensus_error:
+                            # A provider may abort its communicator on failure.
+                            # Keep the original mapping/capacity failure visible.
+                            if error is not None:
+                                raise error from consensus_error
+                            raise
+                        if not finalized:
                             raise error if error is not None else RuntimeError('peer cold resource finalization failed')
                         changed=not agree(not changed)
                         # A positive probe required synchronized withdrawal.
@@ -1358,7 +2269,10 @@ class GraphMemoryCompiler:
                     headroom_changed=self._cold_physical_headroom.observe(error.shortfalls,self.budgets,current)
                 elif isinstance(error,_ReservePhysicalCapacityError):
                     headroom_changed=self._cold_physical_headroom.observe_reserve(error,self.budgets,current)
-                changed=not agree(available(current)==planned_budget and not headroom_changed)
+                changed=not agree(available(current)==planned_budget and not headroom_changed
+                                  and not (restored and error is not None))
+                if restored and error is not None:
+                    layout_cache = None
                 if not changed or attempt+1==admission_attempts:
                     raise error if error is not None else RuntimeError('peer model capacity admission failed')
                 self.budgets=current
@@ -1367,12 +2281,21 @@ class GraphMemoryCompiler:
                 prepared.close()
             raise
         finally:
+            self._reuse_query_facts = reuse_query_facts
             if id(getattr(self,'_budget_groups',None)) == getattr(_cold_policy,'adjusted_groups_id',None):
                 self._budget_groups=_cold_policy.unadjusted_groups
             if _previous_policy is _no_policy:
                 del self._cold_physical_headroom
             else:
                 self._cold_physical_headroom=_previous_policy
+
+
+class _BindingPin:
+    __slots__ = ('binding', 'addresses', '__weakref__')
+
+    def __init__(self, binding, addresses=None):
+        self.binding = binding
+        self.addresses = addresses
 
 
 class PreparedProgram:
@@ -1395,6 +2318,7 @@ class PreparedProgram:
         self._lock = threading.RLock()
         import weakref
         self._views = {}
+        self._slot_views = {}
         self._pins = weakref.WeakSet()
         self._closed = False
 
@@ -1482,25 +2406,25 @@ class PreparedProgram:
                 raise ValueError('tensor view exceeds its logical buffer')
             # One StorageImpl per logical buffer preserves its aliases while allowing
             # distinct buffers to overlap physically at disjoint proven lifetimes.
-            key = buffer
-            if key not in self._views:
-                owner = self.addresses.slot_buffer(binding.slot)
-                view = memoryview(owner)
-                raw = torch.frombuffer(view, dtype=torch.uint8, count=binding.size_bytes,
-                                       offset=binding.view_offset_bytes)
-                import weakref
-                # frombuffer's StorageImpl retains the exact memoryview, including
-                # all later tensor aliases. Its finalizer owns a separate future
-                # binding pin; it never captures this instance and creates no cycle.
-                class Pin:
-                    pass
-                pin = Pin()
-                pin.binding = self.binding
-                self._pins.add(pin)
-                weakref.finalize(view, lambda native_owner=pin: None)
-                self._views[key] = raw
-            canonical = self._views[key]
-            raw = canonical.narrow(0,0,binding.size_bytes//itemsize*itemsize).view(dtype)
+            if buffer not in self._views:
+                slot = binding.slot
+                view = self._slot_views.get(slot)
+                if view is None:
+                    view = memoryview(self.addresses.slot_buffer(slot))
+                    import weakref
+                    # Each frombuffer StorageImpl retains this same owner.
+                    # Pin the binding once per slot until its last alias dies.
+                    pin = _BindingPin(self.binding)
+                    self._pins.add(pin)
+                    weakref.finalize(view, lambda native_owner=pin: None)
+                    self._slot_views[slot] = view
+                self._views[buffer] = torch.frombuffer(
+                    view, dtype=torch.uint8, count=binding.size_bytes, offset=binding.view_offset_bytes)
+            canonical = self._views[buffer]
+            remainder = binding.size_bytes % itemsize
+            raw = canonical.narrow(0, 0, binding.size_bytes - remainder) if remainder else canonical
+            if dtype != torch.uint8:
+                raw = raw.view(dtype)
             offset = byte_offset // itemsize
             if strides is None:
                 return raw.narrow(0, offset, extent).reshape(shape)
@@ -1568,6 +2492,7 @@ class PreparedProgram:
             if self._closed:
                 return
             self._views.clear()
+            self._slot_views.clear()
             if self.binding is not None:
                 if not self._pins:
                     proof = self.runtime.quiesce(self.binding, [])
@@ -1580,12 +2505,13 @@ class PreparedProgram:
 def _metadata_only_event(graph,event):
     if 'state_summary_metadata_only' in event.attributes:
         return event.attributes['state_summary_metadata_only']
+    if event.name.startswith(('prim.','aten.size','aten.sym_size','aten.stride',
+                              'aten.empty.','aten.empty_like.','aten.empty_strided.')):
+        return True
+    if not event.outputs or any(use.access in {'write','read_write','allocate'} for use in event.uses):
+        return False
     inputs={graph.tensors[use.tensor_id].storage_id for use in event.uses}
-    outputs={graph.tensors[identity].storage_id for identity in event.outputs}
-    modes={_plain_enum(use.access) for use in event.uses}
-    return (not modes.intersection({'write','read_write','allocate'}) and bool(outputs) and outputs<=inputs
-            or event.name.startswith(('prim.','aten.size','aten.sym_size','aten.stride',
-                                      'aten.empty.','aten.empty_like.','aten.empty_strided.')))
+    return all(graph.tensors[identity].storage_id in inputs for identity in event.outputs)
 
 
 def _event_weights(graph):
@@ -1594,7 +2520,46 @@ def _event_weights(graph):
     return {event.index:weights[event.id] for event in graph.events}
 
 
-def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outputs=False):
+def _graph_requirement(identity, storage, reads, writes, role, read_only, retained, pools, agents, owned_outputs):
+    return BufferRequirement(identity, storage.bytes, lifetimes=((storage.lifetime_start,
+        storage.lifetime_end + 1),), allowed_pools=pools, consumers=agents,
+        read_bytes=reads, write_bytes=writes, boundary='external' if role is not None else 'internal',
+        external_role=role, ownership='runtime_owned' if role is None or (owned_outputs and role == 'output')
+        else 'borrowed', read_only=read_only, retained=retained)
+
+
+def _restore_graph_requirements(graph, rows, *, owned_outputs=False):
+    """Rebuild a verified template's logical requirements with current geometry.
+
+    The caller attests the capture and the applied storage rewrites. Only
+    properties derived by walking tensor aliases and events are cached here.
+    Capacity, lifetimes, and output ownership are taken from the live plan.
+    """
+    if not isinstance(rows, list):
+        return None
+    storages = tuple((key, storage) for key, storage in graph.storages.items() if storage.bytes != 0)
+    if len(rows) != len(storages):
+        return None
+    result = []
+    for (key, storage), row in zip(storages, rows, strict=True):
+        if not isinstance(row, list) or len(row) != 6:
+            return None
+        identity, reads, writes, role, read_only, retained = row
+        if (identity != key or type(reads) is not int or reads < 0
+                or type(writes) is not int or writes < 0
+                or (role is not None and role not in ('input', 'output', 'state'))
+                or (role is None and (storage.external or storage.persistent))
+                or (storage.persistent and role != 'state')
+                or type(read_only) is not bool or type(retained) is not bool
+                or (read_only and writes)):
+            return None
+        result.append(_graph_requirement(key, storage, reads, writes, role, read_only, retained,
+            (), (), owned_outputs))
+    graph.validate()
+    return tuple(result)
+
+
+def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outputs=False, _traffic_rows=None):
     """Normalize captured tensors to external/internal storage requirements.
 
     TensorKind is frontend provenance only. All tensor views of one storage
@@ -1605,44 +2570,73 @@ def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outp
     graph.validate()
     outputs = set(graph.outputs)
     result = []
-    weights=_event_weights(graph)
-    traffic=defaultdict(lambda: {'read':0,'write':0})
-    # Visit each event once. Per-storage rescans make metadata preparation
-    # quadratic in large captured graphs; aliases still count only the maximum
-    # logical payload of each access mode within the event.
-    for event in graph.events:
-        if _metadata_only_event(graph,event):
-            continue
-        touched=defaultdict(lambda: {'read':0,'write':0})
-        for use in event.uses:
-            tensor=graph.tensors[use.tensor_id]
-            mode=_plain_enum(use.access)
-            logical=tensor.metadata.logical_bytes
-            size=logical if isinstance(logical,int) else graph.storages[tensor.storage_id].bytes
-            if mode in {'read','read_write'}:
-                touched[tensor.storage_id]['read']=max(touched[tensor.storage_id]['read'],size)
-            if mode in {'write','read_write'}:
-                touched[tensor.storage_id]['write']=max(touched[tensor.storage_id]['write'],size)
-        for identity,amounts in touched.items():
-            for mode,amount in amounts.items():
-                traffic[identity][mode]+=math.ceil(amount*weights[event.index])
+    traffic = None
+    # A symbolic payload falls back to the current root capacity. Only
+    # concrete geometry can reuse accounting across physical rebinding.
+    if isinstance(_traffic_rows, list) and all(
+            isinstance(value.metadata.logical_bytes, int) for value in graph.tensors.values()):
+        try:
+            loaded = {}
+            for key, reads, writes in _traffic_rows:
+                if (key in loaded or type(reads) is not int or type(writes) is not int
+                        or reads < 0 or writes < 0):
+                    raise ValueError('invalid logical storage traffic')
+                loaded[key] = (reads,writes)
+            if loaded.keys() == {key for key, storage in graph.storages.items() if storage.bytes != 0}:
+                traffic = loaded
+        except (ValueError,TypeError):
+            pass
+    if traffic is None:
+        weights=_event_weights(graph)
+        traffic=defaultdict(lambda: [0,0])
+        # Visit each event once. Per-storage rescans make metadata preparation
+        # quadratic in large captured graphs; aliases still count only the maximum
+        # logical payload of each access mode within the event.
+        for event in graph.events:
+            if _metadata_only_event(graph,event):
+                continue
+            touched=defaultdict(lambda: [0,0])
+            for use in event.uses:
+                mode=use.access
+                if mode not in {'read','write','read_write'}:
+                    continue
+                tensor=graph.tensors[use.tensor_id]
+                logical=tensor.metadata.logical_bytes
+                size=logical if isinstance(logical,int) else graph.storages[tensor.storage_id].bytes
+                amounts=touched[tensor.storage_id]
+                if mode in {'read','read_write'}:
+                    amounts[0]=max(amounts[0],size)
+                if mode in {'write','read_write'}:
+                    amounts[1]=max(amounts[1],size)
+            weight=weights[event.index]
+            numerator,denominator=weight.numerator,weight.denominator
+            # Round once per mode, storage and event with the exact sample weight.
+            # Ordinary integer counts need no Fraction multiplication or division.
+            for identity,(reads,writes) in touched.items():
+                totals=traffic[identity]
+                if denominator == 1:
+                    totals[0]+=reads*numerator
+                    totals[1]+=writes*numerator
+                else:
+                    totals[0]+=(reads*numerator+denominator-1)//denominator
+                    totals[1]+=(writes*numerator+denominator-1)//denominator
+    pools, agents = tuple(allowed_pools), tuple(consumers)
     for storage_id, storage in graph.storages.items():
         if storage.bytes == 0:
             continue
-        tensors = [graph.tensors[identity] for identity in storage.tensors]
-        kinds = {_plain_enum(tensor.kind) for tensor in tensors}
-        escaping = bool(outputs.intersection(storage.tensors)) or any(tensor.escapes for tensor in tensors)
+        escaping, state, retained, read_only = False, storage.persistent, False, True
+        for identity in storage.tensors:
+            tensor = graph.tensors[identity]
+            escaping = escaping or tensor.escapes or identity in outputs
+            state = state or _plain_enum(tensor.kind) in ('parameter', 'buffer')
+            retained = retained or tensor.annotations.get('retained', False)
+            read_only = read_only and tensor.read_only
         external = storage.external or storage.persistent or escaping
-        role = ('state' if storage.persistent or kinds & {'parameter', 'buffer'} else
+        role = ('state' if state else
                 'output' if escaping else 'input') if external else None
-        read_bytes=traffic[storage_id]['read']
-        write_bytes=traffic[storage_id]['write']
-        result.append(BufferRequirement(storage_id, storage.bytes, lifetimes=((storage.lifetime_start,
-            storage.lifetime_end + 1),), allowed_pools=tuple(allowed_pools), consumers=tuple(consumers),
-            read_bytes=read_bytes, write_bytes=write_bytes, boundary='external' if external else 'internal',
-            external_role=role, ownership='runtime_owned' if not external or (owned_outputs and role == 'output')
-            else 'borrowed', read_only=all(tensor.read_only for tensor in tensors),
-            retained=any(tensor.annotations.get('retained',False) for tensor in tensors)))
+        read_bytes,write_bytes=traffic.get(storage_id,(0,0))
+        result.append(_graph_requirement(storage_id, storage, read_bytes, write_bytes, role, bool(read_only),
+            bool(retained), pools, agents, owned_outputs))
     return tuple(result)
 
 
@@ -1758,10 +2752,7 @@ def _activate_native_buffers_locked(lease, prepared, *, prefix, bindings=None):
         if total > binding.size_bytes or address % descriptor['alignment']:
             raise ValueError('native workspace binding violates its descriptor')
         mapping[name] = dict(address=address, bytes=total, replica_stride=descriptor['replica_stride'])
-    class Pin:
-        pass
-    pin = Pin()
-    pin.binding, pin.addresses = prepared.binding, prepared.addresses
+    pin = _BindingPin(prepared.binding, prepared.addresses)
     prepared._pins.add(pin)
     lease.activate_buffers(mapping, pin)
     return lease

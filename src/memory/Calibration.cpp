@@ -614,8 +614,8 @@ Result<CostEstimate> CalibratedCostModel::estimate_access(const ResourceView& v,
           }
       remaining -= n;
     }
-    if (caps.empty() && context.active.empty())
-      return take(base_.estimate_access(v, q, context));
+    if (context.active.empty())
+      return take(base_.estimate_access_with_caps(v, q, context, caps));
     auto local = v;
     for (auto& e : local.graph.access)
       if (caps.contains(e.id)) {

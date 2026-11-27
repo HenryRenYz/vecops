@@ -33,7 +33,7 @@ class LoaderTests(unittest.TestCase):
     cls.nodes.sort()
     if not cls.nodes:
       raise unittest.SkipTest('no CPU NUMA topology')
-    cls.node = str(cls.nodes[0])
+    cls.group = ','.join(map(str, cls.nodes))
     cls.lib = cls.root / 'libprobe.so'
     cls.build_library(cls.lib, 'int value(void) { return 42; }')
     src = cls.root / 'probe.c'
@@ -106,12 +106,14 @@ return v.a!=42||v.b!=43||v.c!=44;}
   def setUp(self):
     self.cache = self.root / self.id().split('.')[-1]
 
+  def rule(self, pattern='^libprobe', *, groups=None, scope='basename'):
+    return f'{scope}\t{pattern}\t{self.group if groups is None else groups}'
+
   def run_probe(self, extra=None, lib=None, threads=False, affinity=None, replace=None):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith('VECOPS_NUMA_') and k != 'LD_AUDIT'}
-    env.update(LD_AUDIT=str(self.module), LD_BIND_NOW="1", VECOPS_NUMA_PLACEMENT=self.node,
-               VECOPS_NUMA_GROUP=self.node, VECOPS_NUMA_CACHE_DIR=str(self.cache),
-               VECOPS_NUMA_INCLUDE='^libprobe', VECOPS_NUMA_VERBOSE='1')
+    env.update(LD_AUDIT=str(self.module), LD_BIND_NOW='1', VECOPS_NUMA_RULES=self.rule(),
+               VECOPS_NUMA_CACHE_DIR=str(self.cache), VECOPS_NUMA_VERBOSE='1')
     for k, v in (extra or {}).items():
       if v is None:
         env.pop(k, None)
@@ -141,9 +143,8 @@ return v.a!=42||v.b!=43||v.c!=44;}
     for eager in (False, True):
       env = {key: value for key, value in os.environ.items()
              if not key.startswith('VECOPS_NUMA_') and key not in ('LD_AUDIT', 'LD_BIND_NOW')}
-      env.update(LD_AUDIT=str(self.module), VECOPS_NUMA_PLACEMENT=self.node,
-                 VECOPS_NUMA_GROUP=self.node, VECOPS_NUMA_CACHE_DIR=str(self.cache),
-                 VECOPS_NUMA_INCLUDE='^libprobe_abi')
+      env.update(LD_AUDIT=str(self.module), VECOPS_NUMA_RULES=self.rule('^libprobe_abi'),
+                 VECOPS_NUMA_CACHE_DIR=str(self.cache))
       if eager:
         env['LD_BIND_NOW'] = '1'
       p = subprocess.run([str(self.abi_probe)], env=env, text=True, capture_output=True, timeout=90)
@@ -158,40 +159,23 @@ return v.a!=42||v.b!=43||v.c!=44;}
     self.assertIn('hit source=', log)
 
   def test_group_normalization(self):
-    path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f' ; {self.node}, {self.node}; {self.node}; '})
+    reordered = ', '.join(map(str, reversed(self.nodes)))
+    groups = f' ; {reordered}, {self.nodes[0]}; {self.group}; '
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': self.rule(groups=groups)})
     self.assert_copy(path)
     other, _ = self.run_probe()
     self.assertEqual(path, other)
 
   def test_bad_groups(self):
-    for placement in ('', ';;', '9-2', '99999999999999999999999999', '0-9999999999999999', f'{self.node},4095', f'{self.node},', '-1', '0x1'):
+    for placement in ('', ';;', '9-2', '99999999999999999999999999', '0-9999999999999999',
+                      f'{self.group},4095', f'{self.group},', '-1', '0x1'):
       with self.subTest(placement=placement):
-        path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': placement})
+        path, _ = self.run_probe({'VECOPS_NUMA_RULES': self.rule(groups=placement)})
         self.assertEqual(path, self.lib)
 
   def test_invalid_neighbor_group_keeps_valid(self):
-    path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{self.node},4095;{self.node}'})
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': self.rule(groups=f'{self.group},4095;{self.group}')})
     self.assert_copy(path)
-
-  def test_bad_explicit_group(self):
-    for value in ('', '4095', 'a', f'{self.node},4095'):
-      path, _ = self.run_probe({'VECOPS_NUMA_GROUP': value})
-      self.assertEqual(path, self.lib)
-
-  def test_filters(self):
-    cases = [({'VECOPS_NUMA_INCLUDE': ''}, False),
-             ({'VECOPS_NUMA_EXCLUDE': ''}, True),
-             ({'VECOPS_NUMA_EXCLUDE': 'probe'}, False),
-             ({'VECOPS_NUMA_INCLUDE': 'other'}, False),
-             ({'VECOPS_NUMA_INCLUDE': 'other', 'VECOPS_NUMA_INCLUDE_PATH': str(self.root)}, True),
-             ({'VECOPS_NUMA_EXCLUDE_PATH': str(self.root)}, False),
-             ({'VECOPS_NUMA_INCLUDE': None}, True),
-             ({'VECOPS_NUMA_INCLUDE': '[bad'}, False),
-             ({'VECOPS_NUMA_EXCLUDE': '[bad'}, False)]
-    for extra, copied in cases:
-      with self.subTest(extra=extra):
-        path, _ = self.run_probe(extra)
-        self.assertEqual(path != self.lib, copied)
 
   def test_concurrent_first_load(self):
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -262,10 +246,78 @@ return v.a!=42||v.b!=43||v.c!=44;}
     lib = dep.parent.parent / 'libprobe_origin.so'
     self.build_library(lib, 'extern int dep(void); int value(void) { return dep(); }',
                        ('-L'+str(dep.parent), '-ldep', '-Wl,-rpath,$ORIGIN/deps'))
-    # Both selected and excluded dependencies must resolve the ORIGINAL tree.
-    for include in ('^libprobe', '^(libprobe|libdep)'):
-      path, _ = self.run_probe({'VECOPS_NUMA_INCLUDE': include}, lib=lib)
-      self.assert_copy(path, lib)
+    rules = self.rule(r'^libprobe_origin\.so$')
+    path, log = self.run_probe({'VECOPS_NUMA_RULES': rules}, lib=lib)
+    self.assert_copy(path, lib)
+    self.assertNotIn(f'source={dep} copy=', log)
+    dep_rule = self.rule(r'^libdep\.so$')
+    path, log = self.run_probe({'VECOPS_NUMA_RULES': f'{rules}\n{dep_rule}'}, lib=lib)
+    self.assert_copy(path, lib)
+    self.assertIn(f'source={dep} copy=', log)
+
+  def test_rule_scope_order_and_fallback(self):
+    lib = self.root / 'libprobe_other.so'
+    self.build_library(lib, 'int value(void) { return 42; }')
+    alias = self.root / 'unmatched_alias.so'
+    alias.symlink_to(self.lib)
+    original = self.rule(f'^{self.lib}$', groups='-', scope='path')
+    group = self.rule(r'^libprobe\.so$')
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': f'{group}\n{original}'}, lib=alias)
+    self.assert_copy(path)
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': f'{original}\n{group}'})
+    self.assertEqual(path, self.lib)
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': self.rule(f'^{self.lib}$', scope='path')}, lib=alias)
+    self.assert_copy(path)
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': group}, lib=lib)
+    self.assertEqual(path, lib)
+    unavailable = self.rule(r'^libprobe\.so$', groups='4095')
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': f'{unavailable}\n{group}'})
+    self.assertEqual(path, self.lib)
+    for rules in (None, '', f'{group}\n{self.rule("[bad", scope="path")}', f'{group}\ninvalid'):
+      with self.subTest(rules=rules):
+        path, _ = self.run_probe({'VECOPS_NUMA_RULES': rules})
+        self.assertEqual(path, self.lib)
+
+  def available_cpu_per_node(self):
+    available = {}
+    for node in self.nodes:
+      cpus = (Path('/sys/devices/system/node') / f'node{node}' / 'cpulist').read_text().strip()
+      for cpu in sorted(os.sched_getaffinity(0)):
+        if any(int(r.split('-')[0]) <= cpu <= int(r.split('-')[-1]) for r in cpus.split(',')):
+          available[node] = cpu
+          break
+    return available
+
+  def test_rules_use_different_partitions_for_different_objects(self):
+    available = self.available_cpu_per_node()
+    if len(available) < 2:
+      self.skipTest('requires affinity access to two CPU NUMA nodes')
+    (a, ca), (b, cb) = list(available.items())[:2]
+    wide = self.root / 'libprobe_wide.so'
+    self.build_library(wide, 'int shared_value(void) { return 42; } int value(void) { return shared_value(); }')
+    hot = self.root / 'libprobe_levels.so'
+    self.build_library(hot, 'extern int shared_value(void); int value(void) { return shared_value(); }',
+                       ('-L'+str(self.root), '-lprobe_wide', '-Wl,-rpath,$ORIGIN'))
+    hot_rule = self.rule(r'^libprobe_levels\.so$', groups=f'{a};{b}')
+    wide_rule = self.rule(r'^libprobe_wide\.so$', groups=f'{a},{b}')
+    rules = f'{hot_rule}\n{wide_rule}'
+    env = {'VECOPS_NUMA_RULES': rules}
+    hot_a, log_a = self.run_probe(env, lib=hot, affinity=str(ca))
+    hot_b, log_b = self.run_probe(env, lib=hot, affinity=str(cb))
+    wide_a, _ = self.run_probe(env, lib=wide, affinity=str(ca))
+    wide_b, _ = self.run_probe(env, lib=wide, affinity=str(cb))
+    for path, source, node_set in ((hot_a, hot, str(a)), (hot_b, hot, str(b)),
+                                   (wide_a, wide, f'{a},{b}'), (wide_b, wide, f'{a},{b}')):
+      self.assert_copy(path, source)
+      self.assertEqual(path.relative_to(self.cache).parts[2], node_set)
+    self.assertNotEqual(hot_a.stat().st_ino, hot_b.stat().st_ino)
+    self.assertEqual(wide_a.stat().st_ino, wide_b.stat().st_ino)
+    self.assertIn(f'source={wide} copy={wide_a}', log_a)
+    self.assertIn(f'source={wide} copy={wide_b}', log_b)
+    hot_both, _ = self.run_probe(env, lib=hot, affinity=f'{ca},{cb}')
+    wide_both, _ = self.run_probe(env, lib=wide, affinity=f'{ca},{cb}')
+    self.assertEqual(hot_both, hot)
+    self.assertEqual(wide_both, wide_a)
 
   def test_transitive_origin_rpath(self):
     deps = self.root / 'transitive' / 'deps'
@@ -276,8 +328,8 @@ return v.a!=42||v.b!=43||v.c!=44;}
     lib = deps.parent / 'libprobe_transitive.so'
     self.build_library(lib, 'extern int dep(void); int value(void) { return dep(); }',
                        ('-L'+str(deps), '-ldep', '-Wl,--disable-new-dtags,-rpath,$ORIGIN/deps'))
-    for include in ('^libprobe', '^(libprobe|libdep|libchild)'):
-      path, _ = self.run_probe({'VECOPS_NUMA_INCLUDE': include}, lib=lib)
+    for pattern in ('^libprobe', '^(libprobe|libdep|libchild)'):
+      path, _ = self.run_probe({'VECOPS_NUMA_RULES': self.rule(pattern)}, lib=lib)
       self.assert_copy(path, lib)
 
   def test_adjacent_resource_exclusion(self):
@@ -292,41 +344,24 @@ int value(void) { Dl_info i;dladdr((void*)value,&i); char p[4096];strcpy(p,i.dli
   if(f){fscanf(f,"%d",&v);fclose(f);}return v; }
 ''', ('-ldl',))
     (lib.parent / 'data.txt').write_text('42')
-    path, _ = self.run_probe({'VECOPS_NUMA_EXCLUDE': '^libprobe_resource'}, lib=lib)
+    rules = f'{self.rule("^libprobe_resource", groups="-")}\n{self.rule()}'
+    path, _ = self.run_probe({'VECOPS_NUMA_RULES': rules}, lib=lib)
     self.assertEqual(path, lib)
 
   def test_affinity_selection(self):
-    selected = None
-    for node in self.nodes:
-      cpus = (Path('/sys/devices/system/node') / f'node{node}' / 'cpulist').read_text().strip()
-      available = [c for c in sorted(os.sched_getaffinity(0)) if any(
-          int(r.split('-')[0]) <= c <= int(r.split('-')[-1]) for r in cpus.split(','))]
-      if available:
-        selected = node, available[0]
-        break
-    self.assertIsNotNone(selected)
-    node, first = selected
-    path, log = self.run_probe({'VECOPS_NUMA_GROUP': None, 'VECOPS_NUMA_PLACEMENT': str(node)},
-                              affinity=str(first))
+    node, cpu = next(iter(self.available_cpu_per_node().items()))
+    path, log = self.run_probe({'VECOPS_NUMA_RULES': self.rule(groups=str(node))}, affinity=str(cpu))
     self.assert_copy(path)
     self.assertIn('selection=initial-affinity', log)
 
-  def test_other_groups_and_overlap(self):
+  def test_overlapping_groups(self):
     if len(self.nodes) < 2:
-      self.skipTest('requires two CPU NUMA nodes; also run on ARM')
-    a, b = map(str, self.nodes[:2])
-    p, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{a};{b}'})
-    q, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{a};{b}', 'VECOPS_NUMA_GROUP': b})
-    self.assert_copy(p); self.assert_copy(q)
-    self.assertNotEqual(p.stat().st_ino, q.stat().st_ino)
-    path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{a},{b};{a}'})
-    self.assertEqual(path, self.lib)
-    shared, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{a},{b}', 'VECOPS_NUMA_GROUP': f'{b},{a}'})
-    self.assert_copy(shared)
-    path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{b}'})
-    self.assertEqual(path, self.lib)
-    path, _ = self.run_probe({'VECOPS_NUMA_PLACEMENT': f'{a};{b}', 'VECOPS_NUMA_GROUP': None})
-    self.assertEqual(path, self.lib)
+      self.skipTest('requires two CPU NUMA nodes')
+    node, cpu = next(iter(self.available_cpu_per_node().items()))
+    for groups in (f'{self.group};{node}', f'{node};{self.group}'):
+      path, log = self.run_probe({'VECOPS_NUMA_RULES': self.rule(groups=groups)}, affinity=str(cpu))
+      self.assertEqual(path, self.lib)
+      self.assertIn('overlapping NUMA groups', log)
 
 
 if __name__ == '__main__':

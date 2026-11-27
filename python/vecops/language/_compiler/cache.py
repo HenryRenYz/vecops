@@ -17,7 +17,8 @@ _compile_lock = threading.RLock()
 def _source_identity(ir: TemplateIR) -> str:
   from ..._identity import digest, source_inputs
 
-  return digest(source_inputs(ir.source, dependencies=ir.dependencies))
+  inputs = source_inputs(ir.source, dependencies=(*ir.dependencies, *ir.translation_units))
+  return digest((inputs, ir.translation_units) if ir.translation_units else inputs)
 
 
 def _compiler_policy_key(compiler: Compiler):

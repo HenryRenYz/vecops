@@ -18,6 +18,9 @@ struct RuntimeArenaPolicy {
   std::uint64_t page_bytes;
   BackingMode backing;
   bool allow_growth;
+  // Keep this fraction of each physical capacity group available to Linux.
+  double group_min_free_fraction = 0.;
+  bool allow_domain_fallback = true;
 };
 struct RuntimePolicy {
   RuntimeArenaPolicy arena;

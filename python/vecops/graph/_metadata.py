@@ -6,6 +6,8 @@ Recording never submits a CPU kernel. Binding allocates/views storage, without
 running the recorded program; input-dependent values are computed by replay.
 Unknown external tensors are rejected rather than filled with invented data.
 """
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 
 import torch
@@ -115,21 +117,25 @@ def bind_metadata(capture, args, kwargs=None):
     bindings[identity] = real
     info = execution.tensors[identity]
     old_offset = info.metadata.storage_offset
-    root = (real.untyped_storage().data_ptr(), real.storage_offset()-old_offset,
-            real.untyped_storage().nbytes())
+    storage = real.untyped_storage()
+    root = (storage.data_ptr(), real.storage_offset()-old_offset, storage.nbytes())
     previous = roots.setdefault(info.storage_id,root)
     if previous != root:
       raise ValueError('metadata input/state storage alias contract changed')
+  for storage_id, (_base, _delta, capacity) in roots.items():
+    execution.storages[storage_id].bytes = capacity
   for identity, info in execution.tensors.items():
     root = roots.get(info.storage_id)
     if root is None:
       continue
-    base, delta, capacity = root
-    info.metadata = replace(info.metadata, storage_offset=info.metadata.storage_offset+delta)
-    execution.storages[info.storage_id].bytes = capacity
-    length = tape.tensor_spans[identity][1]-tape.tensor_spans[identity][0] if identity in tape.tensor_spans else 0
+    base, delta, _capacity = root
+    # Relocation usually changes only the address, so retain the same view
+    # metadata unless the logical offset moved as well.
+    if delta:
+      info.metadata = replace(info.metadata, storage_offset=info.metadata.storage_offset+delta)
+    begin, end = tape.tensor_spans.get(identity, (0, 0))
     start = base+info.metadata.storage_offset*info.metadata.element_size
-    tape.tensor_spans[identity] = (start,start+length)
+    tape.tensor_spans[identity] = (start,start+end-begin)
   tape.input_leaves = leaves
   tape.tensors = bindings
   tape.storage_bindings = {key:value.detach() for key,value in bindings.items()}
@@ -214,11 +220,30 @@ class MetadataRegionProjection:
     result = (outputs[0] if len(outputs)==1 else tuple(outputs)) if registration.return_outputs else None
     self.tape.record(function, tuple(arguments), {}, result, event)
 
-  def finish(self, result):
-    from dataclasses import replace
-    import copy
+  def record_call(self, invoke, *, cache_invariants=None):
+    """Observe one call and optionally extract its invariant cache producers.
+
+    The deferred invariant callback may return None to keep the recording
+    intact after observing an effect such as application-owned RNG.
+    """
+    from ._replay import _reject_tensor_data_escapes
+    from ._value_cache import trace_cache_producers
+    from .torch import record_torch
+
+    observe = trace_cache_producers(self.parent) if cache_invariants is not None else nullcontext(())
+    with record_torch(self.parent):
+      try:
+        with _reject_tensor_data_escapes(), observe as producers:
+          result = invoke()
+        if producers and (invariant := cache_invariants()) is not None:
+          return result, self.split_cache_producers(result, producers, invariant_inputs=invariant)
+        return result, None
+      finally:
+        self.tape.cache_trace_values = None
+
+  def finish(self, result, *, event_ids=None):
     from .capture import GraphCapture
-    from .ir import TensorKind
+    from .ir import Event, TensorKind, TensorUse
     if self.finished or self.parent._torch_replay_tape is not self.tape:
       raise ValueError('metadata region projection is not active')
     # Result encoding must happen while parent tensor objects are still live.
@@ -228,15 +253,11 @@ class MetadataRegionProjection:
     self.finished = True
     instruction_events = {instruction.event_id for instruction in self.tape.instructions}
     region_events = self.parent.events[self.start:]
+    if event_ids is not None:
+      region_events = [event for event in region_events if event.id in event_ids]
     region_event_ids = {event.id for event in region_events}
-    events = copy.deepcopy([event for event in region_events
-                            if event.kind != 'operator' or event.id in instruction_events])
-    # A projection removes request-only/router factory events. Give the
-    # detached view its own dense timeline: sampled loop ranges and liveness
-    # operate on these indexes, while stable event IDs keep every reference.
-    for index, event in enumerate(events, start=1):
-      event.index = index
-    event_ids = {event.id for event in events}
+    events = [event for event in region_events
+              if event.kind != 'operator' or event.id in instruction_events]
     selected = set(self.tape.tensors)
     selected.update(ref.id for ref in self.tape.output_leaves if isinstance(ref, _Ref))
     for event in events:
@@ -248,9 +269,20 @@ class MetadataRegionProjection:
       alias = self.parent.tensors[pending.pop()].alias_of
       if alias is not None and alias not in selected:
         selected.add(alias); pending.append(alias)
-    for event in events:
-      event.uses = [use for use in event.uses if use.tensor_id in selected]
-      event.outputs = [key for key in event.outputs if key in selected]
+    # Copy only retained uses and give the detached view a dense timeline.
+    # Event and use fields are immutable scalars or tuples of scope names.
+    # Attributes can contain nested mutable values, so detach those as well.
+    attribute_copies = {}
+    events = [
+        Event(event.id, index, event.kind, event.name, event.scope,
+              [TensorUse(use.tensor_id, use.access, use.argument,
+                         use.version_before, use.version_after)
+               for use in event.uses if use.tensor_id in selected],
+              [key for key in event.outputs if key in selected],
+              deepcopy(event.attributes, attribute_copies) if event.attributes else {})
+        for index, event in enumerate(events, start=1)
+    ]
+    event_ids = {event.id for event in events}
     capture = GraphCapture(self.name, attributes=dict(self.parent.attributes))
     capture.events = events
     capture.tensors = {key:replace(self.parent.tensors[key],
@@ -293,7 +325,7 @@ class MetadataRegionProjection:
           allocation_event=allocation,
           external=old.external or not allocated_here or any(t in external for t in old.tensors),
           annotations=dict(old.annotations))
-    capture.loops = [copy.deepcopy(loop)for loop in self.parent.loops
+    capture.loops = [deepcopy(loop)for loop in self.parent.loops
                      if loop.begin_event in event_ids and loop.end_event in event_ids]
     capture.inputs = list(self.tape.tensors)
     capture.outputs = list(dict.fromkeys(ref.id for ref in self.tape.output_leaves if isinstance(ref, _Ref)))
@@ -305,6 +337,179 @@ class MetadataRegionProjection:
     self.tape._region_owner = self.owner
     self.capture = capture
     return capture
+
+  def split_cache_producers(self, result, records, *, invariant_inputs):
+    """Extract a once-per-invocation producer tape and one shared body tape.
+
+    Hoisting requires invariant input storage, no observable effects, and
+    explicit outputs for every tensor that crosses the partition. Return
+    None when that proof fails, leaving the original projection active.
+    """
+    from ._template import TemplateUnsupported
+    parent, tape = self.parent, self.tape
+    instructions = {item.event_id: item for item in tape.instructions}
+    events = {event.id: event for event in parent.events[self.start:]
+              if event.id in instructions}
+    selected = {event.id for start, stop, _ in records for event in parent.events[start:stop]
+                if event.id in events}
+    if not selected:
+      return None
+
+    def references(value):
+      if isinstance(value, _Ref):
+        yield value.id
+      elif isinstance(value, (tuple, list)):
+        for item in value:
+          yield from references(item)
+      elif isinstance(value, dict):
+        for item in value.values():
+          yield from references(item)
+
+    def storage(ref):
+      return parent.tensors[ref].storage_id
+
+    input_ids = set(references(tape.input_refs))
+    invariant = {storage(parent.tensor_id(value)) for value in invariant_inputs}
+    invariant_ids = {parent.tensor_id(value) for value in invariant_inputs}
+    dynamic = {storage(ref) for ref in input_ids - invariant_ids}
+    static = (invariant | {storage(ref) for ref in tape.tensors if ref not in input_ids}) - dynamic
+    seeded = getattr(torch.Tag, "nondeterministic_seeded", None)
+    dependencies, writes_by_event, last_writer = {}, {}, {}
+    outputs_by_event = {
+        event_id: set(references(instruction.result))
+        for event_id, instruction in instructions.items()
+    }
+    producers = {ref: event for event, refs in reversed(tuple(outputs_by_event.items()))
+                 for ref in refs if ref not in tape.tensors}
+    for event_id, event in events.items():
+      refs = set(references(instructions[event_id].arguments))
+      refs.update(use.tensor_id for use in event.uses)
+      dependencies[event_id] = refs, {last_writer[storage(ref)] for ref in refs
+                                      if storage(ref) in last_writer}
+      written = {storage(use.tensor_id) for use in event.uses if use.access.writes}
+      writes_by_event[event_id] = written
+      last_writer.update((key, event_id) for key in written)
+
+    incoming = set()
+    pending = list(selected)
+    while pending:
+      event = pending.pop()
+      function = instructions[event].function
+      if (seeded in getattr(function, "tags", ())
+          or function._schema.name.startswith(("vecops_comm::", "_c10d_functional::"))):
+        return None
+      refs, required = dependencies[event]
+      required = set(required)
+      for ref in refs:
+        key = storage(ref)
+        allocation = parent.storages[key].allocation_event
+        producer = producers.get(ref)
+        if producer in events and events[producer].index < events[event].index:
+          required.add(producer)
+        if allocation in events:
+          if allocation != event:
+            required.add(allocation)
+        elif key in static:
+          incoming.add(key)
+        else:
+          return None
+      for key in writes_by_event[event]:
+        if parent.storages[key].allocation_event not in events or parent.storages[key].external:
+          return None
+      pending.extend(required - selected)
+      selected.update(required)
+
+    body = set(events) - selected
+    if not body:
+      return None
+    outputs = dict(tape.cache_trace_values or {})
+    for _, _, value in records:
+      for leaf in tree_flatten(value)[0]:
+        if isinstance(leaf, torch.Tensor):
+          outputs[parent.tensor_id(leaf)] = leaf
+    region_outputs = {parent.tensor_id(value) for value in tree_flatten(result)[0]
+                      if isinstance(value, torch.Tensor)}
+    available, body_inputs = set(), set()
+    for instruction in tape.instructions:
+      if instruction.event_id in body:
+        body_inputs.update(set(references(instruction.arguments)) - available)
+        available.update(outputs_by_event[instruction.event_id])
+    body_inputs.update(region_outputs - available)
+    crossing = {ref for ref in body_inputs
+                if producers.get(ref) in selected or parent.storages[storage(ref)].allocation_event in selected}
+    if not crossing or not crossing <= outputs.keys():
+      return None
+    body_writes = set().union(*(writes_by_event[event] for event in body))
+    if body_writes.intersection(incoming | {storage(ref) for ref in crossing}):
+      return None
+
+    slots = tuple(outputs[ref] for ref in parent.tensors if ref in crossing)
+    args = self.args
+    if self.kwargs or len(args) != 2:
+      raise ValueError("cache partition expects (Tensor inputs, seed) projection arguments")
+    del parent._torch_replay_tape
+    try:
+      init = self._project_events(selected, args, (None, slots), ":initialize")
+      steady = self._project_events(body, (args[0], slots, args[1]), result, ":steady")
+    except TemplateUnsupported:
+      parent._torch_replay_tape = tape
+      return None
+    self.finished = True
+    return slots, init, steady
+
+  def _project_events(self, event_ids, args, result, suffix):
+    projection = MetadataRegionProjection(self.parent, self.owner, args,
+                                          name=self.name + suffix)
+    projection.start = self.start
+    old, new = self.tape, projection.tape
+    relocations = getattr(old, '_collective_relocations', {})
+    new._collective_relocations = {}
+    for ordinal, item in enumerate(old.instructions):
+      if item.event_id not in event_ids:
+        continue
+      # A deferred collective has no live handle yet. Its logical recipe
+      # must follow the instruction to its index in this partition.
+      if (recipe := relocations.get(str(ordinal))) is not None:
+        new._collective_relocations[str(len(new.instructions))] = recipe
+      new.instructions.append(item)
+    involved = {use.tensor_id for event in self.parent.events[self.start:] if event.id in event_ids
+                for use in event.uses}
+    involved.update(ref for event in self.parent.events[self.start:] if event.id in event_ids
+                    for ref in event.outputs)
+    involved.update(self.parent.tensor_id(value) for value in tree_flatten(result)[0]
+                    if isinstance(value, torch.Tensor))
+    # A cache producer outside a scan can be extracted without losing the
+    # boundaries of the replay body. Restore those markers only when this
+    # partition owns the entire recorded loop and its carry references.
+    loops = [loop for loop in self.parent.loops if loop.attributes.get('structured_replay')]
+    if loops:
+      events = self.parent.events[self.start:]
+      positions = {event.id: index for index, event in enumerate(events)}
+      instructions = {item.event_id for item in old.instructions}
+      markers = set()
+      for loop in loops:
+        if loop.begin_event not in positions or loop.end_event not in positions:
+          continue
+        begin, end = positions[loop.begin_event], positions[loop.end_event]
+        operations = {event.id for event in events[begin:end] if event.id in instructions}
+        if (not operations or not operations <= event_ids
+            or any(ref not in involved and ref not in new.tensors for sample in loop.samples
+                   for ref in (*sample.input_tensors, *sample.output_tensors))):
+          continue
+        markers.update((loop.begin_event, loop.end_event))
+        for sample in loop.samples:
+          markers.update((sample.begin_event, sample.end_event))
+      event_ids = event_ids | markers
+    new.tensor_spans.update((ref, span) for ref, span in old.tensor_spans.items() if ref in involved)
+    new.tensors.update((ref, tensor) for ref, tensor in old.tensors.items() if ref in involved)
+    new.produced.update(old.produced.intersection(involved) - new.tensors.keys())
+    new.produced_storage_receipts.update(old.produced_storage_receipts)
+    new.native_operators.update(old.native_operators)
+    try:
+      return projection.finish(result, event_ids=event_ids)
+    except BaseException:
+      projection.abort()
+      raise
 
   def _source_bindings(self):
     """Resolve entering state to logical owner paths before arena relocation."""
