@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/matmul/Packing.h"
 #include "vecops/matmul/details/packing/Plan.h"
 #include "vecops/matmul/details/tiled/PolicyTraits.h"
@@ -151,7 +152,7 @@ VECOPS_ALWAYS_INLINE decltype(auto) with_operand_panel(
     using Element = typename packing_t<AtomT, Side>::Element;
     const nint_t bytes = tensor::numel(layout) *
         static_cast<nint_t>(sizeof(Element));
-    auto* data = static_cast<Element*>(workspace.allocate(bytes, 64));
+    auto* data = static_cast<Element*>(workspace.allocate(bytes, packed_workspace_align));
     auto packed = tensor::make_tensor(data, layout);
     run_matmul_pack<AtomT, Side>(
         scope, spec, packed);

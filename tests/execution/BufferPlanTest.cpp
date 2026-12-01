@@ -46,16 +46,18 @@ TEST(BufferPlanTest, WorkerLocalSlotsArePaddedAndReplicated) {
   workers.close();
   auto placement = place_buffers(trace.finish());
   ASSERT_EQ(placement.entries.size(), 1u);
-  EXPECT_EQ(placement.entries[0].replica_stride, 64);
-  EXPECT_EQ(placement.entries[0].alignment, 64);
-  EXPECT_EQ(placement.fast_bytes, 256);
+  const auto isolation = static_cast<nint_t>(platform::isolation().inter_numa);
+  const auto stride = buffer_plan_details::checked_align_up(33, isolation);
+  EXPECT_EQ(placement.entries[0].replica_stride, stride);
+  EXPECT_EQ(placement.entries[0].alignment, isolation);
+  EXPECT_EQ(placement.fast_bytes, 4 * stride);
 
-  std::vector<std::byte> fast(placement.fast_bytes + 64);
+  std::vector<std::byte> fast(placement.fast_bytes + isolation);
   BoundBufferPlan bound{placement, fast.data(), nint_t(fast.size()), nullptr, 0};
   const auto slot =
     bound.find(site, {.bytes = 33, .alignment = 16, .domain = BufferDomain::WorkerLocal, .replicas = 4});
-  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(slot.replica()) % 64, 0u);
-  EXPECT_EQ(static_cast<std::byte*>(slot.replica(3)) - static_cast<std::byte*>(slot.replica(0)), 192);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(slot.replica()) % isolation, 0u);
+  EXPECT_EQ(static_cast<std::byte*>(slot.replica(3)) - static_cast<std::byte*>(slot.replica(0)), 3 * stride);
 }
 
 TEST(BufferPlanTest, PlacementSpillsPreferredButKeepsRequiredFast) {

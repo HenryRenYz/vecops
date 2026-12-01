@@ -12,6 +12,7 @@
 #include <atomic>
 
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -268,16 +269,16 @@ Status Executable::can_invoke(const ArgumentMetadata& arguments) const {
   return validate_against_descriptor(arguments, module_->descriptor());
 }
 
-Result<std::uint64_t> Executable::workspace_size(const ArgumentMetadata& arguments,
-                                                 const VecopsExecutionContext* context) const {
+Result<VecopsWorkspaceRequirement> Executable::workspace_requirement(
+    const ArgumentMetadata& arguments, const VecopsExecutionContext* context) const {
   auto status = can_invoke(arguments);
   if (!status.ok())
     return status;
   const auto workspace = module_->descriptor().workspace;
   if (workspace == nullptr)
-    return std::uint64_t{0};
+    return VecopsWorkspaceRequirement{0, 1};
   CallFrame frame(arguments, nullptr, 0, context);
-  std::uint64_t size = 0;
+  VecopsWorkspaceRequirement requirement{};
   std::array<char, kErrorCapacity> message{};
   VecopsError error{
     .struct_size = sizeof(VecopsError),
@@ -286,24 +287,37 @@ Result<std::uint64_t> Executable::workspace_size(const ArgumentMetadata& argumen
     .message_capacity = message.size(),
     .message_required = 0,
   };
-  const auto result = workspace(&frame.abi(), &size, &error);
+  const auto result = workspace(&frame.abi(), &requirement, &error);
   message.back() = '\0';
   status = kernel_status(result, error, "kernel workspace query failed");
   if (!status.ok())
     return status;
-  return size;
+  if (!std::has_single_bit(requirement.alignment))
+    return make_status(StatusCode::InvalidArgument, "invalid kernel workspace alignment");
+  return requirement;
+}
+
+Result<std::uint64_t> Executable::workspace_size(const ArgumentMetadata& arguments,
+                                                  const VecopsExecutionContext* context) const {
+  auto result = workspace_requirement(arguments, context);
+  if (!result)
+    return result.status();
+  return result.value().bytes;
 }
 
 Status Executable::invoke(const ArgumentMetadata& arguments, void* workspace, std::uint64_t workspace_size,
                           const VecopsExecutionContext* context) const {
-  auto required = this->workspace_size(arguments, context);
+  auto required = workspace_requirement(arguments, context);
   if (!required)
     return required.status();
-  if (required.value() > workspace_size || (required.value() != 0 && workspace == nullptr)) {
+  const auto [bytes, alignment] = required.value();
+  if (bytes > workspace_size || (bytes && workspace == nullptr)) {
     std::ostringstream stream;
-    stream << "kernel requires " << required.value() << " workspace bytes, but " << workspace_size << " were supplied";
+    stream << "kernel requires " << bytes << " workspace bytes, but " << workspace_size << " were supplied";
     return make_status(StatusCode::InvalidArgument, stream.str());
   }
+  if (bytes && reinterpret_cast<std::uintptr_t>(workspace) % alignment)
+    return make_status(StatusCode::InvalidArgument, "kernel workspace base is under-aligned");
   CallFrame frame(arguments, workspace, workspace_size, context);
   return invoke_unchecked(frame.abi());
 }

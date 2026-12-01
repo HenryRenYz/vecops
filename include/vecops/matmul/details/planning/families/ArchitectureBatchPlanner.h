@@ -19,6 +19,7 @@
  * leaves the flattened paths run with.
  */
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/Meta.h"
 #include "vecops/tensor/DataAccess.h"
 
@@ -169,7 +170,7 @@ struct ArchitectureBatchPlanner {
           op.c_output_.output_layout()));
       return batch * static_cast<nint_t>(op.n_) *
           static_cast<nint_t>(sizeof(typename Invocation::AtomType::TAcc)) +
-          63;
+          (packed_workspace_align - 1);
     }
   }
 

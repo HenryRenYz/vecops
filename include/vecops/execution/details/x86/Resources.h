@@ -58,7 +58,8 @@ VECOPS_ALWAYS_INLINE void ensure_tile_permission() {
  * active `Tiles` execution resource and emits one LDTILECFG. The type is
  * aligned so its address can be passed directly to the intrinsic.
  */
-struct alignas(64) TileConfiguration {
+inline constexpr std::size_t tile_config_align = 64;
+struct alignas(tile_config_align) TileConfiguration {
   using RequiredResource = Tiles;
 
   /// Palette 1 selects the TMUL-enabled AMX tile set.

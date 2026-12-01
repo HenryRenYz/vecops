@@ -9,7 +9,6 @@
 #include "vecops/execution/WorkspaceArena.h"
 #include "vecops/tensor/Tensor.h"
 #include "vecops/util/Math.h"
-#include "vecops/vec/Vec.h"
 
 #include <algorithm>
 #include <array>
@@ -49,7 +48,7 @@
  *   must be explicitly destroyed before rewind/reset.
  * - A view does not own its buffer and is not thread-safe.
  * - `high_watermark()` is historical and is not reduced by rewind/reset.
- * - `Workspace::view()` exposes the padded storage size, while
+ * - `Workspace::view()` exposes the backing storage size, while
  *   `requested_capacity()` reports the caller's requested payload.
  * - Per-thread views are independent only when each thread uses its own tid.
  */
@@ -85,13 +84,21 @@ public:
   /** Minimum alignment used by typed workspace allocations. */
   template <typename T>
   static constexpr nint_t typed_alignment() {
-    return std::max(vec::DEFAULT_ALIGNMENT, static_cast<nint_t>(alignof(T)));
+    return static_cast<nint_t>(alignof(T));
   }
 
   /** Conservative byte budget for one typed allocation from this view. */
   template <typename T>
   static constexpr nint_t allocation_bytes(nint_t count) {
-    return align_up(count * static_cast<nint_t>(sizeof(T)), typed_alignment<T>());
+    return allocation_bytes(count, static_cast<nint_t>(sizeof(T)), typed_alignment<T>());
+  }
+
+  /** Upper bound for payload plus padding from an arbitrary byte cursor. */
+  static constexpr nint_t allocation_bytes(nint_t count, nint_t element_bytes, nint_t alignment) {
+    VECOPS_CHECK(alignment > 0 && (alignment & (alignment - 1)) == 0,
+                 "workspace alignment must be a positive power of two");
+    const auto bytes = execution::buffer_plan_details::checked_mul(count, element_bytes);
+    return bytes ? execution::buffer_plan_details::checked_add(bytes, alignment - 1) : 0;
   }
 
   /** Conservative byte budget for `allocate_tensor<T>(shape)`. */
@@ -157,7 +164,7 @@ public:
    * @param alignment Positive power-of-two byte alignment.
    * @return Pointer valid until a covering rewind/reset or owner destruction.
    */
-  void* allocate(nint_t bytes, nint_t alignment = vec::DEFAULT_ALIGNMENT, unsigned part = 0) {
+  void* allocate(nint_t bytes, nint_t alignment = execution::arena_min_align, unsigned part = 0) {
     if (_segments) {
       VECOPS_CHECK(part < max_segments, "workspace segment index is out of range");
       auto& s = (*_segments)[part];
@@ -196,7 +203,7 @@ public:
   /** Return whether the next allocation would fit without changing state. */
   [[nodiscard]] bool can_allocate(
       nint_t bytes,
-      nint_t alignment = vec::DEFAULT_ALIGNMENT) const {
+      nint_t alignment = execution::arena_min_align) const {
     if (_segments) {
       const auto& s = (*_segments)[0];
       WorkspaceView view{s.data, s.capacity};
@@ -237,8 +244,8 @@ public:
   /**
    * @brief Allocate raw storage for `count` T objects.
    *
-   * The returned pointer is aligned to at least `vec::DEFAULT_ALIGNMENT`;
-   * over-aligned element types retain their stronger `alignof(T)` guarantee.
+   * The returned pointer meets `alignof(T)`. Opt into stronger vector or
+   * packed-layout alignment through the explicit byte allocation.
    * This does not initialize T and is primarily intended for trivial Tensor
    * element buffers.
    */
@@ -296,29 +303,23 @@ public:
   Workspace() = default;
 
   /** @brief Construct and reserve exactly `bytes` (see reserve()). */
-  explicit Workspace(nint_t bytes) {
-    reserve(bytes);
+  explicit Workspace(nint_t bytes, nint_t alignment = execution::arena_min_align) {
+    reserve(bytes, alignment);
   }
 
   /**
    * @brief Set the requested payload size exactly (may shrink).
    *
-   * The uninitialized backing storage passes MemoryRuntime admission and is
-   * allocated as `bytes` plus one
-   * DEFAULT_ALIGNMENT of slack so views can satisfy their first aligned
-   * allocation. Calling reserve() invalidates every previously returned view
-   * and pointer. An empty payload allocates no physical storage.
+   * The base is aligned to `alignment`. The byte count includes any padding
+   * required between suballocations. Reserving invalidates existing views.
    */
-  void reserve(nint_t bytes) {
-    VECOPS_ASSERT(bytes >= 0, "workspace reserve size must be non-negative");
-    VECOPS_CHECK(bytes <= std::numeric_limits<nint_t>::max() - vec::DEFAULT_ALIGNMENT,
-                 "workspace size exceeds host address range");
-    const nint_t size = bytes ? bytes + vec::DEFAULT_ALIGNMENT : 0;
-    auto storage = size ? execution::default_workspace_arena_provider()->allocate(
-      execution::BufferTier::Fast, size, vec::DEFAULT_ALIGNMENT) : execution::WorkspaceArena{};
+  void reserve(nint_t bytes, nint_t alignment = execution::arena_min_align) {
+    VECOPS_CHECK(bytes >= 0, "workspace reserve size must be non-negative");
+    auto storage = bytes ? execution::default_workspace_arena_provider()->allocate(
+      execution::BufferTier::Fast, bytes, alignment) : execution::WorkspaceArena{};
     _storage = std::move(storage);
     _requested = bytes;
-    _storage_size = size;
+    _storage_size = bytes;
   }
 
   /** @brief Borrow a view over the (padded) storage; not synchronized. */
@@ -360,22 +361,17 @@ public:
   /**
    * @brief (Re)allocate per-thread regions; invalidates all previous views.
    *
-   * Each thread region gets one extra DEFAULT_ALIGNMENT of slack so its
-   * usable payload survives the view's internal alignment rounding
-   * (including any misalignment inherited from the backing allocation),
-   * and the region stride keeps adjacent payloads separated.
+   * `per_thread_bytes` includes the caller's suballocation padding. The
+   * padded stride isolates adjacent concurrently written worker regions.
    */
-  void reserve(nint_t num_threads, nint_t per_thread_bytes) {
-    VECOPS_ASSERT(num_threads >= 0, "thread count must be non-negative");
-    VECOPS_ASSERT(per_thread_bytes >= 0, "per-thread workspace size must be non-negative");
-    VECOPS_CHECK(per_thread_bytes <= std::numeric_limits<nint_t>::max() - 2 * vec::DEFAULT_ALIGNMENT,
-                 "per-thread workspace exceeds host address range");
-    const nint_t stride = per_thread_bytes ? align_up(per_thread_bytes + vec::DEFAULT_ALIGNMENT, vec::DEFAULT_ALIGNMENT) : 0;
-    VECOPS_CHECK(!num_threads || stride <= (std::numeric_limits<nint_t>::max() - vec::DEFAULT_ALIGNMENT) / num_threads,
-                 "parallel workspace exceeds host address range");
-    const nint_t size = stride && num_threads ? stride * num_threads + vec::DEFAULT_ALIGNMENT : 0;
+  void reserve(nint_t num_threads, nint_t per_thread_bytes,
+               nint_t alignment = execution::arena_min_align) {
+    VECOPS_CHECK(num_threads >= 0 && per_thread_bytes >= 0, "invalid parallel workspace size");
+    const auto effective = execution::worker_buffer_alignment(alignment);
+    const auto stride = execution::buffer_plan_details::checked_align_up(per_thread_bytes, effective);
+    const auto size = execution::buffer_plan_details::checked_mul(stride, num_threads);
     auto storage = size ? execution::default_workspace_arena_provider()->allocate(
-      execution::BufferTier::Fast, size, vec::DEFAULT_ALIGNMENT) : execution::WorkspaceArena{};
+      execution::BufferTier::Fast, size, effective) : execution::WorkspaceArena{};
     _num_threads = num_threads;
     _per_thread_bytes = per_thread_bytes;
     _stride = stride;

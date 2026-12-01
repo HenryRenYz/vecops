@@ -34,7 +34,10 @@ namespace vecops::execution {
 
 /** Placement and base-alignment policy for a typed workspace tensor. */
 struct WorkspaceTensorOptions {
-  nint_t alignment = vec::DEFAULT_ALIGNMENT;
+  /** Explicit byte-address requirement of accesses to this view.
+   * Typed binding also enforces alignof(T).
+   */
+  nint_t alignment = 1;
   BufferPlacementPolicy placement = BufferPlacementPolicy::FastPreferred;
   double estimated_traffic_bytes = 0;
 };

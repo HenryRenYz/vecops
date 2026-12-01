@@ -247,7 +247,9 @@ public:
       },
       [](void* p, VecopsError* e) {
         return guarded(e,[&] { static_cast<PreparedBase*>(p)->suspend(); });
-      }};
+      },
+      static_cast<uint32_t>(plan_.grid_count() != 0),
+      nullptr};
   }
 
 private:

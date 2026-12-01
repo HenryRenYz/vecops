@@ -29,6 +29,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/Assertion.h"
 #include "vecops/execution/ExecutionSession.h"
 #include "vecops/matmul/Packing.h"
@@ -105,7 +106,7 @@ using SelectedPackImplementation = std::conditional_t<
  * implementation via SelectedPackImplementation, validates types statically
  * (rank two, output element == operand type, no output transform) and
  * shapes at runtime (non-negative extents, corresponding packed layout,
- * 64-byte aligned output base, no in-place aliasing), then executes
+ * packed-format alignment of the output base, no in-place aliasing), then executes
  * through the kernel layer.  Workspace need is always zero.
  */
 template <::vecops::matmul::Atom Atom, ::vecops::matmul::Operand Side,
@@ -178,8 +179,8 @@ private:
         "packed output layout does not correspond to the input layout");
     if constexpr (OutputSpec::OutputTensor::is_bound) {
       if (tensor::numel(output.output_layout()) != 0) {
-        VECOPS_ASSERT(is_aligned(64, output.tensor().data()),
-                      "packed output base must be 64-byte aligned");
+        VECOPS_ASSERT(is_aligned(packed_workspace_align, output.tensor().data()),
+                      "packed output base does not meet packed workspace alignment");
         if constexpr (InputSpec::InputTensor::is_bound) {
           VECOPS_ASSERT(
               reinterpret_cast<const void*>(input.tensor().data()) !=
@@ -322,8 +323,8 @@ private:
     auto* compensation_data =
         reinterpret_cast<void*>(compensation.tensor().data());
     if (tensor::numel(output.output_layout()) != 0) {
-      VECOPS_ASSERT(is_aligned(64, output_data),
-                    "packed output base must be 64-byte aligned");
+      VECOPS_ASSERT(is_aligned(packed_workspace_align, output_data),
+                    "packed output base does not meet packed workspace alignment");
       VECOPS_ASSERT(input_data != output_data,
                     "matrix packing does not support in-place output");
       VECOPS_ASSERT(output_data != compensation_data,

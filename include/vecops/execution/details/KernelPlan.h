@@ -157,7 +157,7 @@ template <typename T>
 auto KernelBuilder::scalar() {
   check_open();
   const auto slot = data_->slots.size();
-  data_->slots.push_back({kernel_plan_details::SlotKind::Scalar, 0, 64, &typeid(T)});
+  data_->slots.push_back({kernel_plan_details::SlotKind::Scalar, 0, alignof(T), &typeid(T)});
   return ScalarArgument<T>{data_.get(), slot};
 }
 
@@ -169,7 +169,7 @@ auto KernelBuilder::tensor(std::string_view name, Layout layout, WorkspaceTensor
   const auto slot = data_->slots.size();
   const auto bytes = workspace_tensor_details::storage_bytes<T>(layout);
   workspace_tensor_details::validate_options(options);
-  const auto alignment = std::max<nint_t>(64, workspace_tensor_details::allocation_alignment<T>(options));
+  const auto alignment = workspace_tensor_details::allocation_alignment<T>(options);
   data_->slots.push_back({kernel_plan_details::SlotKind::Buffer, bytes, alignment, nullptr, options.placement,
                           std::string(name), options.estimated_traffic_bytes});
   auto pattern = tensor::make_unbound_tensor<T>(std::move(layout));
@@ -177,13 +177,13 @@ auto KernelBuilder::tensor(std::string_view name, Layout layout, WorkspaceTensor
 }
 
 template <typename T, nint_t Replicas, tensor::LayoutLike Layout>
-auto KernelBuilder::worker_tensor(std::string_view name, Layout layout) {
+auto KernelBuilder::worker_tensor(std::string_view name, Layout layout, WorkspaceTensorOptions options) {
   static_assert(Replicas > 0);
   static_assert((sizeof(T) & (sizeof(T) - 1)) == 0);
   const auto bytes = workspace_tensor_details::storage_bytes<T>(layout);
-  const auto aligned = buffer_plan_details::checked_align_up(bytes, std::max<nint_t>(64, alignof(T)));
+  const auto aligned = buffer_plan_details::checked_align_up(bytes, worker_buffer_alignment(workspace_tensor_details::allocation_alignment<T>(options)));
   auto replicated = workspace_tensor_details::prepend_worker_layout(meta::cint<Replicas>, layout, aligned / sizeof(T));
-  auto result = tensor<T>(name, std::move(replicated));
+  auto result = tensor<T>(name, std::move(replicated), options);
   data_->slots.back().replicas = Replicas;
   data_->slots.back().worker_bytes = bytes;
   return result;

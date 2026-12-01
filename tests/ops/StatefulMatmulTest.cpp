@@ -55,7 +55,7 @@ TEST(StatefulMatmulTest, ConstructionBindsScratchAndRepeatedRunSkipsPlanning) {
   auto placement = execution::place_buffers(tracing.finish_trace());
   kernel::Workspace arena(placement.fast_bytes);
   auto arena_view = arena.view();
-  void* arena_base = arena_view.allocate(placement.fast_bytes, vec::DEFAULT_ALIGNMENT);
+  void* arena_base = arena_view.allocate(placement.fast_bytes, execution::worker_buffer_alignment(execution::arena_min_align));
   execution::BoundBufferPlan bound{placement, arena_base, placement.fast_bytes, nullptr, 0};
   execution::WorkspaceContext replay{"stateful_matmul", bound};
   std::fill(c.begin(), c.end(), 0.0f);
@@ -525,7 +525,8 @@ void run_workspace_packed_a_strided_head_replay_cache_test() {
       [&](execution::WorkspaceContext& workspace) {
         auto global = workspace.serial_scope("global");
         auto logical_a = workspace.tensor<vecops::bfloat16_t>("logical_a", logical_a_layout);
-        auto packed_storage = workspace.tensor<vecops::bfloat16_t>("packed_a", make_shape(meta::Any{packed_elements}));
+        auto packed_storage = workspace.tensor<vecops::bfloat16_t>("packed_a", make_shape(meta::Any{packed_elements}),
+            {.alignment = matmul::packed_workspace_align});
         auto packed_a = make_tensor(packed_storage.data(), packed_layout);
         for (nint_t index = 0; index < M * K; ++index)
           logical_a.data()[index] = vecops::bfloat16_t{float(index % 7 + 1) / 13.0f};
@@ -629,9 +630,11 @@ TEST(StatefulMatmulTest, StridedBTailPackingIgnoresPoisonedPadding) {
                             make_layout(make_shape(meta::cint<N>, meta::cint<K>),
                                         make_strides(meta::cint<1>, meta::cint<RowStride>)));
   const auto packed_layout = matmul::packed_layout<TestAtom, matmul::Operand::B>(source.layout());
-  std::vector<vecops::bfloat16_t> packed_storage(numel(packed_layout),
-                                                 vecops::bfloat16_t{std::nanf("")});
-  auto packed = make_tensor(packed_storage.data(), packed_layout);
+  const auto elements = static_cast<nint_t>(numel(packed_layout));
+  kernel::Workspace packed_owner(elements * sizeof(vecops::bfloat16_t), matmul::packed_workspace_align);
+  auto* packed_storage = packed_owner.view().allocate<vecops::bfloat16_t>(elements);
+  std::fill_n(packed_storage, elements, vecops::bfloat16_t{std::nanf("")});
+  auto packed = make_tensor(packed_storage, packed_layout);
   auto packer = ops::matmul_pack(ops::MatmulPackConfig<TestAtom, matmul::Operand::B>{});
   kernel::Workspace scratch(packer.required_workspace(source, packed));
   auto scratch_view = scratch.view();
@@ -654,9 +657,11 @@ TEST(StatefulMatmulTest, StridedATailPackingIgnoresPoisonedPadding) {
                             make_layout(make_shape(meta::cint<M>, meta::cint<K>),
                                         make_strides(meta::cint<1>, meta::cint<ColumnStride>)));
   const auto packed_layout = matmul::packed_layout<TestAtom, matmul::Operand::A>(source.layout());
-  std::vector<vecops::bfloat16_t> packed_storage(numel(packed_layout),
-                                                 vecops::bfloat16_t{std::nanf("")});
-  auto packed = make_tensor(packed_storage.data(), packed_layout);
+  const auto elements = static_cast<nint_t>(numel(packed_layout));
+  kernel::Workspace packed_owner(elements * sizeof(vecops::bfloat16_t), matmul::packed_workspace_align);
+  auto* packed_storage = packed_owner.view().allocate<vecops::bfloat16_t>(elements);
+  std::fill_n(packed_storage, elements, vecops::bfloat16_t{std::nanf("")});
+  auto packed = make_tensor(packed_storage, packed_layout);
   auto packer = ops::matmul_pack(ops::MatmulPackConfig<TestAtom, matmul::Operand::A>{});
   kernel::Workspace scratch(packer.required_workspace(source, packed));
   auto scratch_view = scratch.view();

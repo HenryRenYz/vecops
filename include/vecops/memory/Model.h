@@ -771,7 +771,11 @@ public:
   virtual std::vector<std::string> arena_ids() const = 0;
   virtual Result<std::shared_ptr<MemoryArena>> arena(const std::string& id) = 0;
   virtual Result<std::shared_ptr<MemoryArena>> create_arena(const ResourceView&, const ArenaOptions&) = 0;
-  virtual Result<Allocation> allocate(const ResourceView&, const BackingRequest&) = 0;
+  /** Allocate backing with the request's page quantum. A stronger base
+   * alignment reserves virtual address space without changing page charge.
+   */
+  virtual Result<Allocation> allocate(const ResourceView&, const BackingRequest&,
+                                      std::uint64_t base_alignment_bytes = 0) = 0;
   virtual Result<std::unique_ptr<PlanLease>> reserve(const ResourceView&, const MemoryRecipe&,
                                                      std::uint64_t budget_epoch,
                                                      std::span<MemoryArena* const> caches = {}) = 0;

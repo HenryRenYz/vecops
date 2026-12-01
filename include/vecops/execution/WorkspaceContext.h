@@ -499,14 +499,9 @@ private:
       return slot;
     }
 
-    const nint_t allocation_alignment =
-      request.domain == BufferDomain::WorkerLocal ? std::max(request.alignment, nint_t{64}) : request.alignment;
-    const nint_t stride = request.domain == BufferDomain::WorkerLocal
-                            ? buffer_plan_details::checked_align_up(request.bytes, allocation_alignment)
-                            : buffer_plan_details::checked_align_up(request.bytes, request.alignment);
-    const nint_t total = request.domain == BufferDomain::WorkerLocal
-                           ? buffer_plan_details::checked_mul(stride, request.replicas)
-                           : stride;
+    const auto geometry = buffer_plan_details::candidate(request);
+    const auto total = geometry.bytes, stride = geometry.stride;
+    const auto allocation_alignment = geometry.alignment;
     if (total == 0)
       return {nullptr, request.bytes, stride, request.replicas};
 
@@ -690,9 +685,9 @@ public:
       WorkspaceArena trace_slow;
       if (arena_provider_->shares_arenas_between_plans()) {
         trace_fast = arena_provider_->allocate(BufferTier::Fast, arena_provider_->capacity(BufferTier::Fast),
-                                               vec::DEFAULT_ALIGNMENT);
+                                               arena_min_align);
         trace_slow = arena_provider_->allocate(BufferTier::Slow, arena_provider_->capacity(BufferTier::Slow),
-                                               vec::DEFAULT_ALIGNMENT);
+                                               arena_min_align);
       }
       WorkspaceContext tracing{trace_workspace,     std::string(recipe), fingerprint,         trace_fast.data,
                                trace_fast.capacity, trace_slow.data,     trace_slow.capacity, execution_context};
@@ -781,7 +776,7 @@ private:
     Entry& operator=(Entry&&) = delete;
 
     static nint_t tier_alignment(const BufferPlacement& placement, BufferTier tier) {
-      nint_t result = vec::DEFAULT_ALIGNMENT;
+      nint_t result = arena_min_align;
       for (const auto& entry : placement.entries) {
         if (entry.tier == tier)
           result = std::max(result, entry.alignment);

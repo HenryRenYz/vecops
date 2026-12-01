@@ -163,6 +163,9 @@ public:
    * Pure with respect to tensor storage and does not invoke kernel code.
    */
   [[nodiscard]] Status can_invoke(const ArgumentMetadata& arguments) const;
+  /** Query the byte size and base-address alignment of external scratch. */
+  [[nodiscard]] Result<VecopsWorkspaceRequirement> workspace_requirement(
+      const ArgumentMetadata& arguments, const VecopsExecutionContext* context = nullptr) const;
   /**
    * @brief Query workspace required by this specialization for @p arguments.
    * @param arguments Ordered metadata to validate and pass to the callback.

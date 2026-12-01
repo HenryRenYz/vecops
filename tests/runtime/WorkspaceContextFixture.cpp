@@ -12,13 +12,13 @@ namespace {
 using vecops::test::WorkspaceContextFixtureBytes;
 using vecops::test::WorkspaceContextObservation;
 
-int32_t workspace(const VecopsCall* call, std::uint64_t* size, VecopsError*) {
-  if (call == nullptr || size == nullptr || call->context == nullptr || call->context->user_data == nullptr)
+int32_t workspace(const VecopsCall* call, VecopsWorkspaceRequirement* requirement, VecopsError*) {
+  if (call == nullptr || requirement == nullptr || call->context == nullptr || call->context->user_data == nullptr)
     return VECOPS_STATUS_INVALID_ARGUMENT;
   auto& observation = *static_cast<WorkspaceContextObservation*>(call->context->user_data);
   ++observation.workspace_query_calls;
   observation.query_context = call->context;
-  *size = WorkspaceContextFixtureBytes;
+  *requirement = {WorkspaceContextFixtureBytes, alignof(std::uint64_t)};
   return VECOPS_STATUS_OK;
 }
 

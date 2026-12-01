@@ -11,13 +11,13 @@
  * @brief Packed-layout construction, byte accounting, and packing-region
  *        ownership for online packing.
  *
- * Every byte count rounds up to a 64-byte boundary ("+ 63") to match the
- * aligned workspace.allocate() calls the execution paths make, so
- * required_workspace() can never under-report an allocation.  The execute()
+ * Each byte budget includes up to packed_workspace_align - 1 bytes of
+ * padding so it covers the same packed alignment as workspace.allocate().  The execute()
  * entry decides whether the whole pack-and-multiply sequence runs inside a
  * single Streaming+ZA region.
  */
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/execution/details/arm/Resources.h"
 #include "vecops/matmul/Packing.h"
 
@@ -55,7 +55,7 @@ struct ArchitecturePackingPlanner {
           typename Invocation::AtomType, Side>::Element;
       const auto layout = packed_layout<Side>(spec);
       // Round up to the 64-byte allocation granularity used at run time.
-      return tensor::numel(layout) * static_cast<nint_t>(sizeof(Element)) + 63;
+      return tensor::numel(layout) * static_cast<nint_t>(sizeof(Element)) + (packed_workspace_align - 1);
     } else {
       return 0;
     }
@@ -89,7 +89,7 @@ struct ArchitecturePackingPlanner {
       const auto layout = batch_rows_packed_a_layout(op);
       // Same 64-byte rounding contract as packed_bytes().
       return tensor::numel(layout) * static_cast<nint_t>(
-          sizeof(typename Invocation::AtomType::TA)) + 63;
+          sizeof(typename Invocation::AtomType::TA)) + (packed_workspace_align - 1);
     }
   }
 

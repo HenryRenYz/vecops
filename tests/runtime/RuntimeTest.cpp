@@ -354,6 +354,13 @@ void test_kernel_call_workspace_and_context_forwarding() {
           "execution-context fields must survive Operator dispatch");
   require(workspace.front() == std::byte{0x5a}, "fixture must be able to write the forwarded workspace");
 
+  vecops::test::WorkspaceContextObservation unaligned_observation{};
+  auto unaligned_context = context;
+  unaligned_context.user_data = &unaligned_observation;
+  const auto unaligned = operation.invoke(call, &unaligned_context, workspace.data() + 1, workspace.size());
+  require(!unaligned.ok() && unaligned_observation.run_calls == 0,
+          "the artifact's workspace alignment must be checked before it runs");
+
   vecops::test::WorkspaceContextObservation legacy_observation{};
   const VecopsExecutionContext legacy_context{
     .struct_size = sizeof(VecopsExecutionContext),

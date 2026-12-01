@@ -115,10 +115,10 @@ KernelInstance::KernelInstance(KernelPlan plan, const VecopsThreadPoolV1* pool,
   // that return the same shared arena on repeated allocation requests.
   const auto& logical = plan_.buffer_plan();
   auto placement = provider_->place(logical);
-  nint_t alignment = 64;
+  nint_t alignment = arena_min_align;
   bool required_fast = false;
   for (const auto& slot : plan_.data_->slots) {
-    alignment = std::max(alignment, slot.alignment);
+    alignment = std::max(alignment, slot.replicas > 1 ? worker_buffer_alignment(slot.alignment) : slot.alignment);
     required_fast |= slot.placement == BufferPlacementPolicy::FastRequired;
   }
   WorkspaceArena fast, slow;
@@ -234,11 +234,11 @@ KernelInstance::~KernelInstance() {
     pool_->release(pool_->context);
 }
 void KernelInstance::acquire() {
-  if (running_.test_and_set(std::memory_order_acquire))
+  if (running_.exchange(true, std::memory_order_acquire))
     throw std::logic_error("kernel instance is already in use");
 }
 void KernelInstance::release() noexcept {
-  running_.clear(std::memory_order_release);
+  running_.store(false, std::memory_order_release);
 }
 void KernelInstance::validate_bindings() const {
   for (std::size_t i = 0; i < frame_.slots.size(); ++i) {
@@ -368,7 +368,7 @@ KernelProgram::KernelProgram(std::vector<KernelPlan> plans, const VecopsThreadPo
     end += std::max<std::size_t>(1, plan.grid_count());
   std::uint64_t clock = 0;
   std::vector<std::size_t> slots;
-  nint_t alignment = 64;
+  nint_t alignment = arena_min_align;
   bool required_fast = false;
   for (std::size_t phase = 0; phase < plans.size(); ++phase) {
     const auto& plan = plans[phase];
@@ -385,7 +385,7 @@ KernelProgram::KernelProgram(std::vector<KernelPlan> plans, const VecopsThreadPo
       slots.push_back(slot);
       allocation.site = {buffers_.allocations.size() + 1, phase};
       allocation.canonical_path = "phase" + std::to_string(phase) + "/" + allocation.canonical_path;
-      alignment = std::max(alignment, allocation.request.alignment);
+      alignment = std::max(alignment, buffer_plan_details::candidate(allocation.request).alignment);
       required_fast |= allocation.request.placement == BufferPlacementPolicy::FastRequired;
       buffers_.allocations.push_back(std::move(allocation));
     }

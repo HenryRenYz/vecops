@@ -28,6 +28,7 @@
 
 #include "vecops/Assertion.h"
 #include "vecops/CoreTypes.h"
+#include "vecops/platform/Isolation.h"
 #include "vecops/Meta.h"
 #include "vecops/util/Math.h"
 #include "vecops/vec/Vec.h"
@@ -53,20 +54,20 @@ constexpr std::uint64_t mix(std::uint64_t left, std::uint64_t right) {
   return left;
 }
 
-inline nint_t checked_add(nint_t left, nint_t right) {
+constexpr nint_t checked_add(nint_t left, nint_t right) {
   VECOPS_CHECK(left >= 0 && right >= 0, "workspace sizes must be non-negative");
   VECOPS_CHECK(left <= std::numeric_limits<nint_t>::max() - right, "workspace size addition overflow");
   return left + right;
 }
 
-inline nint_t checked_mul(nint_t left, nint_t right) {
+constexpr nint_t checked_mul(nint_t left, nint_t right) {
   VECOPS_CHECK(left >= 0 && right >= 0, "workspace sizes must be non-negative");
   VECOPS_CHECK(left == 0 || right <= std::numeric_limits<nint_t>::max() / left,
                 "workspace size multiplication overflow");
   return left * right;
 }
 
-inline nint_t checked_align_up(nint_t value, nint_t alignment) {
+constexpr nint_t checked_align_up(nint_t value, nint_t alignment) {
   VECOPS_CHECK(value >= 0, "workspace size must be non-negative");
   VECOPS_CHECK(alignment > 0 && (alignment & (alignment - 1)) == 0,
                 "workspace alignment must be a positive power of two");
@@ -155,9 +156,22 @@ enum class BufferPlacementPolicy : std::uint8_t {
 
 enum class BufferTier : std::uint8_t { Fast, Slow };
 
+/** ABI-safe base for an arena with no more specific typed requirement. */
+inline constexpr nint_t arena_min_align = alignof(std::max_align_t);
+
+/** Access alignment plus separation of concurrently written worker replicas.
+ * The backing and workers need not have the same NUMA home.
+ */
+inline nint_t worker_buffer_alignment(nint_t access_alignment) {
+  const auto isolation = platform::isolation().inter_numa;
+  VECOPS_CHECK(isolation <= static_cast<std::size_t>(std::numeric_limits<nint_t>::max()),
+               "worker isolation exceeds the host address range");
+  return std::max(access_alignment, static_cast<nint_t>(isolation));
+}
+
 struct BufferAllocationRequest {
   nint_t bytes = 0;
-  nint_t alignment = vec::DEFAULT_ALIGNMENT;
+  nint_t alignment = arena_min_align;
   BufferDomain domain = BufferDomain::Global;
   nint_t replicas = 1;
   BufferPlacementPolicy placement = BufferPlacementPolicy::FastPreferred;
@@ -362,9 +376,9 @@ struct BufferPlacementEntry {
   nint_t bytes = 0;
   nint_t replica_stride = 0;
   nint_t replicas = 1;
-  nint_t alignment = vec::DEFAULT_ALIGNMENT;
+  nint_t alignment = arena_min_align;
   BufferDomain domain = BufferDomain::Global;
-  nint_t request_alignment = vec::DEFAULT_ALIGNMENT;
+  nint_t request_alignment = arena_min_align;
   BufferPlacementPolicy placement = BufferPlacementPolicy::FastPreferred;
 };
 
@@ -515,15 +529,16 @@ struct PlacementCandidate {
   nint_t alignment;
 };
 
+inline PlacementCandidate candidate(const BufferAllocationRequest& request, std::size_t index = 0) {
+  const bool worker_local = request.domain == BufferDomain::WorkerLocal;
+  const auto alignment = worker_local ? worker_buffer_alignment(request.alignment) : request.alignment;
+  const auto stride = checked_align_up(request.bytes, alignment);
+  const auto bytes = worker_local ? checked_mul(stride, request.replicas) : stride;
+  return {index, bytes, stride, alignment};
+}
+
 inline PlacementCandidate candidate(const LogicalBufferPlan& logical, std::size_t index) {
-  const auto& request = logical.allocations[index].request;
-  const nint_t alignment =
-    request.domain == BufferDomain::WorkerLocal ? std::max(request.alignment, nint_t{64}) : request.alignment;
-  const nint_t stride = request.domain == BufferDomain::WorkerLocal
-                          ? checked_align_up(request.bytes, alignment)
-                          : checked_align_up(request.bytes, request.alignment);
-  return {index, request.domain == BufferDomain::WorkerLocal ? checked_mul(stride, request.replicas) : stride,
-          stride, alignment};
+  return candidate(logical.allocations[index].request, index);
 }
 
 /** First aligned gap in the physical intervals of live conflicts.

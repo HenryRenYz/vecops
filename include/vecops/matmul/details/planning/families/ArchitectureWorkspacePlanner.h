@@ -32,6 +32,10 @@ struct ArchitectureWorkspacePlanner {
     std::array<nint_t, ::vecops::matmul::WorkspacePart::Count> result{};
     result[0] = kernel::matmul_implementation::scratch_bytes<
         typename Invocation::Implementation>();
+    // The parent arena can already contain a naturally aligned allocation.
+    // Reserve the padding consumed by placing this packed scratch region.
+    if (result[0])
+      result[0] += packed_workspace_align - 1;
     // Reserve only the operand types selected from Meta bounds, plus the one
     // possible native-AMX B alternative.  Dynamic extents no longer retain a
     // runtime union of raw/A/B/AB variants.

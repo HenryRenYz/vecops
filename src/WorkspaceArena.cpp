@@ -95,7 +95,7 @@ public:
     for (const auto& id : pools) {
       const auto& pool =
         *std::find_if(view.graph.pools.begin(), view.graph.pools.end(), [&](const auto& p) { return p.id == id; });
-      std::uint64_t quantum = std::max<std::uint64_t>(alignment, pool.granularity_bytes.value_or(1));
+      auto quantum = pool.granularity_bytes.value_or(1);
       for (auto page : pool.page_sizes_bytes)
         quantum = std::max(quantum, page);
       const auto size = m::page_charge(bytes, quantum);
@@ -108,7 +108,7 @@ public:
                                 quantum,
                                 m::BackingMode::private_memory,
                                 {}};
-      auto result = runtime->allocate(view, request);
+      auto result = runtime->allocate(view, request, static_cast<std::uint64_t>(alignment));
       if (!result) {
         const auto& e = std::get<m::Error>(result.state);
         failure = e.code + ": " + e.message;

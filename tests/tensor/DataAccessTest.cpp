@@ -855,7 +855,7 @@ TEST(TensorDataAccessTest, OperandScopeIsElidedOnlyWhenEveryBindingIsDirect) {
   EXPECT_EQ(direct_workspace.high_watermark(), 0);
 
   const nint_t bytes = required_workspace(materialized_spec, Policy{});
-  kernel::Workspace materialized_storage(bytes + vec::DEFAULT_ALIGNMENT);
+  kernel::Workspace materialized_storage(bytes + execution::arena_min_align);
   auto materialized_workspace = materialized_storage.view();
   (void)materialized_workspace.allocate<std::byte>(1);
   const nint_t entry_offset = materialized_workspace.used();

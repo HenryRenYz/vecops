@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/matmul/Tiling.h"
 #include "vecops/matmul/details/tiled/Accumulator.h"
 #include "vecops/matmul/details/planning/FamilySelector.h"
@@ -313,7 +314,7 @@ VECOPS_INLINE void run_tiled_rank2(
   void* scratch = nullptr;
   const nint_t scratch_bytes =
       kernel::matmul_implementation::scratch_bytes<Implementation>();
-  if (scratch_bytes != 0) scratch = workspace.allocate(scratch_bytes, 64);
+  if (scratch_bytes != 0) scratch = workspace.allocate(scratch_bytes, packed_workspace_align);
 
   const nint_t logical_k = static_cast<nint_t>(problem.k);
   // Split-K accumulator shape inference:
@@ -473,7 +474,7 @@ VECOPS_INLINE void run_tiled_rank2(
  * (microkernel scratch, split-K accumulator, packed operand copies at their
  * resolved extent) -- the two functions must be kept in sync: any allocation
  * added to the run path needs a matching term here, or pre-sized workspaces
- * will overflow at run time. Each packed-copy term adds the same `+ 63`
+ * will overflow at run time. Each packed-copy term adds `packed_workspace_align - 1`
  * slack the run path relies on (workspace.allocate rounds up to 64-byte
  * alignment, so one term may consume up to 63 bytes more than its payload).
  */
@@ -491,6 +492,10 @@ VECOPS_INLINE nint_t tiled_workspace_bytes(
   using ProblemN = std::remove_cvref_t<decltype(problem.n)>;
   using ProblemK = std::remove_cvref_t<decltype(problem.k)>;
   nint_t bytes = kernel::matmul_implementation::scratch_bytes<Implementation>();
+  // The backend's scratch size describes its region. The parent bump cursor
+  // can start on any byte boundary after an enclosing operator's typed storage.
+  if (bytes)
+    bytes += packed_workspace_align - 1;
   const nint_t logical_k = static_cast<nint_t>(problem.k);
   using Order = resolved_loop_order_t<Config>;
   using Tuning = typename Config::GenericTuning;
@@ -519,10 +524,10 @@ VECOPS_INLINE nint_t tiled_workspace_bytes(
         problem.m, tiling.mc);
     const auto acc_n = accumulator_axis_extent<Axis::N, Order>(
         problem.n, tiling.nc);
-    // +63: 64-byte allocation-alignment slack (workspace.allocate rounds
+    // Worst-case packed alignment slack (workspace.allocate rounds
     // the payload up to a 64-byte boundary).
     bytes += static_cast<nint_t>(acc_m) * static_cast<nint_t>(acc_n) *
-        static_cast<nint_t>(sizeof(typename AtomT::TAcc)) + 63;
+        static_cast<nint_t>(sizeof(typename AtomT::TAcc)) + (packed_workspace_align - 1);
   }
   const auto panel_m = bounded_extent(problem.m, tiling.mc);
   const auto panel_n = bounded_extent(problem.n, tiling.nc);
@@ -542,7 +547,7 @@ VECOPS_INLINE nint_t tiled_workspace_bytes(
       auto layout = packed_layout<AtomT, Operand::A>(tensor::make_layout(
           tensor::make_shape(packing_m, packing_k)));
       bytes += tensor::numel(layout) *
-          static_cast<nint_t>(sizeof(typename AtomT::TA)) + 63;
+          static_cast<nint_t>(sizeof(typename AtomT::TA)) + (packed_workspace_align - 1);
     };
     if constexpr (Whole) {
       add_packing_bytes(problem.m, problem.k);
@@ -565,7 +570,7 @@ VECOPS_INLINE nint_t tiled_workspace_bytes(
       auto layout = packed_layout<AtomT, Operand::B>(tensor::make_layout(
           tensor::make_shape(packing_n, packing_k)));
       bytes += tensor::numel(layout) *
-          static_cast<nint_t>(sizeof(typename AtomT::TB)) + 63;
+          static_cast<nint_t>(sizeof(typename AtomT::TB)) + (packed_workspace_align - 1);
     };
     if constexpr (Whole) {
       add_packing_bytes(problem.n, problem.k);

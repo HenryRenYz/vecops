@@ -568,3 +568,23 @@ Activation selects and suspension unselects automatically. Selection is local
 to the preparation thread; an AF3 invocation scope selects its own registrations
 and clears them on exit. Switching owners preserves each program's distinct
 buffer offsets and capacity charge.
+
+
+## Alignment in workspace and synchronization
+
+Typed scratch storage enforces `alignof(T)`. Kernels that choose aligned SIMD
+instructions or rely on a packed format pass their explicit address alignment.
+A scratch byte budget includes the padding needed at each suballocation.
+External workspace requirements carry both the byte count and the base-address
+alignment, checked before an artifact is invoked. Page mapping granularity
+and arena base alignment stay independent.
+
+`platform::isolation()` supplies the data-cache line size and the local and
+cross-NUMA isolation quantities. The cache line is a hardware property.
+The local isolation quantity includes the toolchain's destructive-interference
+hint where available. Set `VECOPS_PLATFORM_PROFILE=lx2` for the measured
+128-byte cross-NUMA separation policy, or set `VECOPS_INTER_NUMA_BYTES` for a
+validated machine override. Worker regions with an unproven page home and
+shared synchronization controls use the cross-NUMA quantity. This covers both
+the aligned slot start and the padding owned up to the next slot. Same-writer
+epochs may share a hardware line.

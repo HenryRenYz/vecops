@@ -91,7 +91,7 @@ void check_policy_execution() {
   auto workspace = storage.view();
   operation(workspace, cint<M>, cint<N>, cint<K>, at, bt, ct);
   EXPECT_EQ(workspace.used(), 0);
-  EXPECT_LE(workspace.high_watermark(), required + vec::DEFAULT_ALIGNMENT);
+  EXPECT_LE(workspace.high_watermark(), required + execution::arena_min_align);
   for (nint_t row = 0; row < M; ++row) {
     for (nint_t column = 0; column < N; ++column) {
       Acc expected{};
@@ -152,10 +152,10 @@ TEST(MatmulPanelLifetimeTest, PreparedBWithUnboundedMStaticallyPacksA) {
       Atom, matmul::Operand::B>(bt.layout());
   const nint_t b_bytes = numel(b_layout) *
       static_cast<nint_t>(sizeof(bfloat16_t));
-  kernel::Workspace b_storage(b_bytes + vec::DEFAULT_ALIGNMENT);
+  kernel::Workspace b_storage(b_bytes + execution::arena_min_align);
   auto b_workspace = b_storage.view();
   auto* b_data = static_cast<bfloat16_t*>(
-      b_workspace.allocate(b_bytes, vec::DEFAULT_ALIGNMENT));
+      b_workspace.allocate(b_bytes, execution::arena_min_align));
   auto packed_b = make_tensor(b_data, b_layout);
   auto pack_b = ops::matmul_pack(
       ops::MatmulPackConfig<Atom, matmul::Operand::B>{});
@@ -179,7 +179,7 @@ TEST(MatmulPanelLifetimeTest, PreparedBWithUnboundedMStaticallyPacksA) {
   operation(workspace, Any{M}, cint<N>, cint<K>, at, packed_b, ct);
   EXPECT_EQ(workspace.used(), 0);
   EXPECT_LE(workspace.high_watermark(),
-            required + vec::DEFAULT_ALIGNMENT);
+            required + execution::arena_min_align);
   const float expected = static_cast<float>(K) * 0.25f * 0.5f;
   for (float value : c) EXPECT_NEAR(value, expected, 4.0e-3f);
 }
@@ -371,7 +371,7 @@ TEST(MatmulPanelLifetimeTest, CallerPreparedOnlyConsumesPersistentPackedB) {
   auto workspace = storage.view();
   operation(workspace, cint<M>, cint<N>, cint<K>, at, packed_bt, ct);
   EXPECT_EQ(workspace.used(), 0);
-  EXPECT_LE(workspace.high_watermark(), required + vec::DEFAULT_ALIGNMENT);
+  EXPECT_LE(workspace.high_watermark(), required + execution::arena_min_align);
   for (nint_t row = 0; row < M; ++row) {
     for (nint_t column = 0; column < N; ++column) {
       Acc expected{};
@@ -401,7 +401,7 @@ TEST(MatmulPanelLifetimeTest, CallerPreparedOnlyConsumesPersistentPackedB) {
       whole_workspace, cint<M>, cint<N>, cint<K>, at, packed_bt, ct);
   EXPECT_EQ(whole_workspace.used(), 0);
   EXPECT_LE(whole_workspace.high_watermark(),
-            whole_required + vec::DEFAULT_ALIGNMENT);
+            whole_required + execution::arena_min_align);
   for (nint_t row = 0; row < M; ++row) {
     for (nint_t column = 0; column < N; ++column) {
       Acc expected{};

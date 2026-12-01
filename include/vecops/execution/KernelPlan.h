@@ -108,7 +108,7 @@ enum class SlotKind { Tensor, Scalar, Buffer };
 struct SlotSpec {
   SlotKind kind;
   nint_t bytes = 0;
-  nint_t alignment = 64;
+  nint_t alignment = arena_min_align;
   const std::type_info* scalar_type = nullptr;
   BufferPlacementPolicy placement = BufferPlacementPolicy::FastPreferred;
   std::string name;
@@ -444,7 +444,7 @@ public:
   auto tensor(std::string_view name, Layout layout, WorkspaceTensorOptions options = {}) {
     workspace_tensor_details::validate_options(options);
     const auto bytes = workspace_tensor_details::storage_bytes<T>(layout);
-    const auto alignment = std::max<nint_t>(64, workspace_tensor_details::allocation_alignment<T>(options));
+    const auto alignment = workspace_tensor_details::allocation_alignment<T>(options);
     void* data = nullptr;
     if (declarations_) {
       indices_->push_back(declarations_->size());
@@ -472,7 +472,7 @@ public:
     static_assert(Replicas > 0 && (sizeof(T) & (sizeof(T) - 1)) == 0);
     const auto bytes = workspace_tensor_details::storage_bytes<T>(layout);
     const auto stride = buffer_plan_details::checked_align_up(
-      bytes, std::max<nint_t>(64, workspace_tensor_details::allocation_alignment<T>(options)));
+      bytes, worker_buffer_alignment(workspace_tensor_details::allocation_alignment<T>(options)));
     auto result = tensor<T>(name,
       workspace_tensor_details::prepend_worker_layout(meta::cint<Replicas>, layout, stride / sizeof(T)), options);
     if (declarations_) {
@@ -581,11 +581,11 @@ public:
     return tensor<T>(name, tensor::make_layout(std::move(shape)), options);
   }
   template <typename T, nint_t Replicas, tensor::LayoutLike Layout>
-  auto worker_tensor(std::string_view name, Layout layout);
+  auto worker_tensor(std::string_view name, Layout layout, WorkspaceTensorOptions options = {});
   template <typename T, nint_t Replicas, typename Shape>
     requires tensor::is_shape_v<Shape>
-  auto worker_tensor(std::string_view name, Shape shape) {
-    return worker_tensor<T, Replicas>(name, tensor::make_layout(std::move(shape)));
+  auto worker_tensor(std::string_view name, Shape shape, WorkspaceTensorOptions options = {}) {
+    return worker_tensor<T, Replicas>(name, tensor::make_layout(std::move(shape)), options);
   }
   template <typename Bindings, typename Factory>
   auto prepare(Bindings bindings, Factory factory);
@@ -680,7 +680,7 @@ public:
    * survives all prepared-state destructors. Unknown/duplicate/missing buffers,
    * bad alignment or overlapping live virtual byte ranges are rejected. */
   KernelInstance(KernelPlan, const VecopsThreadPoolV1*, std::vector<KernelBufferBinding>);
-  [[nodiscard]] bool running() const noexcept { return running_.test(std::memory_order_acquire); }
+  [[nodiscard]] bool running() const noexcept { return running_.load(std::memory_order_acquire); }
   KernelInstance(const KernelInstance&) = delete;
   KernelInstance& operator=(const KernelInstance&) = delete;
   ~KernelInstance();
@@ -725,7 +725,7 @@ private:
   std::vector<WorkspaceArena> buffers_;
   bool external_buffers_ = false;
   kernel_plan_details::Frame frame_;
-  std::atomic_flag running_ = ATOMIC_FLAG_INIT;
+  std::atomic<bool> running_{false};
   std::uint64_t replay_count_ = 0;
 };
 

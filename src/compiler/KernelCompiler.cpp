@@ -378,8 +378,8 @@ std::string generate_adapter(const fs::path& kernel_file, const KernelDef& defin
     }
   }
   output << "};\n\n"
-            "int32_t workspace(const VecopsCall*, uint64_t* size, VecopsError*) {\n"
-            "  if (!size) return VECOPS_STATUS_INVALID_ARGUMENT; *size = 0; return VECOPS_STATUS_OK;\n"
+            "int32_t workspace(const VecopsCall*, VecopsWorkspaceRequirement* requirement, VecopsError*) {\n"
+            "  if (!requirement) return VECOPS_STATUS_INVALID_ARGUMENT; *requirement = {0, 1}; return VECOPS_STATUS_OK;\n"
             "}\n"
             "int32_t dispatch(const VecopsCall* call, VecopsError* error, VecopsPreparedKernelV1* prepared) {\n"
             "#if !defined(VECOPS_RECORDABLE_KERNEL)\n"

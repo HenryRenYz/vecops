@@ -74,6 +74,7 @@
 
 #include <immintrin.h>
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/Assertion.h"
 #include "vecops/execution/details/x86/Resources.h"
 #include "vecops/matmul/Packing.h"
@@ -1124,7 +1125,7 @@ VECOPS_ALWAYS_INLINE void run_fused_small_bf16(
     nint_t m, nint_t n, nint_t k) {
   static_assert(fused_small_bf16_candidate_v<
       Atom, A, B, CInput, COutput>);
-  alignas(64) float32_t values[16];
+  alignas(::vecops::matmul::packed_workspace_align) float32_t values[16];
   constexpr bool PackedA =
       is_packed_access_v<Atom, ::vecops::matmul::Operand::A, A>;
   const auto a_strides = a.raw_strides();
@@ -2473,7 +2474,7 @@ struct Backend<matmul_implementation::AMX> {
 
   /// Scratch size for one microkernel staging area (see the file header
   /// for the layout); includes 63 bytes of caller-side alignment pad.
-  static nint_t scratch_bytes() { return 8 * 1024 + 63; }
+  static nint_t scratch_bytes() { return 8 * 1024 + (::vecops::matmul::packed_workspace_align - 1); }
 
   template <::vecops::matmul::Atom Atom, typename Policy,
             meta::ValueType M, meta::ValueType N, meta::ValueType K,

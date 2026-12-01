@@ -5436,21 +5436,10 @@ VECOPS_INLINE nint_t required_workspace(const Spec& spec, Policy policy) {
       return 0;
     }
   }
-  const nint_t element_bytes = [&]() VECOPS_INLINE_LAMBDA {
-    if constexpr (plan == AccessPlan::materialize_before_transform) {
-      if constexpr (is_input_spec_v<Spec>) {
-        return static_cast<nint_t>(sizeof(typename Spec::MemoryElement));
-      } else {
-        return static_cast<nint_t>(sizeof(typename Spec::ComputeType));
-      }
-    } else {
-      if constexpr (is_input_spec_v<Spec>) {
-        return static_cast<nint_t>(sizeof(typename Spec::ComputeType));
-      } else {
-        return static_cast<nint_t>(sizeof(typename Spec::MemoryElement));
-      }
-    }
-  }();
+  constexpr bool materialize_memory =
+      (plan == AccessPlan::materialize_before_transform) == is_input_spec_v<Spec>;
+  using Element = std::conditional_t<materialize_memory, typename Spec::MemoryElement,
+                                     typename Spec::ComputeType>;
   const nint_t elements = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (is_input_spec_v<Spec>) {
       return numel(spec.input_layout());
@@ -5458,9 +5447,7 @@ VECOPS_INLINE nint_t required_workspace(const Spec& spec, Policy policy) {
       return numel(spec.output_layout());
     }
   }();
-  return align_up(
-      elements * element_bytes,
-      vec::DEFAULT_ALIGNMENT);
+  return ::vecops::kernel::WorkspaceView::allocation_bytes<Element>(elements);
 }
 
 /** An omitted optional operand never consumes workspace. */

@@ -158,7 +158,7 @@ void __kernel__(vecops::tensor::TensorLike auto A, vecops::tensor::TensorLike au
         }
       } else {
         kernel::Workspace storage(operation.required_workspace(m, n, k, a, b, prior..., out)
-                                  + vec::DEFAULT_ALIGNMENT);
+                                  + execution::arena_min_align);
         auto workspace = storage.view();
         execution::ExecutionSession execution{workspace};
         for (std::int64_t iteration = 0; iteration < repeat; ++iteration) {

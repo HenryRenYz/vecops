@@ -69,6 +69,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "vecops/matmul/Workspace.h"
 #include "vecops/Assertion.h"
 #include "vecops/execution/details/arm/Resources.h"
 #include "vecops/matmul/Packing.h"
@@ -1065,7 +1066,7 @@ VECOPS_ALWAYS_INLINE void sve_skinny_fused_matmul(
   static_assert(std::same_as<T, typename B::ComputeType>);
   constexpr nint_t MaxOutputs =
       std::same_as<T, float16_t> ? 16 : 64;
-  alignas(64) Acc values[MaxOutputs];
+  alignas(::vecops::matmul::packed_workspace_align) Acc values[MaxOutputs];
   const auto a_strides = a.raw_strides();
   const auto b_strides = b.raw_strides();
   sve_skinny_fused_compute<VaryRows>(
@@ -1141,7 +1142,7 @@ sve_skinny_fused_matmul_f64_external(
   static_assert(std::same_as<typename A::ComputeType, float64_t>);
   static_assert(std::same_as<typename B::ComputeType, float64_t>);
   static_assert(std::same_as<typename COutput::ComputeType, float64_t>);
-  alignas(64) float64_t values[64];
+  alignas(::vecops::matmul::packed_workspace_align) float64_t values[64];
   const auto a_strides = a.raw_strides();
   const auto b_strides = b.raw_strides();
   if constexpr (VaryRows) {
@@ -1636,7 +1637,7 @@ VECOPS_ALWAYS_INLINE bool try_packed_dot(
               c_output.spec().output_layout())) != logical_n) return false;
     }
 
-    alignas(64) typename Atom::TAcc values[64];
+    alignas(::vecops::matmul::packed_workspace_align) typename Atom::TAcc values[64];
     auto* output = [&] {
       if constexpr (DirectZeroOutput) {
         return reinterpret_cast<typename Atom::TAcc*>(c_output.raw_data());
@@ -1705,7 +1706,7 @@ VECOPS_ALWAYS_INLINE bool try_packed_dot_tiny(
               c_output.spec().output_layout())) != logical_n) return false;
     }
 
-    alignas(64) typename Atom::TAcc values[64];
+    alignas(::vecops::matmul::packed_workspace_align) typename Atom::TAcc values[64];
     auto* output = [&] {
       if constexpr (DirectZeroOutput) {
         return reinterpret_cast<typename Atom::TAcc*>(c_output.raw_data());

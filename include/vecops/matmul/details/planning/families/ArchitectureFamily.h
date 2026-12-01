@@ -263,7 +263,7 @@ public:
     } else {
       const auto layout = whole_b_panel_layout();
       return tensor::numel(layout) * static_cast<nint_t>(
-          sizeof(typename Atom::TB)) + 63;
+          sizeof(typename Atom::TB)) + (packed_workspace_align - 1);
     }
   }
 
@@ -1357,14 +1357,14 @@ private:
     if constexpr (std::same_as<
                       Implementation, kernel::matmul_implementation::AMX>) {
       scratch = workspace.allocate(
-          kernel::matmul_implementation::scratch_bytes<Implementation>(), 64);
+          kernel::matmul_implementation::scratch_bytes<Implementation>(), packed_workspace_align);
     }
 
     if constexpr (PackA && PackB) {
       const auto b_layout = auto_packed_layout<::vecops::matmul::Operand::B>(b_);
       using TB = typename Atom::TB;
       auto* b_data = static_cast<TB*>(workspace.allocate(
-          tensor::numel(b_layout) * static_cast<nint_t>(sizeof(TB)), 64,
+          tensor::numel(b_layout) * static_cast<nint_t>(sizeof(TB)), packed_workspace_align,
                                                          ::vecops::matmul::WorkspacePart::PackB));
       auto b_tensor = tensor::make_tensor(b_data, b_layout);
       if constexpr (SMEBatchRowsFullPackCandidate) {
@@ -1374,7 +1374,7 @@ private:
           const auto a_layout = batch_rows_packed_a_layout();
           using TA = typename Atom::TA;
           auto* a_data = static_cast<TA*>(workspace.allocate(
-              tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), 64, ::vecops::matmul::WorkspacePart::PackA));
+              tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), packed_workspace_align, ::vecops::matmul::WorkspacePart::PackA));
           auto a_tensor = tensor::make_tensor(a_data, a_layout);
           const auto batch = tensor::size<0>(
               c_output_.output_layout());
@@ -1394,7 +1394,7 @@ private:
       const auto a_layout = auto_packed_layout<::vecops::matmul::Operand::A>(a_);
       using TA = typename Atom::TA;
       auto* a_data = static_cast<TA*>(workspace.allocate(
-          tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), 64,
+          tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), packed_workspace_align,
                                                          ::vecops::matmul::WorkspacePart::PackA));
       auto a_tensor = tensor::make_tensor(a_data, a_layout);
       const bool reuse_a = static_cast<nint_t>(tensor::stride<0>(
@@ -1422,7 +1422,7 @@ private:
       const auto layout = auto_packed_layout<::vecops::matmul::Operand::A>(a_);
       using TA = typename Atom::TA;
       auto* data = static_cast<TA*>(workspace.allocate(
-          tensor::numel(layout) * static_cast<nint_t>(sizeof(TA)), 64,
+          tensor::numel(layout) * static_cast<nint_t>(sizeof(TA)), packed_workspace_align,
                                                        ::vecops::matmul::WorkspacePart::PackA));
       auto packed_tensor = tensor::make_tensor(data, layout);
       const bool reuse = static_cast<nint_t>(tensor::stride<0>(
@@ -1448,7 +1448,7 @@ private:
       const auto layout = auto_packed_layout<::vecops::matmul::Operand::B>(b_);
       using TB = typename Atom::TB;
       auto* data = static_cast<TB*>(workspace.allocate(
-          tensor::numel(layout) * static_cast<nint_t>(sizeof(TB)), 64,
+          tensor::numel(layout) * static_cast<nint_t>(sizeof(TB)), packed_workspace_align,
                                                        ::vecops::matmul::WorkspacePart::PackB));
       auto packed_tensor = tensor::make_tensor(data, layout);
       const bool reuse = static_cast<nint_t>(tensor::stride<0>(
@@ -1466,7 +1466,7 @@ private:
               auto* a_data = static_cast<TA*>(workspace.allocate(
                   tensor::numel(a_layout) *
                       static_cast<nint_t>(sizeof(TA)),
-                  64, ::vecops::matmul::WorkspacePart::PackA));
+                  packed_workspace_align, ::vecops::matmul::WorkspacePart::PackA));
               auto a_tensor = tensor::make_tensor(a_data, a_layout);
               const auto batch = tensor::size<0>(
                   c_output_.output_layout());
@@ -1538,7 +1538,7 @@ private:
                         Implementation, kernel::matmul_implementation::AMX>) {
         scratch = workspace.allocate(
             kernel::matmul_implementation::scratch_bytes<Implementation>(),
-            64);
+            packed_workspace_align);
       }
 
       if constexpr (PackA && PackB) {
@@ -1552,8 +1552,8 @@ private:
             tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA));
         const nint_t b_bytes =
             tensor::numel(b_layout) * static_cast<nint_t>(sizeof(TB));
-        auto* a_data = static_cast<TA*>(workspace.allocate(a_bytes, 64, ::vecops::matmul::WorkspacePart::PackA));
-        auto* b_data = static_cast<TB*>(workspace.allocate(b_bytes, 64, ::vecops::matmul::WorkspacePart::PackB));
+        auto* a_data = static_cast<TA*>(workspace.allocate(a_bytes, packed_workspace_align, ::vecops::matmul::WorkspacePart::PackA));
+        auto* b_data = static_cast<TB*>(workspace.allocate(b_bytes, packed_workspace_align, ::vecops::matmul::WorkspacePart::PackB));
         auto a_tensor = tensor::make_tensor(a_data, a_layout);
         auto b_tensor = tensor::make_tensor(b_data, b_layout);
         run_matmul_pack<Atom, ::vecops::matmul::Operand::A>(scope, a_, a_tensor);
@@ -1567,7 +1567,7 @@ private:
         using TA = typename Atom::TA;
         const nint_t bytes =
             tensor::numel(layout) * static_cast<nint_t>(sizeof(TA));
-        auto* data = static_cast<TA*>(workspace.allocate(bytes, 64, ::vecops::matmul::WorkspacePart::PackA));
+        auto* data = static_cast<TA*>(workspace.allocate(bytes, packed_workspace_align, ::vecops::matmul::WorkspacePart::PackA));
         auto packed_tensor = tensor::make_tensor(data, layout);
         run_matmul_pack<Atom, ::vecops::matmul::Operand::A>(scope, a_, packed_tensor);
         execute_problem(
@@ -1579,7 +1579,7 @@ private:
         using TB = typename Atom::TB;
         const nint_t bytes =
             tensor::numel(layout) * static_cast<nint_t>(sizeof(TB));
-        auto* data = static_cast<TB*>(workspace.allocate(bytes, 64, ::vecops::matmul::WorkspacePart::PackB));
+        auto* data = static_cast<TB*>(workspace.allocate(bytes, packed_workspace_align, ::vecops::matmul::WorkspacePart::PackB));
         auto packed_tensor = tensor::make_tensor(data, layout);
         run_matmul_pack<Atom, ::vecops::matmul::Operand::B>(scope, b_, packed_tensor);
         execute_problem(
@@ -1762,11 +1762,11 @@ private:
     auto& workspace = scope.workspace_view();
     const auto mark = workspace.mark();
     void* scratch = workspace.allocate(
-        kernel::matmul_implementation::scratch_bytes<Implementation>(), 64);
+        kernel::matmul_implementation::scratch_bytes<Implementation>(), packed_workspace_align);
     const auto a_layout = batch_rows_packed_a_layout();
     using TA = typename Atom::TA;
     auto* a_data = static_cast<TA*>(workspace.allocate(
-        tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), 64,
+        tensor::numel(a_layout) * static_cast<nint_t>(sizeof(TA)), packed_workspace_align,
                                                        ::vecops::matmul::WorkspacePart::PackA));
     auto a_tensor = tensor::make_tensor(a_data, a_layout);
     const auto batch = tensor::size<0>(c_output_.output_layout());
@@ -1814,7 +1814,7 @@ private:
       if (VECOPS_UNLIKELY(batch_columns_periodic_c_input_enabled())) {
         auto* dense = static_cast<Acc*>(workspace.allocate(
             static_cast<nint_t>(flat_n) *
-                static_cast<nint_t>(sizeof(Acc)), 64,
+                static_cast<nint_t>(sizeof(Acc)), packed_workspace_align,
                                                ::vecops::matmul::WorkspacePart::Auxiliary));
         for (nint_t batch_index = 0;
              batch_index < static_cast<nint_t>(batch); ++batch_index)
@@ -1848,7 +1848,7 @@ private:
       auto& workspace = scope.workspace_view();
       const auto mark = workspace.mark();
       std::forward<Fn>(fn)(workspace.allocate(
-          kernel::matmul_implementation::scratch_bytes<Implementation>(), 64));
+          kernel::matmul_implementation::scratch_bytes<Implementation>(), packed_workspace_align));
       workspace.rewind(mark);
     } else {
       std::forward<Fn>(fn)(nullptr);
@@ -1865,11 +1865,11 @@ private:
     auto& workspace = scope.workspace_view();
     const auto mark = workspace.mark();
     void* scratch = workspace.allocate(
-        kernel::matmul_implementation::scratch_bytes<Implementation>(), 64);
+        kernel::matmul_implementation::scratch_bytes<Implementation>(), packed_workspace_align);
     const auto max_layout = whole_b_panel_layout();
     using TB = typename Atom::TB;
     auto* packed_data = static_cast<TB*>(workspace.allocate(
-        tensor::numel(max_layout) * static_cast<nint_t>(sizeof(TB)), 64, ::vecops::matmul::WorkspacePart::PackB));
+        tensor::numel(max_layout) * static_cast<nint_t>(sizeof(TB)), packed_workspace_align, ::vecops::matmul::WorkspacePart::PackB));
 
     const nint_t panel_n = whole_b_panel_n();
     // Keep the execution boundary type-erased on purpose: propagating the
@@ -1992,7 +1992,7 @@ private:
       auto& workspace = scope.workspace_view();
       const auto mark = workspace.mark();
       run(workspace.allocate(
-          kernel::matmul_implementation::scratch_bytes<Implementation>(), 64));
+          kernel::matmul_implementation::scratch_bytes<Implementation>(), packed_workspace_align));
       workspace.rewind(mark);
     } else {
       run(nullptr);

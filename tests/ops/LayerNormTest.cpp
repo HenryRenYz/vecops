@@ -836,7 +836,7 @@ TEST(LayerNormWorkspaceTest, HandlesStridedInputAndSecondLastContiguousOutput) {
   Workspace workspace(bytes);
   auto view = workspace.view();
   op(view, x_spec, s_spec, b_spec, y_spec);
-  EXPECT_LE(view.high_watermark(), bytes + vec::DEFAULT_ALIGNMENT);
+  EXPECT_LE(view.high_watermark(), bytes + execution::arena_min_align);
 
   for (nint_t row = 0; row < 2; ++row) {
     for (nint_t col = 0; col < 7; ++col) {

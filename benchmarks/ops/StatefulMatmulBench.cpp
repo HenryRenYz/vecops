@@ -56,7 +56,7 @@ void run(benchmark::State& state) {
   auto ct = make_tensor(c.data(), make_shape(meta::Any{m}, meta::Any{n}));
   auto operation = ops::matmul(ops::MatmulConfig<TestAtom>{});
   const nint_t bytes = operation.required_workspace(m, n, k, at, bt, ct);
-  kernel::Workspace storage(bytes + vec::DEFAULT_ALIGNMENT);
+  kernel::Workspace storage(bytes + execution::arena_min_align);
   auto workspace = storage.view();
 
   if constexpr (Prepared) {

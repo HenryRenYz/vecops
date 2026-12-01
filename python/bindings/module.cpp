@@ -1329,24 +1329,21 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
 
 /** Invokes an executable synchronously with automatically managed workspace. */
 Status invoke(const Executable& executable, const PyArgumentMetadata& arguments) {
-  const auto required = executable.workspace_size(arguments.metadata());
-  if (!required)
-    return required.status();
-  if (required.value() > std::numeric_limits<std::size_t>::max() ||
-      required.value() >
-        static_cast<std::uint64_t>(std::numeric_limits<vecops::nint_t>::max() - vecops::vec::DEFAULT_ALIGNMENT)) {
-    return Status(StatusCode::InvalidArgument, "kernel workspace size exceeds the host address space");
-  }
-
-  vecops::kernel::Workspace storage(static_cast<vecops::nint_t>(required.value()));
-  auto view = storage.view();
-  void* workspace = required.value() == 0
-                      ? nullptr
-                      : view.allocate(static_cast<vecops::nint_t>(required.value()), vecops::vec::DEFAULT_ALIGNMENT);
   VecopsExecutionContext context{};
   context.struct_size=sizeof(context);
   context.workspace_provider=current_workspace_abi();
-  return executable.invoke(arguments.metadata(), workspace, required.value(), &context);
+  const auto required = executable.workspace_requirement(arguments.metadata(), &context);
+  if (!required)
+    return required.status();
+  const auto [bytes, alignment] = required.value();
+  constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<vecops::nint_t>::max());
+  if (bytes > limit || alignment > limit)
+    return Status(StatusCode::InvalidArgument, "kernel workspace exceeds the host address space");
+
+  vecops::kernel::Workspace storage(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
+  auto view = storage.view();
+  void* workspace = view.allocate(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
+  return executable.invoke(arguments.metadata(), workspace, bytes, &context);
 }
 
 /** Joins the configure and build logs while preserving their stage labels. */

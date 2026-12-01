@@ -15,17 +15,28 @@ struct alignas(128) OverAligned {
   std::uint64_t value;
 };
 
-TEST(WorkspaceTest, TypedAllocationUsesDefaultVectorAlignment) {
+TEST(WorkspaceTest, TypedAllocationUsesNaturalAlignment) {
   kernel::Workspace storage(256);
   auto workspace = storage.view();
 
   int* values = workspace.allocate<int>(4);
-  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(values) % vec::DEFAULT_ALIGNMENT,
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(values) % alignof(int),
             0);
 
   OverAligned* over_aligned = workspace.allocate<OverAligned>(1);
   EXPECT_EQ(reinterpret_cast<std::uintptr_t>(over_aligned) % alignof(OverAligned),
             0);
+}
+
+TEST(WorkspaceTest, MixedAlignmentBudgetCoversAnUnalignedCursor) {
+  alignas(64) std::array<std::byte, 192> storage{};
+  kernel::WorkspaceView workspace(storage.data() + 1, 191);
+  const auto budget = kernel::WorkspaceView::allocation_bytes<char>(4) +
+      kernel::WorkspaceView::allocation_bytes(64, 1, 64);
+  workspace.allocate<char>(4);
+  const auto address = reinterpret_cast<std::uintptr_t>(workspace.allocate(64, 64));
+  EXPECT_EQ(address % 64, 0);
+  EXPECT_LE(workspace.used(), budget);
 }
 
 TEST(WorkspaceTest, CanAllocateAccountsForCurrentAddressAlignment) {
@@ -55,7 +66,7 @@ TEST(WorkspaceTest, AllocatesContiguousTensorAndPreservesShapeMetadata) {
   EXPECT_EQ(tensor::stride<1>(values), 1);
   EXPECT_TRUE(values.is_contiguous());
   EXPECT_EQ(reinterpret_cast<std::uintptr_t>(values.data()) %
-                vec::DEFAULT_ALIGNMENT,
+                alignof(float),
             0);
   EXPECT_LE(workspace.used(), kernel::WorkspaceView::tensor_bytes<float>(shape));
 }

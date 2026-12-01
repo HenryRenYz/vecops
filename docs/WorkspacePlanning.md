@@ -418,29 +418,62 @@ by a consume marker.
 
 ## Cold communication capacity and offset-only proposals
 
-A registered collective describes its layouts and selected route. After earlier
-broadcasts or barriers, registering a later graph does not itself certify that
-all publication and relay roots already exist. A model closes that dependency
-before admitting its graph capacity:
+A Torch graph plan exposes logical collective sites and their workspace
+providers during preparation. The workspace binder translates those sites
+into memory requirements and imported ranges. The communication adapter
+validates PageExchange, P2P and MPI leases against their own protocol rules.
 
-1. Compile an offset-only proposal and query `PreparedProgram.planned_placement`.
-   This describes the recipe; `placement()` continues to require actual backing.
-2. Call each graph plan's `configure_communication_placements` with that proposal.
-   Probe each distinct transport through
-   `vecops.graph.provision_communication_capacity(plans, allow_growth=False)`.
-3. If any transport needs more backing, stop and withdraw pending graph grants,
-   provision with growth enabled, then refresh the budget snapshot and replan.
-   Once the probe reports no growth, call
-   `plan.finalize_communication_contract()` for each plan.
-4. Admit the graph, then materialize backing and compile the final executables.
-   Final binding retains the closed routing contract; new observations of an
-   external pointer do not silently select another route after backing.
+A registered graph collective describes its exact publication and relay
+ranges through `resource_requirements`. The graph planner places each site's
+half-open requirement in the communicator's reuse domain. It may pack
+disjoint sites into the same physical range. Each domain isolates its ranges
+from ordinary tensors and other groups, whose accesses cannot use that
+group's arrival edge. Sizing and alignment use the communicator's selected
+memory pool and mapping page.
 
-`GraphMemoryCompiler.prepare_model` implements this fixed point. Its local
-`configure_resources` callback receives an address-only `PreparedProgram`
-and declares transport demand. After all configurations succeed,
-`probe_resources` closes the contract or reports that growth is needed without
-allocating backing. `finalize_resources` performs any required growth.
+1. Compile an offset-only proposal. `PreparedProgram.planned_placement`
+   describes the proposed recipe, and `placement()` describes bound backing.
+2. Configure each communication route from the proposed placement. If the
+   route changes the registered range requirements, replan with those sizes.
+3. Finalize the routing contract and admit and materialize the stable plan.
+   Export the backing ranges by physical owner and offset, then bind peer
+   aliases and compile the replay executables.
+
+Fixed ranges with arrival-before-copy ordering use the next collective's
+arrival to order reuse. Each rank arrives after its previous local read
+finishes. Source snapshots that can write before this edge retain the
+completion fence. The graph completion receipt follows the last local
+copy join without a second team rendezvous. Contiguous copy jobs split
+their destination at the platform's inter-NUMA isolation granularity so
+different workers do not write to the same boundary cache block.
+
+For graph-bound CPU AllGather, aligned packed output rows can be split by
+row when all primary publication ranges use the same pool. Each worker
+copies all peer segments of its rows after ready. The row schedule requires
+adjacent output views and a path without relay or DMA.
+
+Graph executables bind the site and its workspace identity at preparation.
+Peer aliases and immutable transfer geometry are resolved cold, and
+replay checks the binding identity together with rank arrival before writes.
+Closing a graph stops local access and drops its peer imports. The graph
+keeps its owners charged until peers have also unmapped. Other graph
+bindings and eager publication are independent.
+
+An automatically lowered PageExchange gives its physical owner and peer
+alias to the same model plan. The planner omits the peer alias's private
+backing and includes the rank last-reader fence in the physical owner's
+half-open lifetime. The fence also orders subsequent replay iterations.
+A matching rank barrier can discharge the fence. Otherwise the executable
+inserts a rank rendezvous. A transient page-aligned owner can occupy the
+same physical range as a compatible ordinary temporary before or after its
+lifetime. Its slab is independent of communicator-retained staging roots.
+Explicit graph close unmaps every peer alias before releasing that backing.
+Implicit destruction stops local access immediately and defers release
+until remote peers have also unmapped.
+
+For a transport with provider-owned resources, `configure_resources` declares
+the demand from the offset proposal and `probe_resources` checks for required
+growth without allocating backing. `finalize_resources` performs required growth.
 Distributed callers provide an all-participant boolean AND
 for `agree`; local compilation, resource growth and admission then follow the
 same retry branch on every participant. The coordinator must cover the complete

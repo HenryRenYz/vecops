@@ -497,6 +497,20 @@ TEST(LinuxRuntime, UnbackedAddressesAndStableRebindAcrossPlans) {
   EXPECT_NE(first, second->generation());
   EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(second->slot("slot"))), address.value);
 }
+TEST(LinuxRuntime, DirectAllocationAlignsTheBaseWithoutChangingPageCharge) {
+  Fixture f;
+  const auto before = f.committed();
+  const auto alignment = 16 * f.q;
+  {
+    auto backing = take(f.runtime->allocate(f.view, f.request(), alignment));
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(backing.data())) % alignment, 0u);
+    EXPECT_EQ(backing.info().page_bytes, f.q);
+    EXPECT_EQ(backing.info().mapped_bytes, f.q);
+    EXPECT_EQ(f.committed() - before, f.q);
+  }
+  EXPECT_EQ(f.committed(), before);
+}
+
 TEST(LinuxRuntime, StrongRegionBaseAlignmentIsIndependentOfCapacityAndMappingQuantum) {
   Fixture f;
   for (const U alignment : {U{1} << 16, U{1} << 22}) {

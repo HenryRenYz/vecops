@@ -419,7 +419,7 @@ VECOPS_ALWAYS_INLINE void pack_b_row_major_access_impl(
   using RowTag = vec::ScalableTag<T, 0>;
   static_assert(vec::size(RowTag{}) == KTile);
 
-  alignas(64) T row_major[16 * KTile];
+  alignas(vec::memory_alignment(RowTag{})) T row_major[16 * KTile];
   constexpr bool SpatialGuaranteed =
       std::remove_cvref_t<Spatial>::aligns(16);
   constexpr bool KGuaranteed =

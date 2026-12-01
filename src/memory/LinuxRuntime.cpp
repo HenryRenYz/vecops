@@ -634,7 +634,7 @@ public:
                                   U bytes) const override {
     return c_->model.compatible_overlap(a, ao, b, bo, bytes);
   }
-  Result<Allocation> allocate(const ResourceView& input, const BackingRequest& r) override {
+  Result<Allocation> allocate(const ResourceView& input, const BackingRequest& r, U base_alignment) override {
     return protect([&] {
       auto v = authorized(input);
       require(r.owner == participant() && has(v.allocatable_pools, r.pool), "allocation owner/pool not authorized");
@@ -645,7 +645,7 @@ public:
       auto grant = c_->reserve_capacity({{p.capacity_group, r.bytes}});
       auto s = std::make_shared<AllocationStorage>();
       s->backing = c_->materialize(r, *grant, *quota, CapacityState::live);
-      s->reservation = take(c_->pages.reserve(r.bytes, r.page_bytes));
+      s->reservation = take(c_->pages.reserve(r.bytes, r.page_bytes, base_alignment));
       s->mapping = take(c_->pages.map(*s->reservation, s->backing, {0, 0, r.bytes}));
       auto info = s->backing->info();
       info.generation = c_->serial();

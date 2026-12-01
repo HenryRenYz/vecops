@@ -20,9 +20,9 @@ extern "C" {
 #endif
 
 /** Major version accepted by this runtime; a mismatch is never compatible. */
-#define VECOPS_KERNEL_ABI_VERSION_MAJOR 1u
+#define VECOPS_KERNEL_ABI_VERSION_MAJOR 2u
 /** Minor version implemented by this runtime; newer compatible minors may be accepted. */
-#define VECOPS_KERNEL_ABI_VERSION_MINOR 1u
+#define VECOPS_KERNEL_ABI_VERSION_MINOR 0u
 /** Exported v1 descriptor-query symbol name. */
 #define VECOPS_KERNEL_QUERY_SYMBOL_V1 "vecops_kernel_query_v1"
 
@@ -118,15 +118,19 @@ typedef struct VecopsParameterDescriptor {
   } constraint;
 } VecopsParameterDescriptor;
 
-/**
- * @brief Callback that reports temporary external workspace in bytes.
- *
- * It receives validated metadata and must write `*workspace_size` on success.
- * It must not write tensor storage. Compiler-generated source kernels
- * currently return zero: their `WorkspaceContext` uses the optional call-frame
- * workspace as a fast arena and dynamically owns any preferred spill.
+/** External workspace requested by an artifact. Alignment is a power of
+ * two in bytes and applies to the provided base address.
  */
-typedef int32_t (*VecopsWorkspaceFn)(const VecopsCall*, uint64_t*, VecopsError*);
+typedef struct VecopsWorkspaceRequirement {
+  uint64_t bytes;
+  uint64_t alignment;
+} VecopsWorkspaceRequirement;
+
+/** Query temporary external workspace from validated metadata.
+ * Generated source kernels currently return an empty requirement. Their
+ * WorkspaceContext admits its own arenas through the call-frame provider.
+ */
+typedef int32_t (*VecopsWorkspaceFn)(const VecopsCall*, VecopsWorkspaceRequirement*, VecopsError*);
 /** @brief Callback that synchronously executes a validated call frame. */
 typedef int32_t (*VecopsRunFn)(const VecopsCall*, VecopsError*);
 
