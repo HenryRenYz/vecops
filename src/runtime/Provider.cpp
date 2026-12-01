@@ -115,8 +115,17 @@ Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::publish(const Bo
   fs::create_directories(namespace_directory, error);
   if (error)
     return status(StatusCode::InternalError, "cannot create cache namespace: " + error.message());
-  if (fs::exists(destination, error))
-    return load_cached(recipe, cache_key);
+  const auto identity = input_identity(config_, recipe);
+  const auto matching_manifest = [&] {
+    std::ifstream manifest(destination / "vecops-cache-identity.txt", std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(manifest), std::istreambuf_iterator<char>()};
+    return manifest && text == identity;
+  };
+  if (fs::exists(destination, error)) {
+    auto cached = load_cached(recipe, cache_key);
+    if (cached || cached.status().code() != StatusCode::NotFound || !matching_manifest())
+      return cached;
+  }
 
   fs::path temporary;
   try {
@@ -142,7 +151,7 @@ Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::publish(const Bo
     return status(StatusCode::InternalError, "cache staging directory collision retry limit exceeded");
   {
     std::ofstream manifest(temporary / "vecops-cache-identity.txt", std::ios::binary);
-    manifest << input_identity(config_, recipe);
+    manifest << identity;
     if (!manifest) {
       fs::remove_all(temporary);
       return status(StatusCode::InternalError, "cannot write artifact input manifest");
@@ -157,6 +166,15 @@ Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::publish(const Bo
   }
   fs::rename(temporary, destination, error);
   if (error) {
+    // Repair a removed library in an otherwise valid cache entry. A hard
+    // link publishes the complete file without overwriting a racing writer.
+    if (matching_manifest()) {
+      fs::create_hard_link(staged_library, destination / staged_library.filename(), error);
+      fs::remove_all(temporary);
+      if (error && error != std::errc::file_exists)
+        return status(StatusCode::InternalError, "cannot restore missing kernel library: " + error.message());
+      return load_cached(recipe, cache_key);
+    }
     fs::remove_all(temporary);
     if (fs::exists(destination))
       return load_cached(recipe, cache_key);

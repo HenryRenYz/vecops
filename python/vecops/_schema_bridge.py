@@ -1473,10 +1473,6 @@ def _load_bridge(
   registration.ready[0] = True
 
 
-class _BridgeCacheMiss(Exception):
-  """An optimistic read needs the existing cross-process publication lock."""
-
-
 def _share_bridge_headers(tasks, registrations, toolchain, directory):
   """Amortize the serial header build over batches with multiple compile waves."""
   if not hasattr(native.KernelBuildRequest, 'precompiled_header'):
@@ -1498,7 +1494,7 @@ def _compile_pending_torch_bridges_impl(
   *,
   parallelism: int | None = None,
   registrations: Sequence[_BridgeRegistration] | None = None,
-  build_missing: bool = True,
+  missing: list[_BridgeRegistration] | None = None,
 ) -> int:
   """Build every pending Torch bridge through shared CMake batches."""
   if parallelism is not None and (isinstance(parallelism, bool) or parallelism < 1):
@@ -1579,15 +1575,15 @@ def _compile_pending_torch_bridges_impl(
         if cached is not None:
           resolved[(registration.library, registration.name)] = cached
           continue
+        if missing is not None:
+          missing.append(registration)
+          continue
         if artifact_key in planned_artifacts:
           # The backend chooses the final filename (including a possible
           # platform library prefix). Resolve aliases after publication.
           artifact_aliases.setdefault(output_name, []).append((registration.library, registration.name))
           continue
         planned_artifacts.add(artifact_key)
-
-        if not build_missing:
-          raise _BridgeCacheMiss()
 
         if attempt is None:
           first_registration.compiler.build_dir.mkdir(parents=True, exist_ok=True)
@@ -1732,8 +1728,8 @@ def _compile_pending_torch_bridges_impl(
           built_count += 1
 
       for registration, _ in group:
-        path = resolved[(registration.library, registration.name)]
-        _load_bridge(registration, path, native_library, torch)
+        if path := resolved.get((registration.library, registration.name)):
+          _load_bridge(registration, path, native_library, torch)
     return built_count
 
 
@@ -1743,50 +1739,38 @@ def compile_pending_torch_bridges(*, parallelism: int | None = None) -> int:
     if not any(not item.materialized for item in _registrations.values()):
       return 0
   from ._build_session import build_frontier, build_parallelism
-  with build_frontier('bridges', validate=False, parallelism=build_parallelism(parallelism)):
-    return _compile_pending_torch_bridges(parallelism=build_parallelism(parallelism))
+  parallelism = build_parallelism(parallelism)
+  with build_frontier('bridges', validate=False, parallelism=parallelism):
+    missing = _load_pending_torch_bridges(parallelism=parallelism)
+    return _build_missing_torch_bridges(missing, parallelism=parallelism)
 
 
-def _compile_pending_torch_bridges(*, parallelism: int | None = None) -> int:
-  """Build pending bridges while coalescing cache writers across processes."""
-  if parallelism is not None and (isinstance(parallelism, bool) or parallelism < 1):
-    raise ValueError("parallelism must be a positive integer")
+def _load_pending_torch_bridges(*, parallelism: int) -> list[_BridgeRegistration]:
+  """Register available bridges and return the remaining buildable misses."""
   with _registration_lock:
     pending = [item for item in _registrations.values() if not item.materialized]
-  if not pending:
-    return 0
   cache_only = [item for item in pending if item.compiler.cache_mode == native.ArtifactCacheMode.cache_only]
   buildable = [item for item in pending if item.compiler.cache_mode != native.ArtifactCacheMode.cache_only]
   if cache_only:
     _load_cached_only_torch_bridges(cache_only)
-  if not buildable:
+  missing = []
+  if buildable:
+    _compile_pending_torch_bridges_impl(
+        parallelism=parallelism, registrations=buildable, missing=missing)
+  return missing
+
+
+def _build_missing_torch_bridges(missing, *, parallelism: int) -> int:
+  """Recheck misses under the publication lock before starting a bridge build."""
+  if not missing:
     return 0
-  # Hits only read immutable, atomically published artifacts. Do not serialize
-  # independent processes' dispatcher registration behind a build-writer lock.
-  # A miss retries under that lock, including another complete cache check.
-  try:
-    return _compile_pending_torch_bridges_impl(
-        parallelism=parallelism, registrations=buildable, build_missing=False)
-  except _BridgeCacheMiss:
-    pass
-  from ._compiler import require_native_build_api
-
-  require_native_build_api()
-  try:
-    import fcntl
-  except ImportError:
-    return _compile_pending_torch_bridges_impl(parallelism=parallelism, registrations=buildable)
+  from ._cache_lock import file_lock
   from ._compiler import default_cache_dir
-
   override = os.environ.get("VECOPS_TORCH_BRIDGE_DIR")
   lock_root = Path(override).expanduser().resolve() if override else default_cache_dir() / "torch-bridges-v5"
   lock_root.mkdir(parents=True, exist_ok=True)
-  with (lock_root / ".compile.lock").open("a+b") as lock:
-    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-    try:
-      return _compile_pending_torch_bridges_impl(parallelism=parallelism, registrations=buildable)
-    finally:
-      fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+  with file_lock(lock_root / ".compile.lock"):
+    return _compile_pending_torch_bridges_impl(parallelism=parallelism, registrations=missing)
 
 
 def register_torch_operator(

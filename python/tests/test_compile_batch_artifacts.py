@@ -175,6 +175,33 @@ def test_native_batch_keeps_distinct_constant_specializations(tmp_path):
   _assert_executes(operator, 23)
 
 
+def test_native_cache_probe_loads_hits_and_repairs_only_the_missing_library(tmp_path):
+  compiler = _compiler(tmp_path)
+  cache = tmp_path / 'cache'
+  hot, missing = _metadata_call(2, 4), _metadata_call(2, 8)
+  prepare = vecops._C.prepare_batch
+  builder = _operator(compiler, cache)
+  prepare([(builder, missing)], parallel_jobs=2)
+  artifact, = cache.glob('*/*/kernel.*')
+  manifest = artifact.with_name('vecops-cache-identity.txt')
+  identity = manifest.read_bytes()
+  prepare([(builder, hot)], parallel_jobs=2)
+  artifact.unlink()
+
+  reader = _operator(compiler, cache)
+  reads = [(reader, hot), (reader, missing)]
+  assert prepare(reads, cache_probe=True) == [1]
+  assert len(_targets(tmp_path)) == 2 and not artifact.exists()
+  _assert_executes(reader, 2)
+
+  owner = _operator(compiler, cache)
+  prepare([(owner, missing)], parallel_jobs=2)
+  assert len(_targets(tmp_path)) == 3 and artifact.is_file()
+  assert manifest.read_bytes() == identity
+  assert prepare(reads, cache_probe=True) == []
+  _assert_executes(reader, 2, 8)
+
+
 @pytest.mark.parametrize("independent_roots", [False, True])
 def test_native_batch_adopts_all_providers_and_validates_each_alias(tmp_path, independent_roots):
   compiler = _compiler(tmp_path)

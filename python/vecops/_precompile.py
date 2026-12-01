@@ -358,6 +358,93 @@ def compile_batch(
   )
 
 
+
+def _load_cached_requests(requests, execution_parallelism):
+  """Load through the normal providers and return requests needing a build."""
+  from ._build_session import build_frontier
+
+  if not requests:
+    return ()
+  with build_frontier('native-cache-lookup', validate=False, requests=len(requests)):
+    missing = _C.prepare_batch(
+        [(request.operator, request.call) for request in requests],
+        execution_parallelism=execution_parallelism, cache_probe=True)
+  return tuple(requests[index] for index in missing)
+
+
+def _prepare_distributed(requests, rank, exchange, parallelism, execution_parallelism):
+  """Probe local caches collectively, then coordinate only the misses."""
+  from ._build_session import build_parallelism, current_build_session
+  from ._prepare_exchange import compiler_grant, exchange_requests
+  from ._schema_bridge import _build_missing_torch_bridges, _load_pending_torch_bridges
+
+  parallelism = build_parallelism(parallelism)
+  session = current_build_session()
+  started = time.perf_counter()
+
+  def run(tasks):
+    if session is not None:
+      return session.run_tasks(tasks)
+    return [function() for _, function in tasks]
+
+  def agree(error, **counts):
+    statuses = exchange(dict(error=None if error is None else str(error), **counts))
+    if not 0 <= rank < len(statuses):
+      raise ValueError('invalid preparation exchange rank order')
+    for peer, status in enumerate(statuses):
+      if status['error'] is not None:
+        raise RuntimeError(f'distributed preparation failed on rank {peer}: {status["error"]}') from error
+    return statuses
+
+  native_misses, bridge_misses = (), ()
+  error = None
+  try:
+    native_misses, bridge_misses = run([
+        ('native-cache-ready', lambda: _load_cached_requests(requests, execution_parallelism)),
+        ('bridge-cache-ready', lambda: _load_pending_torch_bridges(parallelism=parallelism)),
+    ])
+  except Exception as caught:
+    error = caught
+  readiness = agree(error, native_misses=len(native_misses), bridge_misses=len(bridge_misses))
+
+  selected, owners, parallel_owners = (), (), False
+  if any(peer['native_misses'] for peer in readiness):
+    selected, owners, parallel_owners = exchange_requests(
+        native_misses, rank, exchange, execution_parallelism, build_grant=compiler_grant(session))
+  if session is not None:
+    session.events.append(dict(kind='distributed-prepare', rank=rank, requests=len(requests),
+        native_misses=len(native_misses), bridge_misses=len(bridge_misses),
+        assigned_requests=len(selected), owners=list(owners), parallel_owners=parallel_owners))
+
+  if owners or any(peer['bridge_misses'] for peer in readiness):
+    phases = (owners,) if parallel_owners or not owners else tuple((owner,) for owner in owners)
+    for phase_index, phase in enumerate(phases):
+      tasks = []
+      if rank in phase:
+        tasks.append(('native-build-misses', lambda: compile_batch(selected,
+            parallelism=parallelism, execution_parallelism=execution_parallelism)))
+      if phase_index == 0 and bridge_misses:
+        tasks.append(('bridge-build-misses',
+                      lambda: _build_missing_torch_bridges(bridge_misses, parallelism=parallelism)))
+      error = None
+      try:
+        run(tasks)
+      except Exception as caught:
+        error = caught
+      agree(error)
+
+    error = None
+    try:
+      if _load_cached_requests(native_misses, execution_parallelism):
+        raise RuntimeError('coordinated build did not publish every required kernel artifact')
+    except Exception as caught:
+      error = caught
+    agree(error)
+
+  return PrecompileResult(len(requests), len(requests), parallelism if requests else 0,
+                          time.perf_counter() - started)
+
+
 def _fake_tree(tree: Any, mode: Any, torch: Any) -> Any:
   from torch._subclasses.fake_tensor import FakeTensor
   from torch.utils._pytree import tree_map
@@ -381,10 +468,7 @@ def precompile(
     graph_name: str | None = None,
     _graph_state_owner: Any | None = None,
     _torch_call_observer: Callable | None = None,
-    prepare_owner: bool = True,
-    prepare_barrier: Callable[[], None] | None = None,
     prepare_rank: int | None = None,
-    prepare_world_size: int | None = None,
     prepare_exchange: Callable[[Any], list[Any]] | None = None,
     _discovery_cache: Any | None = None,
     _discovery_scope: Callable | None = None,
@@ -406,6 +490,11 @@ def precompile(
 
   if not isinstance(capture_graph, bool):
     raise TypeError("capture_graph must be bool")
+
+  if (prepare_rank is None) != (prepare_exchange is None):
+    raise ValueError("prepare_rank and prepare_exchange must be supplied together")
+  if prepare_rank is not None and prepare_rank < 0:
+    raise ValueError("prepare_rank must be nonnegative")
 
   discovery_started = time.perf_counter()
   graph_capture = None
@@ -519,92 +608,19 @@ def precompile(
                            'requests': len(collector),
                            'discovery_cache': None if _discovery_cache is None else _discovery_cache.stats()})
 
-  # Live distributed traces execute on all ranks; discovery-cache hits require
-  # all-rank agreement. Shared recipe exchange coalesces compilation, retaining
-  # local ABI bindings. The older rank-turn policy remains the fallback when
-  # no application metadata transport is supplied.
-  def prepare_collected(requests=None):
-    requests = collector.requests if requests is None else requests
-    from ._build_session import current_build_session
-    session = current_build_session()
-    if session is None:
-      result = compile_batch(requests, parallelism=parallelism)
-      compile_pending_torch_bridges(parallelism=parallelism)
-      return result
-    return session.run_tasks([
-        ("native-ready", lambda: compile_batch(requests, parallelism=parallelism)),
+  if prepare_exchange is not None:
+    result = _prepare_distributed(collector.requests, prepare_rank, prepare_exchange,
+                                  parallelism, int(torch.get_num_threads()))
+  elif session is not None:
+    result, _ = session.run_tasks([
+        ("native-ready", lambda: compile_batch(collector.requests, parallelism=parallelism)),
         ("bridges-ready", lambda: compile_pending_torch_bridges(parallelism=parallelism)),
-    ])[0]
-
-  if prepare_rank is not None or prepare_world_size is not None:
-    if prepare_barrier is None:
-      raise ValueError("prepare_barrier is required with prepare_rank")
-    if prepare_rank is None or prepare_world_size is None:
-      raise ValueError("prepare_rank and prepare_world_size must be set together")
-    if not 0 <= prepare_rank < prepare_world_size:
-      raise ValueError("prepare_rank must be in [0, prepare_world_size)")
-
-    if prepare_exchange is not None:
-      from ._prepare_exchange import compiler_grant, exchange_requests
-      selected, owners, local_complete, parallel_owners = exchange_requests(
-          collector.requests, prepare_rank, prepare_exchange, int(torch.get_num_threads()),
-          build_grant=None if cache_hit else compiler_grant(session))
-      if session := current_build_session():
-        session.events.append(dict(kind='distributed-prepare', rank=prepare_rank,
-            requests=len(collector), union_requests=len(selected), owners=list(owners),
-            local_complete=local_complete, parallel_owners=parallel_owners))
-      # An operator's owner prepares all its shared specializations. Disjoint
-      # rank-local compiler grants permit one build phase across those owners.
-      # Report failures collectively before the next phase can wait forever.
-      def finish_phase(error):
-        statuses = prepare_exchange(None if error is None else str(error))
-        failed = next((message for message in statuses if message is not None), None)
-        if failed is not None:
-          raise RuntimeError('distributed preparation failed: ' + failed) from error
-
-      result = None
-      phases = (owners,) if owners and parallel_owners else tuple((owner,) for owner in owners)
-      for phase in phases:
-        error = None
-        if prepare_rank in phase:
-          try:
-            result = prepare_collected(selected)
-          except Exception as caught:
-            error = caught
-        finish_phase(error)
-      error = None
-      try:
-        if local_complete and result is not None:
-          result = replace(result, collected=len(collector), prepared=len(collector))
-        else:
-          # All shared artifacts now exist. Native provider and Torch dispatcher
-          # bindings remain local, and these hit-only frontiers run in parallel.
-          result = prepare_collected()
-      except Exception as caught:
-        error = caught
-      finish_phase(error)
-      for kernel in collector.graph_kernels.values():
-        kernel._graph_artifact_prepared = True
-      return replace(result, **graph_result)
-
-    result = None
-    for turn in range(prepare_world_size):
-      if prepare_rank == turn:
-        result = prepare_collected()
-      prepare_barrier()
-    assert result is not None
-    for kernel in collector.graph_kernels.values():
-      kernel._graph_artifact_prepared = True
-    return replace(result, **graph_result)
-
-  # Backward-compatible two-phase owner mode.
-  if prepare_barrier is not None and not prepare_owner:
-    prepare_barrier()
-  result = prepare_collected()
+    ])
+  else:
+    result = compile_batch(collector.requests, parallelism=parallelism)
+    compile_pending_torch_bridges(parallelism=parallelism)
   for kernel in collector.graph_kernels.values():
     kernel._graph_artifact_prepared = True
-  if prepare_barrier is not None and prepare_owner:
-    prepare_barrier()
   return replace(result, **graph_result)
 
 

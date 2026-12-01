@@ -104,7 +104,10 @@ def test_session_probe_reuse_and_content_checkpoint(tmp_path, monkeypatch, edite
       for _ in range(5):
         assert compat.scalable_sink_flags(copy(compiler)) == ()
       assert sum('--version' in c for c in calls) == 1
-      assert len([e for e in session.events if e['kind'] == 'toolchain-probe']) == 1
+      event, = [e for e in session.events if e['kind'] == 'toolchain-probe']
+      assert all(0 <= event[field] <= event['seconds'] for field in (
+          'version_seconds', 'wrapper_identity_seconds', 'driver_identity_seconds',
+          'lock_open_seconds', 'lock_wait_seconds', 'receipt_read_seconds', 'compile_seconds'))
       (wrapper if edited == 'wrapper' else installed).write_text('changed bytes')
   with BuildSession(parallelism=1, reuse_sdk=False, concurrent=False):
     assert compat.scalable_sink_flags(compiler) == ()

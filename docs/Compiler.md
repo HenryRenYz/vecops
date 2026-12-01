@@ -12,6 +12,11 @@ same materials within their `_sdk` tree.
 into an artifact DSO. It is optional: runtime-only deployments build without
 `vecops_compiler` and can use only cache/AOT providers.
 
+When an SDK uses a Conda-provided compiler with its own sysroot, set
+`OPENSSL_ROOT_DIR` to the matching Conda prefix if OpenSSL is installed
+outside that sysroot. CMake uses that installation's headers and libcrypto
+for the optional native content-hash extension.
+
 ## Inputs and boundaries
 
 `KernelCompilerConfig` is reusable compiler policy: SDK location, CMake and
@@ -230,7 +235,9 @@ different current pair; callers obtain the appropriate specialization through
 restore the persistent workers' original settings before returning.
 
 Compiler attestation includes effective `CXXFLAGS` when resolving implicit
-headers and runtime libraries. A project-private GCC standard library selected
+headers and runtime libraries. A complete matching attestation can be read
+without taking the publication lock. An absent or incomplete record is rechecked
+under the lock before publication. A project-private GCC standard library selected
 by clang is therefore a distinct content-addressed toolchain. On the ARM
 cluster, `benchmarks/arm_toolchain_setup.sh` prepares this library under the
 project's `build-toolchain-gcc14` directory, without changing af3 or global
@@ -472,6 +479,11 @@ additionally records cProfile data for metadata discovery and lowering/binding,
 never inside executable capture's data-escape guard. Keep those diagnostic runs
 separate from unprofiled latency samples. Failed sibling frontiers are joined
 before their session is released.
+
+The `scalable-sink` toolchain event reports the compiler version subprocess,
+wrapper and installed-driver content identities, opening the lock file,
+waiting in `flock`, reading the policy record, probe compiler subprocesses,
+and publishing a new record as separate elapsed times.
 
 The session reuses content identities and include-closure structure while
 planning. Include search candidates and resolved paths are checkpoint leaves:

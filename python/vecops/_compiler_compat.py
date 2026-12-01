@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SINK_OPTION = "-mllvm=-simplifycfg-sink-common=false"
@@ -67,30 +68,47 @@ def scalable_sink_flags(compiler) -> tuple[str, ...]:
 def _probe_flags(compiler, tool, environment, directory, path):
   from ._build_session import current_build_session
   started = time.perf_counter()
+  timings = dict.fromkeys(("version_seconds", "wrapper_identity_seconds", "driver_identity_seconds",
+                          "lock_open_seconds", "lock_wait_seconds", "receipt_read_seconds",
+                          "compile_seconds", "publish_seconds"), 0.0)
   try:
-    return _probe_flags_uncached(compiler, tool, environment, directory, path)
+    return _probe_flags_uncached(compiler, tool, environment, directory, path, timings)
   finally:
     if (session := current_build_session()) is not None:
       session.events.append(dict(kind="toolchain-probe", probe="scalable-sink",
           start_seconds=started-session._started, seconds=time.perf_counter()-started,
-          version_queries=1))
+          version_queries=1, **timings))
 
 
-def _probe_flags_uncached(compiler, tool, environment, directory, path):
+@contextmanager
+def _measure(timings, key):
+  started = time.perf_counter()
+  try:
+    yield
+  finally:
+    timings[key] += time.perf_counter() - started
+
+
+def _probe_flags_uncached(compiler, tool, environment, directory, path, timings):
   from ._cache_lock import file_lock
   from ._identity import digest, file_identity
 
-  version = subprocess.run([str(tool), "--version"], capture_output=True, text=True,
-                           timeout=5, check=True, env=environment, cwd=compiler.definition_cwd).stdout
+  with _measure(timings, "version_seconds"):
+    version = subprocess.run([str(tool), "--version"], capture_output=True, text=True,
+                             timeout=5, check=True, env=environment, cwd=compiler.definition_cwd).stdout
   # A private wrapper may remain unchanged when its underlying Clang changes.
   # Attest the driver's reported installed binary as well as wrapper content.
   match = re.search(r"^InstalledDir:\s*(.+)$", version, re.MULTILINE)
   installed = Path(match.group(1).strip()) / "clang" if match else None
-  identity = digest((file_identity(tool), version,
-                     file_identity(installed) if installed is not None else None))
+  with _measure(timings, "wrapper_identity_seconds"):
+    wrapper_identity = file_identity(tool)
+  with _measure(timings, "driver_identity_seconds"):
+    driver_identity = file_identity(installed) if installed is not None else None
+  identity = digest((wrapper_identity, version, driver_identity))
   directory.mkdir(parents=True, exist_ok=True)
-  with file_lock(path.with_suffix(".lock")):
-    records = json.loads(path.read_text()) if path.is_file() else []
+  with file_lock(path.with_suffix(".lock"), timings=timings):
+    with _measure(timings, "receipt_read_seconds"):
+      records = json.loads(path.read_text()) if path.is_file() else []
     for record in records:
       if record["identity"] == identity:
         return tuple(record["flags"])
@@ -103,13 +121,15 @@ def _probe_flags_uncached(compiler, tool, environment, directory, path):
       diagnostics = ("-fno-crash-diagnostics",) if re.search(r"\bclang version\b", version) else ()
       command = [str(tool), *shlex.split(environment.get("CXXFLAGS", "")), *compiler.cflags, *diagnostics, "-O3", "-march=armv8-a+sve", "-msve-vector-bits=scalable",
                  "-c", str(source), "-o", str(Path(temporary) / "probe.o")]
-      base = subprocess.run(command, capture_output=True, text=True, timeout=15,
-                            env=environment, cwd=compiler.definition_cwd)
+      with _measure(timings, "compile_seconds"):
+        base = subprocess.run(command, capture_output=True, text=True, timeout=15,
+                              env=environment, cwd=compiler.definition_cwd)
       flags = ()
       fixed = None
       if base.returncode and "Invalid size request on a scalable vector" in base.stderr:
-        fixed = subprocess.run([*command, SINK_OPTION], capture_output=True, text=True, timeout=15,
-                               env=environment, cwd=compiler.definition_cwd)
+        with _measure(timings, "compile_seconds"):
+          fixed = subprocess.run([*command, SINK_OPTION], capture_output=True, text=True, timeout=15,
+                                 env=environment, cwd=compiler.definition_cwd)
         if fixed.returncode:
           raise RuntimeError("scalable-vector compiler compatibility probe still fails with common sinking disabled")
         flags = (SINK_OPTION,)
@@ -118,11 +138,12 @@ def _probe_flags_uncached(compiler, tool, environment, directory, path):
     record = {"identity": identity, "flags": flags, "base_exit": base.returncode,
               "base_stderr": base.stderr, "fixed_exit": None if fixed is None else fixed.returncode}
     records.append(record)
-    descriptor, temporary = tempfile.mkstemp(prefix="scalable-sink-policy-", dir=directory)
-    try:
-      with os.fdopen(descriptor, "w") as stream:
-        json.dump(records, stream)
-      os.replace(temporary, path)
-    finally:
-      Path(temporary).unlink(missing_ok=True)
+    with _measure(timings, "publish_seconds"):
+      descriptor, temporary = tempfile.mkstemp(prefix="scalable-sink-policy-", dir=directory)
+      try:
+        with os.fdopen(descriptor, "w") as stream:
+          json.dump(records, stream)
+        os.replace(temporary, path)
+      finally:
+        Path(temporary).unlink(missing_ok=True)
     return flags

@@ -768,7 +768,8 @@ public:
 
   /** Prepare each unique artifact once per compiler, adopting it into every provider. */
   [[nodiscard]] static Status prepare_batch(std::span<const BatchItem> items, std::size_t parallel_jobs,
-                                            vecops::nint_t execution_parallelism);
+                                            vecops::nint_t execution_parallelism,
+                                            std::vector<std::size_t>* missing);
   static std::shared_ptr<vecops::runtime::PreparedKernelLease> prepare_grid_plan(
       std::uint64_t handle, ArgumentMetadata arguments, vecops::runtime::SpecializationValues specialization,
       const VecopsThreadPoolV1* pool, bool describe_only = false, bool track_eager_origin = true,
@@ -936,7 +937,8 @@ std::mutex PyOperator::operator_registry_mutex;
 std::map<std::uint64_t, std::weak_ptr<PyOperator::State>> PyOperator::operator_registry;
 
 Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t parallel_jobs,
-                                 vecops::nint_t execution_parallelism) {
+                                 vecops::nint_t execution_parallelism,
+                                 std::vector<std::size_t>* missing) {
   struct Planned {
     std::shared_ptr<compiler::Compiler> compiler_instance;
     std::shared_ptr<vecops::runtime::ArtifactExecutableProvider> provider;
@@ -945,7 +947,8 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
   std::vector<Planned> planned;
   planned.reserve(items.size());
 
-  for (const auto& item : items) {
+  for (std::size_t item_index = 0; item_index < items.size(); ++item_index) {
+    const auto& item = items[item_index];
     if (item.operation == nullptr || item.call == nullptr)
       return Status(StatusCode::InvalidArgument, "batch preparation received a null request");
     const auto& operation = *item.operation;
@@ -979,6 +982,13 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
         last = cached.status();
         continue;
       }
+      // Use the same binding, manifest checks and provider memoization as a
+      // build. The probe reports only buildable misses and never starts a compiler.
+      if (missing != nullptr) {
+        missing->push_back(item_index);
+        satisfied = true;
+        break;
+      }
       if (operation.state_->compilers[index] == nullptr)
         return Status(StatusCode::InternalError, "batch kernel request has no compiler");
       planned.push_back(
@@ -989,6 +999,8 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
     if (!satisfied)
       return last;
   }
+  if (missing != nullptr)
+    return Status::success();
 
   std::map<std::string, std::vector<std::size_t>, std::less<>> groups;
   for (std::size_t index = 0; index < planned.size(); ++index) {
@@ -2269,7 +2281,8 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
 
   module.def(
     "prepare_batch",
-    [](py::iterable requests, std::size_t parallel_jobs, vecops::nint_t execution_parallelism) {
+    [](py::iterable requests, std::size_t parallel_jobs, vecops::nint_t execution_parallelism,
+       bool cache_probe) -> py::object {
       if (execution_parallelism <= 0)
         throw py::value_error("execution_parallelism must be positive");
       std::vector<PyOperator::BatchItem> items;
@@ -2280,15 +2293,21 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
         items.push_back(
           PyOperator::BatchItem{&py::cast<const PyOperator&>(tuple[0]), &py::cast<const PyKernelCall&>(tuple[1])});
       }
+      std::vector<std::size_t> missing;
       const auto status = [&]() {
         py::gil_scoped_release release;
-        return PyOperator::prepare_batch(items, parallel_jobs, execution_parallelism);
+        return PyOperator::prepare_batch(items, parallel_jobs, execution_parallelism,
+                                         cache_probe ? &missing : nullptr);
       }();
       if (!status.ok())
         throw_status(status);
+      if (cache_probe)
+        return py::cast(missing);
+      return py::none();
     },
     py::arg("requests"), py::arg("parallel_jobs") = 0, py::arg("execution_parallelism") = 1,
-    "Prepare native operator cache misses through shared CMake batches.");
+    py::arg("cache_probe") = false,
+    "Prepare a kernel batch, or load cache hits and return miss indices without compiling.");
 
   module.def(
     "set_workspace_allocation_tracking",

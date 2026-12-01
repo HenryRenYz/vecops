@@ -143,6 +143,9 @@ name and retries existing names, including abandoned staging entries; independen
 processes/providers can publish the same key without sharing a counter or
 removing another publisher's staging directory. Other filesystem errors fail
 immediately, and the final rename still selects the complete winning artifact.
+When the exact input manifest is present and the kernel library was removed,
+publication hard-links the staged library into that entry without replacing
+another writer's file.
 
 Batch preparation separates this boundary into `lookup()` and `adopt()`.
 `lookup()` performs only memory/persistent-cache resolution and never invokes

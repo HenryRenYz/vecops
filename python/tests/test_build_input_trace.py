@@ -90,6 +90,8 @@ def test_source_mismatch_trace_preserves_compiler_identity_short_circuit(tmp_pat
   monkeypatch.setattr(_identity, "compiler_identity", lambda _compiler: calls.append("identity") or "id")
 
   class FakeNativeOperator:
+    _handle = 0
+
     def __init__(self, *args):
       native_operator_args["validate"] = args[-1]
 
@@ -171,3 +173,31 @@ def test_compiler_trace_preserves_identity_and_enriches_legacy_attestation(tmp_p
   assert _identity.compiler_identity(cache_only) == identity_without_trace
   assert not trace.exists()
   assert "components" not in json.loads(attestation.read_text())[0]
+
+
+def test_complete_attestation_skips_lock_and_miss_rechecks_peer_write(tmp_path, monkeypatch):
+  from contextlib import contextmanager
+  from vecops import _cache_lock
+
+  path = tmp_path / "identities" / "compiler.json"
+  identity = "compiler-a"
+  components = {"config_key": "current"}
+  _identity._publish_compiler_attestation(path, identity, [], components)
+  original = path.read_bytes()
+  monkeypatch.setattr(_cache_lock, "file_lock", lambda *_: pytest.fail("complete attestation needs no lock"))
+  _identity._publish_compiler_attestation(path, identity, [], components)
+  assert path.read_bytes() == original
+
+  path.unlink()
+  published = [{"identity": identity, "tools": [], "components": components},
+               {"identity": "compiler-b", "tools": [], "components": {}}]
+
+  @contextmanager
+  def peer_publish(lock):
+    assert lock == path.with_suffix(".lock")
+    path.write_text(json.dumps(published, indent=2))
+    yield
+
+  monkeypatch.setattr(_cache_lock, "file_lock", peer_publish)
+  _identity._publish_compiler_attestation(path, identity, [], components)
+  assert path.read_text() == json.dumps(published, indent=2)

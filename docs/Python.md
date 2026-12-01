@@ -1926,6 +1926,12 @@ and communicator symbols. A `TemplateStore` accepts a validated identity
 chosen by the application, so it can save templates and sidecar lowering
 recipes without embedding current addresses. With that identity supplied,
 the same preparation entry point selects cold recording or warm restore.
+For distributed `vecops.precompile`, pass the local `prepare_rank` and its
+ordered `prepare_exchange` together. Each rank validates and loads its native
+kernels and pending Torch bridges locally first. When every rank hits, only
+readiness is exchanged. Kernel misses are assigned to eligible builders and
+reloaded on affected ranks after publication. Shared bridge misses coalesce
+under their artifact writer lock.
 
 ### Structured CPU loops
 
@@ -2581,8 +2587,9 @@ directory before scanning its entries, without repeating the same ancestor
 resolution for every header; each leaf is still checked and read afresh.
 Cold compilation validates its
 inputs before and after the build. These reads do not provide an atomic
-snapshot of a concurrently changing filesystem. Toolchain attestations are
-atomically published under writer locks.
+snapshot of a concurrently changing filesystem. Complete matching toolchain
+attestations are read directly. A writer rechecks the record under the lock
+before an atomic publication.
 
 Relative include paths and the include environment are anchored at the
 `Compiler` creation directory, including nonempty path lists' empty components

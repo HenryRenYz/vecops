@@ -626,28 +626,38 @@ def _compiler_identity(compiler):
   if getattr(compiler, "_build_identity", None) != identity:
     compiler._native_compiler = None
     compiler._build_identity = identity
-  attestation.parent.mkdir(parents=True, exist_ok=True)
-  # Serialize read/append/replace across processes, not just the final rename.
-  # Cache-only readers never create this lock or any directories.
+  _publish_compiler_attestation(attestation, identity, tools, components)
+  return identity
+
+
+def _read_attestation(path):
+  try:
+    return json.loads(path.read_text())
+  except FileNotFoundError:
+    return []
+
+
+def _publish_compiler_attestation(attestation, identity, tools, components):
   from ._cache_lock import file_lock
 
+  # Readers see a complete old or new record because writers use atomic replace.
+  if any(record["identity"] == identity and "components" in record
+         for record in _read_attestation(attestation)):
+    return
+  attestation.parent.mkdir(parents=True, exist_ok=True)
   with file_lock(attestation.with_suffix(".lock")):
-    records = json.loads(attestation.read_text()) if attestation.is_file() else []
+    records = _read_attestation(attestation)
     matching = next((record for record in records if record["identity"] == identity), None)
-    changed = False
     if matching is None:
       records.append({"identity": identity, "tools": tools})
       matching = records[-1]
-      changed = True
-    if "components" not in matching:
-      matching["components"] = components
-      changed = True
-    if changed:
-      descriptor, temporary = tempfile.mkstemp(prefix="identity-", dir=attestation.parent)
-      try:
-        with os.fdopen(descriptor, "w") as stream:
-          json.dump(records, stream)
-        os.replace(temporary, attestation)
-      finally:
-        Path(temporary).unlink(missing_ok=True)
-  return identity
+    if "components" in matching:
+      return
+    matching["components"] = components
+    descriptor, temporary = tempfile.mkstemp(prefix="identity-", dir=attestation.parent)
+    try:
+      with os.fdopen(descriptor, "w") as stream:
+        json.dump(records, stream)
+      os.replace(temporary, attestation)
+    finally:
+      Path(temporary).unlink(missing_ok=True)

@@ -76,9 +76,9 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
       recording=False
   monkeypatch.setattr(_precompile,'compile_batch',lambda requests,**kwargs:
       _precompile.PrecompileResult(len(requests),len(requests),1,0.))
-  monkeypatch.setattr(_schema_bridge,'compile_pending_torch_bridges',lambda **kwargs:0)
+  monkeypatch.setattr(_schema_bridge,'_load_pending_torch_bridges',lambda **kwargs:())
   result=vecops.precompile(model,torch.ones(2),capture_graph=True,
-      prepare_rank=0,prepare_world_size=2,prepare_barrier=lambda:None,
+      prepare_rank=0,
       prepare_exchange=exchange,_discovery_cache=cache,_discovery_scope=discovery_scope)
   if all_hit:
     assert cache.hit and not cache.discarded and not cache.saved
@@ -86,3 +86,38 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
     return
   assert cache.discarded and cache.saved and not cache.hit
   assert observed==[True]and result.graph is not None
+
+
+@pytest.mark.parametrize('local_missing, remote_missing', [(False, False), (True, True), (False, True)])
+def test_distributed_preparation_exchanges_and_builds_only_misses(monkeypatch, local_missing, remote_missing):
+  from vecops import _prepare_exchange
+
+  hit, miss = object(), object()
+  requests = (hit, miss)
+  probes, exchanges, builds = [], [], []
+
+  def load(batch, parallelism):
+    assert parallelism == 36
+    probes.append(batch)
+    return (miss,) if len(probes) == 1 and local_missing else ()
+
+  def exchange_status(value):
+    peer = value.copy()
+    if 'native_misses' in peer:
+      peer['native_misses'] = int(remote_missing)
+    return [value, peer]
+
+  def exchange_misses(batch, rank, exchange, execution_parallelism, **kwargs):
+    exchanges.append(batch)
+    return (batch, (0,), False) if local_missing else ((), (1,), False)
+
+  monkeypatch.setattr(_precompile, '_load_cached_requests', load)
+  monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', lambda **kwargs: ())
+  monkeypatch.setattr(_prepare_exchange, 'exchange_requests', exchange_misses)
+  monkeypatch.setattr(_precompile, 'compile_batch', lambda batch, **kwargs: builds.append(batch))
+
+  result = _precompile._prepare_distributed(requests, 0, exchange_status, 1, 36)
+  assert result.prepared == len(requests)
+  assert probes == [requests] + ([(miss,) if local_missing else ()] if remote_missing else [])
+  assert exchanges == ([(miss,) if local_missing else ()] if remote_missing else [])
+  assert builds == ([(miss,)] if local_missing else [])

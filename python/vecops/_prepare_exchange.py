@@ -136,14 +136,8 @@ def _assign_owners(gathered, build_sizes):
       requests.setdefault(token, set()).add(record['key'])
   loads = [0] * len(build_sizes)
   owners = {}
-  if all(payload.get('stable_owner_order') is True for payload in gathered):
-    # Equal-size requests retain encounter order. The artifact key includes
-    # checkout and cache paths, so sorting by it changes compiler placement
-    # even when the captured work is identical.
-    ordered = sorted(eligible, key=lambda key: -len(requests.get(key, ())))
-  else:
-    # Older peers ignore the capability field and still sort by artifact key.
-    ordered = sorted(eligible, key=lambda key: (-len(requests.get(key, ())), key))
+  # Keep encounter order for ties because artifact keys include local paths.
+  ordered = sorted(eligible, key=lambda key: -len(requests.get(key, ())))
   for key in ordered:
     owner = min(eligible[key], key=lambda rank: (loads[rank] / build_sizes[rank], rank))
     owners[key] = owner
@@ -152,7 +146,7 @@ def _assign_owners(gathered, build_sizes):
 
 
 def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_grant=None):
-  """Return this process's union slice and shared-owner ranks.
+  """Assign one builder per shared missing specialization.
 
   ``exchange`` must return one JSON-compatible record per rank in rank order.
   Uneven shapes are transferred only to a process with the exact same declared
@@ -166,7 +160,10 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
   for request in requests:
     handle = request.operator._handle
     if handle not in local:
-      local[handle] = (operator_key(request.operator), request)
+      declaration = _declarations.get(handle)
+      key = (operator_key(request.operator) if declaration is not None
+             and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write else None)
+      local[handle] = (key, request)
     key, _ = local[handle]
     if key is None:
       private.append(request)
@@ -187,7 +184,7 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
         break
   gathered = exchange(dict(version=1, parallelism=execution_parallelism,
                           operators=list(shared), requests=records, private=bool(private),
-                          build_grant=build_grant, stable_owner_order=True))
+                          build_grant=build_grant))
   if not gathered or not 0 <= rank < len(gathered):
     raise ValueError('invalid preparation exchange rank order')
   build_sizes = _parallel_build_sizes(gathered)
@@ -208,5 +205,4 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
       signature = tuple(tuple(x) for x in record['signature'])
       call = _C.KernelCall([_decode_argument(x, s) for x, s in zip(record['arguments'], signature)], values)
       selected.append(replace(prototype, call=call, key=(prototype.operator._handle, record['key'])))
-  local_complete = all(owners[(execution_parallelism, key)] == rank for key in shared)
-  return tuple(selected), tuple(sorted(active)), local_complete, bool(build_sizes)
+  return tuple(selected), tuple(sorted(active)), bool(build_sizes)

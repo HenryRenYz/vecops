@@ -47,11 +47,11 @@ def test_union_moves_uneven_shapes_to_equivalent_local_operator(monkeypatch):
   monkeypatch.setattr(exchange,'_declarations',{10:declaration(),20:declaration()})
   a,b=request(10,8),request(20,3)
   gathered=[payload([a],0,36),payload([b],1,36)]
-  first,owners,complete,parallel=exchange.exchange_requests([a],0,lambda _:gathered,36)
-  second,other_owners,other_complete,other_parallel=exchange.exchange_requests([b],1,lambda _:gathered,36)
+  first,owners,parallel=exchange.exchange_requests([a],0,lambda _:gathered,36)
+  second,other_owners,other_parallel=exchange.exchange_requests([b],1,lambda _:gathered,36)
   assert owners==other_owners==(0,)
   assert not parallel and not other_parallel
-  assert complete and not other_complete and not second
+  assert not second
   assert {tuple(x.call.arguments.values[0].sizes)for x in first}=={(8,),(3,)}
   assert all(x.operator is a.operator for x in first)
   assert all(x.call.arguments.values[1].writable for x in first)
@@ -73,8 +73,8 @@ def test_union_retains_incompatible_or_unknown_owner(monkeypatch,difference):
   threads=18 if difference=='parallelism'else 36
   gathered=[payload([a],0,36),payload([b],1,threads)]
   for rank,requests,nthreads in [(0,[a],36),(1,[b],threads)]:
-    selected,owners,complete,parallel=exchange.exchange_requests(requests,rank,lambda _:gathered,nthreads)
-    assert owners==(0,1) and len(selected)==1 and complete
+    selected,owners,parallel=exchange.exchange_requests(requests,rank,lambda _:gathered,nthreads)
+    assert owners==(0,1) and len(selected)==1
     assert not parallel
     assert selected[0].operator is requests[0].operator
 
@@ -83,7 +83,7 @@ def test_union_deduplicates_equal_shapes_across_all_ranks(monkeypatch):
   monkeypatch.setattr(exchange,'_declarations',{h:declaration()for h in range(1,5)})
   requests=[[request(h,8)]for h in range(1,5)]
   gathered=[payload(r,i,36)for i,r in enumerate(requests)]
-  selected,owners,_,_=exchange.exchange_requests(requests[0],0,lambda _:gathered,36)
+  selected,owners,_=exchange.exchange_requests(requests[0],0,lambda _:gathered,36)
   assert owners==(0,)and len(selected)==1
 
 
@@ -111,31 +111,23 @@ def test_parallel_owners_require_disjoint_grants_and_keep_operator_shapes_togeth
   requests = [[request(10,8), request(11,4)], [request(20,3), request(21,4)]]
   grants = [dict(cpus=[0,1],jobs=2), dict(cpus=[1,2] if eligible == 'overlap' else [2,3],jobs=2)]
   gathered = [payload(rows, rank, 36, grants[rank]) for rank, rows in enumerate(requests)]
-  first, owners, complete, parallel = exchange.exchange_requests(requests[0], 0, lambda _:gathered, 36)
-  second, second_owners, second_complete, second_parallel = exchange.exchange_requests(
+  first, owners, parallel = exchange.exchange_requests(requests[0], 0, lambda _:gathered, 36)
+  second, second_owners, second_parallel = exchange.exchange_requests(
       requests[1], 1, lambda _:gathered, 36)
   assert owners == second_owners and parallel == second_parallel
-  assert not second_complete
   assert [tuple(req.call.arguments.values[0].sizes) for req in first if req.operator._handle == 10] == [(8,), (3,)]
   if eligible == 'disjoint':
-    assert parallel and owners == (0,1) and not complete
+    assert parallel and owners == (0,1)
     assert len(first) == 2 and [req.operator._handle for req in second] == [21]
   else:
-    assert not parallel and owners == (0,) and complete
+    assert not parallel and owners == (0,)
     assert len(first) == 3 and not second
 
 
 @pytest.mark.parametrize('keys', [('z', 'a'), ('a', 'z')])
 def test_equal_size_owners_follow_encounter_order_across_artifact_key_changes(keys):
   first, second = keys
-  payload = dict(version=1, parallelism=36, stable_owner_order=True, operators=keys,
+  payload = dict(version=1, parallelism=36, operators=keys,
                  requests=[dict(operator=key, key=key) for key in keys])
   assert exchange._assign_owners([payload, payload], (2, 2)) == {
       (36, first): 0, (36, second): 1}
-
-
-def test_parallel_owners_use_legacy_order_with_an_older_peer():
-  payload = dict(version=1, parallelism=36, operators=['z', 'a'],
-                 requests=[dict(operator=key, key=key) for key in ['z', 'a']])
-  assert exchange._assign_owners([dict(payload, stable_owner_order=True), payload], (2, 2)) == {
-      (36, 'a'): 0, (36, 'z'): 1}
