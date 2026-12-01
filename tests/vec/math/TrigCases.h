@@ -1,15 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #pragma once
-//
-// Single trig test implementation with ten compile shards, one per operation
-// (sin, cos, tan, sinpi, cospi, tanpi, sincos, sincospi, the C23/IEEE special
-// lattice, and the f16 exhaustive sweep). The original translation unit is the
-// registry: it declares the per-operation entry points and registers every
-// TYPED_TEST/TEST exactly once. Each generated shard defines one entry point
-// and explicitly instantiates it for the four floating element types, so the
-// heavy template bodies are spread across ten translation units instead of the
-// ten four-line wrapper sources this file used to be included from.
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -25,11 +17,10 @@
 namespace vec_test::trig_cases {
 namespace vec = vecops::vec;
 
-// Entry points, one per compile shard. Declared here so the registry TU can
-// register the cases without seeing a definition; the selected shard provides
-// the definition and the explicit instantiations the linker needs.
 template <typename T>
 void run_trig_sin_test();
+template <typename T>
+void run_trig_sin_shapes_test();
 template <typename T>
 void run_trig_cos_test();
 template <typename T>
@@ -149,8 +140,8 @@ void expect_within_contract(T input, T actual) {
 }
 
 template <vec::TrigKind Kind, vec::TrigUnit Unit,
-          vec::Accuracy Tier, vec::FloatingTag Tag>
-void exercise_unary(Tag tag, bool full_options) {
+          vec::Accuracy Tier, bool FullOptions, vec::FloatingTag Tag>
+void exercise_unary(Tag tag) {
   using T = vec::ElementOf<Tag>;
   constexpr double radians[] = {
       -3.0, -2.25, -1.5, -0.75, -0.125, 0.0, 0.375, 1.0,
@@ -174,7 +165,7 @@ void exercise_unary(Tag tag, bool full_options) {
     expect_within_contract<Tier, Kind, Unit>(
         vec::get(tag, input, lane), vec::get(tag, result, lane));
 
-  if (full_options) {
+  if constexpr (FullOptions) {
     const auto masked = vec::TrigCpo<Kind, Unit>{}(
         tag, input, vec::opt::masked(mask), vec::opt::math::accuracy<Tier>);
     const auto zeroed = vec::TrigCpo<Kind, Unit>{}(
@@ -197,8 +188,8 @@ void exercise_unary(Tag tag, bool full_options) {
   }
 }
 
-template <vec::TrigUnit Unit, vec::Accuracy Tier, vec::FloatingTag Tag>
-void exercise_sincos(Tag tag, bool full_options) {
+template <vec::TrigUnit Unit, vec::Accuracy Tier, bool FullOptions, vec::FloatingTag Tag>
+void exercise_sincos(Tag tag) {
   using T = vec::ElementOf<Tag>;
   auto input = vec::zeros(tag);
   auto mask = vec::mfalse(tag);
@@ -220,7 +211,7 @@ void exercise_sincos(Tag tag, bool full_options) {
     expect_within_contract<Tier, vec::TrigKind::Cos, Unit>(
         x, vec::get(tag, cos_out, lane));
   }
-  if (full_options) {
+  if constexpr (FullOptions) {
     vec::SinCosCpo<Unit>{}(
         tag, input, sin_out, cos_out, vec::opt::masked(mask),
         vec::opt::math::accuracy<Tier>);
@@ -245,7 +236,7 @@ template <vec::TrigKind Kind, vec::TrigUnit Unit, vec::FloatingTag Tag>
 void exercise_unary_operation(Tag tag) {
   constexpr bool full = vec_test::exhaustive_options_shape<Tag>;
   const auto tiers = [&]<vec::Accuracy Tier>() {
-    exercise_unary<Kind, Unit, Tier>(tag, full);
+    exercise_unary<Kind, Unit, Tier, full>(tag);
   };
   tiers.template operator()<vec::Accuracy::Strict>();
   tiers.template operator()<vec::Accuracy::Fast>();
@@ -255,9 +246,9 @@ void exercise_unary_operation(Tag tag) {
 template <vec::TrigUnit Unit, vec::FloatingTag Tag>
 void exercise_fused_operation(Tag tag) {
   constexpr bool full = vec_test::exhaustive_options_shape<Tag>;
-  exercise_sincos<Unit, vec::Accuracy::Strict>(tag, full);
-  exercise_sincos<Unit, vec::Accuracy::Fast>(tag, full);
-  exercise_sincos<Unit, vec::Accuracy::Estimate>(tag, full);
+  exercise_sincos<Unit, vec::Accuracy::Strict, full>(tag);
+  exercise_sincos<Unit, vec::Accuracy::Fast, full>(tag);
+  exercise_sincos<Unit, vec::Accuracy::Estimate, full>(tag);
 }
 
 /** Writes one fused special-value result pair for @p tag at lane 0. */
@@ -511,13 +502,16 @@ void run_trig_sin_test() {
   exercise_unary_operation<
       vec::TrigKind::Sin, vec::TrigUnit::Radians>(
       vec::ScalableTag<T>{});
+}
+
+template <typename T>
+void run_trig_sin_shapes_test() {
   vec_test::for_each_scalable_shape<T>([]<vec::FloatingTag Tag>() {
-    // Accuracy tier selection is shape-independent. Keep the full tier and
-    // population matrix on the native scalable shape above, and use Strict
-    // as the word-batching/partial-word representative for every shape.
+    // The native-shape case covers tiers and populations. Strict covers
+    // word batching and partial words on every scalable shape.
     exercise_unary<
         vec::TrigKind::Sin, vec::TrigUnit::Radians,
-        vec::Accuracy::Strict>(Tag{}, false);
+        vec::Accuracy::Strict, false>(Tag{});
   });
 }
 template <typename T>
@@ -554,8 +548,8 @@ void run_trig_sincos_test() {
   // The fused operation has a dedicated two-output batching path. One
   // two-word representative is sufficient because unary sin above already
   // covers every legal lane shape and partial-word predicate.
-  exercise_sincos<vec::TrigUnit::Radians, vec::Accuracy::Strict>(
-      vec::ScalableTag<T, 1>{}, false);
+  exercise_sincos<vec::TrigUnit::Radians, vec::Accuracy::Strict, false>(
+      vec::ScalableTag<T, 1>{});
   // Large-magnitude reduction outside the Cody-Waite window (f32/f64 only;
   // narrow formats cannot represent these samples).
   run_large_argument_samples<T>();
@@ -567,8 +561,8 @@ void run_trig_sincospi_test() {
   // The fused operation has a dedicated two-output batching path. One
   // two-word representative is sufficient because unary sin above already
   // covers every legal lane shape and partial-word predicate.
-  exercise_sincos<vec::TrigUnit::Pi, vec::Accuracy::Strict>(
-      vec::ScalableTag<T, 1>{}, false);
+  exercise_sincos<vec::TrigUnit::Pi, vec::Accuracy::Strict, false>(
+      vec::ScalableTag<T, 1>{});
 }
 template <typename T>
 void run_trig_special_test() {

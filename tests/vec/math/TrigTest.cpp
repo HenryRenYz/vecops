@@ -1,34 +1,15 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
-//
-// Single trig test implementation with ten compile shards, one per operation
-// (sin, cos, tan, sinpi, cospi, tanpi, sincos, sincospi, the C23/IEEE special
-// lattice, and the f16 exhaustive sweep). The original translation unit is the
-// registry: it declares the per-operation entry points and registers every
-// TYPED_TEST/TEST exactly once. Each generated shard defines one entry point
-// and explicitly instantiates it for the four floating element types, so the
-// heavy template bodies are spread across ten translation units instead of the
-// ten four-line wrapper sources this file used to be included from.
+
 #include <gtest/gtest.h>
 
-#include <array>
-#include <cmath>
-#include <cstdint>
-#include <cstring>
-#include <limits>
-#include <type_traits>
-
-#include "vecops/vec/Vec.h"
-#include "vec/support/Shapes.h"
+#include "vec/support/TestTypes.h"
 
 namespace vec_test::trig_cases {
-namespace vec = vecops::vec;
-
-// Entry points, one per compile shard. Declared here so the registry TU can
-// register the cases without seeing a definition; the selected shard provides
-// the definition and the explicit instantiations the linker needs.
 template <typename T>
 void run_trig_sin_test();
+template <typename T>
+void run_trig_sin_shapes_test();
 template <typename T>
 void run_trig_cos_test();
 template <typename T>
@@ -60,6 +41,7 @@ TYPED_TEST_SUITE(
 
 TYPED_TEST(VecTrigTest, SinCoversEveryTierShapeAndPopulation) {
   run_trig_sin_test<TypeParam>();
+  run_trig_sin_shapes_test<TypeParam>();
 }
 
 TYPED_TEST(VecTrigTest, CosCoversEveryTierAndPopulation) {

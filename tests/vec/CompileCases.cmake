@@ -345,6 +345,11 @@ vec_type_cases(Trig_cases TrigSin vec/math/TrigCases.h
 template void run_trig_sin_test<@type@>();
 ]=])
 
+vec_type_cases(Trig_cases TrigSinShapes vec/math/TrigCases.h
+    vec_test::trig_cases floating_types [=[
+template void run_trig_sin_shapes_test<@type@>();
+]=])
+
 vec_type_cases(Trig_cases TrigCos vec/math/TrigCases.h
     vec_test::trig_cases "floating_types" [=[
 template void run_trig_cos_test<@type@>();
