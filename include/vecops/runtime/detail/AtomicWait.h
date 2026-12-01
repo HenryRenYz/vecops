@@ -54,6 +54,12 @@ public:
     return value_.fetch_add(value, order);
   }
 
+  std::uint32_t fetch_sub(
+      std::uint32_t value,
+      std::memory_order order = std::memory_order_seq_cst) noexcept {
+    return value_.fetch_sub(value, order);
+  }
+
   void wait(std::uint32_t old,
             std::memory_order order = std::memory_order_seq_cst) const noexcept {
 #if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
@@ -134,6 +140,46 @@ private:
   mutable std::atomic<std::uint32_t> cv_waiters_{0};
 #endif
 };
+
+#if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
+using AtomicWait64 = std::atomic<std::uint64_t>;
+#else
+/** A full-width generation with a single parking waiter on older libraries. */
+class AtomicWait64 {
+public:
+  explicit AtomicWait64(std::uint64_t initial = 0) noexcept : value_(initial) {}
+
+  std::uint64_t load(std::memory_order order) const noexcept {
+    return value_.load(order);
+  }
+
+  std::uint64_t fetch_add(std::uint64_t change, std::memory_order order) noexcept {
+    return value_.fetch_add(change, order);
+  }
+
+  void wait(std::uint64_t old, std::memory_order order) const noexcept {
+    std::unique_lock lock(mutex_);
+    waiters_.fetch_add(1, std::memory_order_acq_rel);
+    cv_.wait(lock, [&] { return value_.load(order) != old; });
+    waiters_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+
+  void notify_one() noexcept {
+    // If registration races this RMW, a later registrant acquires the
+    // generation update before checking its predicate.
+    if (waiters_.fetch_add(0, std::memory_order_acq_rel) != 0) {
+      std::lock_guard lock(mutex_);
+      cv_.notify_one();
+    }
+  }
+
+private:
+  std::atomic<std::uint64_t> value_;
+  mutable std::atomic<unsigned> waiters_{0};
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+};
+#endif
 
 } // namespace vecops::runtime::detail
 

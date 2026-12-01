@@ -19,6 +19,22 @@ make matched, licensed material unusable. The content comparisons below
 support applying the retained upstream grants to the identified portions;
 they do not invent an original import revision.
 
+## Barrier algorithms from vecops-parallel-test
+
+The adjacent `vecops-parallel-test` project provides
+`barrier/library/include/team_barrier.hpp` and
+`barrier/library/include/team_barrier/**/*.hpp`. The copy used for this import
+is identified by that project's `barrier/library/CHECKSUMS.sha256`, beginning
+with SHA-256 `246a3a3d147df2600b24365639012e152f09fdc071534a704ce9601ee547297b`
+for the umbrella header. The source tree has no Git revision metadata.
+
+The imported algorithms live under `include/vecops/runtime/detail/barrier/`,
+with `include/vecops/runtime/detail/Barrier.h` as the umbrella. Local changes
+include the namespace, the vecops isolation allocator, mapping separate
+coherent rank owners, and cancellable epoch waits. The original file
+copyright and MIT notices are retained. The original license is in
+[`LICENSES/VecOpsParallelTest-MIT.txt`](LICENSES/VecOpsParallelTest-MIT.txt).
+
 ## Half-precision conversion: PyTorch and FP16
 
 - Local material: `include/vecops/util/Float16.h`, the fallback

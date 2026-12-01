@@ -3,6 +3,9 @@
 
 #include "vecops/runtime/CallAbi.h"
 #include "vecops/runtime/detail/AtomicWait.h"
+#include "vecops/runtime/detail/ControlSlots.h"
+#include "vecops/runtime/detail/ResidentBarrier.h"
+#include "vecops/platform/Isolation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -75,22 +78,6 @@ std::uint32_t configured_spin_count() noexcept {
   if (errno != 0 || end == text || *end != '\0')
     return default_spin_count;
   return static_cast<std::uint32_t>(std::min<unsigned long>(parsed, 1'000'000UL));
-}
-
-// Team callbacks are joined before their caller can enter another executor.
-// Keep these short internal barriers active by default; this is deliberately
-// separate from the bounded idle-worker spin before parking outside a team.
-std::uint32_t configured_team_spin_count() noexcept {
-  constexpr auto active = std::numeric_limits<std::uint32_t>::max();
-  const char* text = std::getenv("VECOPS_THREAD_POOL_TEAM_SPIN_COUNT");
-  if (text == nullptr || *text == '\0')
-    return active;
-  char* end = nullptr;
-  errno = 0;
-  const auto parsed = std::strtoull(text, &end, 10);
-  if (errno != 0 || end == text || *end != '\0' || *text == '-' || parsed > active)
-    return active;
-  return static_cast<std::uint32_t>(parsed);
 }
 
 bool shared_wake_enabled() noexcept {
@@ -238,67 +225,24 @@ private:
 };
 
 class NativeThreadPool {
-  struct TeamBarrier {
-    explicit TeamBarrier(std::uint32_t count, std::uint32_t spin_count)
-      : count(count), spin_count(spin_count) {
-    }
-    static std::int32_t wait(void* opaque, VecopsError* error) {
-      auto& self = *static_cast<TeamBarrier*>(opaque);
-      const auto generation = self.generation.load(std::memory_order_acquire);
-      if (self.cancelled.load(std::memory_order_acquire)) {
-        set_error(error, "native grid team cancelled");
-        return VECOPS_STATUS_EXECUTION_ERROR;
-      }
-      if (self.arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == self.count) {
-        self.arrived.store(0, std::memory_order_relaxed);
-        self.generation.fetch_add(1, std::memory_order_release);
-        if (self.spin_count != std::numeric_limits<std::uint32_t>::max())
-          self.generation.notify_all();
-      } else {
-        if (self.spin_count == std::numeric_limits<std::uint32_t>::max()) {
-          while (self.generation.load(std::memory_order_acquire) == generation)
-            cpu_relax();
-        } else {
-          for (std::uint32_t spin = 0;
-               spin < self.spin_count && self.generation.load(std::memory_order_acquire) == generation; ++spin)
-            cpu_relax();
-          self.generation.wait(generation, std::memory_order_acquire);
-        }
-      }
-      if (!self.cancelled.load(std::memory_order_acquire))
-        return VECOPS_STATUS_OK;
-      set_error(error, "native grid team cancelled");
-      return VECOPS_STATUS_EXECUTION_ERROR;
-    }
-    void cancel() {
-      cancelled.store(true, std::memory_order_release);
-      self_wake();
-    }
-    void self_wake() {
-      generation.fetch_add(1, std::memory_order_release);
-      if (spin_count != std::numeric_limits<std::uint32_t>::max())
-        generation.notify_all();
-    }
-    const std::uint32_t count;
-    const std::uint32_t spin_count;
-    std::atomic<std::uint32_t> arrived{0};
-    // Polling generation must not invalidate the arrival counter's cache line.
-    alignas(128) vecops::runtime::detail::AtomicWait32 generation{0};
-    std::atomic<bool> cancelled{false};
-  };
+  using ResidentBarrier = vecops::runtime::detail::ResidentBarrier;
   struct Submission {
     std::uint32_t task_count;
     std::uint32_t participants;
     void* context;
     VecopsParallelTaskFn body;
     VecopsTeamBodyFn team_body;
-    std::atomic<std::uint32_t> remaining;
     std::mutex exception_mutex;
     std::exception_ptr exception;
-    TeamBarrier barrier;
+    ResidentBarrier* barrier;
+    bool initialize_barrier;
+    std::atomic<std::uint32_t> remaining;
   };
   struct Worker {
-    std::atomic<Submission*> inbox{nullptr};
+    // The producer and this worker exchange independently of other inboxes.
+    vecops::runtime::detail::ControlSlots<std::atomic<Submission*>> mailbox{
+      vecops::platform::isolation().inter_numa};
+    auto& inbox() noexcept { return mailbox.get<0>(); }
     std::mutex mutex;
     std::condition_variable cv;
     std::thread thread;
@@ -308,7 +252,6 @@ public:
   explicit NativeThreadPool(std::uint32_t threads, std::vector<int> cpus = pool_cpus())
     : threads_(std::max<std::uint32_t>(1, threads))
     , spin_count_(configured_spin_count())
-    , team_spin_count_(configured_team_spin_count())
     , shared_wake_(shared_wake_enabled())
     , cpus_(std::move(cpus)) {
     workers_.reserve(threads_ - 1);
@@ -366,8 +309,8 @@ public:
 private:
   void wake_workers() {
     if (shared_wake_) {
-      wake_generation_.fetch_add(1, std::memory_order_release);
-      wake_generation_.notify_all();
+      wake_.get<0>().fetch_add(1, std::memory_order_release);
+      wake_.get<0>().notify_all();
       return;
     }
     for (auto& worker : workers_) {
@@ -438,16 +381,31 @@ private:
     const auto participants = std::min(tasks, threads_);
     // Only selected workers receive a mailbox. Idle workers never observe
     // the stack-backed submission, so its lifetime needs no idle-worker ack.
-    Submission submission{
-      tasks, participants, opaque, body, team_body, participants, {}, nullptr, TeamBarrier(participants, team_spin_count_)};
+    ResidentBarrier* barrier = nullptr;
+    bool initialize_barrier = false;
+    if (team_body) {
+      auto found = resident_barriers_.find(participants);
+      if (found == resident_barriers_.end()) {
+        std::vector<int> placement(participants, -1);
+        for (std::size_t i = 0; !cpus_.empty() && i < placement.size(); ++i)
+          placement[i] = cpus_[i % cpus_.size()];
+        auto binding = std::make_unique<ResidentBarrier>(placement);
+        if (resident_barriers_.size() == 16) resident_barriers_.erase(resident_barriers_.begin());
+        found = resident_barriers_.emplace(participants, std::move(binding)).first;
+        initialize_barrier = true;
+      }
+      barrier = found->second.get();
+    }
+    Submission submission{tasks, participants, opaque, body, team_body, {}, nullptr,
+                          barrier, initialize_barrier, participants};
     const bool active = active_scopes_.load(std::memory_order_acquire) != 0;
     for (std::uint32_t ordinal = 1; ordinal < participants; ++ordinal) {
       auto& worker = *workers_[ordinal - 1];
       if (shared_wake_ || active) {
-        worker.inbox.store(&submission, std::memory_order_release);
+        worker.inbox().store(&submission, std::memory_order_release);
       } else {
         std::lock_guard lock(worker.mutex);
-        worker.inbox.store(&submission, std::memory_order_release);
+        worker.inbox().store(&submission, std::memory_order_release);
         worker.cv.notify_one();
       }
     }
@@ -463,6 +421,7 @@ private:
         std::this_thread::yield();
       }
     }
+    if (barrier && barrier->cancelled()) resident_barriers_.erase(participants);
     if (submission.exception != nullptr)
       std::rethrow_exception(submission.exception);
   }
@@ -470,8 +429,8 @@ private:
     inside_native_pool = true;
     try {
       if (submission.team_body != nullptr) {
-        const VecopsTeamContextV1 team{sizeof(VecopsTeamContextV1), ordinal, submission.participants,
-                                       &submission.barrier, TeamBarrier::wait};
+        if (submission.initialize_barrier) submission.barrier->initialize_lane(ordinal);
+        const auto team = submission.barrier->context(ordinal);
         submission.team_body(submission.context, &team);
       } else {
         for (std::uint64_t task = ordinal; task < submission.task_count; task += submission.participants)
@@ -483,7 +442,7 @@ private:
         if (submission.exception == nullptr)
           submission.exception = std::current_exception();
       }
-      submission.barrier.cancel();
+      if (submission.barrier) submission.barrier->cancel();
     }
     inside_native_pool = false;
   }
@@ -491,10 +450,10 @@ private:
     pin_worker(cpus_, ordinal);
     ready_.fetch_add(1, std::memory_order_release);
     while (true) {
-      auto* submission = worker.inbox.exchange(nullptr, std::memory_order_acquire);
+      auto* submission = worker.inbox().exchange(nullptr, std::memory_order_acquire);
       for (std::uint32_t spin = 0; submission == nullptr && spin < spin_count_; ++spin) {
         cpu_relax();
-        submission = worker.inbox.exchange(nullptr, std::memory_order_acquire);
+        submission = worker.inbox().exchange(nullptr, std::memory_order_acquire);
       }
       if (submission == nullptr) {
         if (stopping_.load(std::memory_order_acquire))
@@ -505,16 +464,16 @@ private:
           // Only the generation is shared. Nonparticipants never load the
           // stack submission pointer; the selected mailbox prefix still owns
           // the complete acknowledgement/lifetime contract.
-          const auto generation = wake_generation_.load(std::memory_order_acquire);
-          if (worker.inbox.load(std::memory_order_acquire) == nullptr &&
+          const auto generation = wake_.get<0>().load(std::memory_order_acquire);
+          if (worker.inbox().load(std::memory_order_acquire) == nullptr &&
               !stopping_.load(std::memory_order_acquire) &&
               active_scopes_.load(std::memory_order_acquire) == 0)
-            wake_generation_.wait(generation, std::memory_order_acquire);
+            wake_.get<0>().wait(generation, std::memory_order_acquire);
           continue;
         }
         std::unique_lock lock(worker.mutex);
         worker.cv.wait(lock, [&] {
-          return worker.inbox.load(std::memory_order_acquire) != nullptr || stopping_.load(std::memory_order_acquire) ||
+          return worker.inbox().load(std::memory_order_acquire) != nullptr || stopping_.load(std::memory_order_acquire) ||
                  active_scopes_.load(std::memory_order_acquire) != 0;
         });
         continue;
@@ -526,14 +485,15 @@ private:
 
   const std::uint32_t threads_;
   const std::uint32_t spin_count_;
-  const std::uint32_t team_spin_count_;
   const bool shared_wake_;
   const std::vector<int> cpus_;
   std::vector<std::unique_ptr<Worker>> workers_;
   std::mutex submission_mutex_;
+  std::map<std::uint32_t, std::unique_ptr<ResidentBarrier>> resident_barriers_;
   std::atomic<std::uint32_t> ready_{0};
   std::atomic<std::uint32_t> active_scopes_{0};
-  vecops::runtime::detail::AtomicWait32 wake_generation_{0};
+  vecops::runtime::detail::ControlSlots<vecops::runtime::detail::AtomicWait32> wake_{
+    vecops::platform::isolation().inter_numa};
   std::atomic<bool> stopping_{false};
   VecopsThreadPoolV1 provider_{};
 #if defined(__linux__)

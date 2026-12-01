@@ -1,6 +1,8 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/VecopsMultiarchTargets.cmake")
 
 add_compile_definitions(VECOPS_MATH_ASSUME_VALID_INPUTS)
+add_executable(VecopsResidentBarrierBench sync/ResidentBarrier.cpp)
+target_link_libraries(VecopsResidentBarrierBench PRIVATE vecops::vecops ${CMAKE_DL_LIBS})
 
 option(VECOPS_ENABLE_MATMUL_ORIENTATION_BENCHMARK
        "Build the focused compile-time matmul orientation benchmark" OFF)

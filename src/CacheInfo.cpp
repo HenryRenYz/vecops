@@ -4,6 +4,18 @@
 //
 
 #include "vecops/platform/CacheInfo.h"
+#include "vecops/platform/Isolation.h"
+
+#include <bit>
+#include <charconv>
+#include <cstdlib>
+#include <new>
+#include <stdexcept>
+#include <string_view>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -103,22 +115,40 @@ bool read_line(const char* path, char (&value)[N]) {
   return read;
 }
 
+std::size_t data_cache_line(int cpu) {
+  std::size_t bytes = 0;
+  for (int index = 0; index < 16; ++index) {
+    char path[128];
+    char type[32];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/type", cpu, index);
+    if (!read_line(path, type))
+      break;
+    if (type[0] != 'D' && type[0] != 'U')
+      continue;
+    char line[32];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", cpu, index);
+    if (read_line(path, line))
+      bytes = std::max(bytes, static_cast<std::size_t>(parse_cache_size(line)));
+  }
+  return bytes;
+}
+
 CacheInfo detect_sysfs_cache_info() {
   CacheInfo result{0, 0, 0, 0, true};
   bool found_l1 = false;
   bool found_l2 = false;
   bool found_l3 = false;
-  constexpr const char* Root = "/sys/devices/system/cpu/cpu0/cache/index";
+  constexpr const char* root = "/sys/devices/system/cpu/cpu0/cache/index";
   for (int index = 0; index < 16; ++index) {
     char path[160];
     char level_text[16];
     char type[32];
     char size_text[32];
-    std::snprintf(path, sizeof(path), "%s%d/level", Root, index);
+    std::snprintf(path, sizeof(path), "%s%d/level", root, index);
     if (!read_line(path, level_text)) continue;
-    std::snprintf(path, sizeof(path), "%s%d/type", Root, index);
+    std::snprintf(path, sizeof(path), "%s%d/type", root, index);
     if (!read_line(path, type)) continue;
-    std::snprintf(path, sizeof(path), "%s%d/size", Root, index);
+    std::snprintf(path, sizeof(path), "%s%d/size", root, index);
     if (!read_line(path, size_text)) {
       continue;
     }
@@ -142,8 +172,8 @@ CacheInfo detect_sysfs_cache_info() {
     }
     char line_text[32];
     std::snprintf(
-        path, sizeof(path), "%s%d/coherency_line_size", Root, index);
-    if (read_line(path, line_text)) {
+        path, sizeof(path), "%s%d/coherency_line_size", root, index);
+    if ((type[0] == 'D' || type[0] == 'U') && read_line(path, line_text)) {
       result.line_bytes = std::max(
           result.line_bytes, parse_cache_size(line_text));
     }
@@ -170,6 +200,44 @@ CacheInfo detect_cache_info() {
 const CacheInfo& cache_info() {
   static const CacheInfo info = detect_cache_info();
   return info;
+}
+
+const Isolation& isolation() {
+  static const Isolation value = [] {
+    auto line = static_cast<std::size_t>(cache_info().line_bytes);
+#if defined(__linux__)
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        if (CPU_ISSET(cpu, &allowed))
+          line = std::max(line, data_cache_line(cpu));
+    }
+#endif
+    if (!std::has_single_bit(line))
+      throw std::runtime_error("invalid CPU cache line size");
+    auto local = line;
+#if defined(__cpp_lib_hardware_interference_size)
+    local = std::max(local, std::hardware_destructive_interference_size);
+#endif
+    const char* profile = std::getenv("VECOPS_PLATFORM_PROFILE");
+    auto remote = local;
+    if (profile && *profile) {
+      if (std::string_view(profile) != "lx2")
+        throw std::invalid_argument("unknown VECOPS_PLATFORM_PROFILE");
+      // LX2 experiments observe coupling of two adjacent 64-byte lines.
+      remote = std::max(local, std::size_t{128});
+    }
+    if (const char* override_bytes = std::getenv("VECOPS_INTER_NUMA_BYTES")) {
+      const std::string_view text(override_bytes);
+      const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), remote);
+      if (status != std::errc{} || end != text.data() + text.size() ||
+          !std::has_single_bit(remote) || remote < local)
+        throw std::invalid_argument("VECOPS_INTER_NUMA_BYTES must be a power of two at least as large as local isolation");
+    }
+    return Isolation{line, local, remote};
+  }();
+  return value;
 }
 
 } // namespace vecops::platform

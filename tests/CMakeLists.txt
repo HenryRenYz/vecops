@@ -45,6 +45,16 @@ else()
     message(STATUS "Skipping VecopsRuntimeTest because VECOPS_BUILD_COMPILER is disabled")
 endif()
 
+add_executable(VecopsResidentBarrierTest runtime/ResidentBarrierTest.cpp)
+target_link_libraries(VecopsResidentBarrierTest PRIVATE vecops::vecops ${CMAKE_DL_LIBS})
+add_test(NAME VecopsResidentBarrierTest COMMAND VecopsResidentBarrierTest)
+set_tests_properties(VecopsResidentBarrierTest PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+
+add_executable(VecopsCommunicationProgressTest runtime/CommunicationProgressTest.cpp)
+target_include_directories(VecopsCommunicationProgressTest PRIVATE "${VECOPS_SOURCE_DIR}/src")
+target_link_libraries(VecopsCommunicationProgressTest PRIVATE vecops::vecops)
+add_test(NAME VecopsCommunicationProgressTest COMMAND VecopsCommunicationProgressTest)
+set_tests_properties(VecopsCommunicationProgressTest PROPERTIES TIMEOUT 15)
 vecops_add_test(NAME TensorTest FILES tensor/TensorTest.cpp FOLDER tensor/tensor)
 vecops_add_test(NAME LayoutTest FILES tensor/LayoutTest.cpp FOLDER tensor/layout)
 # GCC 13.3 miscompiles LayoutTest at -O2/-O3: the TestBody of

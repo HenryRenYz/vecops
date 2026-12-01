@@ -192,7 +192,8 @@ pinning uses distinct physical cores before SMT siblings. The caller is
 worker zero and may be temporarily pinned during a submission, with its
 original affinity restored on return, including exceptions. Worker mailboxes
 wake only selected participants. Inactive workers do not acknowledge each
-submission; team barriers briefly spin then use atomic wait/notify.
+submission. Resident barriers acquire each lane's publication through the
+team's prepared barrier plan.
 
 `vecops_cpu_thread_limit(n)` returns the previous calling-thread budget;
 zero selects automatic capacity. Python exposes a nested, exception-safe
@@ -252,16 +253,15 @@ before the legacy pool was created; the adaptive direct-call facade instead
 requires that override to lie inside the caller's affinity. `VECOPS_THREAD_POOL_SPIN_COUNT` controls the bounded spin
 before parking and defaults to 256. This mode is opt-in because a workload
 with substantial interleaved ATen work can still prefer Torch's shared team.
-Joined native-team barriers use active generation-word spinning by default;
-the team completes before its caller can enter ATen or another executor.
-`VECOPS_THREAD_POOL_TEAM_SPIN_COUNT` configures this independently of idle
-workers: `4294967295` means active spinning until completion (the default),
-`2048` restores the earlier short-spin/park policy, and `0` parks immediately.
-Finite values spin at most that many iterations and then use atomic wait,
-with a private-futex or predicate-based condition-variable fallback when
-the standard library lacks atomic wait. Set the environment before creating
-the pool. Arrival and generation words occupy separate cache lines. Exception
-cancellation advances generation so both active and parked waiters can exit.
+Native and Torch resident teams use the same monotonic barrier implementation.
+Preparation keys the plan by the actual team placement and membership. A
+single known NUMA uses the intra-NUMA isolation size. Multiple or unknown
+domains use the inter-NUMA isolation size. Workers first-touch their own
+signals when a team binding is created and publish initialization through a
+one-shot countdown before entering their callbacks. Hot waits use acquire/release signal
+publication and polling. Teams whose lanes may share a CPU periodically yield.
+If a callback throws, polling lanes observe cancellation and the entire
+binding is retired after all callbacks leave.
 Leaving a team joins its callbacks; the persistent worker threads are retained
 and revert to their separate bounded idle spin/parking policy. Thus the default
 does not keep workers actively spinning across intervening ATen/communication.

@@ -1,9 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-if(@VECOPS_BUILD_COMMUNICATION@ OR NOT "@VECOPS_BUILD_MEMORY@" STREQUAL "OFF")
-    find_dependency(Threads)
-endif()
+find_dependency(Threads)
 if(@VECOPS_ENABLE_OPENMP@)
     find_dependency(OpenMP COMPONENTS CXX)
 endif()

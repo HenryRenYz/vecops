@@ -13,6 +13,23 @@
 namespace {
 
 using vecops::runtime::detail::AtomicWait32;
+using vecops::runtime::detail::AtomicWait64;
+
+TEST(AtomicWaitTest, SingleWaiterObservesFullWidthGenerationAcross32Bits) {
+  constexpr std::uint64_t initial = 0xffff'ffff;
+  AtomicWait64 generation{initial};
+  // Exercise both a wake before registration and a concurrent wake.
+  generation.fetch_add(1, std::memory_order_release);
+  generation.notify_one();
+  generation.wait(initial, std::memory_order_acquire);
+  std::thread waiter([&] {
+    generation.wait(initial + 1, std::memory_order_acquire);
+    EXPECT_EQ(generation.load(std::memory_order_acquire), initial + 2);
+  });
+  EXPECT_EQ(generation.fetch_add(1, std::memory_order_release), initial + 1);
+  generation.notify_one();
+  waiter.join();
+}
 
 TEST(AtomicWaitTest, NotifyBeforeWaitDoesNotBlock) {
   AtomicWait32 generation{0};

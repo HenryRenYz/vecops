@@ -47,7 +47,13 @@ def address():
       raise RuntimeError('Torch resident teams require exactly one loaded OpenMP runtime')
     from ._identity import file_identity
     runtime_identity = tuple(file_identity(path) for path in sorted(runtimes))
-    identity = (source.read_bytes(), (sdk/'include/vecops/runtime/CallAbi.h').read_bytes(),
+    core_library = sdk/'lib/libvecops.a'
+    memory_library = sdk/'lib/libvecops_memory.a'
+    memory_archives = [memory_library] if memory_library.is_file() else []
+    headers = tuple((sdk/'include/vecops'/name).read_bytes() for name in
+                    ('runtime/CallAbi.h', 'runtime/detail/ResidentBarrier.h', 'platform/Isolation.h'))
+    identity = (source.read_bytes(), headers, file_identity(core_library),
+                tuple(file_identity(path) for path in memory_archives),
                 torch_identity, file_identity(compiler), version, policy.compile_flags,
                 tuple(cxxflags), tuple(ldflags), search_environment, runtime_identity)
     key = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
@@ -60,7 +66,8 @@ def address():
         command = [compiler, '-std=c++20', '-O2', '-shared', '-fPIC', '-pthread',
                    *cxxflags, *policy.compile_flags, f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
                    '-I'+str(sdk/'include'), *['-I'+str(p) for p in includes],
-                   str(source), '-o', str(temporary), *['-L'+str(p) for p in libraries],
+                   str(source), str(core_library), *map(str, memory_archives),
+                   '-o', str(temporary), *['-L'+str(p) for p in libraries],
                    *['-Wl,-rpath,'+str(p) for p in libraries], *ldflags, '-ltorch_cpu', '-lc10']
         (root/'build-command.txt').write_text(shlex.join(command)+'\n')
         try:
