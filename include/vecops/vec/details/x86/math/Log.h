@@ -35,8 +35,8 @@
  *
  * Tiers: f64 Strict is the upstream table algorithm (measured 2.64/2.58/
  * 2.46 ULP for log/log2/log10, within the documented 4-ULP contract);
- * AVX2/AVX-512 words gather invc/logc with hardware gathers while 128-bit
- * words load their two entries through memory (one 16-byte load per lane).
+ * AVX2/AVX-512 with FMA use vector gathers at every word width. Other
+ * x86 targets use a table-free atanh reduction.
  * f32 Strict is the native degree-13 minimax kernel of the shared
  * LogF32StrictFamily (same skeleton and coefficients as the SVE backend;
  * coefficients and the bit-exact simulation live in scripts/
@@ -146,16 +146,14 @@ VECOPS_ALWAYS_INLINE void x86_log_gather_f64(
   }
 #endif
   else {
-    alignas(16) std::int64_t indices[2];
-    std::memcpy(indices, &index.value, sizeof(indices));
-    const auto entry0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
-        &C.table[static_cast<std::size_t>(indices[0]) >> 1]));
-    const auto entry1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(
-        &C.table[static_cast<std::size_t>(indices[1]) >> 1]));
+#if defined(HAS_AVX2)
     invc = NativeWordVec<Tag>{
-        _mm_castsi128_pd(_mm_unpacklo_epi64(entry0, entry1))};
+        _mm_i64gather_pd(&C.table[0].invc, index.value, 8)};
     logc = NativeWordVec<Tag>{
-        _mm_castsi128_pd(_mm_unpackhi_epi64(entry0, entry1))};
+        _mm_i64gather_pd(&C.table[0].logc, index.value, 8)};
+#else
+    static_assert(sizeof(Raw) != 16, "This log kernel requires hardware gather");
+#endif
   }
 }
 
@@ -249,6 +247,38 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f64_poly_core(
 }
 
 /**
+ * Strict table-free f64 log for x86 without vector gather or FMA.
+ * The exact r=z-1 reduction keeps |s=r/(2+r)| <= 0.172.
+ * Reconstruct 2*s as r-s*r to keep the leading term exact near x=1.
+ */
+template <const LogF64PolyFamily& C, FloatingTag Tag>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f64_no_gather(
+    Tag tag, NativeWordVec<Tag> x) {
+  constexpr IndexTag<Tag> itag{};
+  const auto bits = bitcast(itag, x);
+  const auto offset = sub(
+      itag, bits, fill_word(itag, std::int64_t{0x3fe6a09e667f3bcd}));
+  const auto n = x86_log_index_to_float(tag, shr(itag, offset, 52));
+  const auto z = bitcast(tag, sub(itag, bits, bit_and(
+      itag, offset, fill_word(itag, ~std::int64_t{0xfffffffffffff}))));
+  const auto r = sub(tag, z, fill_word(tag, 1.0));
+  const auto s = div(tag, r, add(tag, r, fill_word(tag, 2.0)));
+  const auto s2 = mul(tag, s, s);
+  auto p = fill_word(tag, 1.0 / 21.0);
+  [&]<std::size_t... I>(std::index_sequence<I...>) VECOPS_INLINE_LAMBDA {
+    ((p = fmadd(tag, s2, p, fill_word(tag, 1.0 / (19 - 2 * I)))), ...);
+  }(std::make_index_sequence<9>{});
+  const auto correction = mul(
+      tag, s, fmsub(tag, s2, add(tag, p, p), r));
+  const auto low = fmadd(tag, n, fill_word(tag, 0x1.a39ef35793c76p-33),
+                        correction);
+  const auto high = fmadd(tag, n, fill_word(tag, 0x1.62e42fee00000p-1), r);
+  const auto result = add(tag, high, low);
+  if constexpr (C.scale == 1.0) return result;
+  else return mul(tag, result, fill_word(tag, C.scale));
+}
+
+/**
  * Marks lanes outside the plain kernel domain: x below the smallest normal
  * (zero, subnormals, all negatives), x above the largest finite (+inf), and
  * NaN (which fails both ordered tests and is caught by the self-inequality).
@@ -267,7 +297,7 @@ VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_log_special_mask(
 }
 
 /** Tails: subnormals renormalized by 2^52, constants for 0/inf/NaN. */
-template <const LogF64Family& C, FloatingTag Tag>
+template <const LogF64Family& C, const LogF64PolyFamily& C2, FloatingTag Tag>
 VECOPS_NOINLINE NativeWordVec<Tag> x86_log_f64_special(
     Tag tag, NativeWordVec<Tag> x, NativeWordMask<Tag> special) {
   using T = ElementOf<Tag>;
@@ -280,7 +310,11 @@ VECOPS_NOINLINE NativeWordVec<Tag> x86_log_f64_special(
   // result through the final blend, so one masked multiply covers all.
   const auto scaled = blend(
       tag, x, special, mul(tag, x, fill_word(tag, T(0x1p52))));
+#if defined(HAS_AVX2) && defined(HAS_FMA)
   auto y = x86_log_f64_table_core<C>(tag, scaled);
+#else
+  auto y = x86_log_f64_no_gather<C2>(tag, scaled);
+#endif
   auto corr = blend(
       tag, fill_word(tag, std::numeric_limits<T>::quiet_NaN()), is_sub,
       fill_word(tag, T(C.sub)));
@@ -296,10 +330,14 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f64(
     Tag tag, NativeWordVec<Tag> x) {
   const auto special = x86_log_special_mask(tag, x);
   if (x86_mask_word_any<Tag>(special))
-    return x86_log_f64_special<C>(tag, x, special);
-  if constexpr (Tier == Accuracy::Strict)
+    return x86_log_f64_special<C, C2>(tag, x, special);
+  if constexpr (Tier == Accuracy::Strict) {
+#if defined(HAS_AVX2) && defined(HAS_FMA)
     return x86_log_f64_table_core<C>(tag, x);
-  else
+#else
+    return x86_log_f64_no_gather<C2>(tag, x);
+#endif
+  } else
     return x86_log_f64_poly_core<C2, Tier>(tag, x);
 }
 
@@ -321,7 +359,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f32_poly_core(
   constexpr std::int32_t kOff = std::int32_t{0x3f2aaaab};
   const auto bits = bitcast(itag, x);
   const auto u_off = sub(itag, bits, fill_word(itag, kOff));
-  const auto k_int = [&] {
+  const auto k_int = [&]() VECOPS_INLINE_LAMBDA {
     const auto shifted = shr(itag, u_off, 23);
     if constexpr (KBias == 0)
       return shifted;
@@ -377,7 +415,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f32_strict_core(
   constexpr std::int32_t kOff = std::int32_t{0x3f3504f3}; // fl32(1/sqrt2)
   const auto bits = bitcast(itag, x);
   const auto u_off = sub(itag, bits, fill_word(itag, kOff));
-  const auto k_int = [&] {
+  const auto k_int = [&]() VECOPS_INLINE_LAMBDA {
     const auto shifted = shr(itag, u_off, 23);
     if constexpr (KBias == 0)
       return shifted;
@@ -432,7 +470,7 @@ VECOPS_NOINLINE NativeWordVec<Tag> x86_log_f32_special(
   const auto is_inf = cmpeq(tag, x, fill_word(tag, inf));
   const auto scaled = blend(
       tag, x, special, mul(tag, x, fill_word(tag, T(0x1p23))));
-  const auto y = [&] {
+  const auto y = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Tier == Accuracy::Strict)
       return x86_log_f32_strict_core<log_f32_strict_family<Base>(), 23>(
           tag, scaled, special);

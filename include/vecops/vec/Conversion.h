@@ -55,6 +55,11 @@ namespace vecops::vec {
 /**
  * Converts vector elements under orthogonal layout, value, and population
  * policies. The defaults are cvt::ordered and cvt::saturate.
+ * An unmasked value conversion between identical complete Tags returns the
+ * input directly at compile time, preserving the vector's bits. Callers can
+ * use convert(to, from, value) uniformly when the Tags might be identical.
+ * Identical Tags still use the ordinary option rules. A masked conversion
+ * still applies its inactive-lane policy.
  *
  * Ordered conversion sets output lane i from input lane i. Unordered permits
  * a stable backend-native permutation with a compositional contract. It is
@@ -76,6 +81,14 @@ namespace vecops::vec {
  * widening lane conversion rejects population options. The explicit source
  * Tag is required because Vec representation alone loses subword shape.
  *
+ * For ordered floating-point-to-integer conversion,
+ * `opt::assume(cvt::fits_destination)` promises that truncation toward zero
+ * yields a representable integer for each active lane. This excludes NaNs
+ * and infinities and permits negative fractions whose truncation is zero
+ * for unsigned destinations. Debug builds validate active input lanes.
+ * Ordered f32-to-bf16 conversion accepts `opt::fp::subnormals<Preserve>`
+ * for gradual conversion, independently of the backend's bf16 instruction.
+ *
  * @see load_convert, store_convert for memory-side conversions.
  * @see bitcast for reinterpretation without conversion.
  */
@@ -85,8 +98,17 @@ template <VectorTag ToTag, VectorTag FromTag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<ToTag> ConvertOp::operator()(
     ToTag to, FromTag from, Vec<FromTag> value,
     Options&&... options) const {
-  return details::execute(
-      *this, to, from, value, std::forward<Options>(options)...);
+#ifndef NDEBUG
+  if constexpr (details::conversion_fits_destination_v<Options...>)
+    details::validate_conversion_assumption(to, from, value, options...);
+#endif
+  if constexpr (std::same_as<ToTag, FromTag> &&
+                !details::conversion_is_masked_v<Options...>) {
+    return value;
+  } else {
+    return details::execute(
+        *this, to, from, value, std::forward<Options>(options)...);
+  }
 }
 
 /**
@@ -94,6 +116,8 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> ConvertOp::operator()(
  * logical lanes. Output lane i equals input lane i. Both Tags must describe
  * the same fixed or scalable logical lane shape; the explicit source Tag is
  * required because a Mask does not encode its element type or logical extent.
+ * The result contains a predicate for the destination's logical lane extent.
+ * Backends may clear physical tail bits even when the two Tags are identical.
  */
 template <VectorTag ToTag, VectorTag FromTag>
   requires (details::valid_mask_conversion<ToTag, FromTag>())

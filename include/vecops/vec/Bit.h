@@ -130,7 +130,16 @@ VECOPS_VEC_DECLARE_BIT_COUNT(CountTrailingOneOp);
 //    Bit shifts: shl, shr                                        //
 /* **************************************************************************** */
 
+// Reject metadata that has no immediate overload before it can implicitly
+// convert to int. A valid Const<N> has a more specialized exact match.
 struct BitShiftLeftOp {
+  template <IntegerTag Tag, meta::ValueType Count, typename... Options>
+  Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;
+
+  template <IntegerTag Tag, meta::ValueType Count>
+    requires (details::multi_word_tag_v<Tag>)
+  NativeWordVec<Tag> operator()(Tag, NativeWordVec<Tag>, Count) const = delete;
+
   template <IntegerTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, int count) const;
@@ -205,6 +214,13 @@ struct BitShiftLeftOp {
 };
 
 struct BitShiftRightOp {
+  template <IntegerTag Tag, meta::ValueType Count, typename... Options>
+  Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;
+
+  template <IntegerTag Tag, meta::ValueType Count>
+    requires (details::multi_word_tag_v<Tag>)
+  NativeWordVec<Tag> operator()(Tag, NativeWordVec<Tag>, Count) const = delete;
+
   template <IntegerTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, int count) const;
@@ -284,6 +300,12 @@ struct BitShiftRightOp {
 
 #define VECOPS_VEC_DECLARE_ROTATE(OpType)                                \
   struct OpType {                                                        \
+    template <IntegerTag Tag, meta::ValueType Count, typename... Options> \
+    Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;\
+    template <IntegerTag Tag, meta::ValueType Count>                      \
+      requires (details::multi_word_tag_v<Tag>)                           \
+    NativeWordVec<Tag> operator()(                                        \
+        Tag, NativeWordVec<Tag>, Count) const = delete;                   \
     template <IntegerTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> value, int count) const;                      \

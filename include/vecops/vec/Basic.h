@@ -369,6 +369,10 @@ struct ShuffleOp {
   }
 };
 
+namespace details {
+struct LocalShufflePatternOp {};
+}
+
 struct LocalShuffleOp {
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
@@ -535,7 +539,7 @@ VECOPS_ALWAYS_INLINE ElementOf<Tag> get_vec_lane_at(
     Tag tag, Vec<Tag> value, nint_t lane) {
   const nint_t word_lanes = native_word_size(tag);
   return visit_runtime_word<Backend>(
-      tag, lane / word_lanes, [&]<nint_t Index>() {
+      tag, lane / word_lanes, [&]<nint_t Index>() VECOPS_INLINE_LAMBDA {
         return execute_word<Index, Backend>(
             GetVecLaneOp{}, tag,
             ::vecops::vec::get_word<Index>(tag, value),
@@ -548,7 +552,7 @@ VECOPS_ALWAYS_INLINE bool get_mask_lane_at(
     Tag tag, Mask<Tag> value, nint_t lane) {
   const nint_t word_lanes = native_word_size(tag);
   return visit_runtime_word<Backend>(
-      tag, lane / word_lanes, [&]<nint_t Index>() {
+      tag, lane / word_lanes, [&]<nint_t Index>() VECOPS_INLINE_LAMBDA {
         return execute_word<Index, Backend>(
             GetMaskLaneOp{}, tag,
             ::vecops::vec::get_word<Index>(tag, value),
@@ -614,7 +618,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> FillOp::operator()(
       "fill accepts at most one merge option");
 
   const auto active_value = fill(tag, value);
-  const auto inactive_value = [&]() -> Vec<Tag> {
+  const auto inactive_value = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (vector_merge_count == 1) {
       return details::find_option<details::IsVectorMergeOption>(
           std::forward<Options>(options)...).value;
@@ -991,7 +995,9 @@ VECOPS_ALWAYS_INLINE Vec<Tag> LocalShuffleOp::operator()(
   static_assert(
       ((Indices >= 0 && Indices < static_cast<int>(sizeof...(Indices))) && ...),
       "local shuffle index is outside its 16-byte block");
-  return (*this)(tag, value, Indices...);
+  alignas(16) static constexpr IndexElement<ElementOf<Tag>> pattern[]{
+      static_cast<IndexElement<ElementOf<Tag>>>(Indices)...};
+  return details::execute(details::LocalShufflePatternOp{}, tag, value, pattern);
 }
 
 /** Runtime-scalar form of the repeating 16-byte local shuffle pattern. */
@@ -1004,16 +1010,11 @@ VECOPS_ALWAYS_INLINE Vec<Tag> LocalShuffleOp::operator()(
   static_assert(
       sizeof...(Indices) == static_cast<std::size_t>(pattern_lanes),
       "local shuffle requires one index per lane in a 16-byte block");
-  const IndexElement<ElementOf<Tag>> pattern[] = {
+  assert(((static_cast<std::uintmax_t>(indices) <
+           static_cast<std::uintmax_t>(pattern_lanes)) && ...));
+  alignas(16) const IndexElement<ElementOf<Tag>> pattern[] = {
       static_cast<IndexElement<ElementOf<Tag>>>(indices)...};
-  auto index_value = fill(IndexTag<Tag>{}, IndexElement<ElementOf<Tag>>{});
-  for (nint_t i = 0; i < size(tag); ++i) {
-    assert(pattern[i % pattern_lanes] >= 0 &&
-           pattern[i % pattern_lanes] < pattern_lanes);
-    index_value = set(
-        IndexTag<Tag>{}, index_value, i, pattern[i % pattern_lanes]);
-  }
-  return (*this)(tag, value, index_value);
+  return details::execute(details::LocalShufflePatternOp{}, tag, value, pattern);
 }
 
 } // namespace vecops::vec

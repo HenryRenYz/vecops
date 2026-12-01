@@ -53,9 +53,9 @@
 namespace vecops::vec::details {
 
 /** True for the tiers that must reproduce subnormals when enabled. */
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 constexpr bool sve_exp_gradual() {
-  return math_preserves_subnormals<Tier>();
+  return math_preserves_subnormals<Tier, P>();
 }
 
 /* **************************************************************************** */
@@ -115,11 +115,9 @@ VECOPS_ALWAYS_INLINE svfloat32_t sve_exp_f32_core(
   // Constant loads must run unpredicated: LD1RW zeroes inactive lanes, which
   // would corrupt the reduction constants under a partial mask.
   const auto lanes = svld1rq_f32(svptrue_b32(), &C.red_hi);
-  const auto z = [&]() -> svfloat32_t {
-    if constexpr (C.unit_step) return svadd_n_f32_x(pg, xc, C.shift);
-    else
-      return svmla_n_f32_x(pg, svdup_n_f32(C.shift), xc, C.log2_base);
-  }();
+  svfloat32_t z;
+  if constexpr (C.unit_step) z = svadd_n_f32_x(pg, xc, C.shift);
+  else z = svmla_n_f32_x(pg, svdup_n_f32(C.shift), xc, C.log2_base);
   const auto n = svsub_n_f32_x(pg, z, C.shift);
   svfloat32_t r;
   if constexpr (C.unit_step) {
@@ -128,12 +126,10 @@ VECOPS_ALWAYS_INLINE svfloat32_t sve_exp_f32_core(
     r = svmls_lane_f32(xc, n, lanes, 0);
     if constexpr (!estimate) r = svmls_lane_f32(r, n, lanes, 1);
   }
-  const auto biased = [&]() -> svfloat32_t {
-    if constexpr (Adjusted) return svsub_f32_x(pg, z, offset);
-    else return z;
-  }();
+  auto biased = z;
+  if constexpr (Adjusted) biased = svsub_f32_x(pg, z, offset);
   const auto scale = svexpa_f32(svreinterpret_u32_f32(biased));
-  const auto poly = [&]() -> svfloat32_t {
+  const auto poly = [&]() VECOPS_INLINE_LAMBDA -> svfloat32_t {
     if constexpr (estimate) {
       if constexpr (C.unit_lead) return r;
       else return svmul_n_f32_x(pg, r, C.lead);
@@ -152,11 +148,11 @@ VECOPS_ALWAYS_INLINE svfloat32_t sve_exp_f32_core(
  * of the normal range and rescales by the same exact power of two
  * afterwards, so the intermediate stays normal however extreme the input is.
  */
-template <const SVEExpF32Family& C, Accuracy Tier>
+template <const SVEExpF32Family& C, Accuracy Tier, MathPolicy P = {}>
 VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_exp_f32_special(
     svbool_t pg, svfloat32_t x) {
   constexpr float flush_bound =
-      sve_exp_gradual<Tier>() ? C.zero_bound : -C.special_bound;
+      sve_exp_gradual<Tier, P>() ? C.zero_bound : -C.special_bound;
   const auto full = svptrue_b32();
   const auto is_negative = svcmplt_n_f32(pg, x, 0.0f);
   const auto offset =
@@ -175,13 +171,13 @@ VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_exp_f32_special(
   return y;
 }
 
-template <const SVEExpF32Family& C, Accuracy Tier, bool NegativeOnly>
+template <const SVEExpF32Family& C, Accuracy Tier, bool NegativeOnly, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat32_t sve_exp_f32(svfloat32_t x, svbool_t pg) {
   const svbool_t special = NegativeOnly
       ? svcmplt_n_f32(pg, x, -C.special_bound)
       : svacgt_n_f32(pg, x, C.special_bound);
   if (svptest_any(special, special))
-    return sve_exp_f32_special<C, Tier>(pg, x);
+    return sve_exp_f32_special<C, Tier, P>(pg, x);
   const svfloat32_t zero = svdup_n_f32(0.0f);
   return sve_exp_f32_core<C, Tier, false>(x, pg, zero);
 }
@@ -244,11 +240,9 @@ template <const SVEExpF64Family& C, Accuracy Tier, bool Adjusted>
 VECOPS_ALWAYS_INLINE svfloat64_t sve_exp_f64_core(
     svfloat64_t xc, svbool_t pg, svfloat64_t offset) {
   constexpr bool estimate = Tier == Accuracy::Estimate;
-  const auto z = [&]() -> svfloat64_t {
-    if constexpr (C.unit_step) return svadd_n_f64_x(pg, xc, C.shift);
-    else
-      return svmla_n_f64_x(pg, svdup_n_f64(C.shift), xc, C.log2_base);
-  }();
+  svfloat64_t z;
+  if constexpr (C.unit_step) z = svadd_n_f64_x(pg, xc, C.shift);
+  else z = svmla_n_f64_x(pg, svdup_n_f64(C.shift), xc, C.log2_base);
   const auto n = svsub_n_f64_x(pg, z, C.shift);
   svfloat64_t r;
   if constexpr (C.unit_step) {
@@ -258,10 +252,8 @@ VECOPS_ALWAYS_INLINE svfloat64_t sve_exp_f64_core(
     r = svmls_lane_f64(xc, n, ln, 0);
     if constexpr (!estimate) r = svmls_lane_f64(r, n, ln, 1);
   }
-  const auto biased = [&]() -> svfloat64_t {
-    if constexpr (Adjusted) return svsub_f64_x(pg, z, offset);
-    else return z;
-  }();
+  auto biased = z;
+  if constexpr (Adjusted) biased = svsub_f64_x(pg, z, offset);
   const auto scale = svexpa_f64(svreinterpret_u64_f64(biased));
   svfloat64_t poly;
   if constexpr (estimate) {
@@ -285,11 +277,11 @@ VECOPS_ALWAYS_INLINE svfloat64_t sve_exp_f64_core(
  * Tails for |x| beyond the FEXPA-safe window, mirroring
  * sve_exp_f32_special with a +/−53 exponent bias.
  */
-template <const SVEExpF64Family& C, Accuracy Tier>
+template <const SVEExpF64Family& C, Accuracy Tier, MathPolicy P = {}>
 VECOPS_SVE_MATH_SPECIAL svfloat64_t sve_exp_f64_special(
     svbool_t pg, svfloat64_t x) {
   constexpr double flush_bound =
-      sve_exp_gradual<Tier>() ? C.zero_bound : -C.special_bound;
+      sve_exp_gradual<Tier, P>() ? C.zero_bound : -C.special_bound;
   const auto full = svptrue_b64();
   const auto is_negative = svcmplt_n_f64(pg, x, 0.0);
   const auto offset =
@@ -307,13 +299,13 @@ VECOPS_SVE_MATH_SPECIAL svfloat64_t sve_exp_f64_special(
   return y;
 }
 
-template <const SVEExpF64Family& C, Accuracy Tier, bool NegativeOnly>
+template <const SVEExpF64Family& C, Accuracy Tier, bool NegativeOnly, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat64_t sve_exp_f64(svfloat64_t x, svbool_t pg) {
   const svbool_t special = NegativeOnly
       ? svcmplt_n_f64(pg, x, -C.special_bound)
       : svacge_n_f64(pg, x, C.special_bound);
   if (svptest_any(special, special))
-    return sve_exp_f64_special<C, Tier>(pg, x);
+    return sve_exp_f64_special<C, Tier, P>(pg, x);
   const svfloat64_t zero = svdup_n_f64(0.0);
   return sve_exp_f64_core<C, Tier, false>(x, pg, zero);
 }
@@ -326,7 +318,7 @@ VECOPS_ALWAYS_INLINE svfloat64_t sve_exp_f64(svfloat64_t x, svbool_t pg) {
  * f16 FEXPA has no float-precision shift trick (the required table index
  * does not survive f16 rounding), so the exponent code is built from the
  * rounded step count as an integer instead. This native path always flushes
- * subnormal results to zero; Strict with VECOPS_PRESERVE_SUBNORMALS widens
+ * subnormal results to zero; gradual Strict widens
  * to the f32 core in the dispatcher below.
  */
 template <Accuracy Tier>
@@ -371,7 +363,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16(svfloat16_t x, svbool_t pg) {
   // Asymmetric tails: the negative side must keep the FEXPA scale normal
   // while the positive side may run up to the saturation edge.
   const float16_t normal_limit = float16_t(-9.704060527839);
-  const svbool_t special = [&] {
+  const svbool_t special = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (NegativeOnly) return svcmplt_n_f16(pg, x, normal_limit);
     else {
       return svorr_b_z(
@@ -455,7 +447,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_family_core(
     if constexpr (C.two_part)
       r = svmla_n_f16_x(pg, r, nf, float16_t::from_bits(C.step_lo));
   }
-  const auto poly = [&]() -> svfloat16_t {
+  const auto poly = [&]() VECOPS_INLINE_LAMBDA -> svfloat16_t {
     if constexpr (estimate)
       return svmul_n_f16_x(pg, r, float16_t::from_bits(C.lead));
     else
@@ -506,7 +498,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_family(
     svfloat16_t x, svbool_t pg) {
   // Asymmetric tails, like the e-base f16 path: the negative side keeps the
   // FEXPA scale normal, the positive side ends at the saturation fixup.
-  const svbool_t special = [&] {
+  const svbool_t special = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (NegativeOnly)
       return svcmplt_n_f16(pg, x, float16_t::from_bits(C.normal_limit));
     else {
@@ -530,7 +522,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_family(
  * build and for every base-2/base-10 f16 evaluation (whose saturation edges
  * are cheaper to inherit from the f32 cores than to re-derive).
  */
-template <const SVEExpF32Family& C, Accuracy Tier, bool NegativeOnly>
+template <const SVEExpF32Family& C, Accuracy Tier, bool NegativeOnly, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_via_f32(svfloat16_t raw) {
   const auto low = svcvt_f32_f16_x(svptrue_b32(), raw);
 #if defined(__ARM_FEATURE_SVE2)
@@ -541,9 +533,9 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_via_f32(svfloat16_t raw) {
   const auto high = svcvt_f32_f16_x(
       svptrue_b32(), svreinterpret_f16_u16(svzip1_u16(odd_value, odd_value)));
 #endif
-  const auto result_low = sve_exp_f32<C, Tier, NegativeOnly>(
+  const auto result_low = sve_exp_f32<C, Tier, NegativeOnly, P>(
       low, svptrue_b32());
-  const auto result_high = sve_exp_f32<C, Tier, NegativeOnly>(
+  const auto result_high = sve_exp_f32<C, Tier, NegativeOnly, P>(
       high, svptrue_b32());
   const auto packed_low = svcvt_f16_f32_z(svptrue_b32(), result_low);
 #if defined(__ARM_FEATURE_SVE2)
@@ -559,9 +551,9 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_exp_f16_via_f32(svfloat16_t raw) {
  * as f32 normals, so the documented Fast/Estimate (and non-preserving
  * Strict) flush contract needs this explicit select.
  */
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat16_t sve_f16_flush_subnormals(svfloat16_t y) {
-  if constexpr (!sve_exp_gradual<Tier>()) {
+  if constexpr (!sve_exp_gradual<Tier, P>()) {
     return svsel_f16(
         svcmplt_n_f16(svptrue_b16(), y, float16_t(6.103515625e-05f)),
         svdup_n_f16(float16_t(0)), y);
@@ -570,32 +562,32 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_f16_flush_subnormals(svfloat16_t y) {
   }
 }
 
-template <ExpBase Base, Accuracy Tier, bool NegativeOnly, FloatingTag Tag>
+template <ExpBase Base, Accuracy Tier, bool NegativeOnly, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_exp_dispatch(
     Tag, NativeWordVec<Tag> value, svbool_t pg) {
   using T = ElementOf<Tag>;
   const auto raw = sve_basic_raw_word(value);
   if constexpr (std::same_as<T, float32_t>) {
     return sve_basic_wrap_word<Tag>(sve_exp_f32<sve_exp_f32_family<Base>(),
-                                    Tier, NegativeOnly>(raw, pg));
+                                    Tier, NegativeOnly, P>(raw, pg));
   } else if constexpr (std::same_as<T, float64_t>) {
     return sve_basic_wrap_word<Tag>(sve_exp_f64<sve_exp_f64_family<Base>(),
-                                    Tier, NegativeOnly>(raw, pg));
+                                    Tier, NegativeOnly, P>(raw, pg));
   } else if constexpr (std::same_as<T, float16_t>) {
     if constexpr (Base == ExpBase::E) {
-      if constexpr (sve_exp_gradual<Tier>()) {
+      if constexpr (sve_exp_gradual<Tier, P>()) {
         return sve_basic_wrap_word<Tag>(
             sve_exp_f16_via_f32<sve_exp_f32_family<Base>(), Tier,
-                                NegativeOnly>(raw));
+                                NegativeOnly, P>(raw));
       }
       return sve_basic_wrap_word<Tag>(sve_exp_f16<Tier, NegativeOnly>(raw, pg));
     } else {
       // The native families always flush; Strict under subnormal
       // preservation widens to the f32 cores like the e-base path.
-      if constexpr (sve_exp_gradual<Tier>()) {
+      if constexpr (sve_exp_gradual<Tier, P>()) {
         return sve_basic_wrap_word<Tag>(
             sve_exp_f16_via_f32<sve_exp_f32_family<Base>(), Tier,
-                                NegativeOnly>(raw));
+                                NegativeOnly, P>(raw));
       } else if constexpr (Base == ExpBase::Base2) {
         return sve_basic_wrap_word<Tag>(
             sve_exp_f16_family<kSVEExpF16B2, Tier, NegativeOnly>(raw, pg));
@@ -608,35 +600,35 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_exp_dispatch(
     // bf16 shares the f32 exponent range, so the f32 core's own flush
     // boundaries already implement the subnormal contract.
     constexpr Accuracy compute_tier =
-        sve_exp_gradual<Tier>() ? Accuracy::Strict : Accuracy::Estimate;
+        sve_exp_gradual<Tier, P>() ? Accuracy::Strict : Accuracy::Estimate;
     const auto low = sve_bf16_to_f32_lo(raw);
     const auto high = sve_bf16_to_f32_hi(raw);
-    return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16(
-        sve_exp_f32<sve_exp_f32_family<Base>(), compute_tier, NegativeOnly>(
+    return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<sve_exp_gradual<Tier, P>()>(
+        sve_exp_f32<sve_exp_f32_family<Base>(), compute_tier, NegativeOnly, P>(
             low, svptrue_b32()),
-        sve_exp_f32<sve_exp_f32_family<Base>(), compute_tier, NegativeOnly>(
+        sve_exp_f32<sve_exp_f32_family<Base>(), compute_tier, NegativeOnly, P>(
             high, svptrue_b32())));
   }
 }
 
-template <ExpBase A, Accuracy Acc, bool NegativeOnly>
+template <ExpBase A, Accuracy Acc, bool NegativeOnly, MathPolicy P = {}>
 struct SVEExpWordImpl {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      ExpOp<A, Acc, NegativeOnly>, Tag tag, NativeWordVec<Tag> value) {
-    return sve_exp_dispatch<A, Acc, NegativeOnly>(
+      ExpOp<A, Acc, NegativeOnly, P>, Tag tag, NativeWordVec<Tag> value) {
+    return sve_exp_dispatch<A, Acc, NegativeOnly, P>(
         tag, value, sve_full_predicate<ElementOf<Tag>>());
   }
 
   template <nint_t Index, FloatingTag Tag, typename Policy>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      ExpOp<A, Acc, NegativeOnly> op, Tag tag, NativeWordVec<Tag> value,
+      ExpOp<A, Acc, NegativeOnly, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
     if constexpr (sizeof(ElementOf<Tag>) >= 4) {
       // The cores are elementwise with no cross-lane interaction, so the
       // mask can predicate the computation directly; only the inactive lanes
       // need the final blend.
-      const auto computed = sve_exp_dispatch<A, Acc, NegativeOnly>(
+      const auto computed = sve_exp_dispatch<A, Acc, NegativeOnly, P>(
           tag, value, sve_basic_raw_word(mask));
       return blend(tag, inactive, mask, computed);
     } else {
@@ -644,16 +636,16 @@ struct SVEExpWordImpl {
       // the cores; sanitize inactive lanes first so the widening (and the
       // special-tail tests inside it) cannot observe stale values.
       return masked_unary_word(
-          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) {
+          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) VECOPS_INLINE_LAMBDA {
             return call<Index>(op, tag, safe);
           });
     }
   }
 };
 
-template <ExpBase A, Accuracy Acc, bool NegativeOnly>
-struct NativeWordImpl<SVEBackend, ExpOp<A, Acc, NegativeOnly>>
-    : SVEExpWordImpl<A, Acc, NegativeOnly> {};
+template <ExpBase A, Accuracy Acc, bool NegativeOnly, MathPolicy P>
+struct NativeWordImpl<SVEBackend, ExpOp<A, Acc, NegativeOnly, P>>
+    : SVEExpWordImpl<A, Acc, NegativeOnly, P> {};
 
 } // namespace vecops::vec::details
 

@@ -11,6 +11,8 @@
  * element conversion using the scalar convert/ wrap_convert utilities.
  */
 
+#include <cassert>
+#include <cmath>
 #include <algorithm>
 
 #include "vecops/vec/details/Basic.h"
@@ -63,13 +65,27 @@ consteval bool valid_conversion_options() {
         is_saturate_option_v<std::remove_cvref_t<Options>> ||
         is_wrap_option_v<std::remove_cvref_t<Options>> ||
         is_unmasked_option_v<std::remove_cvref_t<Options>> ||
+        conversion_fits_destination_v<Options> ||
+        IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
         is_masked_option_for_v<ToTag, Options> ||
         is_vector_population_option_for_v<ToTag, Options>) && ...);
   constexpr bool wraps = option_count_v<IsWrapOption, Options...> == 1;
   constexpr bool lane_layout = option_count_v<IsLaneOption, Options...> == 1;
   constexpr bool ordinary_layout = !lane_layout;
+  constexpr auto assumptions = option_count_v<IsAssumeOption, Options...>;
+  constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
   if constexpr (!supported_options || layout_count > 1 || value_count > 1 ||
-                population_count > 1 || active_count > 1) {
+                population_count > 1 || active_count > 1 ||
+                assumptions > 1 || subnormals > 1) {
+    return false;
+  } else if constexpr (assumptions != 0 &&
+                       (!vec::FloatingTag<FromTag> || !std::integral<To> ||
+                        lane_layout || option_count_v<IsUnorderedOption, Options...>)) {
+    return false;
+  } else if constexpr (subnormals != 0 &&
+                       !(preserves_subnormals_v<Options...> &&
+                         std::same_as<From, float32_t> && std::same_as<To, bfloat16_t> &&
+                         !lane_layout && !option_count_v<IsUnorderedOption, Options...>)) {
     return false;
   } else if constexpr (
       wraps && !(std::integral<From> && std::integral<To> &&
@@ -108,6 +124,25 @@ inline constexpr bool conversion_uses_lane_v =
 template <typename... Options>
 inline constexpr bool conversion_is_masked_v =
     option_count_v<IsMaskedOption, Options...> == 1;
+
+#ifndef NDEBUG
+template <VectorTag ToTag, VectorTag FromTag, typename... Options>
+VECOPS_ALWAYS_INLINE void validate_conversion_assumption(
+    ToTag to, FromTag from, Vec<FromTag> value, Options&&... options) {
+  using To = ElementOf<ToTag>;
+  const auto end = std::ldexp(1.0L, std::numeric_limits<To>::digits);
+  const auto check = [end](ElementOf<FromTag> input) VECOPS_INLINE_LAMBDA {
+    const auto x = std::trunc(widen_fp_for_contract(input));
+    assert(x >= (std::is_signed_v<To> ? -end : 0.0L) && x < end);
+  };
+  if constexpr (conversion_is_masked_v<Options...>) {
+    const auto mask = convert(from, to, find_option<IsMaskedOption>(options...).value);
+    debug_check_active_lanes(from, value, size(from), check, opt::masked(mask));
+  } else {
+    debug_check_active_lanes(from, value, size(from), check, opt::unmasked);
+  }
+}
+#endif
 
 template <typename... Options>
 consteval int conversion_lane_phase() {

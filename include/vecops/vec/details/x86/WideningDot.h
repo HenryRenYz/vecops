@@ -16,7 +16,7 @@ namespace vecops::vec::details {
 
 template <typename To, typename From1, typename From2>
 inline constexpr bool x86_has_native_widening_dot_v =
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
     (std::same_as<To, float32_t> &&
      std::same_as<From1, bfloat16_t> &&
      std::same_as<From2, bfloat16_t>) ||
@@ -41,7 +41,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<ToTag> x86_widening_dot_word(
   using From2 = ElementOf<FromTag2>;
   using Raw = decltype(c.value);
 
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
   if constexpr (
       std::same_as<To, float32_t> &&
       std::same_as<From1, bfloat16_t> &&

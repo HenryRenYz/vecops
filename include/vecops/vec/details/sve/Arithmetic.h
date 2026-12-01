@@ -101,7 +101,7 @@ VECOPS_ALWAYS_INLINE svbfloat16_t sve_bfloat16_binary(
 VECOPS_ALWAYS_INLINE svbfloat16_t sve_bfloat16_clamp(
     svbfloat16_t value, svbfloat16_t lower, svbfloat16_t upper) {
   const auto clamp_part = [](svfloat32_t input, svfloat32_t low,
-                             svfloat32_t high) {
+                             svfloat32_t high) VECOPS_INLINE_LAMBDA {
     const auto full = svptrue_b32();
     return svmin_f32_x(full, svmax_f32_x(full, input, low), high);
   };
@@ -365,6 +365,43 @@ struct NativeWordImpl<SVEBackend, SaturatedSubOp>
 
 template <>
 struct NativeWordImpl<SVEBackend, MulOp> : SVEArithmeticWordImpl<MulOp> {};
+
+template <>
+struct NativeWordImpl<SVEBackend, MulHiOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      MulHiOp, Tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b) {
+    return sve_basic_wrap_word<Tag>(
+        svmulh_x(svptrue_b8(), sve_basic_raw_word(a), sve_basic_raw_word(b)));
+  }
+
+  template <nint_t Index, VectorTag Tag, typename Policy>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      MulHiOp, Tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b,
+      NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
+    const auto raw_a = sve_basic_raw_word(a);
+    const auto raw_b = sve_basic_raw_word(b);
+    if constexpr (std::same_as<Policy, PreserveArithmeticInactive>)
+      return sve_basic_wrap_word<Tag>(svmulh_m(mask, raw_a, raw_b));
+    else if constexpr (std::same_as<Policy, ZeroArithmeticInactive>)
+      return sve_basic_wrap_word<Tag>(svmulh_z(mask, raw_a, raw_b));
+    else
+      return sve_basic_wrap_word<Tag>(svsel(
+          mask, svmulh_x(mask, raw_a, raw_b), sve_basic_raw_word(inactive)));
+  }
+};
+
+template <>
+struct NativeWordImpl<SVEBackend, MulLoHiOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE void call(
+      MulLoHiOp, Tag tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b,
+      NativeWordVec<Tag>& lo, NativeWordVec<Tag>& hi) {
+    lo = mul(tag, a, b);
+    hi = mul_hi(tag, a, b);
+  }
+};
+
 template <>
 struct NativeWordImpl<SVEBackend, DivOp> : SVEArithmeticWordImpl<DivOp> {};
 template <>
@@ -789,6 +826,20 @@ template <>
 struct NativeWordImpl<SVEBackend, FnmaddOp> : SVEFmaWordImpl<FnmaddOp> {};
 template <>
 struct NativeWordImpl<SVEBackend, FnmsubOp> : SVEFmaWordImpl<FnmsubOp> {};
+
+template <typename Op, VectorTag Tag, typename... Words>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> bf16_gradual_word(
+    Op op, Tag, Words... input) {
+  using FloatTag = ScalableTag<float32_t>;
+  const auto low = execute_word<0, SVEBackend>(
+      op, FloatTag{}, sve_basic_wrap_word<FloatTag>(
+          sve_bf16_to_f32_lo(sve_basic_raw_word(input)))...);
+  const auto high = execute_word<0, SVEBackend>(
+      op, FloatTag{}, sve_basic_wrap_word<FloatTag>(
+          sve_bf16_to_f32_hi(sve_basic_raw_word(input)))...);
+  return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<true>(
+      sve_basic_raw_word(low), sve_basic_raw_word(high)));
+}
 
 } // namespace vecops::vec::details
 

@@ -43,12 +43,13 @@ def compiled(request, tmp_path_factory):
     pytest.skip("requires AVX512 BF16 grouped-dot instruction")
   bf16 = pytest.importorskip("ml_dtypes").bfloat16
   root = tmp_path_factory.mktemp("private-widening-bf16")
-  preserve = request.param
   compiler = make_compiler(
     jobs=1, cache_dir=root / "cache", build_dir=root / "build",
-    cflags=["-DVECOPS_PRESERVE_SUBNORMALS=1"] if preserve else [],
   )
-  kernel = T.compile(template(), compiler=compiler)
+  preserve = request.param
+  kernel = T.compile(
+    template(), compiler=compiler, pass_options={"cpu_preserve_bf16_dot_subnormals": preserve},
+  )
   return kernel, bf16, preserve
 
 
@@ -100,17 +101,14 @@ def test_private_grouped_bf16_active_nan_and_infinities(compiled):
 
 def test_private_grouped_bf16_subnormal_policy(compiled):
   kernel, bf16, preserve = compiled
-  # The preserve build's generic FP32 path still obeys the caller's FP state.
-  # Skip this precision check if that thread already flushes FP32 inputs.
-  if np.float32(2.0 ** -133) * np.float32(1) == 0:
+  if preserve and np.float32(2.0 ** -133) * np.float32(1) == 0:
     pytest.skip("caller FP environment flushes FP32 subnormal inputs")
   minimum = np.asarray([1], dtype=np.uint16).view(bf16)[0]
   for k in (1, 3, 17):
     a, b, c, guarded = arguments(bf16, k, 2)
     a[:] = minimum
     b[:, 0], b[:, 1] = 2.0 ** 100, -(2.0 ** 100)
-    # BF16 dot flushes its subnormal inputs. The preserve build disables that
-    # ISA specialization and retains this exactly representable normal sum.
+    # The typed option selects the gradual FP32 multiply-add path.
     expected = k * (2.0 ** -33) if preserve else 0
     invoke(kernel, a, b, c, guarded)
     np.testing.assert_array_equal(c, np.asarray([[expected, -expected]], dtype=np.float32))

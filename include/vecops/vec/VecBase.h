@@ -22,17 +22,6 @@
 
 namespace vecops::vec {
 
-/**
- * Stable alignment used by shared workspaces and temporary buffers.
- *
- * Derived from the active SIMD width. When SIMD_WIDTH is negative (SVE), the
- * width is unknown at compile time so a fixed 64-byte alignment is used as a
- * conservative lower bound. Otherwise the alignment is max(SIMD_WIDTH/8, 8)
- * to ensure at least 8-byte alignment for 64-bit element types on narrow SIMD.
- */
-inline constexpr nint_t DEFAULT_ALIGNMENT =
-    SIMD_WIDTH < 0 ? 64 : (SIMD_WIDTH / 8 < 8 ? 8 : SIMD_WIDTH / 8);
-
 namespace details {
 
 template <VectorTag Tag>
@@ -217,16 +206,20 @@ VECOPS_ALWAYS_INLINE constexpr nint_t num_words(Tag = {}) {
   return details::CurrentRepresentation<Tag>::word_count;
 }
 
-/**
- * Required byte alignment for an aligned memory access.
- *
- * Formula: native_word_size(tag) * sizeof(ElementOf<Tag>). This is the
- * natural alignment of one physical SIMD word.
+/** Bytes occupied by one physical backend word of this Tag.
+ * The value can depend on the current execution mode on sizeless SVE.
+ */
+template <VectorTag Tag>
+VECOPS_ALWAYS_INLINE constexpr nint_t native_word_bytes(Tag tag = {}) {
+  return native_word_size(tag) * static_cast<nint_t>(sizeof(ElementOf<Tag>));
+}
+
+/** Base-address promise made by the explicit mem::aligned option.
+ * This word-boundary contract is independent of cache and allocation policy.
  */
 template <VectorTag Tag>
 VECOPS_ALWAYS_INLINE constexpr nint_t memory_alignment(Tag tag = {}) {
-  return native_word_size(tag) *
-      static_cast<nint_t>(sizeof(ElementOf<Tag>));
+  return native_word_bytes(tag);
 }
 
 /**

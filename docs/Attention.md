@@ -112,8 +112,8 @@ types.
 
 All internal score panels, temporary index maps, and sampling buffers are
 allocated as contiguous Tensor views through `WorkspaceView::allocate_tensor`.
-The workspace applies at least `vec::DEFAULT_ALIGNMENT` to every typed
-allocation, so attention does not carry a private aligned-allocation path.
+Typed workspace storage guarantees the element's natural alignment.
+Backends with stronger instruction requirements declare them at their allocation sites.
 
 ## Compile-time optional operands
 
@@ -133,6 +133,9 @@ and matrix optional operands as `OptionalInputOperandOf<1>` and
 the Matmul atom, block sizes, causal alignment, SDPA strategy, and vector
 exponential accuracy. `ExpAccuracy` defaults to `vec::Accuracy::Fast`; use
 `vec::Accuracy::Strict` when its stronger error contract is required.
+The contract in `vec/Math.h` applies to each `exp_neg` evaluation.
+Attention output accuracy also depends on dot products, reduction order,
+and rounding in the probability and output storage formats.
 
 `SDPAStrategy::automatic` selects an internal strategy once per invocation
 using backend-tuned query/key bounds. `materialized` and `streaming` remain

@@ -115,6 +115,13 @@ an arbitrary policy:
   0 on SVE/NEON, where one complete word is the smallest addressable unit;
   sub-word `P < 0` additionally requires the shrunken lane count to stay
   above zero.
+  > **Known discrepancy (flagged, not resolved here).** The scalable-shape
+  > enumerator in `tests/vec/support/Shapes.h` computes its floor from the
+  > architectural word size (`minimum_scalable_word_bytes / sizeof(T)`) rather
+  > than clamping to `VEC_HW_MIN_POW`, so on x86-512 it can enumerate sub-word
+  > powers below the documented `-2` bound (e.g. `-3`/`-4` for wider element
+  > types). The public Tag contract above is unchanged; reconciling the
+  > enumerator with this bound is a separate decision.
 
 The authoritative macro values per capability tier live in
 `vec/Capabilities.h` (`VEC_WIDTH`, `MAX_VEC_WIDTH`, `VEC_MAX_POW`,
@@ -127,7 +134,8 @@ Related queries (all take `Tag{}` and are `constexpr`):
 | `size(tag)` | Exact logical lane count. |
 | `native_word_size(tag)` | Physical lanes in one backend word. |
 | `num_words(tag)` | Number of physical backend words the Tag spans (multi-word Tags exist, e.g. `ScalableTag<f32, 2>` on AVX-512 is two registers). |
-| `memory_alignment(tag)` | Natural alignment in bytes for `mem::aligned` accesses. |
+| `native_word_bytes(tag)` | Width in bytes of one physical backend word. It can depend on the executing SVE/SME mode. |
+| `memory_alignment(tag)` | Base-address promise made by `mem::aligned`. It uses one physical word and does not specify allocation or cache isolation. |
 | `is_fixed_tag_v` / `is_scalable_tag_v` / `fixed_lanes_v` / `scale_power_v` | Compile-time Tag introspection. |
 | `is_runtime_size_v<Tag>` | True only for scalable Tags whose size depends on runtime SVE vector length. |
 
@@ -340,7 +348,7 @@ usual active + population options.
 | Call | Semantics | Notes |
 |---|---|---|
 | `mwhilelt(tag, a, b)` | `r[i] = (a + i < b)` | The idiomatic tail mask: `mwhilelt(tag, i, n)`. |
-| `mwhilele` / `mwhilegt` / `mwhilege` | analogous `<=`, `>`, `>=` | `mwhilele` treats `b == nint_t::max` as always-true; `mwhilegt` treats it as always-false (overflow guard). |
+| `mwhilele` / `mwhilegt` / `mwhilege` | analogous `<=`, `>`, `>=` | All four evaluate the mathematical comparison `a + i` versus `b` using the same overflow-safe unsigned-distance arithmetic (see the doxygen in `vec/Basic.h`); there is no `nint_t::max` saturation rule. |
 
 **Mask logic** — `mask_and`, `mask_or`, `mask_xor`, `mask_andnot`
 (`(!a) && b`), `mask_not`.
@@ -398,6 +406,8 @@ halves and *produce* a full vector.
 | `clamp(tag, value, lower, upper)` | `min(max(value, lower), upper)` lane-wise | Bounds need not be ordered; floating NaN and signed-zero selection match the active backend's `max` then `min`. Masked calls preserve `value` by default. |
 | `neg` / `abs(tag, v)` | negate / absolute value | `neg` flips only the sign bit (preserves NaN payloads, signed zeros); integer negation is modular; `abs(INT_MIN)` keeps the `INT_MIN` bit pattern; unsigned `abs` is a no-op. |
 | `copysign(tag, magnitude, sign)` | replace only magnitude's sign bit | Floating only; preserves all exponent/significand bits, including NaN payloads and signed zero. |
+| `mul_hi(tag, a, b)` | high half of the exact integer product | all signed and unsigned integer types, using the Tag's signedness |
+| `mul_lohi(tag, a, b, lo, hi)` | both halves of the exact integer product | low half wraps as with `mul`; distinct output vectors can share partial products |
 | `sqrt(tag, v)` | square root | floating only |
 | `rcp` / `rsqrt(tag, v)` | reciprocal / reciprocal sqrt | Math-module ops with accuracy tiers — see [Math](#math-vecmathh); default `Strict` is within 1 ULP. |
 | `fmadd` / `fmsub` / `fnmadd` / `fnmsub(tag, a, b, c)` | `a*b±c` fused family | Native fusion when available; fallback paths may round the product separately (**no single-rounding guarantee**). `fnmsub` fallback preserves IEEE signed zero. Integer lanes wrap. |
@@ -496,6 +506,10 @@ auto m = vec::convert(to_tag, from_tag, mask);           // mask granularity cha
   same lane count; use `Rebind` to change the element in place). Width
   conversion between equal-byte Tags goes through `cvt::lane<P>` instead,
   typically with a `ViewAs` destination:
+- Unmasked value conversions with identical complete Tags return the input
+  at compile time, with its bits intact. Call `convert(to, from, value)`
+  even when the Tags may match. Mask conversions describe logical lanes
+  and may clear unused physical predicate bits.
 - **Layout** (default `cvt::ordered`): ordered maps output lane `i` from
   input lane `i`. `cvt::unordered` permits a stable backend-native
   permutation with a compositional contract: converting `A→B→C` has the same
@@ -614,7 +628,106 @@ Special behavior worth knowing:
   This optimization does not substitute ordinary VL for streaming SVL or
   remove the runtime execution-domain safeguards.
 
+
+### AES (`vec/AES.h`)
+
+`vec::aes::enc_round`, `enc_last`, `dec_round`, `dec_last`, `mix_columns`
+and `inv_mix_columns` act on byte vectors containing complete independent
+128-bit FIPS 197 blocks in their published byte order. Round keys have the
+same byte layout and can vary per block. The default round contract XORs
+the key at the end, with MixColumns or InvMixColumns omitted in the last
+round. Middle decryption keys are preprocessed with InvMixColumns.
+The `vec::aes::before_key` overload uses a leading XOR, allowing full
+SVE2 AES chains to feed a round key directly to AESE/AESD.
+Represent a partial batch as complete blocks, using a smaller Tag or a
+block-aligned masked load and store.
+
+x86 selects AES-NI, VAES, or a register-only implementation according to
+the compile target. A single block can also use the low half of a YMM VAES
+round on a VAES-only target. SVE2 AES uses native round instructions.
+With ordinary SVE and Advanced SIMD AES, the ACLE bridge handles known
+single-block tags and SVE register tables cover the other tags.
+
+`vec::aes::expand_key(key)` accepts `std::array<uint8_t, 16/24/32>` and
+returns the 11/13/15 FIPS 197 encryption round keys, including the initial
+key. It uses AESKEYGENASSIST on AES-NI and AESE-based SubWord in SVE
+builds that also enable Advanced SIMD AES.
+
+Use `aes::before_key, aes::shared_key` on a round call when the same
+16-byte key is repeated across the entire tag. On SVE AES2, two- and
+four-word tags use indexed group AESE/AESD and fused AESEMC/AESDIMC.
+The regular round overloads support distinct per-block keys.
+
+CMake's AVXAES and AVX2AES profiles add AES-NI, and AVX2VAES and
+AVX512VAES cover YMM and ZMM VAES. SVEAES covers the Advanced SIMD bridge,
+SVE2AES selects scalable AES, and SVEAES2 enables multi-vector AES with a
+supporting compiler. Native ARM builds request scalable AES when Linux
+advertises it and the compiler accepts the feature.
+
+
+### Stateless random transforms (`vec/Random.h`)
+
+- `vec::threefry2/4` and `vec::philox2/4` update distinct u32/u64 state
+  vectors in place with the Random123 20- and 10-round functions. Each
+  lane has its own counter and key.
+- `vec::aes_counter` encrypts serialized 16-byte counters with pre-expanded
+  round keys supplied by the caller in ascending round order. The default
+  is 10 rounds. Select 12 or 14 with `vec::opt::random::rounds<N>`.
+  `vec::aes::shared_key` describes a round key repeated across all blocks.
+- `vec::uniform_closed_open` and `vec::uniform_open` produce exact values
+  on [0, 1) and (0, 1) respectively. They use the highest input bits, up
+  to the output's significand width for the closed grid and one fewer bit
+  for the open grid.
+- `vec::box_muller` and `vec::gaussian_inverse_cdf` use the full unsigned
+  width's midpoint grid. The input and output Tags have the same logical
+  lanes. The supported formats are u8/u16/u32/u64 and f16/bf16/f32/f64,
+  subject to backend Tag size limits. Select a tier with
+  `vec::opt::math::accuracy<A>`. The default is Strict.
+
+| Function and output | Strict | Fast | Estimate |
+|---|---|---|---|
+| Box–Muller f32/f64 (per component) | 32 ULP | relative error ≤ 2^-12 | relative error ≤ 2^-7 |
+| Box–Muller f16/bf16 | 1 ULP | 2 ULP | 8 / 4 ULP |
+| Inverse CDF f32/f64 | 2 / 4 ULP | 8 / 32 ULP | absolute error ≤ 2^-12 × max(1, abs(exact)) |
+| Inverse CDF f16/bf16 | 1 ULP | 2 ULP | 4 ULP |
+
+See `Random.h` for the exact input maps, rounding rules and output order.
+
 ### Math (`vec/Math.h`)
+
+#### Compensated and Gaussian functions
+
+`log1p` and `expm1` retain small inputs and the sign of zero.
+`erf` and `erfinv` are odd. `erfc` and `erfcinv` are their
+complementary functions, with an independent tail calculation. `ndtr`
+and `ndtri` are the standard-normal CDF and quantile. The quantile
+returns infinities at probabilities 0/1 and NaN outside [0, 1].
+`erfinv` accepts [-1, 1] and `erfcinv` accepts [0, 2], with infinite
+endpoints. These operations use the standard unary accuracy and masking
+options. Small floats compute at least in f32, then narrow. The new
+functions preserve supported subnormals in the default IEEE mode.
+
+The output error bounds for binary32 and binary64 are:
+
+| Operations | Strict | Fast | Estimate |
+|---|---|---|---|
+| `log1p`, `expm1`, `erf`, `erfc`, `ndtr` | 2 / 4 ULP | relative error ≤ 2^-13 | relative error ≤ 2^-10 |
+| `erfinv`, `erfcinv`, `ndtri` | 2 / 4 ULP | 8 / 32 ULP | absolute error ≤ 2^-12 × max(1, abs(reference)) |
+
+The relative-error rows apply to normal nonzero results. Forward subnormal
+results use the Strict ULP bound in all tiers. Narrow formats have
+1 / 2 / 4 ULP bounds across the three tiers. ULPs count representable steps
+from the correctly rounded output. The contracts assume round-to-nearest
+with gradual underflow. Tiers may share a kernel that satisfies each bound.
+
+`ndtri(tag, centered, tail[, accuracy])` also accepts a centered value
+`p - 0.5` and small tail `min(p, 1 - p)` representing the same probability,
+independently rounded in f32 or f64. This supports integer RNG sources even
+when a single rounded probability loses the distance from an endpoint or
+the center.
+
+#### Exponential, reciprocal, logarithm, and trigonometric families
+
 
 The exponential family covers three bases: `exp` / `exp_neg` (e^x),
 `exp2` / `exp2_neg` (2^x), and `exp10` / `exp10_neg` (10^x), each with the
@@ -627,21 +740,22 @@ fixed-accuracy spellings (`exp_strict`, `exp_fast`, `exp_est`,
 | `Fast` | ≤ 4 ULP |
 | `Estimate` | ≤ 4 ULP or ≤ 0.006 relative |
 
+A finite normal reference result stays finite, including in the top binade.
+
 - Accuracy combines orthogonally with one active option (`masked` / `first` /
   `unmasked`) and the usual population options, in any order.
 - The fixed-accuracy CPOs (`exp_fast`, ...) deliberately **reject** a
   conflicting accuracy option; use the canonical CPO (`exp`, `exp2`, `exp10`)
   when forwarding a template-selected accuracy.
 - The `*_neg` variants assume every active lane is `x <= 0` and skip the
-  overflow test — **positive active lanes have unspecified results**. Defining
-  `VECOPS_MATH_ASSUME_VALID_INPUTS` additionally skips NaN propagation on
-  these paths.
-- The default build flushes subnormal outputs in every tier. With
-  `VECOPS_PRESERVE_SUBNORMALS` defined, Strict preserves them. This contract
-  applies to the output storage format, including widened fp16/bf16 paths.
-  Fast/Estimate always flush them.
-  Hardware FTZ/DAZ is a separate caller-controlled mode and can suppress
-  gradual results even in a preserving build.
+  overflow test. Positive active lanes have unspecified results.
+- Exponential calls accept `opt::assume(fp::no_nan)` to elide NaN handling
+  where the backend has a cheaper specialization.
+- The default flushes subnormal outputs in every tier. Strict can select
+  gradual output with `opt::fp::subnormals<fp::Subnormals::Preserve>`.
+  The output storage format determines the threshold. Fast and Estimate
+  always flush. Hardware FTZ/DAZ can suppress gradual floating-point
+  computation independently of the call option.
 
 Implementation notes: the SVE backend derives all bases from the Arm
 optimized-routines SVE exp kernels (FEXPA table + shared reduction
@@ -680,8 +794,8 @@ back to IEEE `1/x` / `1/sqrt(x)` on tiers lacking FMA or estimates.
 Special inputs are **tier-independent**: `rcp(+-0) = +-inf`,
 `rcp(+-inf) = +-0` with the input's sign, `rsqrt(+-0) = +inf`,
 `rsqrt(+inf) = +0`, `rsqrt(x < 0) = NaN` (including `-inf`), and NaN
-propagates. rcp's Strict tier produces gradual subnormal results under
-`VECOPS_PRESERVE_SUBNORMALS` (rcp of huge magnitudes); Fast/Estimate flush
+propagates. For huge magnitudes, Strict `rcp` can produce gradual subnormal
+results with `opt::fp::subnormals<fp::Subnormals::Preserve>`. Fast and Estimate flush
 them to signed zero. The output storage format determines flushing, even
 when fp16/bf16 compute through fp32. Stored output bits follow this contract
 independently of hardware flush mode; enabling that mode may also suppress
@@ -727,23 +841,19 @@ correction folded into the extracted exponent as an integer bias on the
 f32/f16 polynomial kernels), zero, negatives, `+inf`, and NaN. Special
 inputs are tier-independent: `log(+-0) = -inf`, `log(+inf) = +inf`,
 `log(x < 0) = NaN` (including `-inf`), `log(1) = +0` exactly, NaN
-propagates. Log outputs are never subnormal, so the
-`VECOPS_PRESERVE_SUBNORMALS` build modes differ only in accuracy. On
-SVE, f16 Fast/Estimate run native half-precision kernels of the same
+propagates. Log outputs are never subnormal. On SVE, f16 Fast/Estimate run native half-precision kernels of the same
 skeleton (exhaustively validated over all 65536 bit patterns), while f16
 Strict and bf16 widen through the f32 pipeline: pure f16 arithmetic
 cannot absorb one 2^-11 rounding per FMA in the `k*log_b(2) + log_b(z)`
 cancellation band, so the 1-ULP class rides the native f32 kernel and
 narrows once.
 
-The x86 backend evaluates the same shared-constant kernels as SVE
-(`vec/details/Math.h` owns the tables and polynomial coefficients, so
-both vector backends and all three bases run identical instruction
-sequences with matching throughput): f64 Strict is the
-optimized-routines table kernel with AVX2/AVX-512 hardware gathers for
-the `invc`/`logc` pairs (128-bit words load each entry with one
-16-byte load and unpack the halves), f32 Strict is the native
-degree-13 kernel, and Fast/Estimate are the shared Taylor kernels.
+The vector backends share the tables and polynomial coefficients in
+`vec/details/Math.h`. For f64 Strict, x86 with AVX2 and FMA uses the
+optimized-routines table kernel, including hardware gathers for the
+`invc`/`logc` pairs in 128-bit words. Other x86 targets use a table-free
+atanh reduction. f32 Strict is the native degree-13 kernel. Fast and
+Estimate use the shared Taylor kernels.
 Special routines mirror the SVE structure — f64 renormalizes subnormal
 lanes by 2^52 with the additive correction, f32 folds the correction
 into the extracted exponent as an integer bias on the renormalized
@@ -800,6 +910,52 @@ Fast/Estimate operation; large arguments and sensitive tangent poles retain a
 paired-f32 fallback. `sincos` and `sincospi` share one reduction and evaluate
 both components together. The f16 Fast/Estimate contracts are exhaustively
 checked over all 65536 input bit patterns.
+
+#### Caller-supplied input guarantees
+
+```cpp
+const auto strict = vec::opt::fp::subnormals<vec::fp::Subnormals::Preserve>;
+const auto y = vec::exp(tag, x, vec::opt::assume(vec::fp::no_nan), strict);
+const auto z = vec::sin(
+    tag, x, vec::opt::assume(vec::fp::interval<-4, 4>));
+const auto q = vec::convert(
+    int_tag, tag, x, vec::opt::assume(vec::cvt::fits_destination));
+```
+
+- Each call accepts one `opt::assume(...)` pack with one or more facts.
+  `fp::no_nan` allows infinities. `fp::finite` excludes infinities and NaNs.
+  `fp::interval<Lo, Hi, Ends>` describes an exact finite interval in input
+  units. It is closed by default. `fp::Endpoints` also provides `Open`,
+  `LeftOpen`, and `RightOpen`. Endpoints accept exact binary constants such
+  as `fp::dyadic<1, -2>` for ¼. Multiple intervals are intersected and an
+  empty intersection is a compile error.
+- Facts apply to logical active input lanes. With assertions enabled, the
+  entry point checks those lanes. With `NDEBUG`, a violated assumption has
+  unspecified results and adds no validation loop to the generated code.
+  The assumptions preserve the chosen accuracy tier and its error contract
+  for admissible inputs.
+- Exponentials accept the floating-point facts. x86 can omit the explicit
+  NaN selection. Trigonometric calls accept the same facts. On x86 and
+  SVE, an interval contained in `[-8, 8]` can remove the wide radian range
+  checks and large-argument repair. The native f16 paths may still widen
+  values near a pole or outside their narrower hardware approximation
+  interval. Pi-scaled functions interpret the interval in units of π and
+  keep their integer/half-integer behavior. Strict x86 keeps repair near
+  roots and poles.
+- `cvt::fits_destination` applies to ordered floating-point-to-integer
+  `convert`. For each active lane, truncation toward zero must be
+  representable in the destination. It permits `-0.5` for unsigned output
+  because truncation yields zero. Hardware with a matching truncating
+  instruction can omit saturation. Other backends or shapes can use
+  the ordinary conversion path.
+- `opt::fp::subnormals<Preserve>` is an output policy, separate from input
+  facts. It also selects gradual bf16 rounding in ordered f32-to-bf16
+  `convert` and contiguous ordered `store_convert`. For bf16 arithmetic
+  and rounding that use f32 internally, it selects gradual packing. BF16
+  trigonometric calls can request the same gradual packing. For bf16-to-f32
+  `widening_dot`, it selects f32 grouped multiply-adds to avoid
+  native dot instructions that flush bf16 input. The underlying arithmetic
+  still obeys the caller's FP state. Use the explicit-source-tag dot overload.
 
 ### Reductions (`vec/Reduction.h`)
 

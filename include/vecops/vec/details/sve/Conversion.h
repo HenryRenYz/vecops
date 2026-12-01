@@ -174,7 +174,7 @@ VECOPS_ALWAYS_INLINE auto sve_convert_same_size(Raw value) {
       static_assert(dispatch_dependent_false<To, From>,
                     "unsupported same-size SVE conversion");
     }
-#if defined(__ARM_FEATURE_SVE_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(__ARM_FEATURE_SVE_BF16)
     const auto lo = svcvt_bf16_f32_x(svptrue_b16(), lo_f32);
     if constexpr (std::same_as<From, float16_t>) {
       return svcvtnt_bf16_f32_x(lo, svptrue_b16(), hi_f32);
@@ -524,20 +524,22 @@ VECOPS_ALWAYS_INLINE auto sve_convert_one_word_raw(Raw value) {
   }
 }
 
-template <bool Wrap = false, VectorTag ToTag, VectorTag FromTag>
+template <bool Wrap = false, bool Preserve = false, VectorTag ToTag, VectorTag FromTag>
 VECOPS_ALWAYS_INLINE Vec<ToTag> sve_convert_vector(
     ToTag to, FromTag from, Vec<FromTag> value) {
   if constexpr (num_words(to) == 1 && num_words(from) == 1) {
     const auto raw = sve_basic_raw_word(value);
-    return sve_basic_wrap_word<ToTag>(
-        sve_convert_one_word_raw<
-            ElementOf<ToTag>, ElementOf<FromTag>, Wrap>(raw));
+    if constexpr (Preserve)
+      return sve_basic_wrap_word<ToTag>(sve_f32_to_bf16_lo<true>(raw));
+    else
+      return sve_basic_wrap_word<ToTag>(sve_convert_one_word_raw<
+          ElementOf<ToTag>, ElementOf<FromTag>, Wrap>(raw));
   } else {
     using ToHalf = Half<ToTag>;
     using FromHalf = Half<FromTag>;
-    const auto lower_value = sve_convert_vector<Wrap>(
+    const auto lower_value = sve_convert_vector<Wrap, Preserve>(
         ToHalf{}, FromHalf{}, lower(from, value));
-    const auto upper_value = sve_convert_vector<Wrap>(
+    const auto upper_value = sve_convert_vector<Wrap, Preserve>(
         ToHalf{}, FromHalf{}, upper(from, value));
     return concat(to, lower_value, upper_value);
   }
@@ -752,7 +754,7 @@ VECOPS_ALWAYS_INLINE auto sve_convert_lane_ratio2_narrow_raw(
       return svcvtnt_f16_f32_m(fallback, svptrue_b32(), wide);
   } else if constexpr (std::same_as<To, bfloat16_t>) {
     const auto wide = sve_convert_same_size<float32_t, From>(value);
-#if defined(__ARM_FEATURE_SVE_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(__ARM_FEATURE_SVE_BF16)
     if constexpr (Phase == 0)
       return svcvt_bf16_f32_m(fallback, svptrue_b32(), wide);
     else
@@ -784,7 +786,7 @@ VECOPS_ALWAYS_INLINE auto sve_convert_lane_ratio2_narrow_raw(
         // inactive top half is a sign/zero extension, not the public lane
         // population. Select at the source granularity to retain only the
         // bottom destination lane and restore the requested fallback above it.
-        const auto bottom_lanes = [] {
+        const auto bottom_lanes = []() VECOPS_INLINE_LAMBDA {
           if constexpr (sizeof(From) == 2) return svptrue_b16();
           else if constexpr (sizeof(From) == 4) return svptrue_b32();
           else return svptrue_b64();
@@ -1008,7 +1010,7 @@ struct NativeImpl<SVEBackend, ConvertOp, ToTag> {
       } else if constexpr (unordered_layout) {
         return sve_convert_unordered<wraps>(to, from, value);
       } else {
-        return sve_convert_vector<wraps>(to, from, value);
+        return sve_convert_vector<wraps, preserves_subnormals_v<Options...>>(to, from, value);
       }
     }();
     if constexpr (masked) {

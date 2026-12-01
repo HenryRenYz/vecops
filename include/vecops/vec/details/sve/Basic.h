@@ -1054,7 +1054,7 @@ struct NativeImpl<SVEBackend, ConcatOp, Tag> {
       const auto upper_u8 = svdup_u8_z(upper_value, 1);
       return construct_mask_words<SVEBackend>(
           tag,
-          [&]<nint_t Index>(Tag) -> NativeWordMask<Tag> {
+          [&]<nint_t Index>(Tag) VECOPS_INLINE_LAMBDA -> NativeWordMask<Tag> {
             static_assert(Index == 0 || Index == 1);
             if constexpr (Index == 0) {
               const auto prefix = svwhilelt_b8_u64(
@@ -1524,6 +1524,25 @@ struct NativeWordImpl<SVEBackend, LocalShuffleOp> {
     else if constexpr (sizeof(T) == 4) VECOPS_VEC_SVE_LOCAL_SHUFFLE_WIDTH(32)
     else VECOPS_VEC_SVE_LOCAL_SHUFFLE_WIDTH(64);
 #undef VECOPS_VEC_SVE_LOCAL_SHUFFLE_WIDTH
+  }
+};
+
+template <>
+struct NativeWordImpl<SVEBackend, LocalShufflePatternOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      LocalShufflePatternOp, Tag tag, NativeWordVec<Tag> value,
+      const IndexElement<ElementOf<Tag>>* pattern) {
+    using ITag = IndexTag<Tag>;
+    const auto raw = svld1rq_s8(svptrue_b8(), reinterpret_cast<const int8_t*>(pattern));
+    const auto indices = [&]() VECOPS_INLINE_LAMBDA {
+      if constexpr (sizeof(ElementOf<Tag>) == 1) return raw;
+      else if constexpr (sizeof(ElementOf<Tag>) == 2) return svreinterpret_s16_s8(raw);
+      else if constexpr (sizeof(ElementOf<Tag>) == 4) return svreinterpret_s32_s8(raw);
+      else return svreinterpret_s64_s8(raw);
+    }();
+    return execute_word<Index, SVEBackend>(
+        LocalShuffleOp{}, tag, value, sve_basic_wrap_word<ITag>(indices));
   }
 };
 

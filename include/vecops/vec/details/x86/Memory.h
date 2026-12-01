@@ -233,8 +233,8 @@ VECOPS_ALWAYS_INLINE Raw x86_masked_load_memory_word(
 #endif
   else {
   constexpr nint_t lanes = sizeof(Raw) / sizeof(T);
-  alignas(64) std::array<T, static_cast<std::size_t>(lanes)> values;
-  alignas(64) std::array<unsigned char, sizeof(MaskRaw)> mask_bytes;
+  alignas(x86_native_bytes) std::array<T, static_cast<std::size_t>(lanes)> values;
+  alignas(x86_native_bytes) std::array<unsigned char, sizeof(MaskRaw)> mask_bytes;
   std::memcpy(values.data(), &inactive, sizeof(Raw));
   std::memcpy(mask_bytes.data(), &mask, sizeof(MaskRaw));
   for (nint_t lane = 0; lane < lanes; ++lane) {
@@ -333,8 +333,8 @@ VECOPS_ALWAYS_INLINE void x86_masked_store_memory_word(
 #endif
   else {
   constexpr nint_t lanes = sizeof(Raw) / sizeof(T);
-  alignas(64) std::array<T, static_cast<std::size_t>(lanes)> values;
-  alignas(64) std::array<unsigned char, sizeof(MaskRaw)> mask_bytes;
+  alignas(x86_native_bytes) std::array<T, static_cast<std::size_t>(lanes)> values;
+  alignas(x86_native_bytes) std::array<unsigned char, sizeof(MaskRaw)> mask_bytes;
   std::memcpy(values.data(), &value, sizeof(Raw));
   std::memcpy(mask_bytes.data(), &mask, sizeof(MaskRaw));
   for (nint_t lane = 0; lane < lanes; ++lane) {
@@ -349,7 +349,7 @@ VECOPS_ALWAYS_INLINE void x86_masked_store_memory_word(
 template <VectorTag Tag, typename Gathered>
   requires (sizeof(ElementOf<Tag>) < 4)
 VECOPS_ALWAYS_INLINE Vec<Tag> x86_compact_indexed_subword(Gathered gathered) {
-  const auto packed16 = [&] {
+  const auto packed16 = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Gathered) == 16) {
       return _mm_packus_epi32(gathered, _mm_setzero_si128());
     } else if constexpr (sizeof(Gathered) == 32) {
@@ -376,22 +376,22 @@ VECOPS_ALWAYS_INLINE Raw x86_indexed_subword_offsets(
     Raw indices, const void* pointer, Raw& shifts) {
   const int remainder = static_cast<int>(
       reinterpret_cast<std::uintptr_t>(pointer) & std::uintptr_t{3});
-  const auto fill_value = [=](int value) {
+  const auto fill_value = [=](int value) VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return _mm_set1_epi32(value);
     else if constexpr (sizeof(Raw) == 32) return _mm256_set1_epi32(value);
     else return _mm512_set1_epi32(value);
   };
-  const auto add = [](Raw a, Raw b) {
+  const auto add = [](Raw a, Raw b) VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return _mm_add_epi32(a, b);
     else if constexpr (sizeof(Raw) == 32) return _mm256_add_epi32(a, b);
     else return _mm512_add_epi32(a, b);
   };
-  const auto bit_and = [](Raw a, Raw b) {
+  const auto bit_and = [](Raw a, Raw b) VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return _mm_and_si128(a, b);
     else if constexpr (sizeof(Raw) == 32) return _mm256_and_si256(a, b);
     else return _mm512_and_si512(a, b);
   };
-  const auto shift_left = [](Raw value, int bits) {
+  const auto shift_left = [](Raw value, int bits) VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return _mm_slli_epi32(value, bits);
     else if constexpr (sizeof(Raw) == 32) return _mm256_slli_epi32(value, bits);
     else return _mm512_slli_epi32(value, bits);
@@ -405,7 +405,7 @@ VECOPS_ALWAYS_INLINE Raw x86_indexed_subword_offsets(
   } else {
     const auto at_offset_three = bit_and(
         bit_and(byte_indices, shift_left(byte_indices, 1)), fill_value(2));
-    const auto tail = [&] {
+    const auto tail = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(Raw) == 16)
         return _mm_xor_si128(at_offset_three, fill_value(3));
       else if constexpr (sizeof(Raw) == 32)
@@ -435,7 +435,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_load_indexed_subword_leaf(
           indices.value, pointer, shifts);
   const auto* base = reinterpret_cast<const int*>(
       reinterpret_cast<std::uintptr_t>(pointer) & ~std::uintptr_t{3});
-  const auto gathered = [&] {
+  const auto gathered = [&]() VECOPS_INLINE_LAMBDA {
 #if defined(CPU_CAPABILITY_AVX512)
     if constexpr (sizeof(IndexRaw) == 16)
       return _mm_mmask_i32gather_epi32(
@@ -447,7 +447,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_load_indexed_subword_leaf(
       return _mm512_mask_i32gather_epi32(
           _mm512_setzero_si512(), mask.value, offsets, base, 1);
 #else
-    const auto active = [&] {
+    const auto active = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(ElementOf<Tag>) == 1) {
         if constexpr (sizeof(IndexRaw) == 16)
           return _mm_cvtepi8_epi32(mask.value);
@@ -468,7 +468,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_load_indexed_subword_leaf(
           _mm256_setzero_si256(), base, offsets, active, 1);
 #endif
   }();
-  const auto shifted = [&] {
+  const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(IndexRaw) == 16)
       return _mm_srlv_epi32(gathered, shifts);
     else if constexpr (sizeof(IndexRaw) == 32)
@@ -476,7 +476,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_load_indexed_subword_leaf(
     else
       return _mm512_srlv_epi32(gathered, shifts);
   }();
-  const auto selected = [&] {
+  const auto selected = [&]() VECOPS_INLINE_LAMBDA {
     constexpr int selection = sizeof(ElementOf<Tag>) == 1 ? 0xff : 0xffff;
     if constexpr (sizeof(IndexRaw) == 16)
       return _mm_and_si128(shifted, _mm_set1_epi32(selection));
@@ -845,7 +845,7 @@ VECOPS_ALWAYS_INLINE void x86_store_indexed_native(
           Traits::word_count * IndexChunkTraits::word_count;
 
   if constexpr (directly_partitioned_output) {
-    [&]<std::size_t... OutputIndex>(std::index_sequence<OutputIndex...>) {
+    [&]<std::size_t... OutputIndex>(std::index_sequence<OutputIndex...>) VECOPS_INLINE_LAMBDA {
       ([&]() VECOPS_INLINE_LAMBDA {
         constexpr nint_t output_index =
             static_cast<nint_t>(OutputIndex);

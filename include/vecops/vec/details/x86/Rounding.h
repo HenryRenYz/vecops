@@ -196,15 +196,15 @@ VECOPS_ALWAYS_INLINE Raw x86_round_small_float(Raw value) {
   static_assert(
       std::same_as<T, float16_t> || std::same_as<T, bfloat16_t>);
   const auto expand = []<typename Float>(
-                          Raw input, Float& low, Float& high) {
+                          Raw input, Float& low, Float& high) VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, bfloat16_t>)
       x86_bfloat16_to_float32_pair(input, low, high);
     else
       x86_float16_to_float32_pair(input, low, high);
   };
-  const auto narrow = []<typename Float>(Float low, Float high) -> Raw {
+  const auto narrow = []<typename Float>(Float low, Float high) VECOPS_INLINE_LAMBDA -> Raw {
     if constexpr (std::same_as<T, bfloat16_t>) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
       return x86_float32_pair_to_bfloat16(
           x86_canonicalize_float32_nan(low),
           x86_canonicalize_float32_nan(high));
@@ -215,7 +215,7 @@ VECOPS_ALWAYS_INLINE Raw x86_round_small_float(Raw value) {
       return x86_float32_pair_to_float16(low, high);
     }
   };
-  const auto apply = [](auto part) {
+  const auto apply = [](auto part) VECOPS_INLINE_LAMBDA {
     return x86_round_float<Op, float32_t>(part);
   };
 

@@ -16,13 +16,13 @@ namespace vecops::vec::details {
 template <Element T, typename Raw>
 VECOPS_ALWAYS_INLINE Raw sve_iota_small_float_madd(
     Raw index, Raw step, Raw start) {
-  const auto widen_low = [](Raw value) {
+  const auto widen_low = [](Raw value) VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, bfloat16_t>)
       return sve_bf16_to_f32_lo(value);
     else
       return svcvt_f32_f16_x(svptrue_b32(), value);
   };
-  const auto widen_high = [](Raw value) {
+  const auto widen_high = [](Raw value) VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, bfloat16_t>) {
       return sve_bf16_to_f32_hi(value);
     } else {
@@ -36,7 +36,7 @@ VECOPS_ALWAYS_INLINE Raw sve_iota_small_float_madd(
 #endif
     }
   };
-  const auto compute = [](svfloat32_t a, svfloat32_t b, svfloat32_t c) {
+  const auto compute = [](svfloat32_t a, svfloat32_t b, svfloat32_t c) VECOPS_INLINE_LAMBDA {
     return svmad_f32_x(svptrue_b32(), a, b, c);
   };
   const auto low = compute(widen_low(index), widen_low(step), widen_low(start));
@@ -59,11 +59,11 @@ template <std::integral T>
 VECOPS_ALWAYS_INLINE T sve_iota_word_start(
     T start, T step, nint_t lane_base) {
   using U = std::make_unsigned_t<T>;
-  const U start_bits = [&] {
+  const U start_bits = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(start);
     else return start;
   }();
-  const U step_bits = [&] {
+  const U step_bits = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(step);
     else return step;
   }();

@@ -29,7 +29,7 @@ namespace vecops::vec::details {
 template <LogBase Base, Element T>
 VECOPS_ALWAYS_INLINE T scalar_log_value(T value) {
   const double widened = static_cast<double>(value);
-  const double result = [&] {
+  const double result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Base == LogBase::E) return std::log(widened);
     else if constexpr (Base == LogBase::Base2) return std::log2(widened);
     else return std::log10(widened);

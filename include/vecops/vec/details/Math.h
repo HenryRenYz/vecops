@@ -14,23 +14,23 @@
  * @brief Backend-independent exponential batching and option dispatch.
  */
 
+#include <algorithm>
 #include <bit>
+#include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
+#include "vecops/util/Bitcast.h"
 #include "vecops/vec/details/Arithmetic.h"
 
 namespace vecops::vec::details {
 
-/** Build-level output policy, independent of the caller's FPCR/MXCSR mode. */
-template <Accuracy A>
+/** Whether this math call requests gradual output in the Strict tier. */
+template <Accuracy A, MathPolicy P = {}>
 constexpr bool math_preserves_subnormals() {
-#ifdef VECOPS_PRESERVE_SUBNORMALS
-  return A == Accuracy::Strict;
-#else
-  return false;
-#endif
+  return A == Accuracy::Strict && P.preserve_subnormals;
 }
 
 /**
@@ -41,47 +41,47 @@ constexpr bool math_preserves_subnormals() {
  * Retain its signed-zero and FTZ/DAZ guarantees when optimizing it; the
  * MathSubnormalTest reciprocal cases exercise both hardware modes.
  */
-template <Accuracy A, Element T>
+template <Accuracy A, MathPolicy P = {}, Element T>
 VECOPS_ALWAYS_INLINE T math_flush_subnormal_scalar(T value) {
   static_assert(::vecops::is_float_v<T>);
-  if constexpr (math_preserves_subnormals<A>()) return value;
+  if constexpr (math_preserves_subnormals<A, P>()) return value;
   using Bits = std::conditional_t<sizeof(T) == 8, std::uint64_t,
       std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint16_t>>;
   constexpr int fraction_bits = std::numeric_limits<T>::digits - 1;
   constexpr int exponent_bits = sizeof(T) * 8 - fraction_bits - 1;
   constexpr Bits sign = Bits(1) << (sizeof(T) * 8 - 1);
   constexpr Bits exponent = ((Bits(1) << exponent_bits) - 1) << fraction_bits;
-  const Bits bits = std::bit_cast<Bits>(value);
-  return (bits & exponent) == 0 ? std::bit_cast<T>(Bits(bits & sign)) : value;
+  const Bits bits = ::vecops::bitcast<Bits>(value);
+  return (bits & exponent) == 0 ? ::vecops::bitcast<T>(Bits(bits & sign)) : value;
 }
 
-template <ExpBase Base, Accuracy A, bool NegativeOnly>
-struct EnableElementwiseWordBatching<ExpOp<Base, A, NegativeOnly>>
+template <ExpBase Base, Accuracy A, bool NegativeOnly, MathPolicy P>
+struct EnableElementwiseWordBatching<ExpOp<Base, A, NegativeOnly, P>>
     : std::true_type {};
 
 template <
     typename Backend,
     ExpBase Base,
     Accuracy A,
-    bool NegativeOnly,
+    bool NegativeOnly, MathPolicy P,
     VectorTag Tag>
-struct GenericImpl<Backend, ExpOp<Base, A, NegativeOnly>, Tag>
+struct GenericImpl<Backend, ExpOp<Base, A, NegativeOnly, P>, Tag>
     : UnaryArithmeticGenericImpl<
-          Backend, ExpOp<Base, A, NegativeOnly>, Tag> {};
+          Backend, ExpOp<Base, A, NegativeOnly, P>, Tag> {};
 
-template <Accuracy A>
-struct EnableElementwiseWordBatching<RsqrtOp<A>> : std::true_type {};
+template <Accuracy A, MathPolicy P>
+struct EnableElementwiseWordBatching<RsqrtOp<A, P>> : std::true_type {};
 
-template <Accuracy A>
-struct EnableElementwiseWordBatching<RcpOp<A>> : std::true_type {};
+template <Accuracy A, MathPolicy P>
+struct EnableElementwiseWordBatching<RcpOp<A, P>> : std::true_type {};
 
-template <typename Backend, Accuracy A, VectorTag Tag>
-struct GenericImpl<Backend, RsqrtOp<A>, Tag>
-    : UnaryArithmeticGenericImpl<Backend, RsqrtOp<A>, Tag> {};
+template <typename Backend, Accuracy A, MathPolicy P, VectorTag Tag>
+struct GenericImpl<Backend, RsqrtOp<A, P>, Tag>
+    : UnaryArithmeticGenericImpl<Backend, RsqrtOp<A, P>, Tag> {};
 
-template <typename Backend, Accuracy A, VectorTag Tag>
-struct GenericImpl<Backend, RcpOp<A>, Tag>
-    : UnaryArithmeticGenericImpl<Backend, RcpOp<A>, Tag> {};
+template <typename Backend, Accuracy A, MathPolicy P, VectorTag Tag>
+struct GenericImpl<Backend, RcpOp<A, P>, Tag>
+    : UnaryArithmeticGenericImpl<Backend, RcpOp<A, P>, Tag> {};
 
 template <LogBase Base, Accuracy A>
 struct EnableElementwiseWordBatching<LogOp<Base, A>> : std::true_type {};
@@ -90,21 +90,21 @@ template <typename Backend, LogBase Base, Accuracy A, VectorTag Tag>
 struct GenericImpl<Backend, LogOp<Base, A>, Tag>
     : UnaryArithmeticGenericImpl<Backend, LogOp<Base, A>, Tag> {};
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy A>
-struct EnableElementwiseWordBatching<TrigOp<Kind, Unit, A>>
+template <TrigKind Kind, TrigUnit Unit, Accuracy A, MathPolicy P>
+struct EnableElementwiseWordBatching<TrigOp<Kind, Unit, A, P>>
     : std::true_type {};
 
 template <
     typename Backend, TrigKind Kind, TrigUnit Unit,
-    Accuracy A, VectorTag Tag>
-struct GenericImpl<Backend, TrigOp<Kind, Unit, A>, Tag>
+    Accuracy A, MathPolicy P, VectorTag Tag>
+struct GenericImpl<Backend, TrigOp<Kind, Unit, A, P>, Tag>
     : UnaryArithmeticGenericImpl<
-          Backend, TrigOp<Kind, Unit, A>, Tag> {};
+          Backend, TrigOp<Kind, Unit, A, P>, Tag> {};
 
 template <nint_t Index, nint_t Count, typename Backend,
-          TrigUnit Unit, Accuracy A, FloatingTag Tag>
+          TrigUnit Unit, Accuracy A, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void execute_sincos_words(
-    SinCosOp<Unit, A> op, Tag tag, Vec<Tag> value,
+    SinCosOp<Unit, A, P> op, Tag tag, Vec<Tag> value,
     Vec<Tag>& sin_out, Vec<Tag>& cos_out) {
   NativeWordVec<Tag> sin_word;
   NativeWordVec<Tag> cos_word;
@@ -119,10 +119,10 @@ VECOPS_ALWAYS_INLINE void execute_sincos_words(
 }
 
 /** Multi-word fused batching while keeping the two sizeless outputs separate. */
-template <typename Backend, TrigUnit Unit, Accuracy A, FloatingTag Tag>
-struct GenericImpl<Backend, SinCosOp<Unit, A>, Tag> {
+template <typename Backend, TrigUnit Unit, Accuracy A, MathPolicy P, FloatingTag Tag>
+struct GenericImpl<Backend, SinCosOp<Unit, A, P>, Tag> {
   static VECOPS_ALWAYS_INLINE void call(
-      SinCosOp<Unit, A> op, Tag tag, Vec<Tag> value,
+      SinCosOp<Unit, A, P> op, Tag tag, Vec<Tag> value,
       Vec<Tag>& sin_out, Vec<Tag>& cos_out) {
     constexpr nint_t count =
         RepresentationTraits<Backend, Tag>::word_count;
@@ -133,6 +133,43 @@ struct GenericImpl<Backend, SinCosOp<Unit, A>, Tag> {
   }
 };
 
+#ifndef NDEBUG
+template <typename Fact>
+bool math_fact_holds(long double value) {
+  if constexpr (std::same_as<Fact, fp::NoNaN>)
+    return !std::isnan(value);
+  else if constexpr (std::same_as<Fact, fp::Finite>)
+    return std::isfinite(value);
+  else
+    return (Fact::lower_open ? value > Fact::lower : value >= Fact::lower) &&
+           (Fact::upper_open ? value < Fact::upper : value <= Fact::upper);
+}
+
+template <FloatingTag Tag, typename... Facts, typename... Options>
+void validate_math_facts(Tag tag, Vec<Tag> value, opt::Assume<Facts...>,
+                         const Options&... options) {
+  nint_t count = size(tag);
+  if constexpr (option_count_v<IsFirstOption, Options...> == 1)
+    count = std::min(count, find_option<IsFirstOption>(options...).count);
+  const auto check = [](ElementOf<Tag> value) {
+    assert((math_fact_holds<Facts>(widen_fp_for_contract(value)) && ...));
+  };
+  if constexpr (option_count_v<IsMaskedOption, Options...> == 1)
+    debug_check_active_lanes(
+        tag, value, count, check, find_option<IsMaskedOption>(options...));
+  else
+    debug_check_active_lanes(tag, value, count, check, opt::unmasked);
+}
+
+template <FloatingTag Tag, typename... Options>
+VECOPS_ALWAYS_INLINE void validate_math_assumptions(
+    Tag tag, Vec<Tag> value, const Options&... options) {
+  if constexpr (option_count_v<IsAssumeOption, Options...> == 1)
+    validate_math_facts(
+        tag, value, find_option<IsAssumeOption>(options...), options...);
+}
+#endif
+
 /** Invokes f with every option except the compile-time math-accuracy option. */
 template <typename F>
 VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_math_accuracy(F&& f) {
@@ -142,12 +179,14 @@ VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_math_accuracy(F&& f) {
 template <typename F, typename First, typename... Rest>
 VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_math_accuracy(
     F&& f, First&& first, Rest&&... rest) {
-  if constexpr (is_math_accuracy_option_v<First>) {
+  if constexpr (is_math_accuracy_option_v<First> ||
+                IsAssumeOption<std::remove_cvref_t<First>>::value ||
+                IsSubnormalOption<std::remove_cvref_t<First>>::value) {
     return invoke_without_math_accuracy(
         std::forward<F>(f), std::forward<Rest>(rest)...);
   } else {
     return invoke_without_math_accuracy(
-        [&f, &first]<typename... Tail>(Tail&&... tail) -> decltype(auto) {
+        [&f, &first]<typename... Tail>(Tail&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return std::forward<F>(f)(
               std::forward<First>(first),
               std::forward<Tail>(tail)...);
@@ -167,14 +206,14 @@ VECOPS_ALWAYS_INLINE decltype(auto) invoke_replacing_first(
     F&& f, const Mask& mask, First&& first, Rest&&... rest) {
   if constexpr (is_first_option_v<First>) {
     return invoke_replacing_first(
-        [&f, &mask]<typename... Tail>(Tail&&... tail) -> decltype(auto) {
+        [&f, &mask]<typename... Tail>(Tail&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return std::forward<F>(f)(
               opt::masked(mask), std::forward<Tail>(tail)...);
         },
         mask, std::forward<Rest>(rest)...);
   } else {
     return invoke_replacing_first(
-        [&f, &first]<typename... Tail>(Tail&&... tail) -> decltype(auto) {
+        [&f, &first]<typename... Tail>(Tail&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return std::forward<F>(f)(
               std::forward<First>(first), std::forward<Tail>(tail)...);
         },
@@ -191,26 +230,34 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_exp_options(
     Tag tag, Vec<Tag> value, Options&&... options) {
   static_assert(valid_exp_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
+  constexpr auto contracts = selected_math_policy<Options...>();
+  constexpr MathPolicy policy{
+      .no_nan = contracts.no_nan,
+      .preserve_subnormals = accuracy == Accuracy::Strict &&
+                            contracts.preserve_subnormals};
+#ifndef NDEBUG
+  validate_math_assumptions(tag, value, options...);
+#endif
   const auto dispatch = [&]<typename... ArithmeticOptions>(
                             ArithmeticOptions&&... arithmetic_options)
-      -> Vec<Tag> {
+      VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
-      return exp<Base, accuracy, NegativeOnly>(tag, value);
+      return exp<Base, accuracy, NegativeOnly, policy>(tag, value);
     } else if constexpr (
         option_count_v<IsFirstOption, ArithmeticOptions...> == 1) {
       const nint_t count = find_option<IsFirstOption>(
           arithmetic_options...).count;
       const auto mask = mwhilelt(tag, 0, count);
       return invoke_replacing_first(
-          [&](auto&&... lowered_options) -> Vec<Tag> {
+          [&](auto&&... lowered_options) VECOPS_INLINE_LAMBDA -> Vec<Tag> {
             return execute_unary_arithmetic_options(
-                ExpOp<Base, accuracy, NegativeOnly>{}, tag, value,
+                ExpOp<Base, accuracy, NegativeOnly, policy>{}, tag, value,
                 std::forward<decltype(lowered_options)>(lowered_options)...);
           },
           mask, std::forward<ArithmeticOptions>(arithmetic_options)...);
     } else {
       return execute_unary_arithmetic_options(
-          ExpOp<Base, accuracy, NegativeOnly>{}, tag, value,
+          ExpOp<Base, accuracy, NegativeOnly, policy>{}, tag, value,
           std::forward<ArithmeticOptions>(arithmetic_options)...);
     }
   };
@@ -220,20 +267,26 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_exp_options(
 
 /**
  * Same dispatch shape as execute_exp_options, but for the unary math ops
- * whose token is a template over Accuracy alone (RsqrtOp, RcpOp). Selects
+ * whose token takes an accuracy and math policy (RsqrtOp, RcpOp). Selects
  * the tier, strips the accuracy option, and reuses the standard unary
  * mask/population dispatcher — including the opt::first-to-mask lowering —
  * for whatever remains.
  */
-template <template <Accuracy> class OpToken, FloatingTag Tag, typename... Options>
+template <template <Accuracy, MathPolicy> class OpToken, FloatingTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_math_options(
     Tag tag, Vec<Tag> value, Options&&... options) {
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
+  constexpr MathPolicy policy{
+      .preserve_subnormals = accuracy == Accuracy::Strict &&
+                            preserves_subnormals_v<Options...>};
+#ifndef NDEBUG
+  validate_math_assumptions(tag, value, options...);
+#endif
   const auto dispatch = [&]<typename... ArithmeticOptions>(
                             ArithmeticOptions&&... arithmetic_options)
-      -> Vec<Tag> {
+      VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
-      return OpToken<accuracy>{}(tag, value);
+      return OpToken<accuracy, policy>{}(tag, value);
     } else if constexpr (
         option_count_v<IsFirstOption, ArithmeticOptions...> == 1) {
       // opt::first is the only masking option in a valid pack; lower it to
@@ -250,7 +303,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_math_options(
           option_count_v<IsVectorMergeOption, ArithmeticOptions...>;
       constexpr std::size_t scalar_merge_count =
           option_count_v<IsScalarMergeOption, ArithmeticOptions...>;
-      constexpr OpToken<accuracy> op{};
+      constexpr OpToken<accuracy, policy> op{};
       if constexpr (zero_count == 1) {
         return op(tag, value, mask, zeros(tag), ZeroArithmeticInactive{});
       } else if constexpr (vector_merge_count == 1) {
@@ -267,7 +320,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_math_options(
       }
     } else {
       return execute_unary_arithmetic_options(
-          OpToken<accuracy>{}, tag, value,
+          OpToken<accuracy, policy>{}, tag, value,
           std::forward<ArithmeticOptions>(arithmetic_options)...);
     }
   };
@@ -289,7 +342,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_log_options(
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
   const auto dispatch = [&]<typename... ArithmeticOptions>(
                             ArithmeticOptions&&... arithmetic_options)
-      -> Vec<Tag> {
+      VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
       return log<Base, accuracy>(tag, value);
     } else if constexpr (
@@ -334,11 +387,19 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_trig_options(
     Tag tag, Vec<Tag> value, Options&&... options) {
   static_assert(valid_trig_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
+  constexpr auto contracts = selected_math_policy<Options...>();
+  constexpr MathPolicy policy{
+      .no_nan = contracts.no_nan,
+      .bounded_trig = Unit == TrigUnit::Radians && contracts.bounded_trig,
+      .preserve_subnormals = contracts.preserve_subnormals};
+#ifndef NDEBUG
+  validate_math_assumptions(tag, value, options...);
+#endif
   const auto dispatch = [&]<typename... ArithmeticOptions>(
                             ArithmeticOptions&&... arithmetic_options)
-      -> Vec<Tag> {
+      VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
-      return trig<Kind, Unit, accuracy>(tag, value);
+      return trig<Kind, Unit, accuracy, policy>(tag, value);
     } else if constexpr (
         option_count_v<IsFirstOption, ArithmeticOptions...> == 1) {
       const auto count = find_option<IsFirstOption>(
@@ -350,7 +411,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_trig_options(
           option_count_v<IsVectorMergeOption, ArithmeticOptions...>;
       constexpr std::size_t scalar_merge_count =
           option_count_v<IsScalarMergeOption, ArithmeticOptions...>;
-      constexpr TrigOp<Kind, Unit, accuracy> op{};
+      constexpr TrigOp<Kind, Unit, accuracy, policy> op{};
       if constexpr (zero_count == 1) {
         return op(tag, value, mask, zeros(tag), ZeroArithmeticInactive{});
       } else if constexpr (vector_merge_count == 1) {
@@ -370,7 +431,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_trig_options(
       }
     } else {
       return execute_unary_arithmetic_options(
-          TrigOp<Kind, Unit, accuracy>{}, tag, value,
+          TrigOp<Kind, Unit, accuracy, policy>{}, tag, value,
           std::forward<ArithmeticOptions>(arithmetic_options)...);
     }
   };
@@ -388,15 +449,24 @@ VECOPS_ALWAYS_INLINE void execute_sincos_options(
     Vec<Tag>& cos_out, Options&&... options) {
   static_assert(valid_trig_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
+  constexpr auto contracts = selected_math_policy<Options...>();
+  constexpr MathPolicy policy{
+      .no_nan = contracts.no_nan,
+      .bounded_trig = Unit == TrigUnit::Radians && contracts.bounded_trig,
+      .preserve_subnormals = contracts.preserve_subnormals};
+#ifndef NDEBUG
+  validate_math_assumptions(tag, value, options...);
+#endif
   const auto dispatch = [&]<typename... ArithmeticOptions>(
-                            ArithmeticOptions&&... arithmetic_options) {
+                            ArithmeticOptions&&... arithmetic_options)
+      VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof...(ArithmeticOptions) == 0 ||
                   option_count_v<IsUnmaskedOption,
                                  ArithmeticOptions...> == 1) {
       execute(
-          SinCosOp<Unit, accuracy>{}, tag, value, sin_out, cos_out);
+          SinCosOp<Unit, accuracy, policy>{}, tag, value, sin_out, cos_out);
     } else {
-      const auto mask = [&]() -> Mask<Tag> {
+      const auto mask = [&]() VECOPS_INLINE_LAMBDA -> Mask<Tag> {
         if constexpr (option_count_v<IsFirstOption,
                                      ArithmeticOptions...> == 1) {
           return mwhilelt(
@@ -409,9 +479,9 @@ VECOPS_ALWAYS_INLINE void execute_sincos_options(
       }();
       const auto safe = blend(tag, zeros(tag), mask, value);
       execute(
-          SinCosOp<Unit, accuracy>{}, tag, safe, sin_out, cos_out);
+          SinCosOp<Unit, accuracy, policy>{}, tag, safe, sin_out, cos_out);
 
-      const auto inactive = [&]() -> Vec<Tag> {
+      const auto inactive = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
         if constexpr (option_count_v<IsZeroOption,
                                      ArithmeticOptions...> == 1) {
           return zeros(tag);

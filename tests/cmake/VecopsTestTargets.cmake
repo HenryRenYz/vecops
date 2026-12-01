@@ -4,9 +4,25 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/VecopsMultiarchTargets.cmake")
 
 file(GLOB _GDB_SCRIPTS "${VECOPS_SOURCE_DIR}/scripts/*.py")
 
+# Applies the opt-in test instrumentation selected by VECOPS_TEST_COVERAGE and
+# VECOPS_TEST_UBSAN. Both default OFF and are applied only to test executables,
+# so the default build flags and the production targets are unaffected.
+function(vecops_test_apply_instrumentation target)
+    if(VECOPS_TEST_COVERAGE)
+        target_compile_options(${target} PRIVATE --coverage)
+        target_link_options(${target} PRIVATE --coverage)
+    endif()
+    if(VECOPS_TEST_UBSAN)
+        target_compile_options(${target} PRIVATE
+            -fsanitize=undefined -fno-sanitize-recover=undefined)
+        target_link_options(${target} PRIVATE
+            -fsanitize=undefined -fno-sanitize-recover=undefined)
+    endif()
+endfunction()
+
 function(vecops_add_test)
     set(options "")
-    set(oneValueArgs NAME FOLDER)
+    set(oneValueArgs NAME FOLDER OUT_TARGETS)
     set(multiValueArgs FILES ARCH DEFINITIONS LABELS LIBRARIES)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     if(NOT ARG_NAME)
@@ -34,16 +50,35 @@ function(vecops_add_test)
 
     foreach(_TARGET_NAME IN LISTS _TARGETS)
 
-        if(ARG_LABELS)
-            string(JOIN "+" _GTEST_LABELS ${ARG_LABELS})
+        vecops_test_apply_instrumentation(${_TARGET_NAME})
+
+        if("vec" IN_LIST ARG_LABELS)
+            # A CTest name must identify one ISA binary. GoogleTest's own
+            # suite and case names remain independent of the build profile.
+            string(REGEX REPLACE "^${ARG_NAME}-" "" _test_arch "${_TARGET_NAME}")
+            vec_configure_test_launcher(${_TARGET_NAME} ${_test_arch})
+            set(_test_labels ${ARG_LABELS} "vec_arch_${_test_arch}")
+            set(_discovered "${_TARGET_NAME}_TESTS")
             gtest_discover_tests(${_TARGET_NAME}
-                PROPERTIES LABELS "${_GTEST_LABELS}"
+                TEST_PREFIX "${_TARGET_NAME}::"
+                TEST_LIST "${_discovered}"
+                DISCOVERY_TIMEOUT 60)
+            # CMake 3.22–3.28 can flatten a list passed to PROPERTIES.
+            # Apply the full label value in CTest after discovery.
+            set(_label_script "${CMAKE_CURRENT_BINARY_DIR}/${_TARGET_NAME}-labels.cmake")
+            string(CONFIGURE [=[
+foreach(_case IN LISTS @_discovered@)
+    set_tests_properties("${_case}" PROPERTIES LABELS "@_test_labels@")
+endforeach()
+unset(_case)
+]=] _label_content @ONLY)
+            _vecops_write_if_different("${_label_script}" "${_label_content}")
+            set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${_label_script}")
+        elseif(ARG_LABELS)
+            gtest_discover_tests(${_TARGET_NAME}
+                PROPERTIES LABELS "${ARG_LABELS}"
                 DISCOVERY_TIMEOUT 60)
         else()
-            # Large multi-ISA test binaries may be linked while dozens of
-            # compiler processes are under memory throttling.  Five seconds
-            # is too short for post-link discovery in that environment even
-            # though the executable itself is healthy.
             gtest_discover_tests(${_TARGET_NAME} DISCOVERY_TIMEOUT 60)
         endif()
 
@@ -68,4 +103,7 @@ ${_IMPORTS}")
                 COMMENT "Installing GDB pretty-printer for ${_TARGET_NAME}")
         endif()
     endforeach()
+    if(ARG_OUT_TARGETS)
+        set(${ARG_OUT_TARGETS} ${_TARGETS} PARENT_SCOPE)
+    endif()
 endfunction()

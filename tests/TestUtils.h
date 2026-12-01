@@ -110,7 +110,7 @@ template <typename T>
 
 template <typename T>
 T* alloc_aligned(
-    size_t count, size_t alignment = vecops::vec::DEFAULT_ALIGNMENT) {
+    size_t count, size_t alignment = alignof(std::max_align_t)) {
   size_t bytes = count * sizeof(T);
   size_t aligned_bytes =
       ((bytes + alignment - 1) / alignment) * alignment;

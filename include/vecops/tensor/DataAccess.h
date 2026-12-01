@@ -504,7 +504,7 @@ VECOPS_ALWAYS_INLINE decltype(auto) apply_inline(F&& fn, Tuple&& tuple) {
 template <template <typename> typename Drop, typename... Options>
 VECOPS_ALWAYS_INLINE auto drop_options_if(Options&&... options) {
   return std::tuple_cat(
-      []<typename Option>(Option&& option) {
+      []<typename Option>(Option&& option) VECOPS_INLINE_LAMBDA {
         using Clean = std::remove_cvref_t<Option>;
         if constexpr (Drop<Clean>::value) {
           return std::tuple<>{};
@@ -1341,14 +1341,12 @@ VECOPS_ALWAYS_INLINE void store_transform_vector(
         return IndexVec{};
       }
     }();
-    const auto transform_input = [&]() VECOPS_INLINE_LAMBDA {
-      if constexpr (std::same_as<ChunkTag, TransformInTag>) {
-        return chunk_value;
-      } else {
-        return vec::convert(
-            TransformInTag{}, ChunkTag{}, chunk_value, Order{}, Value{});
-      }
-    }();
+    // Wrap applies to integer narrowing. The transform input can already
+    // have the desired Tag even when the subsequent store narrows with wrap.
+    using InputValue = std::conditional_t<
+        std::same_as<ChunkTag, TransformInTag>, vec::cvt::Saturate, Value>;
+    const auto transform_input = vec::convert(
+        TransformInTag{}, ChunkTag{}, chunk_value, Order{}, InputValue{});
     const auto chunk_context = context.subspan(lane_begin, chunk_lanes);
     const auto transformed = transform(
         TransformOutTag{}, transform_input, chunk_context);
@@ -1868,7 +1866,7 @@ VECOPS_INLINE auto auxiliary_layout(const Layout& layout) {
   // Moving Axis to the innermost physical position keeps the ordinary suffix
   // product for dimensions before Axis. Dimensions after Axis additionally
   // include shape[Axis] in their stride.
-  auto make = [&]<std::size_t... I>(std::index_sequence<I...>) {
+  auto make = [&]<std::size_t... I>(std::index_sequence<I...>) VECOPS_INLINE_LAMBDA {
     using AuxStrides = Strides<std::conditional_t<
         static_cast<int>(I) == Axis,
         Const<1>,
@@ -5348,7 +5346,7 @@ VECOPS_INLINE decltype(auto) with_unordered_access(
   constexpr bool Unordered =
       details::unordered_group_compatible<Accesses...>();
   return std::apply(
-      [&](auto&... access) -> decltype(auto) {
+      [&](auto&... access) VECOPS_INLINE_LAMBDA -> decltype(auto) {
         return std::forward<Fn>(fn)(
             AccessOrderView<std::remove_reference_t<decltype(access)>,
                             Unordered>{access}...);
@@ -5399,16 +5397,16 @@ VECOPS_ALWAYS_INLINE decltype(auto) with_optional_unordered_access(
     Fn&& fn, Access& access, Rest&... rest) {
   if constexpr (is_nullopt_v<Access>) {
     return with_optional_unordered_access(
-        [&](auto&&... tail) -> decltype(auto) {
+        [&](auto&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return std::forward<Fn>(fn)(
               nullopt, std::forward<decltype(tail)>(tail)...);
         },
         rest...);
   } else {
     return with_unordered_access(
-        access, [&](auto unordered) -> decltype(auto) {
+        access, [&](auto unordered) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return with_optional_unordered_access(
-              [&](auto&&... tail) -> decltype(auto) {
+              [&](auto&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
                 return std::forward<Fn>(fn)(
                     unordered, std::forward<decltype(tail)>(tail)...);
               },

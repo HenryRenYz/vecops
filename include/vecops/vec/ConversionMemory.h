@@ -256,6 +256,9 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> LoadConvertOp::operator()(
  * destination addresses and are mutually exclusive with alignment; scale zero
  * uses `sizeof(To)`.
  *
+ * Ordered contiguous f32-to-bf16 stores accept
+ * `opt::fp::subnormals<fp::Subnormals::Preserve>` for gradual rounding.
+ *
  * @see store for same-type contiguous store.
  * @see load_convert for converting loads.
  */
@@ -265,7 +268,9 @@ template <VectorTag FromTag, Element To, typename... Options>
 VECOPS_ALWAYS_INLINE void StoreConvertOp::operator()(
     FromTag from, To* pointer, Vec<FromTag> value,
     Options&&... options) const {
-  if constexpr (std::same_as<To, ElementOf<FromTag>>) {
+  if constexpr (details::preserves_subnormals_v<Options...>) {
+    details::store_gradual_bf16(from, pointer, value, std::forward<Options>(options)...);
+  } else if constexpr (std::same_as<To, ElementOf<FromTag>>) {
     auto invoke = [&](auto&&... memory_options) VECOPS_INLINE_LAMBDA {
       StoreOp{}(
           from, pointer, value,

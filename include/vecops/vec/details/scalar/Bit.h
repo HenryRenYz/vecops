@@ -250,7 +250,7 @@ template <typename Op, typename T>
 VECOPS_ALWAYS_INLINE T scalar_rotate(T value, int count) {
   using U = std::make_unsigned_t<T>;
   const U bits = scalar_bit_bits(value);
-  const U rotated = [&] {
+  const U rotated = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<Op, RotateLeftOp>)
       return std::rotl(bits, count);
     else

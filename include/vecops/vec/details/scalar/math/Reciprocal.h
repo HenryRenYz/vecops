@@ -25,27 +25,27 @@
 
 namespace vecops::vec::details {
 
-template <Accuracy Tier, Element T>
+template <Accuracy Tier, MathPolicy P = {}, Element T>
 VECOPS_ALWAYS_INLINE T scalar_recip_flush(T result) {
-  return math_flush_subnormal_scalar<Tier>(result);
+  return math_flush_subnormal_scalar<Tier, P>(result);
 }
 
-template <Accuracy Tier, Element T>
+template <Accuracy Tier, MathPolicy P = {}, Element T>
 VECOPS_ALWAYS_INLINE T scalar_rcp_value(T value) {
-  const T result = [&] {
+  const T result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (
         std::same_as<T, bfloat16_t> || std::same_as<T, float16_t>)
       return static_cast<T>(1.0F / static_cast<float>(value));
     else
       return static_cast<T>(T(1) / value);
   }();
-  return scalar_recip_flush<Tier>(result);
+  return scalar_recip_flush<Tier, P>(result);
 }
 
-template <Accuracy Tier, Element T>
+template <Accuracy Tier, MathPolicy P = {}, Element T>
 VECOPS_ALWAYS_INLINE T scalar_rsqrt_value(T value) {
   if (value == T(0)) return std::numeric_limits<T>::infinity();
-  const T result = [&] {
+  const T result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (
         std::same_as<T, bfloat16_t> || std::same_as<T, float16_t>)
       return static_cast<T>(1.0F / std::sqrt(static_cast<float>(value)));
@@ -54,10 +54,10 @@ VECOPS_ALWAYS_INLINE T scalar_rsqrt_value(T value) {
   }();
   // rsqrt never produces subnormal outputs for normal inputs; the flush is
   // kept purely for uniformity with the shared contract.
-  return scalar_recip_flush<Tier>(result);
+  return scalar_recip_flush<Tier, P>(result);
 }
 
-template <Accuracy A, bool IsRsqrt>
+template <Accuracy A, bool IsRsqrt, MathPolicy P = {}>
 struct ScalarRecipWordImpl {
   template <nint_t Index, FloatingTag Tag, typename Op>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
@@ -65,13 +65,13 @@ struct ScalarRecipWordImpl {
     using Traits = RepresentationTraits<ScalarBackend, Tag>;
     using T = ElementOf<Tag>;
     static_assert(
-        std::same_as<Op, RsqrtOp<A>> || std::same_as<Op, RcpOp<A>>);
+        std::same_as<Op, RsqrtOp<A, P>> || std::same_as<Op, RcpOp<A, P>>);
     static_assert(Index >= 0 && Index < Traits::word_count);
     for (nint_t lane = 0; lane < Traits::word_lanes; ++lane) {
       if constexpr (IsRsqrt)
-        value[lane] = scalar_rsqrt_value<A>(value[lane]);
+        value[lane] = scalar_rsqrt_value<A, P>(value[lane]);
       else
-        value[lane] = scalar_rcp_value<A>(value[lane]);
+        value[lane] = scalar_rcp_value<A, P>(value[lane]);
     }
     return value;
   }
@@ -85,13 +85,13 @@ struct ScalarRecipWordImpl {
   }
 };
 
-template <Accuracy A>
-struct NativeWordImpl<ScalarBackend, RsqrtOp<A>>
-    : ScalarRecipWordImpl<A, true> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<ScalarBackend, RsqrtOp<A, P>>
+    : ScalarRecipWordImpl<A, true, P> {};
 
-template <Accuracy A>
-struct NativeWordImpl<ScalarBackend, RcpOp<A>>
-    : ScalarRecipWordImpl<A, false> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<ScalarBackend, RcpOp<A, P>>
+    : ScalarRecipWordImpl<A, false, P> {};
 
 } // namespace vecops::vec::details
 

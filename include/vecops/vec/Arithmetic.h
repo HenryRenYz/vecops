@@ -158,6 +158,73 @@ struct MulOp {
   }
 };
 
+/** High element-width half of the exact signed or unsigned lane product. */
+struct MulHiOp {
+  template <VectorTag Tag>
+    requires std::integral<ElementOf<Tag>>
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, Vec<Tag> a, Vec<Tag> b) const;
+
+  /** Same masked population options as mul. */
+  template <VectorTag Tag, typename... Options>
+    requires (std::integral<ElementOf<Tag>> && sizeof...(Options) > 0)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const;
+
+  template <VectorTag Tag, Active A, Inactive I>
+    requires std::integral<ElementOf<Tag>>
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, Vec<Tag> a, Vec<Tag> b, OpRequest<Tag, A, I> request) const;
+
+  template <TagInferableVector V, typename... Options>
+    requires std::integral<ElementOf<VecToTag<V>>>
+  VECOPS_ALWAYS_INLINE V operator()(
+      V a, V b, Options&&... options) const {
+    return (*this)(VecToTag<V>{}, a, b, std::forward<Options>(options)...);
+  }
+
+  template <VectorTag Tag>
+    requires (std::integral<ElementOf<Tag>> && details::multi_word_tag_v<Tag>)
+  VECOPS_ALWAYS_INLINE NativeWordVec<Tag> operator()(
+      Tag tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b) const {
+    return details::execute_word<0, details::CurrentBackend>(*this, tag, a, b);
+  }
+};
+
+/**
+ * Both halves of the exact integer lane product. The low half has modulo
+ * 2^W semantics, where W is the element width. The high half uses the
+ * operands' signedness. The two output references must be distinct.
+ */
+struct MulLoHiOp {
+  template <VectorTag Tag>
+    requires std::integral<ElementOf<Tag>>
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi) const;
+
+  /** With opt::masked, both outputs use the same population policy as mul. */
+  template <VectorTag Tag, typename... Options>
+    requires (std::integral<ElementOf<Tag>> && sizeof...(Options) > 0)
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi,
+      Options&&... options) const;
+
+  template <TagInferableVector V, typename... Options>
+    requires std::integral<ElementOf<VecToTag<V>>>
+  VECOPS_ALWAYS_INLINE void operator()(
+      V a, V b, V& lo, V& hi, Options&&... options) const {
+    (*this)(VecToTag<V>{}, a, b, lo, hi, std::forward<Options>(options)...);
+  }
+
+  template <VectorTag Tag>
+    requires (std::integral<ElementOf<Tag>> && details::multi_word_tag_v<Tag>)
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b,
+      NativeWordVec<Tag>& lo, NativeWordVec<Tag>& hi) const {
+    details::execute_word<0, details::CurrentBackend>(*this, tag, a, b, lo, hi);
+  }
+};
+
 struct DivOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
@@ -480,6 +547,8 @@ VECOPS_VEC_DECLARE_FMA_OP(FnmsubOp);
 inline constexpr AddOp add{};
 inline constexpr SubOp sub{};
 inline constexpr MulOp mul{};
+inline constexpr MulHiOp mul_hi{};
+inline constexpr MulLoHiOp mul_lohi{};
 inline constexpr DivOp div{};
 inline constexpr CopySignOp copysign{};
 inline constexpr MinOp min{};
@@ -501,6 +570,7 @@ inline constexpr FnmsubOp fnmsub{};
 
 #if defined(ARCH_X86_FAMILY) && !defined(CPU_CAPABILITY_GENERIC)
 #include "vecops/vec/details/x86/Arithmetic.h"
+#include "vecops/vec/details/x86/Multiply.h"
 #elif defined(CPU_CAPABILITY_SVE)
 #include "vecops/vec/details/sve/Arithmetic.h"
 #endif
@@ -624,6 +694,44 @@ VECOPS_ALWAYS_INLINE Vec<Tag> MulOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b,
     const OpRequest<Tag, A, I>& request) const {
   return details::execute_arithmetic_request(*this, tag, a, b, request);
+}
+
+template <VectorTag Tag>
+  requires std::integral<ElementOf<Tag>>
+VECOPS_ALWAYS_INLINE Vec<Tag> MulHiOp::operator()(
+    Tag tag, Vec<Tag> a, Vec<Tag> b) const {
+  return details::execute(*this, tag, a, b);
+}
+
+template <VectorTag Tag, typename... Options>
+  requires (std::integral<ElementOf<Tag>> && sizeof...(Options) > 0)
+VECOPS_ALWAYS_INLINE Vec<Tag> MulHiOp::operator()(
+    Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  return details::execute_arithmetic_options(
+      *this, tag, a, b, std::forward<Options>(options)...);
+}
+
+template <VectorTag Tag, Active A, Inactive I>
+  requires std::integral<ElementOf<Tag>>
+VECOPS_ALWAYS_INLINE Vec<Tag> MulHiOp::operator()(
+    Tag tag, Vec<Tag> a, Vec<Tag> b, OpRequest<Tag, A, I> request) const {
+  return details::execute_arithmetic_request(*this, tag, a, b, request);
+}
+
+template <VectorTag Tag>
+  requires std::integral<ElementOf<Tag>>
+VECOPS_ALWAYS_INLINE void MulLoHiOp::operator()(
+    Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi) const {
+  details::execute(*this, tag, a, b, lo, hi);
+}
+
+template <VectorTag Tag, typename... Options>
+  requires (std::integral<ElementOf<Tag>> && sizeof...(Options) > 0)
+VECOPS_ALWAYS_INLINE void MulLoHiOp::operator()(
+    Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi,
+    Options&&... options) const {
+  details::execute_mul_lohi_options(
+      *this, tag, a, b, lo, hi, std::forward<Options>(options)...);
 }
 
 /**

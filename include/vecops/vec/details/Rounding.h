@@ -37,7 +37,7 @@ template <typename Op, Element T>
 VECOPS_ALWAYS_INLINE T scalar_rounding_value(T value) {
   static_assert(::vecops::is_float_v<T>);
   const double input = static_cast<double>(value);
-  const double result = [&] {
+  const double result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<Op, FloorOp>) {
       return std::floor(input);
     } else if constexpr (std::same_as<Op, CeilOp>) {

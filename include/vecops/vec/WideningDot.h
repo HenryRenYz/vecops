@@ -36,6 +36,18 @@ using InferredWideningDotSourceTag =
 
 } // namespace details
 
+namespace details {
+
+template <typename ToTag, typename FromTag1, typename FromTag2>
+concept GradualBf16Dot =
+    VectorTag<ToTag> && VectorTag<FromTag1> && VectorTag<FromTag2> &&
+    std::same_as<ElementOf<ToTag>, float32_t> &&
+    std::same_as<ElementOf<FromTag1>, bfloat16_t> &&
+    std::same_as<ElementOf<FromTag2>, bfloat16_t> &&
+    valid_widening_dot<ToTag, FromTag1, FromTag2>();
+
+} // namespace details
+
 struct WideningDotOp {
   template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
     requires (details::valid_widening_dot<ToTag, FromTag1, FromTag2>())
@@ -48,6 +60,23 @@ struct WideningDotOp {
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, FromTag1 from1, FromTag2 from2,
       Vec<FromTag1> a, Vec<FromTag2> b, Vec<ToTag> c) const;
+
+  /** Use f32 multiply-adds for bf16 groups, including gradual inputs. */
+  template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
+    requires details::GradualBf16Dot<ToTag, FromTag1, FromTag2>
+  VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
+      ToTag to, FromTag1 from1, FromTag2 from2,
+      Vec<FromTag1> a, Vec<FromTag2> b,
+      opt::fp::SubnormalOption<fp::Subnormals::Preserve> policy) const {
+    return (*this)(to, from1, from2, a, b, zeros(to), policy);
+  }
+
+  template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
+    requires details::GradualBf16Dot<ToTag, FromTag1, FromTag2>
+  VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
+      ToTag to, FromTag1 from1, FromTag2 from2,
+      Vec<FromTag1> a, Vec<FromTag2> b, Vec<ToTag> c,
+      opt::fp::SubnormalOption<fp::Subnormals::Preserve>) const;
 
   template <VectorTag ToTag, TagInferableVector FromVec1,
             TagInferableVector FromVec2>
@@ -132,6 +161,16 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> WideningDotOp::operator()(
   } else {
     return details::execute(*this, to, from1, from2, a, b, c);
   }
+}
+
+template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
+  requires details::GradualBf16Dot<ToTag, FromTag1, FromTag2>
+VECOPS_ALWAYS_INLINE Vec<ToTag> WideningDotOp::operator()(
+    ToTag to, FromTag1 from1, FromTag2 from2,
+    Vec<FromTag1> a, Vec<FromTag2> b, Vec<ToTag> c,
+    opt::fp::SubnormalOption<fp::Subnormals::Preserve>) const {
+  return details::GenericImpl<details::CurrentBackend, WideningDotOp, ToTag>::call(
+      *this, to, from1, from2, a, b, c);
 }
 
 /**

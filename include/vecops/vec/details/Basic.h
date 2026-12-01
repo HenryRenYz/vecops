@@ -3,6 +3,7 @@
 #ifndef VECOPS_VEC_DETAILS_BASIC_H
 #define VECOPS_VEC_DETAILS_BASIC_H
 
+#include <algorithm>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -170,7 +171,7 @@ template <typename Backend, VectorTag Tag>
 struct GenericImpl<Backend, MaskAllOp, Tag> {
   static VECOPS_ALWAYS_INLINE bool call(
       MaskAllOp op, Tag tag, Mask<Tag> value) {
-    return [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+    return [&]<std::size_t... Index>(std::index_sequence<Index...>) VECOPS_INLINE_LAMBDA {
       return (execute_word<static_cast<nint_t>(Index), Backend>(
                   op, tag,
                   ::vecops::vec::get_word<static_cast<nint_t>(Index)>(
@@ -185,7 +186,7 @@ template <typename Backend, VectorTag Tag>
 struct GenericImpl<Backend, MaskAnyOp, Tag> {
   static VECOPS_ALWAYS_INLINE bool call(
       MaskAnyOp op, Tag tag, Mask<Tag> value) {
-    return [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+    return [&]<std::size_t... Index>(std::index_sequence<Index...>) VECOPS_INLINE_LAMBDA {
       return (execute_word<static_cast<nint_t>(Index), Backend>(
                   op, tag,
                   ::vecops::vec::get_word<static_cast<nint_t>(Index)>(
@@ -200,7 +201,7 @@ template <typename Backend, VectorTag Tag>
 struct GenericImpl<Backend, MaskCountOp, Tag> {
   static VECOPS_ALWAYS_INLINE nint_t call(
       MaskCountOp op, Tag tag, Mask<Tag> value) {
-    return [&]<std::size_t... Index>(std::index_sequence<Index...>) {
+    return [&]<std::size_t... Index>(std::index_sequence<Index...>) VECOPS_INLINE_LAMBDA {
       return (nint_t{0} + ... + execute_word<
           static_cast<nint_t>(Index), Backend>(
               op, tag,
@@ -432,6 +433,21 @@ VECOPS_VEC_DEFINE_GENERIC_SHUFFLE(LocalShuffleOp);
 
 #undef VECOPS_VEC_DEFINE_GENERIC_SHUFFLE
 
+template <typename Backend, VectorTag Tag>
+  requires (RepresentationTraits<Backend, Tag>::word_count > 1)
+struct GenericImpl<Backend, LocalShufflePatternOp, Tag> {
+  static VECOPS_ALWAYS_INLINE Vec<Tag> call(
+      LocalShufflePatternOp op, Tag tag, Vec<Tag> value,
+      const IndexElement<ElementOf<Tag>>* pattern) {
+    return construct_words<Backend>(
+        tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {
+          return execute_word<Index, Backend>(
+              op, parent, ::vecops::vec::get_word<Index>(tag, value), pattern);
+        });
+  }
+};
+
+
 template <VectorTag Tag, typename Option>
 inline constexpr bool is_fill_option_for_v = [] {
   using Clean = std::remove_cvref_t<Option>;
@@ -451,6 +467,33 @@ inline constexpr bool is_fill_option_for_v = [] {
     return false;
   }
 }();
+
+#ifndef NDEBUG
+/** Visits active lanes using compile-time word selection for sizeless tuples. */
+template <VectorTag Tag, typename Check, typename Active>
+void debug_check_active_lanes(
+    Tag tag, Vec<Tag> value, nint_t count, Check check, const Active& active) {
+  const nint_t lanes = native_word_size(tag);
+  const auto word = [&]<std::size_t Index>() VECOPS_INLINE_LAMBDA {
+    const nint_t begin = static_cast<nint_t>(Index) * lanes;
+    if (begin >= count) return;
+    const nint_t end = std::min(lanes, count - begin);
+    const auto input = ::vecops::vec::get_word<Index>(tag, value);
+    for (nint_t lane = 0; lane < end; ++lane) {
+      if constexpr (IsMaskedOption<Active>::value) {
+        if (!execute_word<0, CurrentBackend>(
+                GetMaskLaneOp{}, tag,
+                ::vecops::vec::get_word<Index>(tag, active.value), lane))
+          continue;
+      }
+      check(execute_word<0, CurrentBackend>(GetVecLaneOp{}, tag, input, lane));
+    }
+  };
+  [&]<std::size_t... Index>(std::index_sequence<Index...>) VECOPS_INLINE_LAMBDA {
+    (word.template operator()<Index>(), ...);
+  }(std::make_index_sequence<num_words(Tag{})>{});
+}
+#endif
 
 } // namespace vecops::vec::details
 

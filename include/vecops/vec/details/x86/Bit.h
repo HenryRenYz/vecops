@@ -9,8 +9,6 @@
  * counts, and rotations.
  */
 
-#include <array>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -43,7 +41,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_left_immediate_raw(Raw value) {
   if constexpr (Count >= width) {
     return x86_bit_zero_raw<Raw>();
   } else if constexpr (sizeof(T) == 1) {
-    const auto shifted = [&] {
+    const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(Raw) == 16)
         return _mm_slli_epi16(value, static_cast<int>(Count));
 #if VEC_WIDTH >= 256
@@ -95,7 +93,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_left_scalar_raw(
   const auto shift = _mm_cvtsi32_si128(count);
   if constexpr (sizeof(T) == 1) {
     if (count >= 8) return x86_bit_zero_raw<Raw>();
-    const auto shifted = [&] {
+    const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(Raw) == 16) return _mm_sll_epi16(value, shift);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(Raw) == 32) return _mm256_sll_epi16(value, shift);
@@ -140,7 +138,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_right_logical_immediate_raw(
   if constexpr (Count >= width) {
     return x86_bit_zero_raw<Raw>();
   } else if constexpr (sizeof(T) == 1) {
-    const auto shifted = [&] {
+    const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(Raw) == 16)
         return _mm_srli_epi16(value, static_cast<int>(Count));
 #if VEC_WIDTH >= 256
@@ -192,7 +190,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_right_logical_scalar_raw(
   const auto shift = _mm_cvtsi32_si128(count);
   if constexpr (sizeof(T) == 1) {
     if (count >= 8) return x86_bit_zero_raw<Raw>();
-    const auto shifted = [&] {
+    const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(Raw) == 16) return _mm_srl_epi16(value, shift);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(Raw) == 32) return _mm256_srl_epi16(value, shift);
@@ -248,7 +246,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_negative_mask(Raw value) {
     else return _mm512_movm_epi16(_mm512_cmpgt_epi16_mask(zero, value));
 #endif
   } else {
-    const auto sign32 = [&] {
+    const auto sign32 = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return _mm_srai_epi32(value, 31);
 #if VEC_WIDTH >= 256
     else if constexpr (sizeof(Raw) == 32) return _mm256_srai_epi32(value, 31);
@@ -289,70 +287,127 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_right_signed_scalar_raw(
       x86_bit_shift_right_logical_scalar_raw<T>(magnitude, count), sign);
 }
 
+// A byte's lane-select bit may be formed by shifting its containing word:
+// a shift of at most seven cannot move a neighboring byte into that bit.
+template <int Bit, typename T, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_select_count_bit(
+    Raw counts, Raw unchanged, Raw shifted) {
+  constexpr int width = sizeof(T) * 8;
+  auto sign = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (sizeof(T) == 1 && sizeof(Raw) == 16)
+      return _mm_slli_epi16(counts, 7 - Bit);
+#if VEC_WIDTH >= 256
+    else if constexpr (sizeof(T) == 1 && sizeof(Raw) == 32)
+      return _mm256_slli_epi16(counts, 7 - Bit);
+#endif
+#if VEC_WIDTH >= 512
+    else if constexpr (sizeof(T) == 1 && sizeof(Raw) == 64)
+      return _mm512_slli_epi16(counts, 7 - Bit);
+#endif
+    else
+      return x86_bit_negative_mask<T>(
+          x86_bit_shift_left_immediate_raw<width - 1 - Bit, T>(counts));
+  }();
+  if constexpr (sizeof(Raw) == 16)
+    return _mm_blendv_epi8(unchanged, shifted, sign);
+#if VEC_WIDTH >= 256
+  else if constexpr (sizeof(Raw) == 32)
+    return _mm256_blendv_epi8(unchanged, shifted, sign);
+#endif
+#if VEC_WIDTH >= 512
+  else
+    return _mm512_mask_blend_epi8(_mm512_movepi8_mask(sign), unchanged, shifted);
+#endif
+}
+
+template <typename T, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_keep_zero_count_lanes(Raw value, Raw counts) {
+  const auto zero = x86_bit_zero_raw<Raw>();
+#define VECOPS_X86_KEEP_ZERO_COUNT(N)                                  \
+  if constexpr (sizeof(T) == 1) return _mm##N##_cmpeq_epi8(counts, zero); \
+  else if constexpr (sizeof(T) == 2) return _mm##N##_cmpeq_epi16(counts, zero); \
+  else if constexpr (sizeof(T) == 4) return _mm##N##_cmpeq_epi32(counts, zero); \
+  else return _mm##N##_cmpeq_epi64(counts, zero)
+  if constexpr (sizeof(Raw) == 16) {
+    const auto keep = [&]() VECOPS_INLINE_LAMBDA { VECOPS_X86_KEEP_ZERO_COUNT(); }();
+    return _mm_and_si128(keep, value);
+  }
+#if VEC_WIDTH >= 256
+  else if constexpr (sizeof(Raw) == 32) {
+    const auto keep = [&]() VECOPS_INLINE_LAMBDA { VECOPS_X86_KEEP_ZERO_COUNT(256); }();
+    return _mm256_and_si256(keep, value);
+  }
+#endif
+#if VEC_WIDTH >= 512
+  else {
+    if constexpr (sizeof(T) == 1)
+      return _mm512_maskz_mov_epi8(_mm512_cmpeq_epi8_mask(counts, zero), value);
+    else if constexpr (sizeof(T) == 2)
+      return _mm512_maskz_mov_epi16(_mm512_cmpeq_epi16_mask(counts, zero), value);
+    else if constexpr (sizeof(T) == 4)
+      return _mm512_maskz_mov_epi32(_mm512_cmpeq_epi32_mask(counts, zero), value);
+    else
+      return _mm512_maskz_mov_epi64(_mm512_cmpeq_epi64_mask(counts, zero), value);
+  }
+#endif
+#undef VECOPS_X86_KEEP_ZERO_COUNT
+}
+
+template <typename Op, typename T, int Bit = 0, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_barrel_steps(Raw value, Raw counts) {
+  constexpr int distance = 1 << Bit;
+  constexpr int width = sizeof(T) * 8;
+  const auto shifted = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (std::same_as<Op, BitShiftLeftOp>)
+      return x86_bit_shift_left_immediate_raw<distance, T>(value);
+    else
+      return x86_bit_shift_right_logical_immediate_raw<distance, T>(value);
+  }();
+  const auto picked = x86_bit_select_count_bit<Bit, T>(counts, value, shifted);
+  if constexpr (2 * distance == width) return picked;
+  else return x86_bit_barrel_steps<Op, T, Bit + 1>(picked, counts);
+}
+
+template <typename Op, typename T, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_barrel_shift(Raw value, Raw counts) {
+  constexpr int width = sizeof(T) * 8;
+  constexpr int count_bits = width == 8 ? 3 : width == 16 ? 4 : width == 32 ? 5 : 6;
+  const auto high_counts = x86_bit_shift_right_logical_immediate_raw<count_bits, T>(counts);
+  if constexpr (std::same_as<Op, BitShiftLeftOp> || std::is_unsigned_v<T>) {
+    return x86_bit_keep_zero_count_lanes<T>(
+        x86_bit_barrel_steps<Op, T>(value, counts), high_counts);
+  } else {
+    const auto sign = x86_bit_negative_mask<T>(value);
+    const auto magnitude = x86_bit_xor_raw(value, sign);
+    const auto shifted = x86_bit_keep_zero_count_lanes<T>(
+        x86_bit_barrel_steps<Op, T>(magnitude, counts), high_counts);
+    return x86_bit_xor_raw(shifted, sign);
+  }
+}
+
 template <typename Op, typename T, typename Raw>
 VECOPS_ALWAYS_INLINE Raw x86_bit_shift_variable_raw(
     Raw value, Raw counts) {
-#if defined(HAS_AVX2)
-  if constexpr (sizeof(T) == 1) {
-    // AVX2 has no byte-granularity variable shift. Widen four bytes at a
-    // time to dwords, shift there, then pack the low byte of every lane.
-    const auto shift128 = [](__m128i bytes, __m128i byte_counts) {
-      const auto shift_quad = [&]<int Offset>() {
-        const auto source = _mm_srli_si128(bytes, Offset);
-        const auto source_counts = _mm_srli_si128(byte_counts, Offset);
-        const auto lanes =
-            std::is_signed_v<T> && !std::same_as<Op, BitShiftLeftOp>
-            ? _mm_cvtepi8_epi32(source)
-            : _mm_cvtepu8_epi32(source);
-        const auto counts32 = _mm_min_epu32(
-            _mm_cvtepu8_epi32(source_counts), _mm_set1_epi32(8));
-        const auto shifted = [&] {
-          if constexpr (std::same_as<Op, BitShiftLeftOp>)
-            return _mm_sllv_epi32(lanes, counts32);
-          else if constexpr (std::is_signed_v<T>)
-            return _mm_srav_epi32(lanes, counts32);
-          else
-            return _mm_srlv_epi32(lanes, counts32);
-        }();
-        return _mm_and_si128(shifted, _mm_set1_epi32(0xff));
-      };
-      const auto lanes0 = shift_quad.template operator()<0>();
-      const auto lanes1 = shift_quad.template operator()<4>();
-      const auto lanes2 = shift_quad.template operator()<8>();
-      const auto lanes3 = shift_quad.template operator()<12>();
-      return _mm_packus_epi16(
-          _mm_packus_epi32(lanes0, lanes1),
-          _mm_packus_epi32(lanes2, lanes3));
-    };
-    if constexpr (sizeof(Raw) == 16) {
-      return shift128(value, counts);
-    } else if constexpr (sizeof(Raw) == 32) {
-      return _mm256_set_m128i(
-          shift128(
-              _mm256_extracti128_si256(value, 1),
-              _mm256_extracti128_si256(counts, 1)),
-          shift128(
-              _mm256_castsi256_si128(value),
-              _mm256_castsi256_si128(counts)));
-    }
-#if VEC_WIDTH >= 512
-    else {
-      auto result = _mm512_castsi128_si512(shift128(
-          _mm512_castsi512_si128(value),
-          _mm512_castsi512_si128(counts)));
-      result = _mm512_inserti32x4(result, shift128(
-          _mm512_extracti32x4_epi32(value, 1),
-          _mm512_extracti32x4_epi32(counts, 1)), 1);
-      result = _mm512_inserti32x4(result, shift128(
-          _mm512_extracti32x4_epi32(value, 2),
-          _mm512_extracti32x4_epi32(counts, 2)), 2);
-      return _mm512_inserti32x4(result, shift128(
-          _mm512_extracti32x4_epi32(value, 3),
-          _mm512_extracti32x4_epi32(counts, 3)), 3);
-    }
+#if defined(HAS_AVX512BW) && defined(HAS_AVX512VL)
+  if constexpr (sizeof(Raw) == 16 && sizeof(T) == 2) {
+    if constexpr (std::same_as<Op, BitShiftLeftOp>)
+      return _mm_sllv_epi16(value, counts);
+    else if constexpr (std::is_signed_v<T>)
+      return _mm_srav_epi16(value, counts);
+    else
+      return _mm_srlv_epi16(value, counts);
+  } else if constexpr (sizeof(Raw) == 32 && sizeof(T) == 2) {
+    if constexpr (std::same_as<Op, BitShiftLeftOp>)
+      return _mm256_sllv_epi16(value, counts);
+    else if constexpr (std::is_signed_v<T>)
+      return _mm256_srav_epi16(value, counts);
+    else
+      return _mm256_srlv_epi16(value, counts);
+  }
 #endif
-  } else if constexpr (sizeof(T) == 2) {
-    const auto shift_part = []<typename Wide>(Wide lanes, Wide lane_counts) {
+#if defined(HAS_AVX2)
+  if constexpr (sizeof(T) == 2) {
+    const auto shift_part = []<typename Wide>(Wide lanes, Wide lane_counts) VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<Op, BitShiftLeftOp>)
         return x86_bit_shift_variable_raw<BitShiftLeftOp, std::uint32_t>(
             lanes, lane_counts);
@@ -399,7 +454,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_variable_raw(
               ? _mm256_cvtepi16_epi32(high_value)
               : _mm256_cvtepu16_epi32(high_value),
           _mm256_cvtepu16_epi32(high_counts));
-      const auto packed = [&] {
+      const auto packed = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (
             std::is_signed_v<T> && !std::same_as<Op, BitShiftLeftOp>) {
           return _mm256_packs_epi32(low, high);
@@ -454,23 +509,6 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_variable_raw(
   }
 #endif
 #if defined(CPU_CAPABILITY_AVX512)
-#if defined(HAS_AVX512BW) && defined(HAS_AVX512VL)
-  if constexpr (sizeof(Raw) == 16 && sizeof(T) == 2) {
-    if constexpr (std::same_as<Op, BitShiftLeftOp>)
-      return _mm_sllv_epi16(value, counts);
-    else if constexpr (std::is_signed_v<T>)
-      return _mm_srav_epi16(value, counts);
-    else
-      return _mm_srlv_epi16(value, counts);
-  } else if constexpr (sizeof(Raw) == 32 && sizeof(T) == 2) {
-    if constexpr (std::same_as<Op, BitShiftLeftOp>)
-      return _mm256_sllv_epi16(value, counts);
-    else if constexpr (std::is_signed_v<T>)
-      return _mm256_srav_epi16(value, counts);
-    else
-      return _mm256_srlv_epi16(value, counts);
-  } else
-#endif
   if constexpr (sizeof(Raw) == 64 && sizeof(T) == 2) {
     if constexpr (std::same_as<Op, BitShiftLeftOp>)
       return _mm512_sllv_epi16(value, counts);
@@ -494,25 +532,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_shift_variable_raw(
       return _mm512_srlv_epi64(value, counts);
   }
 #endif
-  std::array<T, sizeof(Raw) / sizeof(T)> values{};
-  std::array<T, sizeof(Raw) / sizeof(T)> lane_counts{};
-  std::memcpy(values.data(), &value, sizeof(Raw));
-  std::memcpy(lane_counts.data(), &counts, sizeof(Raw));
-  using U = std::make_unsigned_t<T>;
-  constexpr U width = std::numeric_limits<U>::digits;
-  for (std::size_t lane = 0; lane < values.size(); ++lane) {
-    const U lane_count = static_cast<U>(lane_counts[lane]);
-    const int count = lane_count >= width
-        ? static_cast<int>(width)
-        : static_cast<int>(lane_count);
-    if constexpr (std::same_as<Op, BitShiftLeftOp>)
-      values[lane] = scalar_shift_left(values[lane], count);
-    else
-      values[lane] = scalar_shift_right(values[lane], count);
-  }
-  Raw result;
-  std::memcpy(&result, values.data(), sizeof(Raw));
-  return result;
+  return x86_bit_barrel_shift<Op, T>(value, counts);
 }
 
 template <typename T, typename Raw>
@@ -617,7 +637,7 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_popcount_bytes(Raw value) {
 #if defined(HAS_SSSE3)
   const auto table128 = _mm_setr_epi8(
       0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
-  const auto table = [&] {
+  const auto table = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(Raw) == 16) return table128;
 #if VEC_WIDTH >= 256
     else if constexpr (sizeof(Raw) == 32)
@@ -777,6 +797,29 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_count_raw(Raw value) {
   }
 }
 
+template <typename T, typename Raw>
+inline constexpr bool x86_native_rotate_v =
+#if defined(CPU_CAPABILITY_AVX512) && defined(HAS_AVX512F)
+    (sizeof(T) == 4 || sizeof(T) == 8) && (
+#if defined(HAS_AVX512VL)
+        sizeof(Raw) == 16 || sizeof(Raw) == 32 ||
+#endif
+        sizeof(Raw) == 64);
+#else
+    false;
+#endif
+
+#define VECOPS_X86_ROTATE(N, Modifier, Count)                          \
+  if constexpr (sizeof(T) == 4) {                                     \
+    if constexpr (std::same_as<Op, RotateLeftOp>)                      \
+      return _mm##N##_rol##Modifier##_epi32(value, Count);             \
+    else return _mm##N##_ror##Modifier##_epi32(value, Count);          \
+  } else {                                                           \
+    if constexpr (std::same_as<Op, RotateLeftOp>)                      \
+      return _mm##N##_rol##Modifier##_epi64(value, Count);             \
+    else return _mm##N##_ror##Modifier##_epi64(value, Count);          \
+  }
+
 template <typename Op, nint_t Count, typename T, typename Raw>
 VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_immediate_raw(Raw value) {
   using U = std::make_unsigned_t<T>;
@@ -786,18 +829,11 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_immediate_raw(Raw value) {
       remainder < 0 ? remainder + width : remainder);
   constexpr int inverse = (-rotate) & (static_cast<int>(width) - 1);
   if constexpr (rotate == 0) return value;
-#if VEC_WIDTH >= 512 && defined(HAS_AVX512F)
-  else if constexpr (sizeof(Raw) == 64 && sizeof(T) == 4) {
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rol_epi32(value, rotate);
-    else return _mm512_ror_epi32(value, rotate);
-  } else if constexpr (sizeof(Raw) == 64 && sizeof(T) == 8) {
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rol_epi64(value, rotate);
-    else return _mm512_ror_epi64(value, rotate);
-  }
-#endif
-  else if constexpr (std::same_as<Op, RotateLeftOp>) {
+  else if constexpr (x86_native_rotate_v<T, Raw>) {
+    if constexpr (sizeof(Raw) == 16) { VECOPS_X86_ROTATE(, , rotate) }
+    else if constexpr (sizeof(Raw) == 32) { VECOPS_X86_ROTATE(256, , rotate) }
+    else { VECOPS_X86_ROTATE(512, , rotate) }
+  } else if constexpr (std::same_as<Op, RotateLeftOp>) {
     return x86_bit_or_raw(
         x86_bit_shift_left_immediate_raw<rotate, T>(value),
         x86_bit_shift_right_logical_immediate_raw<inverse, T>(value));
@@ -808,59 +844,25 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_immediate_raw(Raw value) {
   }
 }
 
-template <typename Op, typename T, typename Raw>
-VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_scalar_raw(Raw value, int count) {
-  using U = std::make_unsigned_t<T>;
-  constexpr unsigned width = std::numeric_limits<U>::digits;
-  const int rotate = static_cast<int>(
-      static_cast<unsigned>(count) & (width - 1));
-  const int inverse = (-rotate) & (width - 1);
-  if (rotate == 0) return value;
-#if VEC_WIDTH >= 512 && defined(HAS_AVX512F)
-  if constexpr (sizeof(Raw) == 64 && sizeof(T) == 4) {
-    const auto counts = x86_bit_set1_lane<T, Raw>(static_cast<U>(rotate));
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rolv_epi32(value, counts);
-    else return _mm512_rorv_epi32(value, counts);
-  } else if constexpr (sizeof(Raw) == 64 && sizeof(T) == 8) {
-    const auto counts = x86_bit_set1_lane<T, Raw>(static_cast<U>(rotate));
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rolv_epi64(value, counts);
-    else return _mm512_rorv_epi64(value, counts);
-  } else
-#endif
-  if constexpr (std::same_as<Op, RotateLeftOp>) {
-    return x86_bit_or_raw(
-        x86_bit_shift_left_scalar_raw<T>(value, rotate),
-        x86_bit_shift_right_logical_scalar_raw<T>(value, inverse));
-  } else {
-    return x86_bit_or_raw(
-        x86_bit_shift_right_logical_scalar_raw<T>(value, rotate),
-        x86_bit_shift_left_scalar_raw<T>(value, inverse));
-  }
+template <typename Op, typename T, int Bit = 0, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_barrel_rotate(Raw value, Raw counts) {
+  constexpr int distance = 1 << Bit;
+  const auto rotated = x86_bit_rotate_immediate_raw<Op, distance, T>(value);
+  const auto picked = x86_bit_select_count_bit<Bit, T>(counts, value, rotated);
+  if constexpr (distance * 2 == sizeof(T) * 8) return picked;
+  else return x86_bit_barrel_rotate<Op, T, Bit + 1>(picked, counts);
 }
 
 template <typename Op, typename T, typename Raw>
-VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_variable_raw(
-    Raw value, Raw counts) {
+VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_variable_raw(Raw value, Raw counts) {
   using U = std::make_unsigned_t<T>;
-#if VEC_WIDTH >= 512 && defined(HAS_AVX512F)
-  if constexpr (sizeof(Raw) == 64 && sizeof(T) == 4) {
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rolv_epi32(value, counts);
-    else return _mm512_rorv_epi32(value, counts);
-  } else if constexpr (sizeof(Raw) == 64 && sizeof(T) == 8) {
-    if constexpr (std::same_as<Op, RotateLeftOp>)
-      return _mm512_rolv_epi64(value, counts);
-    else return _mm512_rorv_epi64(value, counts);
-  } else
-#endif
-  if constexpr (
-      sizeof(T) >= 4
+  if constexpr (x86_native_rotate_v<T, Raw>) {
+    if constexpr (sizeof(Raw) == 16) { VECOPS_X86_ROTATE(, v, counts) }
+    else if constexpr (sizeof(Raw) == 32) { VECOPS_X86_ROTATE(256, v, counts) }
+    else { VECOPS_X86_ROTATE(512, v, counts) }
+  }
 #if defined(HAS_AVX2)
-      || sizeof(T) <= 2
-#endif
-  ) {
+  else if constexpr (sizeof(T) >= 2) {
     constexpr U lane_mask = std::numeric_limits<U>::digits - 1;
     const auto mask = x86_bit_set1_lane<T, Raw>(lane_mask);
     const auto normalized = x86_bit_and_raw(counts, mask);
@@ -871,20 +873,35 @@ VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_variable_raw(
     const auto right = x86_bit_shift_variable_raw<BitShiftRightOp, U>(
         value, std::same_as<Op, RotateLeftOp> ? inverse : normalized);
     return x86_bit_or_raw(left, right);
+  }
+#endif
+  else {
+    return x86_bit_barrel_rotate<Op, T>(value, counts);
+  }
+}
+#undef VECOPS_X86_ROTATE
+
+template <typename Op, typename T, typename Raw>
+VECOPS_ALWAYS_INLINE Raw x86_bit_rotate_scalar_raw(Raw value, int count) {
+  using U = std::make_unsigned_t<T>;
+  constexpr unsigned width = std::numeric_limits<U>::digits;
+  if constexpr (x86_native_rotate_v<T, Raw>) {
+    return x86_bit_rotate_variable_raw<Op, T>(
+        value, x86_bit_set1_lane<T, Raw>(static_cast<U>(count)));
   } else {
-    std::array<T, sizeof(Raw) / sizeof(T)> values{};
-    std::array<T, sizeof(Raw) / sizeof(T)> lane_counts{};
-    std::memcpy(values.data(), &value, sizeof(Raw));
-    std::memcpy(lane_counts.data(), &counts, sizeof(Raw));
-    constexpr U lane_mask = std::numeric_limits<U>::digits - 1;
-    for (std::size_t lane = 0; lane < values.size(); ++lane) {
-      const int count = static_cast<int>(
-          scalar_bit_bits(lane_counts[lane]) & lane_mask);
-      values[lane] = scalar_rotate<Op>(values[lane], count);
+    const int rotate = static_cast<int>(
+        static_cast<unsigned>(count) & (width - 1));
+    const int inverse = (-rotate) & (width - 1);
+    if (rotate == 0) return value;
+    if constexpr (std::same_as<Op, RotateLeftOp>) {
+      return x86_bit_or_raw(
+          x86_bit_shift_left_scalar_raw<T>(value, rotate),
+          x86_bit_shift_right_logical_scalar_raw<T>(value, inverse));
+    } else {
+      return x86_bit_or_raw(
+          x86_bit_shift_right_logical_scalar_raw<T>(value, rotate),
+          x86_bit_shift_left_scalar_raw<T>(value, inverse));
     }
-    Raw result;
-    std::memcpy(&result, values.data(), sizeof(Raw));
-    return result;
   }
 }
 

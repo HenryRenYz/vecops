@@ -59,7 +59,7 @@ constexpr double input_span() {
 template <ExpBase family, Accuracy tier, bool negative_only, VectorTag Tag>
 Vec<Tag> apply_exp(Tag tag, Vec<Tag> x) {
   return ExpCpo<family, negative_only>{}(
-      tag, x, opt::math::accuracy<tier>);
+      tag, x, opt::math::accuracy<tier>, opt::assume(fp::finite));
 }
 
 template <ExpBase family, Accuracy tier, bool negative_only, typename E>

@@ -170,7 +170,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_bit_shift_request(
   struct GenericImpl<Backend, OpType, Tag> {                             \
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> a, Vec<Tag> b) {                    \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, a),         \
             ::vecops::vec::get_word<Index>(tag, b));                    \
@@ -180,7 +180,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_bit_shift_request(
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> a, Vec<Tag> b, Mask<Tag> mask,     \
         Vec<Tag> inactive, Policy policy) {                              \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, a),         \
             ::vecops::vec::get_word<Index>(tag, b),                     \
@@ -203,7 +203,7 @@ template <typename Backend, IntegerTag Tag>
 struct GenericImpl<Backend, BitNotOp, Tag> {
   static VECOPS_ALWAYS_INLINE Vec<Tag> call(
       BitNotOp op, Tag tag, Vec<Tag> value) {
-    return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {
+    return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {
       return execute_word<Index, Backend>(
           op, parent, ::vecops::vec::get_word<Index>(tag, value));
     });
@@ -213,7 +213,7 @@ struct GenericImpl<Backend, BitNotOp, Tag> {
   static VECOPS_ALWAYS_INLINE Vec<Tag> call(
       BitNotOp op, Tag tag, Vec<Tag> value, Mask<Tag> mask,
       Vec<Tag> inactive, Policy policy) {
-    return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {
+    return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {
       return execute_word<Index, Backend>(
           op, parent, ::vecops::vec::get_word<Index>(tag, value),
           ::vecops::vec::get_word<Index>(tag, mask),
@@ -229,7 +229,7 @@ struct GenericImpl<Backend, BitNotOp, Tag> {
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                          \
         OpType op, Tag tag, Vec<Tag> value) {                           \
       return construct_words<Backend>(                                 \
-          tag, [&]<nint_t Index>(Tag parent) {                          \
+          tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {                          \
             return execute_word<Index, Backend>(                        \
                 op, parent, ::vecops::vec::get_word<Index>(tag, value));\
           });                                                           \
@@ -239,7 +239,7 @@ struct GenericImpl<Backend, BitNotOp, Tag> {
         OpType op, Tag tag, Vec<Tag> value, Mask<Tag> mask,             \
         Vec<Tag> inactive, Policy policy) {                             \
       return construct_words<Backend>(                                 \
-          tag, [&]<nint_t Index>(Tag parent) {                          \
+          tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {                          \
             return execute_word<Index, Backend>(                        \
                 op, parent, ::vecops::vec::get_word<Index>(tag, value), \
                 ::vecops::vec::get_word<Index>(tag, mask),              \
@@ -274,7 +274,7 @@ concept ScalarBitShiftCount =
     template <ScalarBitShiftCount Count>                                 \
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> value, Count count) {               \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, value),    \
             count);                                                      \
@@ -282,7 +282,7 @@ concept ScalarBitShiftCount =
     }                                                                    \
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> value, Vec<Tag> counts) {           \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, value),    \
             ::vecops::vec::get_word<Index>(tag, counts));              \
@@ -292,7 +292,7 @@ concept ScalarBitShiftCount =
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> value, Count count, Mask<Tag> mask,\
         Vec<Tag> inactive, Policy policy) {                              \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, value),    \
             count, ::vecops::vec::get_word<Index>(tag, mask),          \
@@ -304,7 +304,7 @@ concept ScalarBitShiftCount =
     static VECOPS_ALWAYS_INLINE Vec<Tag> call(                           \
         OpType op, Tag tag, Vec<Tag> value, Vec<Tag> counts,            \
         Mask<Tag> mask, Vec<Tag> inactive, Policy policy) {             \
-      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) {\
+      return construct_words<Backend>(tag, [&]<nint_t Index>(Tag parent) VECOPS_INLINE_LAMBDA {\
         return execute_word<Index, Backend>(                             \
             op, parent, ::vecops::vec::get_word<Index>(tag, value),    \
             ::vecops::vec::get_word<Index>(tag, counts),               \

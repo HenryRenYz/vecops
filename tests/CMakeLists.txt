@@ -171,105 +171,8 @@ vecops_add_test(
     FOLDER tensor/data_access
     ARCH ${VECOPS_TENSOR_KERNEL_ARCH})
 
-set(VEC_BASE_ARCH ${VECOPS_ARCH_LIST})
-if(VECOPS_ARCH_FAMILY STREQUAL "ARM")
-    if(VECOPS_NATIVE_FIXED_SVE_BITS)
-        list(APPEND VEC_BASE_ARCH NativeFixedSVE)
-    endif()
-endif()
+include("${CMAKE_CURRENT_LIST_DIR}/vec/CMakeLists.txt")
 
-vecops_add_test(NAME VecBaseTest FILES vec/BaseTest.cpp
-    FOLDER vec/base ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecOptionsTest FILES vec/OptionsTest.cpp
-    FOLDER vec/options ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecArithmeticTest FILES vec/ArithmeticTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecClampTest FILES vec/ClampTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecWideningDotTest FILES vec/WideningDotTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecUnaryArithmeticTest FILES vec/UnaryArithmeticTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecFloatingUnaryTest FILES vec/FloatingUnaryTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecRoundingTest FILES vec/RoundingTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecMathTest FILES vec/MathTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecMathSubnormalTest FILES vec/MathSubnormalTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecReciprocalTest FILES vec/ReciprocalTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecLogTest FILES vec/LogTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecTrigTest FILES
-    vec/TrigSinTest.cpp
-    vec/TrigCosTest.cpp
-    vec/TrigTanTest.cpp
-    vec/TrigSinPiTest.cpp
-    vec/TrigCosPiTest.cpp
-    vec/TrigTanPiTest.cpp
-    vec/TrigSinCosTest.cpp
-    vec/TrigSinCosPiTest.cpp
-    vec/TrigSpecialTest.cpp
-    vec/TrigF16ExhaustiveTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecMemoryTest FILES vec/MemoryTest.cpp
-    FOLDER vec/memory ARCH ${VEC_BASE_ARCH} LABELS vec)
-# These standalone probes use sparse anonymous mappings: large valid signed
-# offsets exercise i32 gather/scatter overflow without allocating huge RSS.
-# Keep the mmap-dependent regression on Linux with a 64-bit address space.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    foreach(_PROBE IN ITEMS StrideRangeProbe StrideRangeLayoutProbe StrideRangeBoundsProbe)
-        vecops_add_multiarch_executable(
-            NAME ${_PROBE}
-            FILES vec/${_PROBE}.cpp
-            FOLDER vec/memory
-            ARCH Scalar Native
-            LIBRARIES vecops
-            OUT_TARGETS _STRIDE_TARGETS)
-        foreach(_TARGET IN LISTS _STRIDE_TARGETS)
-            add_test(NAME ${_TARGET} COMMAND $<TARGET_FILE:${_TARGET}>)
-            set_tests_properties(${_TARGET} PROPERTIES LABELS "vec;vec_memory")
-        endforeach()
-    endforeach()
-endif()
-vecops_add_test(NAME VecPrefetchTest FILES vec/PrefetchTest.cpp
-    FOLDER vec/memory ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecMaskConversionTest FILES vec/MaskConversionTest.cpp
-    FOLDER vec/conversion ARCH ${VEC_BASE_ARCH}
-    LABELS vec vec_conversion)
-vecops_add_test(NAME VecConversionTest
-    FILES vec/ConversionTest.cpp vec/ConversionExhaustiveTest.cpp
-    FOLDER vec/conversion ARCH ${VEC_BASE_ARCH}
-    LABELS vec vec_conversion)
-vecops_add_test(NAME VecConversionMemoryTest
-    FILES vec/ConversionMemoryTest.cpp vec/ConversionMemoryExhaustiveTest.cpp
-    FOLDER vec/conversion ARCH ${VEC_BASE_ARCH}
-    LABELS vec vec_conversion)
-vecops_add_test(NAME VecReductionTest FILES vec/ReductionTest.cpp
-    FOLDER vec/reduction ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecBitTest FILES vec/BitTest.cpp
-    FOLDER vec/bit ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecComparisonTest FILES vec/ComparisonTest.cpp
-    FOLDER vec/comparison ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecBasicTest FILES vec/BasicTest.cpp
-    FOLDER vec/basic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecMaskQueryTest FILES vec/MaskQueryTest.cpp
-    FOLDER vec/basic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecSequenceTest FILES vec/SequenceTest.cpp
-    FOLDER vec/basic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecCopySignTest FILES vec/CopySignTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecSaturatingArithmeticTest
-    FILES vec/SaturatingArithmeticTest.cpp
-    FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecShuffleTest FILES vec/ShuffleTest.cpp
-    FOLDER vec/shuffle ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecTaglessTest FILES vec/TaglessTest.cpp
-    FOLDER vec/tagless ARCH ${VEC_BASE_ARCH} LABELS vec)
-vecops_add_test(NAME VecOverloadContractTest FILES vec/OverloadContractTest.cpp
-    FOLDER vec/overload ARCH ${VEC_BASE_ARCH} LABELS vec)
 vecops_add_test(
     NAME TensorTransformTest
     FILES tensor/TransformTest.cpp
@@ -351,30 +254,6 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
             FILES ops/MatmulPanelLifetimeTest.cpp
             FOLDER ops/matmul
             ARCH Native)
-        vecops_add_test(
-            NAME VecSMETest
-            FILES vec/SMETest.cpp
-            FOLDER vec/sme
-            ARCH ${VECOPS_SME_TEST_ARCH}
-            LABELS vec sme)
-        if(CMAKE_OBJDUMP)
-            set(_VECOPS_SME_VEC_TARGETS VecSMETest-Native)
-            if(VECOPS_NATIVE_FIXED_STREAMING_SVE_BITS)
-                list(APPEND _VECOPS_SME_VEC_TARGETS
-                    VecSMETest-NativeFixedStreamingSVE)
-            endif()
-            foreach(_TARGET IN LISTS _VECOPS_SME_VEC_TARGETS)
-                add_test(
-                    NAME ${_TARGET}-Disassembly
-                    COMMAND "${CMAKE_COMMAND}"
-                        "-DOBJDUMP=${CMAKE_OBJDUMP}"
-                        "-DBINARY=$<TARGET_FILE:${_TARGET}>"
-                        -P "${CMAKE_CURRENT_LIST_DIR}/cmake/VerifyManualSMEDisassembly.cmake")
-                set_tests_properties(
-                    ${_TARGET}-Disassembly
-                    PROPERTIES LABELS "vec;sme;disassembly")
-            endforeach()
-        endif()
     endif()
     vecops_add_test(
         NAME MatmulPackTest
@@ -493,8 +372,6 @@ vecops_add_test(
     FILES ops/StatefulMatmulTest.cpp
     FOLDER ops/matmul
     ARCH Native)
-vecops_add_test(NAME VecRequestTest FILES vec/RequestTest.cpp
-    FOLDER vec/request ARCH ${VEC_BASE_ARCH} LABELS vec)
 
 # Framework-neutral transport and bounded shared/page-alias lifetime checks.
 if(TARGET vecops::comm)

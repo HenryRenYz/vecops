@@ -19,11 +19,18 @@ set(VECOPS_MAP_x86_AVX       "corei7-avx")
 set(VECOPS_MAP_x86_AVX2      "core-avx2")
 set(VECOPS_MAP_x86_AVX512    "skylake-avx512")
 set(VECOPS_MAP_x86_Native    "native")
+set(VECOPS_MAP_x86_AVXAES    "${VECOPS_MAP_x86_AVX}")
+set(VECOPS_MAP_x86_AVX2AES   "${VECOPS_MAP_x86_AVX2}")
+set(VECOPS_MAP_x86_AVX2VAES  "${VECOPS_MAP_x86_AVX2}")
+set(VECOPS_MAP_x86_AVX512VAES "${VECOPS_MAP_x86_AVX512}")
 
 set(VECOPS_MAP_ARM_Scalar    "armv8-a")
 set(VECOPS_MAP_ARM_NEON      "armv8-a+simd")
 set(VECOPS_MAP_ARM_SVE       "armv8-a+sve")
 set(VECOPS_MAP_ARM_SVE2      "armv8-a+sve2")
+set(VECOPS_MAP_ARM_SVEAES    "armv8.2-a+sve+aes")
+set(VECOPS_MAP_ARM_SVE2AES   "armv8-a+sve2-aes")
+set(VECOPS_MAP_ARM_SVEAES2   "armv9.4-a+sve2-aes+sve-aes2")
 
 # Some compilers (including BiSheng releases) do not enable all advertised
 # native extensions with the bare -march=native spelling.
@@ -87,6 +94,24 @@ if(VECOPS_ARCH_FAMILY STREQUAL "ARM" AND EXISTS "/proc/cpuinfo")
     if(NOT _VECOPS_SME_F64_POS EQUAL -1)
         set(VECOPS_NATIVE_HAS_SME_F64F64 ON)
         string(APPEND VECOPS_MAP_ARM_Native "+sme-f64f64")
+    endif()
+
+    # Linux advertises scalable AES separately from baseline SVE2.
+    # BiSheng can omit it from -march=native even when the processor has it.
+    if(NOT CMAKE_CROSSCOMPILING AND
+       _VECOPS_FEAT_LINE MATCHES " (sveaes|sveaes2)( |\n|$)")
+        check_cxx_compiler_flag("-march=${VECOPS_MAP_ARM_Native}+sve2-aes"
+            VECOPS_COMPILER_ACCEPTS_ARM_NATIVE_SVE2_AES)
+        if(VECOPS_COMPILER_ACCEPTS_ARM_NATIVE_SVE2_AES)
+            string(APPEND VECOPS_MAP_ARM_Native "+sve2-aes")
+        endif()
+    endif()
+    if(NOT CMAKE_CROSSCOMPILING AND _VECOPS_FEAT_LINE MATCHES " sveaes2( |\n|$)")
+        check_cxx_compiler_flag("-march=${VECOPS_MAP_ARM_Native}+sve-aes2"
+            VECOPS_COMPILER_ACCEPTS_ARM_NATIVE_SVE_AES2)
+        if(VECOPS_COMPILER_ACCEPTS_ARM_NATIVE_SVE_AES2)
+            string(APPEND VECOPS_MAP_ARM_Native "+sve-aes2")
+        endif()
     endif()
 
     check_cxx_compiler_flag(
@@ -368,6 +393,19 @@ function(_vecops_expand_target_source OUT_VAR TARGET_NAME SOURCE)
     set(_EXPANDED_SOURCES "${_SOURCE}")
     set(_LEGACY_TEST_DEFINITIONS "")
     if(_SHARD_MARKER MATCHES "@vecops-test-shards")
+        # The legacy test marker only makes sense for a translation unit that
+        # implements per-shard test partitioning through VECOPS_TEST_SHARD_ACTIVE
+        # (see tests/TestShard.h). A source carrying the marker without any
+        # shard logic is copied once per shard, duplicating every registered
+        # test (LogTest registered 9x its case count this way). Reject that at
+        # configure time instead of silently multiplying the suite.
+        file(READ "${_SOURCE}" _SOURCE_TEXT)
+        if(NOT _SOURCE_TEXT MATCHES "VECOPS_TEST_SHARD_ACTIVE")
+            message(FATAL_ERROR
+                "${_SOURCE} uses the legacy @vecops-test-shards marker but "
+                "never references VECOPS_TEST_SHARD_ACTIVE; add shard logic "
+                "(see tests/TestShard.h) or remove the marker")
+        endif()
         set(_LEGACY_TEST_DEFINITIONS
 "#define VECOPS_TEST_SHARD_ACTIVE 1
 #define VECOPS_TEST_SHARD_INDEX @SHARD_INDEX@

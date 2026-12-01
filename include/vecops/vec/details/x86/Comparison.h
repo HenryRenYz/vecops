@@ -664,7 +664,7 @@ VECOPS_ALWAYS_INLINE RawMask x86_classify_raw(Op op, Raw value) {
         std::same_as<Op, IsFiniteOp> ||
         std::same_as<Op, IsNormalOp> ||
         std::same_as<Op, SignBitOp>) {
-      const auto bits = [&] {
+      const auto bits = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (std::same_as<T, float32_t>) {
           if constexpr (sizeof(Raw) == 16) return _mm_castps_si128(value);
 #if VEC_WIDTH >= 256
@@ -706,7 +706,7 @@ VECOPS_ALWAYS_INLINE RawMask x86_classify_raw(Op op, Raw value) {
                 x86_bit_zero_raw<decltype(bits)>(), bits));
 #endif
       } else {
-        const auto absolute = [&] {
+        const auto absolute = [&]() VECOPS_INLINE_LAMBDA {
           if constexpr (std::same_as<T, float32_t>) {
             if constexpr (sizeof(Raw) == 16)
               return _mm_andnot_ps(_mm_set1_ps(-0.0F), value);
@@ -734,7 +734,7 @@ VECOPS_ALWAYS_INLINE RawMask x86_classify_raw(Op op, Raw value) {
 #endif
           }
         }();
-        const auto minimum_normal = [&] {
+        const auto minimum_normal = [&]() VECOPS_INLINE_LAMBDA {
           if constexpr (std::same_as<T, float32_t>) {
             if constexpr (sizeof(Raw) == 16)
               return _mm_set1_ps(std::numeric_limits<float32_t>::min());

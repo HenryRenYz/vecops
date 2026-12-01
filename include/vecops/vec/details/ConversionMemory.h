@@ -76,7 +76,8 @@ inline constexpr bool is_memory_conversion_option_for_v = [] {
       IsResourcesOption<Clean>::value ||
       IsConversionMemoryPackingOption<Clean>::value ||
       IsUnmaskedOption<Clean>::value ||
-      IsFirstOption<Clean>::value || IsZeroOption<Clean>::value) {
+      IsFirstOption<Clean>::value || IsZeroOption<Clean>::value ||
+      (IsStore && preserves_subnormals_v<Clean>)) {
     return true;
   } else if constexpr (IsMemoryAddressingOption<Clean>::value) {
     return is_memory_addressing_option_for_v<LogicalTag, Clean>;
@@ -161,8 +162,14 @@ consteval bool valid_memory_conversion_options() {
         (std::integral<Input> && std::integral<Output> &&
          sizeof(Output) < sizeof(Input));
     const bool valid_packing = !split || (IsStore && !unordered && !wraps);
+    constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
+    const bool valid_subnormals = subnormals == 0 ||
+        (subnormals == 1 && IsStore && std::same_as<Input, float32_t> &&
+         std::same_as<Output, bfloat16_t> && !unordered &&
+         indexed_count == 0 && strided_count == 0 &&
+         memory_rebind_supported<LogicalTag, Other>());
     return unique && mask_type_matches && valid_population &&
-        valid_wrap && valid_packing;
+        valid_wrap && valid_packing && valid_subnormals;
   }
 }
 
@@ -210,6 +217,37 @@ VECOPS_ALWAYS_INLINE decltype(auto) apply_identity_memory_options(
           std::tuple_size_v<decltype(retained)>>{});
 }
 
+/** Gradual f32-to-bf16 conversion followed by an ordinary contiguous store. */
+template <VectorTag FromTag, typename... Options>
+VECOPS_ALWAYS_INLINE void store_gradual_bf16(
+    FromTag from, bfloat16_t* pointer, Vec<FromTag> value, Options&&... options) {
+  using ToTag = Rebind<bfloat16_t, FromTag>;
+  constexpr ToTag to{};
+  const auto narrowed = convert(
+      to, from, value, opt::fp::subnormals<fp::Subnormals::Preserve>);
+  const auto alignment = memory_conversion_option_or<IsMemoryAlignmentOption>(
+      mem::unaligned, std::forward<Options>(options)...);
+  const auto temporality = memory_conversion_option_or<IsMemoryTemporalityOption>(
+      mem::temporal, std::forward<Options>(options)...);
+  const auto write = [&](auto... resources) VECOPS_INLINE_LAMBDA {
+    if constexpr (option_count_v<IsMaskedOption, Options...> == 1) {
+      const auto mask = convert(
+          to, from, find_option<IsMaskedOption>(options...).value);
+      store(to, pointer, narrowed, opt::masked(mask), alignment, temporality,
+            resources...);
+    } else if constexpr (option_count_v<IsFirstOption, Options...> == 1) {
+      store(to, pointer, narrowed, find_option<IsFirstOption>(options...),
+            alignment, temporality, resources...);
+    } else {
+      store(to, pointer, narrowed, alignment, temporality, resources...);
+    }
+  };
+  if constexpr (option_count_v<IsResourcesOption, Options...> == 1)
+    write(find_option<IsResourcesOption>(options...));
+  else
+    write();
+}
+
 template <VectorTag ToTag, Element From, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<ToTag> execute_load_convert_options(
     LoadConvertOp op, ToTag to, const From* pointer, Options&&... options);
@@ -230,8 +268,8 @@ struct GenericImpl<Backend, LoadConvertOp, ToTag> {
     using FromTag = Rebind<From, ToTag>;
     const auto loaded = execute_load_options(
         LoadOp{}, FromTag{}, pointer, alignment, temporality);
-    return execute(
-        ConvertOp{}, to, FromTag{}, loaded, layout, value_policy);
+    return convert(
+        to, FromTag{}, loaded, layout, value_policy);
   }
 
   template <Element From, typename Layout, typename ValuePolicy,
@@ -245,8 +283,8 @@ struct GenericImpl<Backend, LoadConvertOp, ToTag> {
     const auto loaded = execute_load_options(
         LoadOp{}, FromTag{}, pointer, opt::masked(memory_mask),
         opt::zero, alignment, temporality);
-    return execute(
-        ConvertOp{}, to, FromTag{}, loaded, layout, value_policy);
+    return convert(
+        to, FromTag{}, loaded, layout, value_policy);
   }
 
   template <Element From, typename Layout, typename ValuePolicy,
@@ -257,8 +295,8 @@ struct GenericImpl<Backend, LoadConvertOp, ToTag> {
       ValuePolicy value_policy, Alignment alignment,
       Temporality temporality) {
     using FromTag = Rebind<From, ToTag>;
-    const auto memory_mask = execute(
-        ConvertOp{}, FromTag{}, to, output_mask);
+    const auto memory_mask = convert(
+        FromTag{}, to, output_mask);
     const auto converted = call(
         op, to, pointer, memory_mask, layout, value_policy,
         alignment, temporality);
@@ -275,8 +313,8 @@ struct GenericImpl<Backend, StoreConvertOp, FromTag> {
       Layout layout, ValuePolicy value_policy, Alignment alignment,
       Temporality temporality, Packing) {
     using ToTag = Rebind<To, FromTag>;
-    const auto converted = execute(
-        ConvertOp{}, ToTag{}, from, value, layout, value_policy);
+    const auto converted = convert(
+        ToTag{}, from, value, layout, value_policy);
     execute_store_options(
         StoreOp{}, ToTag{}, pointer, converted, alignment, temporality);
   }
@@ -289,8 +327,8 @@ struct GenericImpl<Backend, StoreConvertOp, FromTag> {
       MaskValueType mask, Layout layout, ValuePolicy value_policy,
       Alignment alignment, Temporality temporality, Packing packing) {
     using ToTag = Rebind<To, FromTag>;
-    const auto converted = execute(
-        ConvertOp{}, ToTag{}, from, value, layout, value_policy);
+    const auto converted = convert(
+        ToTag{}, from, value, layout, value_policy);
     const auto memory_mask = [&]() VECOPS_INLINE_LAMBDA {
       // The layout determines the mask domain. Different logical Tags can
       // have the same representation (e.g. every single-word SVE mask is

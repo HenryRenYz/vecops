@@ -36,6 +36,8 @@ struct EnableElementwiseWordBatching<SaturatedSubOp> : std::true_type {};
 
 template <>
 struct EnableElementwiseWordBatching<MulOp> : std::true_type {};
+template <>
+struct EnableElementwiseWordBatching<MulHiOp> : std::true_type {};
 
 template <>
 struct EnableElementwiseWordBatching<DivOp> : std::true_type {};
@@ -130,12 +132,39 @@ VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(SubOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(SaturatedAddOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(SaturatedSubOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(MulOp);
+VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(MulHiOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(DivOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(MinOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(MaxOp);
 VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC(CopySignOp);
 
 #undef VECOPS_VEC_DEFINE_ARITHMETIC_GENERIC
+
+template <nint_t Index, nint_t Count, typename Backend, VectorTag Tag>
+VECOPS_ALWAYS_INLINE void execute_mul_lohi_words(
+    MulLoHiOp op, Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi) {
+  NativeWordVec<Tag> word_lo;
+  NativeWordVec<Tag> word_hi;
+  execute_word<Index, Backend>(
+      op, tag, ::vecops::vec::get_word<Index>(tag, a),
+      ::vecops::vec::get_word<Index>(tag, b), word_lo, word_hi);
+  lo = ::vecops::vec::set_word<Index>(tag, lo, word_lo);
+  hi = ::vecops::vec::set_word<Index>(tag, hi, word_hi);
+  if constexpr (Index + 1 < Count)
+    execute_mul_lohi_words<Index + 1, Count, Backend>(op, tag, a, b, lo, hi);
+}
+
+template <typename Backend, VectorTag Tag>
+struct GenericImpl<Backend, MulLoHiOp, Tag> {
+  static VECOPS_ALWAYS_INLINE void call(
+      MulLoHiOp op, Tag tag, Vec<Tag> a, Vec<Tag> b,
+      Vec<Tag>& lo, Vec<Tag>& hi) {
+    constexpr nint_t count = RepresentationTraits<Backend, Tag>::word_count;
+    lo = zeros(tag);
+    hi = zeros(tag);
+    execute_mul_lohi_words<0, count, Backend>(op, tag, a, b, lo, hi);
+  }
+};
 
 template <typename Backend, typename Op, VectorTag Tag>
 struct UnaryArithmeticGenericImpl {
@@ -265,6 +294,110 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> synthesize_fma_word(
 //    Option dispatch: extract mask/merge from variadic pack, validate, invoke  //
 /* **************************************************************************** */
 
+template <typename Op, VectorTag Tag, typename... Words>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> bf16_gradual_word(
+    Op op, Tag tag, Words... input);
+
+template <typename Op, VectorTag Tag, typename ForwardValues, typename... Options>
+VECOPS_ALWAYS_INLINE Vec<Tag> execute_bf16_gradual(
+    Op op, Tag tag, Vec<Tag> first, ForwardValues forward_values,
+    Options&&... options) {
+  static_assert(std::same_as<ElementOf<Tag>, bfloat16_t> &&
+                preserves_subnormals_v<Options...> &&
+                option_count_v<IsSubnormalOption, Options...> == 1);
+  static_assert(((IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
+                  is_arithmetic_option_for_v<Tag, Options>) && ...));
+  constexpr auto masks = option_count_v<IsMaskedOption, Options...>;
+  constexpr auto unmasked = option_count_v<IsUnmaskedOption, Options...>;
+  constexpr auto zero = option_count_v<IsZeroOption, Options...>;
+  constexpr auto vector_merge = option_count_v<IsVectorMergeOption, Options...>;
+  constexpr auto scalar_merge = option_count_v<IsScalarMergeOption, Options...>;
+  static_assert(masks + unmasked <= 1 && zero + vector_merge + scalar_merge <= masks);
+
+  // Forward the operands directly because scalable SVE values cannot be
+  // stored in a C++ tuple.
+  const auto compute = [&](auto... input) VECOPS_INLINE_LAMBDA {
+    if constexpr (std::same_as<CurrentBackend, ScalarBackend>) {
+      return execute(op, tag, input...);
+    } else {
+      return construct_words<CurrentBackend>(
+          tag, [&]<nint_t Index>(Tag) VECOPS_INLINE_LAMBDA {
+            return bf16_gradual_word(
+                op, tag, ::vecops::vec::get_word<Index>(tag, input)...);
+          });
+    }
+  };
+  if constexpr (masks == 0) {
+    return forward_values(compute, first);
+  } else {
+    const auto& mask = find_option<IsMaskedOption>(options...).value;
+    const auto inactive = [&]() VECOPS_INLINE_LAMBDA {
+      if constexpr (zero == 1) return zeros(tag);
+      else if constexpr (vector_merge == 1)
+        return find_option<IsVectorMergeOption>(options...).value;
+      else if constexpr (scalar_merge == 1)
+        return fill(tag, find_option<IsScalarMergeOption>(options...).value);
+      else return first;
+    }();
+    const auto one = fill(tag, ElementOf<Tag>(1));
+    const auto computed = forward_values(
+        [&](auto... input) VECOPS_INLINE_LAMBDA {
+          return compute(blend(tag, one, mask, input)...);
+        }, first);
+    return blend(tag, inactive, mask, computed);
+  }
+}
+
+
+template <typename Op, VectorTag Tag, typename... Options>
+  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+            (std::same_as<Op, MulOp> || std::same_as<Op, DivOp> ||
+             std::same_as<Op, MinOp> || std::same_as<Op, MaxOp>))
+VECOPS_ALWAYS_INLINE Vec<Tag> execute_arithmetic_options(
+    Op op, Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) {
+  return execute_bf16_gradual(
+      op, tag, a,
+      [&](auto compute, auto x) VECOPS_INLINE_LAMBDA { return compute(x, b); },
+      std::forward<Options>(options)...);
+}
+
+template <typename Op, VectorTag Tag, typename... Options>
+  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+            !std::same_as<Op, NegOp> && !std::same_as<Op, AbsOp>)
+VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_arithmetic_options(
+    Op op, Tag tag, Vec<Tag> value, Options&&... options) {
+  return execute_bf16_gradual(
+      op, tag, value,
+      [](auto compute, auto x) VECOPS_INLINE_LAMBDA { return compute(x); },
+      std::forward<Options>(options)...);
+}
+
+template <typename Op, VectorTag Tag, typename... Options>
+  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+            (std::same_as<Op, ClampOp> || std::same_as<Op, FmaddOp> ||
+             std::same_as<Op, FmsubOp> || std::same_as<Op, FnmaddOp> ||
+             std::same_as<Op, FnmsubOp>))
+VECOPS_ALWAYS_INLINE Vec<Tag> execute_ternary_arithmetic_options(
+    Op op, Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag> c,
+    Options&&... options) {
+  return execute_bf16_gradual(
+      op, tag, a,
+      [&](auto compute, auto x) VECOPS_INLINE_LAMBDA { return compute(x, b, c); },
+      std::forward<Options>(options)...);
+}
+
+template <typename WrapOp, typename SaturatedOp, VectorTag Tag,
+          typename... Options>
+  requires (option_count_v<IsSubnormalOption, Options...> != 0)
+VECOPS_ALWAYS_INLINE Vec<Tag> execute_add_sub_options(
+    WrapOp wrap_op, SaturatedOp, Tag tag,
+    Vec<Tag> a, Vec<Tag> b, Options&&... options) {
+  return execute_bf16_gradual(
+      wrap_op, tag, a,
+      [&](auto compute, auto x) VECOPS_INLINE_LAMBDA { return compute(x, b); },
+      std::forward<Options>(options)...);
+}
+
 /**
  * Collects and validates arithmetic Options, then dispatches to the
  * appropriate execute() overload.  The five policy branches are:
@@ -333,6 +466,34 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_arithmetic_options(
   }
 }
 
+template <VectorTag Tag, typename... Options>
+VECOPS_ALWAYS_INLINE void execute_mul_lohi_options(
+    MulLoHiOp op, Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi,
+    Options&&... options) {
+  static_assert((is_arithmetic_option_for_v<Tag, Options> && ...));
+  static_assert(option_count_v<IsMaskedOption, Options...> +
+                option_count_v<IsUnmaskedOption, Options...> == 1);
+  static_assert(option_count_v<IsZeroOption, Options...> +
+                option_count_v<IsVectorMergeOption, Options...> +
+                option_count_v<IsScalarMergeOption, Options...> <= 1);
+  // Integer products cannot raise floating exceptions on inactive lanes.
+  execute(op, tag, a, b, lo, hi);
+  const auto request = resolve_op_request<Tag>(std::forward<Options>(options)...);
+  using Request = decltype(request);
+  if constexpr (Request::active_kind == Active::Masked) {
+    const auto inactive = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
+      if constexpr (Request::inactive_kind == Inactive::Zero) return zeros(tag);
+      else if constexpr (Request::inactive_kind == Inactive::MergeVector)
+        return *request.merge_vector;
+      else if constexpr (Request::inactive_kind == Inactive::MergeScalar)
+        return fill(tag, request.merge_scalar);
+      else return a;
+    }();
+    lo = blend(tag, inactive, *request.mask, lo);
+    hi = blend(tag, inactive, *request.mask, hi);
+  }
+}
+
 /** Invokes f with every integer-overflow option removed. */
 template <typename F>
 VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_arithmetic_overflow(
@@ -348,7 +509,7 @@ VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_arithmetic_overflow(
         std::forward<F>(f), std::forward<Rest>(rest)...);
   } else {
     return invoke_without_arithmetic_overflow(
-        [&f, &first]<typename... Tail>(Tail&&... tail) -> decltype(auto) {
+        [&f, &first]<typename... Tail>(Tail&&... tail) VECOPS_INLINE_LAMBDA -> decltype(auto) {
           return std::forward<F>(f)(
               std::forward<First>(first),
               std::forward<Tail>(tail)...);
@@ -397,7 +558,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_add_sub_options(
   constexpr OverflowMode mode =
       selected_arithmetic_overflow_mode<Options...>();
   const auto dispatch = [&]<typename... ArithmeticOptions>(
-                            ArithmeticOptions&&... arithmetic_options)
+                            ArithmeticOptions&&... arithmetic_options) VECOPS_INLINE_LAMBDA
       -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
       if constexpr (mode == OverflowMode::Saturate)

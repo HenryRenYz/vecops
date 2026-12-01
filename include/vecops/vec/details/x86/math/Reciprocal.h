@@ -49,9 +49,9 @@
 
 namespace vecops::vec::details {
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 constexpr bool x86_recip_gradual() {
-  return math_preserves_subnormals<Tier>();
+  return math_preserves_subnormals<Tier, P>();
 }
 
 #if defined(CPU_CAPABILITY_AVX512)
@@ -209,9 +209,9 @@ T x86_recip_scalar_fixup(T value) {
   }
 }
 
-template <Accuracy Tier, Element T>
+template <Accuracy Tier, MathPolicy P = {}, Element T>
 T x86_recip_flush(T result) {
-  return math_flush_subnormal_scalar<Tier>(result);
+  return math_flush_subnormal_scalar<Tier, P>(result);
 }
 
 /**
@@ -220,11 +220,11 @@ T x86_recip_flush(T result) {
  * touches the hot path. NaN lanes never match the predicates and keep the
  * NaN the vector chain already produced.
  */
-template <Accuracy Tier, bool IsRsqrt, Element T, typename Raw>
+template <Accuracy Tier, bool IsRsqrt, MathPolicy P = {}, Element T, typename Raw>
 Raw x86_recip_repair_word(Raw raw_x, Raw raw_y) {
   constexpr std::size_t lanes = sizeof(Raw) / sizeof(T);
-  alignas(64) T inputs[lanes];
-  alignas(64) T outputs[lanes];
+  alignas(x86_native_bytes) T inputs[lanes];
+  alignas(x86_native_bytes) T outputs[lanes];
   std::memcpy(inputs, &raw_x, sizeof(Raw));
   std::memcpy(outputs, &raw_y, sizeof(Raw));
   // One binade of slack above the smallest normal: the estimate seeds sit
@@ -238,7 +238,7 @@ Raw x86_recip_repair_word(Raw raw_x, Raw raw_y) {
     const bool bad = std::abs(value) < smallest ||
         value > huge || value < -huge;
     if (bad) {
-      outputs[lane] = x86_recip_flush<Tier, T>(
+      outputs[lane] = x86_recip_flush<Tier, P, T>(
           x86_recip_scalar_fixup<IsRsqrt, T>(value));
     }
   }
@@ -260,7 +260,7 @@ constexpr T x86_recip_huge_bound() {
   return std::same_as<T, float32_t> ? T(0x1p126f) : T(0x1p1022);
 }
 
-template <Accuracy Tier, bool IsRsqrt, nint_t Index, FloatingTag Tag>
+template <Accuracy Tier, bool IsRsqrt, nint_t Index, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
     Tag tag, NativeWordVec<Tag> x) {
   using T = ElementOf<Tag>;
@@ -275,7 +275,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
   constexpr bool estimate_based =
       has_estimate && (Tier != Accuracy::Strict || fused);
 
-  NativeWordVec<Tag> y = [&] {
+  NativeWordVec<Tag> y = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (!estimate_based) {
       // No estimate (f64 pre-AVX512) or no FMA for the Strict ladder: the
       // IEEE composition meets every tier bound.
@@ -289,7 +289,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
       if constexpr (IsRsqrt) return x86_rsqrt_estimate<Tag>(tag, x);
       else return x86_rcp_estimate<Tag>(tag, x);
     } else if constexpr (Tier == Accuracy::Fast && fused) {
-      const auto estimate = [&] {
+      const auto estimate = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (IsRsqrt) return x86_rsqrt_estimate<Tag>(tag, x);
         else return x86_rcp_estimate<Tag>(tag, x);
       }();
@@ -297,14 +297,14 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
         return x86_rsqrt_markstein<Index>(tag, x, estimate);
       else return x86_recip_markstein<Index>(tag, x, estimate);
     } else if constexpr (Tier == Accuracy::Fast) {
-      const auto estimate = [&] {
+      const auto estimate = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (IsRsqrt) return x86_rsqrt_estimate<Tag>(tag, x);
         else return x86_rcp_estimate<Tag>(tag, x);
       }();
       if constexpr (IsRsqrt) return x86_rsqrt_plain<Index>(tag, x, estimate);
       else return x86_recip_plain<Index>(tag, x, estimate);
     } else {
-      const auto estimate = [&] {
+      const auto estimate = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (IsRsqrt) return x86_rsqrt_estimate<Tag>(tag, x);
         else return x86_rcp_estimate<Tag>(tag, x);
       }();
@@ -319,15 +319,14 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
 
   const T small_bound = std::same_as<T, float32_t> ? T(0x1p-125f) : T(0x1p-1021);
   const T huge_bound = std::same_as<T, float32_t> ? T(0x1p125f) : T(0x1p1021);
-  const auto small = cmplt(tag, x, fill_word(tag, small_bound));
-  // Both ops repair infinities: the inline Markstein chains would form
-  // inf*0 NaNs on those lanes.
+  const auto magnitude = abs(tag, x);
+  // Match the repair routine's magnitude tests for both signs. Infinities
+  // also require repair because the Markstein chains can form inf * 0.
   const auto bad = x86_mask_word_or<Tag>(
-      small,
-      x86_mask_word_or<Tag>(
-          cmpgt(tag, x, fill_word(tag, huge_bound)), cmplt(tag, x, fill_word(tag, -huge_bound))));
+      cmplt(tag, magnitude, fill_word(tag, small_bound)),
+      cmpgt(tag, magnitude, fill_word(tag, huge_bound)));
   if (x86_mask_word_any<Tag>(bad)) {
-    y = NativeWordVec<Tag>{x86_recip_repair_word<Tier, IsRsqrt, T>(
+    y = NativeWordVec<Tag>{x86_recip_repair_word<Tier, IsRsqrt, P, T>(
         x.value, y.value)};
   }
   return y;
@@ -343,10 +342,10 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_word(
  * f32 exponent range, so the f32 pipeline's own bounds already implement
  * the bf16 subnormal contract.
  */
-template <Accuracy Tier, nint_t Index, FloatingTag Tag>
+template <Accuracy Tier, nint_t Index, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_flush_narrow(
     Tag tag, NativeWordVec<Tag> y) {
-  if constexpr (x86_recip_gradual<Tier>()) {
+  if constexpr (x86_recip_gradual<Tier, P>()) {
     return y;
   } else {
     using T = ElementOf<Tag>;
@@ -361,7 +360,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_flush_narrow(
 }
 
 /** Widens a narrow word to two f32 words, runs the f32 path, narrows back. */
-template <Accuracy Tier, bool IsRsqrt, nint_t Index, FloatingTag Tag>
+template <Accuracy Tier, bool IsRsqrt, nint_t Index, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_narrow_word(
     Tag tag, NativeWordVec<Tag> x) {
   using T = ElementOf<Tag>;
@@ -376,23 +375,23 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_narrow_word(
     __m128 low;
     __m128 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto finish = [&](NativeWordVec<FloatTag> half) {
+    const auto finish = [&](NativeWordVec<FloatTag> half) VECOPS_INLINE_LAMBDA {
       if constexpr (narrow_flush)
-        return x86_recip_flush_narrow<Tier, 0>(float_tag, half);
+        return x86_recip_flush_narrow<Tier, 0, P>(float_tag, half);
       else
         return half;
     };
     const auto result_low = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low}));
     const auto result_high = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high}));
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -403,23 +402,23 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_narrow_word(
     __m256 low;
     __m256 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto finish = [&](NativeWordVec<FloatTag> half) {
+    const auto finish = [&](NativeWordVec<FloatTag> half) VECOPS_INLINE_LAMBDA {
       if constexpr (narrow_flush)
-        return x86_recip_flush_narrow<Tier, 0>(float_tag, half);
+        return x86_recip_flush_narrow<Tier, 0, P>(float_tag, half);
       else
         return half;
     };
     const auto result_low = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low}));
     const auto result_high = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high}));
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -431,23 +430,23 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_narrow_word(
     __m512 low;
     __m512 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto finish = [&](NativeWordVec<FloatTag> half) {
+    const auto finish = [&](NativeWordVec<FloatTag> half) VECOPS_INLINE_LAMBDA {
       if constexpr (narrow_flush)
-        return x86_recip_flush_narrow<Tier, 0>(float_tag, half);
+        return x86_recip_flush_narrow<Tier, 0, P>(float_tag, half);
       else
         return half;
     };
     const auto result_low = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low}));
     const auto result_high = finish(
-        x86_recip_word<Tier, IsRsqrt, 0>(
+        x86_recip_word<Tier, IsRsqrt, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high}));
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -456,19 +455,19 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_recip_narrow_word(
 #endif
 }
 
-template <Accuracy A, bool IsRsqrt>
+template <Accuracy A, bool IsRsqrt, MathPolicy P = {}>
 struct X86RecipWordImpl {
   template <nint_t Index, FloatingTag Tag, typename Op>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
       Op, Tag tag, NativeWordVec<Tag> value) {
     static_assert(
-        std::same_as<Op, RsqrtOp<A>> || std::same_as<Op, RcpOp<A>>);
+        std::same_as<Op, RsqrtOp<A, P>> || std::same_as<Op, RcpOp<A, P>>);
     if constexpr (
         std::same_as<ElementOf<Tag>, float32_t> ||
         std::same_as<ElementOf<Tag>, float64_t>)
-      return x86_recip_word<A, IsRsqrt, Index>(tag, value);
+      return x86_recip_word<A, IsRsqrt, Index, P>(tag, value);
     else
-      return x86_recip_narrow_word<A, IsRsqrt, Index>(tag, value);
+      return x86_recip_narrow_word<A, IsRsqrt, Index, P>(tag, value);
   }
 
   template <nint_t Index, FloatingTag Tag, typename Op, typename Policy>
@@ -486,11 +485,11 @@ struct X86RecipWordImpl {
   }
 };
 
-template <Accuracy A>
-struct NativeWordImpl<X86Backend, RsqrtOp<A>> : X86RecipWordImpl<A, true> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<X86Backend, RsqrtOp<A, P>> : X86RecipWordImpl<A, true, P> {};
 
-template <Accuracy A>
-struct NativeWordImpl<X86Backend, RcpOp<A>> : X86RecipWordImpl<A, false> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<X86Backend, RcpOp<A, P>> : X86RecipWordImpl<A, false, P> {};
 
 } // namespace vecops::vec::details
 

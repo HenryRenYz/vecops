@@ -25,7 +25,7 @@ struct ScalarReductionWordImpl {
     for (nint_t lane = 0; lane < valid; ++lane) {
       if constexpr (std::same_as<Op, ReduceAddOp>) {
         result = scalar_arithmetic_binary<T>(
-            result, value[lane], [](auto a, auto b) { return a + b; });
+            result, value[lane], [](auto a, auto b) VECOPS_INLINE_LAMBDA { return a + b; });
       } else if constexpr (std::same_as<Op, ReduceMaxOp>) {
         if (value[lane] > result) result = value[lane];
       } else if constexpr (std::same_as<Op, ReduceMinOp>) {
@@ -46,7 +46,7 @@ struct ScalarReductionWordImpl {
       if (mask.bits.test(static_cast<std::size_t>(lane))) {
         if constexpr (std::same_as<Op, ReduceAddOp>) {
           result = scalar_arithmetic_binary<T>(
-              result, value[lane], [](auto a, auto b) { return a + b; });
+              result, value[lane], [](auto a, auto b) VECOPS_INLINE_LAMBDA { return a + b; });
         } else if constexpr (std::same_as<Op, ReduceMaxOp>) {
           if (value[lane] > result) result = value[lane];
         } else if constexpr (std::same_as<Op, ReduceMinOp>) {

@@ -204,7 +204,7 @@ VECOPS_ALWAYS_INLINE svfloat32_t sve_log_f32_poly_core(
   constexpr std::uint32_t kOff = 0x3f2aaaabu;
   const auto u_off = svsub_n_u32_x(pg, svreinterpret_u32_f32(x), kOff);
   const auto k_shift = svasr_n_s32_x(pg, svreinterpret_s32_u32(u_off), 23);
-  const svint32_t k_int = [&]() {
+  const svint32_t k_int = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (KBias == 0)
       return k_shift;
     else
@@ -250,7 +250,7 @@ VECOPS_ALWAYS_INLINE svfloat32_t sve_log_f32_strict_core(
   constexpr std::uint32_t kOff = 0x3f3504f3u; // fl32(1/sqrt2)
   const auto u_off = svsub_n_u32_x(pg, svreinterpret_u32_f32(x), kOff);
   const auto k_shift = svasr_n_s32_x(pg, svreinterpret_s32_u32(u_off), 23);
-  const svint32_t k_int = [&]() {
+  const svint32_t k_int = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (KBias == 0)
       return k_shift;
     else
@@ -298,7 +298,7 @@ VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_log_f32_special(
   const auto is_pinf =
       svcmpeq_n_f32(pg, x, std::numeric_limits<float>::infinity());
   const auto scaled = svmul_m(special, x, 0x1p23f);
-  const svfloat32_t y = [&]() {
+  const svfloat32_t y = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Tier == Accuracy::Strict)
       return sve_log_f32_strict_core<log_f32_strict_family<Base>(), 23>(
           scaled, svptrue_b32(), special);
@@ -345,7 +345,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_log_f16_core(
   constexpr std::uint16_t kOff = 0x39a8u; // f16(0.70703125)
   const auto u_off = svsub_n_u16_x(pg, svreinterpret_u16_f16(raw), kOff);
   const auto k_shift = svasr_n_s16_x(pg, svreinterpret_s16_u16(u_off), 10);
-  const svint16_t k_int = [&]() {
+  const svint16_t k_int = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (KBias == 0)
       return k_shift;
     else
@@ -514,7 +514,7 @@ struct SVELogWordImpl {
       return blend(tag, inactive, mask, computed);
     } else {
       return masked_unary_word(
-          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) {
+          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) VECOPS_INLINE_LAMBDA {
             return sve_log_dispatch<Base, A>(
                 tag, safe, sve_full_predicate<ElementOf<Tag>>());
           });

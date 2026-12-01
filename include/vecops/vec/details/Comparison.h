@@ -92,7 +92,7 @@ VECOPS_ALWAYS_INLINE Mask<Tag> execute_comparison_options(
   return comparison_options_dispatch(
       tag,
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, a, b); },
-      [&](const Mask<Tag>& active) {
+      [&](const Mask<Tag>& active) VECOPS_INLINE_LAMBDA {
         return execute(op, tag, a, b, active);
       },
       std::forward<Options>(options)...);
@@ -104,7 +104,7 @@ VECOPS_ALWAYS_INLINE Mask<Tag> execute_comparison_options(
   return comparison_options_dispatch(
       tag,
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, value); },
-      [&](const Mask<Tag>& active) {
+      [&](const Mask<Tag>& active) VECOPS_INLINE_LAMBDA {
         return execute(op, tag, value, active);
       },
       std::forward<Options>(options)...);
@@ -145,7 +145,7 @@ VECOPS_ALWAYS_INLINE Mask<Tag> execute_comparison_request(
       tag,
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, a, b); },
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, a, b, *request.mask); },
-      [&](const Mask<Tag>& partial) {
+      [&](const Mask<Tag>& partial) VECOPS_INLINE_LAMBDA {
         return mask_or(
             tag, partial,
             mask_andnot(tag, *request.mask, *request.mask_merge));
@@ -161,7 +161,7 @@ VECOPS_ALWAYS_INLINE Mask<Tag> execute_comparison_request(
       tag,
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, value); },
       [&]() VECOPS_INLINE_LAMBDA { return execute(op, tag, value, *request.mask); },
-      [&](const Mask<Tag>& partial) {
+      [&](const Mask<Tag>& partial) VECOPS_INLINE_LAMBDA {
         return mask_or(
             tag, partial,
             mask_andnot(tag, *request.mask, *request.mask_merge));
@@ -177,7 +177,7 @@ struct ComparisonWordBatch {
       Op op, Tag tag, Values... values) {
     return construct_mask_words<Backend>(
         tag,
-        [&]<nint_t Index>(Tag) {
+        [&]<nint_t Index>(Tag) VECOPS_INLINE_LAMBDA {
           return execute_word<Index, Backend>(
               op, tag, ::vecops::vec::get_word<Index>(tag, values)...);
         });

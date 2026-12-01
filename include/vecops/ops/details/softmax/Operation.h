@@ -54,17 +54,22 @@
 
 namespace vecops::ops {
 
-template <typename ComputeT = float32_t, vec::Accuracy ExpAccuracy = vec::Accuracy::Strict, bool AllowOnline = true>
+template <typename ComputeT = float32_t,
+          vec::Accuracy ExpAccuracy = vec::Accuracy::Strict,
+          bool AllowOnline = true,
+          vec::fp::Subnormals Subnormals = vec::fp::Subnormals::FlushResults>
 /**
  * @brief Compile-time Softmax numerical and algorithm configuration.
  * @tparam ComputeT Accumulation and exponential element type.
  * @tparam ExpAccuracy Accuracy contract forwarded to `vec::exp_neg`.
  * @tparam AllowOnline Whether eligible typed shapes may use online tiling.
+ * @tparam Subnormals Exponential output policy, forwarded to the vec call.
  */
 struct SoftmaxConfig {
   using ComputeType = ComputeT;
   static constexpr vec::Accuracy exp_accuracy = ExpAccuracy;
   static constexpr bool allow_online = AllowOnline;
+  static constexpr vec::fp::Subnormals subnormals = Subnormals;
 };
 
 namespace softmax_details {
@@ -141,6 +146,10 @@ public:
   /** Compile-time hardware-mode contract consumed by ExecutionSession. */
   using ResourceRequirements = typename execution::details::current_backend_t::DefaultRequirements;
   static constexpr vec::Accuracy ExpAccuracy = Config::exp_accuracy;
+  static constexpr auto Subnormals = [] {
+    if constexpr (requires { Config::subnormals; }) return Config::subnormals;
+    else return vec::fp::Subnormals::FlushResults;
+  }();
 
   const Config config;
 
@@ -239,7 +248,8 @@ public:
                                                    vec::Vec<BlockTag> centered, ComputeType* exp_cache) {
     auto exponential = vec::exp_neg(
         block_tag, centered,
-        vec::opt::math::accuracy<ExpAccuracy>, active, vec::opt::zero);
+        vec::opt::math::accuracy<ExpAccuracy>,
+        vec::opt::fp::subnormals<Subnormals>, active, vec::opt::zero);
     vec::store(block_tag, exp_cache + col, exponential, active);
     return exponential;
   }
@@ -297,9 +307,9 @@ public:
   VECOPS_INLINE void operator()(kernel::WorkspaceView& workspace, const InSpec& in, const OutSpec& out) const {
     softmax_details::validate_softmax_layouts(in.input_layout(), out.output_layout());
     constexpr int PrefixRank = InSpec::InputTensor::Ndim - 1;
-    const auto run_rows = [&]<bool Online, typename Recipe>() {
+    const auto run_rows = [&]<bool Online, typename Recipe>() VECOPS_INLINE_LAMBDA {
       kernel::loop::for_each_dims<PrefixRank>(
-        [this, &workspace](const auto& in_row, const auto& out_row) {
+        [this, &workspace](const auto& in_row, const auto& out_row) VECOPS_INLINE_LAMBDA {
           if constexpr (Online) {
             run_row_online<Recipe>(workspace, in_row, out_row);
           } else {
@@ -308,14 +318,15 @@ public:
         },
         in, out);
     };
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16)
     // SVE-only fast path: keep output in packed BF16 when the operator is
     // computing in FP32 anyway. Packing exponentials into BF16 registers
     // halves the store bandwidth, but only pays off once the problem is
     // large enough to be bandwidth-bound: element counts of 64 KiB and
     // below stay on the converting store path. (lower_bound_at_least_v with
     // 64*1024 + 1 expresses "> 64 KiB" — meta bounds are inclusive.)
-    constexpr bool CanPackBf16Output = std::same_as<ComputeType, float32_t> &&
+    constexpr bool CanPackBf16Output = Subnormals != vec::fp::Subnormals::Preserve &&
+                                       std::same_as<ComputeType, float32_t> &&
                                        std::same_as<typename OutSpec::MemoryElement, bfloat16_t> &&
                                        std::same_as<typename OutSpec::TransformType, tensor::NoTransform> &&
                                        tensor::is_ct_last_contiguous_v<typename OutSpec::OutputLayout, 1>;
@@ -526,13 +537,12 @@ private:
     const nint_t tile_step = 4 * vec::size(tag);
     const nint_t tile_count = ceil_div(n, tile_step);
     const auto mark = workspace.mark();
-    ComputeType* exp_cache = static_cast<ComputeType*>(
-      workspace.allocate(n * static_cast<nint_t>(sizeof(ComputeType)), vec::DEFAULT_ALIGNMENT));
+    ComputeType* exp_cache = workspace.template allocate<ComputeType>(n);
     ComputeType* tile_max_cache = workspace.allocate<ComputeType>(tile_count);
     ComputeType* tile_sum_cache = workspace.allocate<ComputeType>(tile_count);
     kernel::with_operands(
       workspace, tensor::operand(in, XPolicy{}), tensor::operand(out, YPolicy{}),
-      [this, n, tile_step, tile_count, exp_cache, tile_max_cache, tile_sum_cache](auto& x, auto& y) {
+      [this, n, tile_step, tile_count, exp_cache, tile_max_cache, tile_sum_cache](auto& x, auto& y) VECOPS_INLINE_LAMBDA {
         Tag tag{};
         const ComputeType negative_infinity = -std::numeric_limits<ComputeType>::infinity();
         constexpr bool CopyDirectInput = sizeof(typename InSpec::MemoryElement) == sizeof(ComputeType) &&
@@ -584,7 +594,8 @@ private:
             auto centered = vec::sub(tile_max, maximum);
             auto scale = vec::exp_neg(
                 block_tag, centered,
-                vec::opt::math::accuracy<ExpAccuracy>, active, vec::opt::zero);
+                vec::opt::math::accuracy<ExpAccuracy>,
+                vec::opt::fp::subnormals<Subnormals>, active, vec::opt::zero);
             vec::store(block_tag, tile_max_cache + i, scale, active);
             auto tile_sum = vec::load(block_tag, tile_sum_cache + i, active, vec::opt::merge(ComputeType(0)));
             // sum += exp(tile_max - global_max) * tile_sum: each tile's
@@ -696,8 +707,7 @@ private:
     }
 #endif
     const auto mark = workspace.mark();
-    ComputeType* exp_cache = static_cast<ComputeType*>(
-      workspace.allocate(n * static_cast<nint_t>(sizeof(ComputeType)), vec::DEFAULT_ALIGNMENT));
+    ComputeType* exp_cache = workspace.template allocate<ComputeType>(n);
     auto compute = [this, n, exp_cache](auto& x, auto& y) VECOPS_INLINE_LAMBDA {
       constexpr bool CopyDirectInput = sizeof(typename InSpec::MemoryElement) == sizeof(ComputeType) &&
                                        tensor::details::resolve_plan<InSpec, XPolicy>() == tensor::AccessPlan::direct;

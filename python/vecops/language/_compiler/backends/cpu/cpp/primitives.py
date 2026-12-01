@@ -145,6 +145,10 @@ class PrimitivesEmitter:
         tags.append(source_tag)
     finally:
       self.full_vector = previous_full
+    if self.preserve_bf16_dot_subnormals and value.type.dtype == "float32" and all(
+      source.type.dtype == "bfloat16" for source in value.args
+    ):
+      operands.append("vecops::vec::opt::fp::subnormals<vecops::vec::fp::Subnormals::Preserve>")
     return f"vecops::vec::widening_dot({tag}{{}}, {tags[0]}{{}}, {tags[1]}{{}}, {', '.join(operands)})"
 
   def primitive_vector(self, value, tag, shape, coords, active, axis):

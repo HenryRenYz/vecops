@@ -29,6 +29,9 @@ from vecops._arm_vector_state import PR_SME_GET_VL, PR_SVE_GET_VL
 CPP = r"""
 #include "vecops/vec/Vec.h"
 #include "vecops/vec/ConversionMemory.h"
+#if defined(VECOPS_TEST_NATIVE_MANUAL_SME) && defined(HAS_SME)
+#include "vecops/vec/details/sme/State.h"
+#endif
 namespace V = vecops::vec;
 using F16 = vecops::float16_t;
 using BF16 = vecops::bfloat16_t;
@@ -73,7 +76,22 @@ extern "C" void f16_negative_stride(const F16* a, F16* c) {
 }
 extern "C" vecops::nint_t f32_lanes() { return V::size(V::ScalableTag<float,0>{}); }
 extern "C" vecops::nint_t i16_lanes() { return V::size(V::ScalableTag<std::int16_t,0>{}); }
-#if defined(__ARM_FEATURE_SME) && !defined(HAS_FIXED_SVE_BITS)
+#if defined(VECOPS_TEST_NATIVE_MANUAL_SME)
+#if defined(HAS_SME)
+extern "C" void streaming_f16_pair(const F16* a, F16* c) {
+  V::details::sme::with_streaming_za([=]() VECOPS_INLINE_LAMBDA_NOEXCEPT {
+    const auto t=V::ScalableTag<float,1>{}; V::store_convert(t,c,V::load_convert(t,a));
+  });
+}
+extern "C" vecops::nint_t streaming_f32_lanes() {
+  vecops::nint_t lanes = 0;
+  V::details::sme::with_streaming_za([&]() VECOPS_INLINE_LAMBDA_NOEXCEPT {
+    lanes = V::size(V::ScalableTag<float,0>{});
+  });
+  return lanes;
+}
+#endif
+#elif defined(__ARM_FEATURE_SME) && !defined(HAS_FIXED_SVE_BITS)
 extern "C" __arm_locally_streaming void streaming_f16_pair(const F16* a, F16* c) {
   const auto t=V::ScalableTag<float,1>{}; V::store_convert(t,c,V::load_convert(t,a));
 }
@@ -287,6 +305,7 @@ def native_old_new(tmp_path_factory):
         "-O3",
         "-ffp-contract=off",
         f"-march={native_arch}",
+        "-DVECOPS_TEST_NATIVE_MANUAL_SME=1",
         "-shared",
         "-fPIC",
         "-Wno-ignored-attributes",
@@ -389,6 +408,8 @@ def test_native_conversion_predicate_same_machine_special_bits_alias_and_prefix(
 
 def test_native_conversion_predicate_unequal_vector_domains(native_old_new, request):
   control = request.getfixturevalue("arm_vector_control")
+  if not all(hasattr(lib, "streaming_f32_lanes") for lib in native_old_new.values()):
+    pytest.skip("set VECOPS_TEST_SVE_PREDICATE_NATIVE_ARCH to an SME-enabled architecture")
   pairs = [(vl, svl) for vl in control.supported(PR_SVE_SET_VL) for svl in control.supported(PR_SME_SET_VL)]
   unequal = [pair for pair in pairs if pair[0] != pair[1]]
   if not unequal:

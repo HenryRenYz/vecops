@@ -243,6 +243,8 @@ def _cross(tmp_path, source, *, bits="scalable", arch="armv9-a+sve2+bf16"):
     str(root / "include"),
     "-I",
     str(root / "include/vecops"),
+    "-I",
+    str(root / "tests"),
     *arm_cross_cxx_include_flags(sysroot),
     "-S",
     str(cpp),
@@ -294,12 +296,12 @@ def test_sve_pair_store_is_legal_on_base_sve(tmp_path):
 @pytest.mark.parametrize("bits", ("scalable", "128", "512"))
 def test_public_ordered_pair_canary_and_guard_fixture_cross_compiles(tmp_path, bits):
   root = Path(__file__).resolve().parents[2]
-  _cross(tmp_path, (root / "tests/vec/OrderedF16PairStoreTest.cpp").read_text(encoding="utf-8"), bits=bits)
+  _cross(tmp_path, (root / "tests/vec/conversion/fixtures/OrderedF16PairStoreProbe.cpp").read_text(encoding="utf-8"), bits=bits)
 
 
 def test_public_ordered_pair_store_native_scalar_oracle_and_guard_pages(tmp_path):
   root = Path(__file__).resolve().parents[2]
-  source = root / "tests/vec/OrderedF16PairStoreTest.cpp"
+  source = root / "tests/vec/conversion/fixtures/OrderedF16PairStoreProbe.cpp"
   executable = tmp_path / "ordered-pair"
   command = cpp_compile_command(
     source,
@@ -314,6 +316,8 @@ def test_public_ordered_pair_store_native_scalar_oracle_and_guard_pages(tmp_path
       str(root / "include"),
       "-I",
       str(root / "include/vecops"),
+      "-I",
+      str(root / "tests"),
     ),
   )
   result = subprocess.run(command, capture_output=True, text=True, check=False)

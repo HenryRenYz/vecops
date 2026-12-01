@@ -559,12 +559,6 @@ VECOPS_ALWAYS_INLINE auto packed_block_pointer(
 #if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
 /// Widen-only helper for the skinny kernels: identity when tags already
 /// match, otherwise a plain convert (never narrowing).
-template <typename ToTag, typename FromTag, vec::VectorValue V>
-VECOPS_ALWAYS_INLINE auto skinny_convert(ToTag to, FromTag from, V value) {
-  if constexpr (std::same_as<ToTag, FromTag>) return value;
-  else return vec::convert(to, from, value);
-}
-
 // TODO: Generalize after the FP16
 // FMLAL path has passed all performance and numerical gates.
 /// fp16 widening multiply-add for the skinny kernels: prefers the SVE
@@ -580,7 +574,7 @@ VECOPS_ALWAYS_INLINE auto skinny_widening_fmadd(
   const auto raw_a = vec::details::sve_basic_raw_word(a);
   const auto raw_b = vec::details::sve_basic_raw_word(b);
   return vec::details::construct_words<vec::details::SVEBackend>(
-      AccTag{}, [&]<nint_t Index>(AccTag) {
+      AccTag{}, [&]<nint_t Index>(AccTag) VECOPS_INLINE_LAMBDA {
         static_assert(Index == 0 || Index == 1);
         const auto raw_acc = vec::details::sve_basic_raw_word(
             vec::get_word<Index>(AccTag{}, acc));
@@ -646,12 +640,12 @@ VECOPS_ALWAYS_INLINE void sve_skinny_block(
   nint_t remaining = logical_k;
   while (remaining > 0) {
     const nint_t active = vecops::min(vec::size(InputTag{}), remaining);
-    const auto load_row = [&](const auto* data, nint_t row, nint_t stride) {
+    const auto load_row = [&](const auto* data, nint_t row, nint_t stride) VECOPS_INLINE_LAMBDA {
       return vec::load(
           InputTag{}, data + row * stride + kk,
           vec::opt::first(active), vec::opt::zero);
     };
-    const auto madd = [&](auto lhs, auto rhs, auto sum) {
+    const auto madd = [&](auto lhs, auto rhs, auto sum) VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<TA, bfloat16_t>) {
         return vec::widening_dot(AccTag{}, lhs, rhs, sum);
       } else if constexpr (std::same_as<TA, float16_t>) {
@@ -660,8 +654,8 @@ VECOPS_ALWAYS_INLINE void sve_skinny_block(
         return vec::widening_dot(AccTag{}, lhs, rhs, sum);
       } else {
         return vec::fmadd(
-            skinny_convert(AccTag{}, InputTag{}, lhs),
-            skinny_convert(AccTag{}, InputTag{}, rhs), sum);
+            vec::convert(AccTag{}, InputTag{}, lhs),
+            vec::convert(AccTag{}, InputTag{}, rhs), sum);
       }
     };
     if constexpr (VaryRows) {
@@ -722,7 +716,7 @@ VECOPS_ALWAYS_INLINE void sve_skinny_block(
   auto* output = reinterpret_cast<Acc*>(c_output.raw_data());
   const nint_t output_stride = static_cast<nint_t>(
       tensor::stride<0>(c_output.spec().output_layout()));
-  const auto store = [&](nint_t logical, Acc value) {
+  const auto store = [&](nint_t logical, Acc value) VECOPS_INLINE_LAMBDA {
     output[VaryRows ? logical * output_stride : logical] = value;
   };
   store(output_origin, vec::reduce_add(AccTag{}, sum0));
@@ -933,8 +927,8 @@ VECOPS_ALWAYS_INLINE void sve_skinny_fused_compute_block(
         return vec::widening_dot(AccTag{}, lhs, rhs, sum);
       } else {
         return vec::fmadd(
-            skinny_convert(AccTag{}, InputTag{}, lhs),
-            skinny_convert(AccTag{}, InputTag{}, rhs), sum);
+            vec::convert(AccTag{}, InputTag{}, lhs),
+            vec::convert(AccTag{}, InputTag{}, rhs), sum);
       }
     };
     if constexpr (VaryRows) {
@@ -1638,7 +1632,7 @@ VECOPS_ALWAYS_INLINE bool try_packed_dot(
     }
 
     alignas(::vecops::matmul::packed_workspace_align) typename Atom::TAcc values[64];
-    auto* output = [&] {
+    auto* output = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (DirectZeroOutput) {
         return reinterpret_cast<typename Atom::TAcc*>(c_output.raw_data());
       } else {
@@ -1707,7 +1701,7 @@ VECOPS_ALWAYS_INLINE bool try_packed_dot_tiny(
     }
 
     alignas(::vecops::matmul::packed_workspace_align) typename Atom::TAcc values[64];
-    auto* output = [&] {
+    auto* output = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (DirectZeroOutput) {
         return reinterpret_cast<typename Atom::TAcc*>(c_output.raw_data());
       } else {

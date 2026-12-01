@@ -46,7 +46,7 @@ VECOPS_ALWAYS_INLINE bool scalar_classify_lane(Op, T value) {
       "scalar classification has no implementation for this element type");
   // Preserve float64 exactly. The old implementation narrowed it to float32,
   // which incorrectly classified large finite doubles as infinity.
-  const auto widened = [&] {
+  const auto widened = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, float64_t>) return value;
     else return static_cast<float32_t>(value);
   }();
@@ -62,7 +62,7 @@ VECOPS_ALWAYS_INLINE bool scalar_classify_lane(Op, T value) {
       std::same_as<Op, IsFiniteOp> ||
       std::same_as<Op, IsNormalOp> ||
       std::same_as<Op, SignBitOp>) {
-    const auto bits = [&] {
+    const auto bits = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<T, bfloat16_t> ||
                     std::same_as<T, float16_t>)
         return static_cast<uint64_t>(value.to_bits());

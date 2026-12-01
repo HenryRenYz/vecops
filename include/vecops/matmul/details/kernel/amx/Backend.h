@@ -1010,25 +1010,22 @@ void small_bf16_fused_compute(
   using AccTag = vec::ViewAs<float32_t, InputTag>;
   const nint_t k_tile = vec::size(InputTag{});
   const nint_t k_tiles = ceil_div(k, k_tile);
+  const auto row_address = [&](nint_t i, nint_t kk) VECOPS_INLINE_LAMBDA {
+    if constexpr (PackedA) {
+      // [panel][k-tile][16 rows x k_tile elements]
+      const nint_t panel = i / 16;
+      const nint_t lane = i % 16;
+      return a + (panel * k_tiles + kk / k_tile) * 16 * k_tile + lane * k_tile;
+    } else {
+      return a + i * a_stride + kk;
+    }
+  };
   for (nint_t i = 0; i < m; ++i) {
     for (nint_t j = 0; j < n; ++j) {
       auto accumulator = vec::zeros(AccTag{});
       nint_t kk = 0;
       for (; kk + k_tile <= k; kk += k_tile) {
-        const auto* a_pointer = [&] {
-          if constexpr (PackedA) {
-            // Packed panel layout: [panel][k-tile][16 rows x k_tile
-            // elems]; row i lives at (panel * k_tiles + kk/k_tile) *
-            // (16 * k_tile) + (i % 16) * k_tile.
-            const nint_t panel = i / 16;
-            const nint_t lane = i % 16;
-            return a +
-                (panel * k_tiles + kk / k_tile) * 16 * k_tile +
-                lane * k_tile;
-          } else {
-            return a + i * a_stride + kk;
-          }
-        }();
+        const auto* a_pointer = row_address(i, kk);
         const auto av = vec::load(InputTag{}, a_pointer);
         const auto bv = vec::load(InputTag{}, b + j * b_stride + kk);
         accumulator = vec::widening_dot(
@@ -1036,17 +1033,7 @@ void small_bf16_fused_compute(
       }
       if (kk < k) {
         const nint_t active = k - kk;
-        const auto* a_pointer = [&] {
-          if constexpr (PackedA) {
-            const nint_t panel = i / 16;
-            const nint_t lane = i % 16;
-            return a +
-                (panel * k_tiles + kk / k_tile) * 16 * k_tile +
-                lane * k_tile;
-          } else {
-            return a + i * a_stride + kk;
-          }
-        }();
+        const auto* a_pointer = row_address(i, kk);
         const auto av = vec::load(
             InputTag{}, a_pointer,
             vec::opt::first(active), vec::opt::zero);

@@ -418,8 +418,8 @@ bool x86_trig_lane_needs_repair(T input, T output) {
 template <Accuracy Tier, TrigKind Kind, TrigUnit Unit, typename T, typename Raw>
 VECOPS_NOINLINE Raw x86_trig_repair_word(Raw raw_input, Raw raw_output) {
   constexpr std::size_t lanes = sizeof(Raw) / sizeof(T);
-  alignas(64) T inputs[lanes];
-  alignas(64) T outputs[lanes];
+  alignas(x86_native_bytes) T inputs[lanes];
+  alignas(x86_native_bytes) T outputs[lanes];
   std::memcpy(inputs, &raw_input, sizeof(Raw));
   std::memcpy(outputs, &raw_output, sizeof(Raw));
   for (std::size_t lane = 0; lane < lanes; ++lane)
@@ -435,9 +435,9 @@ template <Accuracy Tier, TrigUnit Unit, typename T, typename Raw>
 VECOPS_NOINLINE void x86_sincos_repair_word(
     Raw raw_input, Raw& raw_sin, Raw& raw_cos) {
   constexpr std::size_t lanes = sizeof(Raw) / sizeof(T);
-  alignas(64) T inputs[lanes];
-  alignas(64) T sin_values[lanes];
-  alignas(64) T cos_values[lanes];
+  alignas(x86_native_bytes) T inputs[lanes];
+  alignas(x86_native_bytes) T sin_values[lanes];
+  alignas(x86_native_bytes) T cos_values[lanes];
   std::memcpy(inputs, &raw_input, sizeof(Raw));
   std::memcpy(sin_values, &raw_sin, sizeof(Raw));
   std::memcpy(cos_values, &raw_cos, sizeof(Raw));
@@ -459,32 +459,42 @@ VECOPS_NOINLINE void x86_sincos_repair_word(
 //    Wide and narrow word kernels                                               //
 /* **************************************************************************** */
 
-template <TrigUnit Unit, FloatingTag Tag>
-VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_trig_cold_mask(
-    Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag> reduced) {
-  using T = ElementOf<Tag>;
-  const T limit = Unit == TrigUnit::Radians
-      ? x86_trig_radian_hot_limit<T>() : x86_trig_pi_hot_limit<T>();
-  auto cold = cmpgt(tag, abs(tag, x), fill_word(tag, limit));
-  cold = x86_mask_word_or<Tag>(cold, cmpne(tag, x, x));
-  if constexpr (Unit == TrigUnit::Pi)
-    cold = x86_mask_word_or<Tag>(
-        cold, cmpeq(tag, reduced, fill_word(tag, T(0))));
-  return cold;
-}
-
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, FloatingTag Tag>
-VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_word(
+template <TrigUnit Unit, MathPolicy P, FloatingTag Tag>
+VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_trig_range_mask(
     Tag tag, NativeWordVec<Tag> x) {
   using T = ElementOf<Tag>;
   const T limit = Unit == TrigUnit::Radians
       ? x86_trig_radian_hot_limit<T>() : x86_trig_pi_hot_limit<T>();
   const auto outside = cmpgt(tag, abs(tag, x), fill_word(tag, limit));
-  const auto unordered = cmpne(tag, x, x);
-  const auto sanitize = x86_mask_word_or<Tag>(outside, unordered);
-  const auto safe = blend(tag, x, sanitize, fill_word(tag, T(0)));
+  if constexpr (P.no_nan) return outside;
+  else return x86_mask_word_or<Tag>(outside, cmpne(tag, x, x));
+}
+
+template <TrigUnit Unit, MathPolicy P, FloatingTag Tag>
+VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_trig_initial_cold(
+    Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag> reduced) {
+  if constexpr (Unit == TrigUnit::Radians && P.bounded_trig) {
+    return NativeWordMask<Tag>{};
+  } else {
+    auto cold = x86_trig_range_mask<Unit, P>(tag, x);
+    if constexpr (Unit == TrigUnit::Pi)
+      cold = x86_mask_word_or<Tag>(
+          cold, cmpeq(tag, reduced, fill_word(tag, ElementOf<Tag>(0))));
+    return cold;
+  }
+}
+
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_word(
+    Tag tag, NativeWordVec<Tag> x) {
+  using T = ElementOf<Tag>;
+  const auto safe = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (Unit == TrigUnit::Radians && P.bounded_trig) return x;
+    else return blend(
+        tag, x, x86_trig_range_mask<Unit, P>(tag, x), fill_word(tag, T(0)));
+  }();
   NativeWordVec<Tag> reduced;
-  auto result = [&] {
+  auto result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Kind == TrigKind::Tan) {
       NativeWordVec<Tag> sin_x;
       NativeWordVec<Tag> cos_x;
@@ -499,7 +509,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_word(
   if constexpr (Kind != TrigKind::Cos)
     result = blend(
         tag, result, cmpeq(tag, x, fill_word(tag, T(0))), x);
-  auto cold = x86_trig_cold_mask<Unit>(tag, x, reduced);
+  auto cold = x86_trig_initial_cold<Unit, P>(tag, x, reduced);
   if constexpr (Tier == Accuracy::Strict) {
     const T root = T(0x1p-10);
     const auto nonzero = cmpne(tag, x, fill_word(tag, T(0)));
@@ -510,27 +520,28 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_word(
           near, cmpgt(tag, abs(tag, result), fill_word(tag, T(1) / root)));
     cold = x86_mask_word_or<Tag>(cold, near);
   }
-  if (x86_mask_word_any<Tag>(cold))
-    result = NativeWordVec<Tag>{
-        x86_trig_repair_word<Tier, Kind, Unit, T>(x.value, result.value)};
+  if constexpr (Unit == TrigUnit::Pi || !P.bounded_trig || Tier == Accuracy::Strict)
+    if (x86_mask_word_any<Tag>(cold))
+      result = NativeWordVec<Tag>{
+          x86_trig_repair_word<Tier, Kind, Unit, T>(x.value, result.value)};
   return result;
 }
 
-template <TrigUnit Unit, Accuracy Tier, FloatingTag Tag>
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void x86_sincos_word(
     Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sin_x,
     NativeWordVec<Tag>& cos_x) {
   using T = ElementOf<Tag>;
-  const T limit = Unit == TrigUnit::Radians
-      ? x86_trig_radian_hot_limit<T>() : x86_trig_pi_hot_limit<T>();
-  auto sanitize = cmpgt(tag, abs(tag, x), fill_word(tag, limit));
-  sanitize = x86_mask_word_or<Tag>(sanitize, cmpne(tag, x, x));
-  const auto safe = blend(tag, x, sanitize, fill_word(tag, T(0)));
+  const auto safe = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (Unit == TrigUnit::Radians && P.bounded_trig) return x;
+    else return blend(
+        tag, x, x86_trig_range_mask<Unit, P>(tag, x), fill_word(tag, T(0)));
+  }();
   NativeWordVec<Tag> reduced;
   x86_trig_hot_sincos<Unit, Tier>(tag, safe, sin_x, cos_x, reduced);
   sin_x = blend(
       tag, sin_x, cmpeq(tag, x, fill_word(tag, T(0))), x);
-  auto cold = x86_trig_cold_mask<Unit>(tag, x, reduced);
+  auto cold = x86_trig_initial_cold<Unit, P>(tag, x, reduced);
   if constexpr (Tier == Accuracy::Strict) {
     const T root = T(0x1p-10);
     const auto nonzero = cmpne(tag, x, fill_word(tag, T(0)));
@@ -540,13 +551,14 @@ VECOPS_ALWAYS_INLINE void x86_sincos_word(
     cold = x86_mask_word_or<Tag>(
         cold, x86_mask_word_or<Tag>(near_sin, near_cos));
   }
-  if (x86_mask_word_any<Tag>(cold))
-    x86_sincos_repair_word<Tier, Unit, T>(
-        x.value, sin_x.value, cos_x.value);
+  if constexpr (Unit == TrigUnit::Pi || !P.bounded_trig || Tier == Accuracy::Strict)
+    if (x86_mask_word_any<Tag>(cold))
+      x86_sincos_repair_word<Tier, Unit, T>(
+          x.value, sin_x.value, cos_x.value);
 }
 
 template <TrigKind Kind, TrigUnit Unit, Accuracy Tier,
-          nint_t Index, FloatingTag Tag>
+          MathPolicy P, nint_t Index, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_narrow_word(
     Tag tag, NativeWordVec<Tag> x) {
   using T = ElementOf<Tag>;
@@ -557,15 +569,15 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_narrow_word(
   if constexpr (sizeof(Raw) == 16) {
     __m128 low, high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<P.preserve_subnormals>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto result_low = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_low = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{low});
-    const auto result_high = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_high = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<P.preserve_subnormals>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -575,15 +587,15 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_narrow_word(
   else if constexpr (sizeof(Raw) == 32) {
     __m256 low, high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<P.preserve_subnormals>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto result_low = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_low = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{low});
-    const auto result_high = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_high = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<P.preserve_subnormals>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -594,15 +606,15 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_narrow_word(
   else {
     __m512 low, high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<P.preserve_subnormals>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
-    const auto result_low = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_low = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{low});
-    const auto result_high = x86_trig_word<Kind, Unit, Tier>(
+    const auto result_high = x86_trig_word<Kind, Unit, Tier, P>(
         float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<P.preserve_subnormals>(
           result_low.value, result_high.value)};
     else
       return NativeWordVec<Tag>{x86_float32_pair_to_float16(
@@ -611,7 +623,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_narrow_word(
 #endif
 }
 
-template <TrigUnit Unit, Accuracy Tier, nint_t Index, FloatingTag Tag>
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P, nint_t Index, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void x86_sincos_narrow_word(
     Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sin_x,
     NativeWordVec<Tag>& cos_x) {
@@ -623,18 +635,18 @@ VECOPS_ALWAYS_INLINE void x86_sincos_narrow_word(
 #define VECOPS_X86_SINCOS_NARROW_BODY(RawFloat)                         \
     RawFloat low, high;                                                 \
     if constexpr (std::same_as<T, bfloat16_t>)                          \
-      x86_bfloat16_to_float32_pair(x.value, low, high);                 \
+      x86_bfloat16_to_float32_pair<P.preserve_subnormals>(x.value, low, high);    \
     else                                                                \
       x86_float16_to_float32_pair(x.value, low, high);                  \
     NativeWordVec<FloatTag> sin_low, cos_low, sin_high, cos_high;       \
-    x86_sincos_word<Unit, Tier>(                                       \
+    x86_sincos_word<Unit, Tier, P>(                                       \
         float_tag, NativeWordVec<FloatTag>{low}, sin_low, cos_low);     \
-    x86_sincos_word<Unit, Tier>(                                       \
+    x86_sincos_word<Unit, Tier, P>(                                       \
         float_tag, NativeWordVec<FloatTag>{high}, sin_high, cos_high);  \
     if constexpr (std::same_as<T, bfloat16_t>) {                        \
-      sin_x = NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(          \
+      sin_x = NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<P.preserve_subnormals>(\
           sin_low.value, sin_high.value)};                             \
-      cos_x = NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(          \
+      cos_x = NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<P.preserve_subnormals>(\
           cos_low.value, cos_high.value)};                             \
     } else {                                                            \
       sin_x = NativeWordVec<Tag>{x86_float32_pair_to_float16(           \
@@ -742,7 +754,7 @@ VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_trig_f16_cold_mask(
                   fill_word(tag, float16_t(0.125f))));
 }
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier,
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P,
           nint_t Index, FloatingTag Tag>
   requires (Tier != Accuracy::Strict &&
             std::same_as<ElementOf<Tag>, float16_t>)
@@ -751,7 +763,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_f16_native_word(
   NativeWordVec<Tag> sin_x;
   NativeWordVec<Tag> cos_x;
   x86_sincos_f16_native_hot<Unit, Tier>(tag, x, sin_x, cos_x);
-  auto result = [&] {
+  auto result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Kind == TrigKind::Sin) return sin_x;
     else if constexpr (Kind == TrigKind::Cos) return cos_x;
     else return div(tag, sin_x, cos_x);
@@ -769,13 +781,13 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_f16_native_word(
   }
   if (x86_mask_word_any<Tag>(cold)) {
     const auto widened =
-        x86_trig_narrow_word<Kind, Unit, Tier, Index>(tag, x);
+        x86_trig_narrow_word<Kind, Unit, Tier, P, Index>(tag, x);
     result = blend(tag, result, cold, widened);
   }
   return result;
 }
 
-template <TrigUnit Unit, Accuracy Tier, nint_t Index, FloatingTag Tag>
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P, nint_t Index, FloatingTag Tag>
   requires (Tier != Accuracy::Strict &&
             std::same_as<ElementOf<Tag>, float16_t>)
 VECOPS_ALWAYS_INLINE void x86_sincos_f16_native_word(
@@ -790,7 +802,7 @@ VECOPS_ALWAYS_INLINE void x86_sincos_f16_native_word(
   if (x86_mask_word_any<Tag>(cold)) {
     NativeWordVec<Tag> wide_sin;
     NativeWordVec<Tag> wide_cos;
-    x86_sincos_narrow_word<Unit, Tier, Index>(
+    x86_sincos_narrow_word<Unit, Tier, P, Index>(
         tag, x, wide_sin, wide_cos);
     sin_x = blend(tag, sin_x, cold, wide_sin);
     cos_x = blend(tag, cos_x, cold, wide_cos);
@@ -803,27 +815,27 @@ VECOPS_ALWAYS_INLINE void x86_sincos_f16_native_word(
 //    NativeWordImpl registration                                                //
 /* **************************************************************************** */
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier>
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P>
 struct X86TrigWordImpl {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, Tier>, Tag tag, NativeWordVec<Tag> value) {
+      TrigOp<Kind, Unit, Tier, P>, Tag tag, NativeWordVec<Tag> value) {
     if constexpr (
         std::same_as<ElementOf<Tag>, float32_t> ||
         std::same_as<ElementOf<Tag>, float64_t>)
-      return x86_trig_word<Kind, Unit, Tier>(tag, value);
+      return x86_trig_word<Kind, Unit, Tier, P>(tag, value);
 #if defined(HAS_AVX512_FP16)
     else if constexpr (std::same_as<ElementOf<Tag>, float16_t> &&
                        Tier != Accuracy::Strict)
-      return x86_trig_f16_native_word<Kind, Unit, Tier, Index>(tag, value);
+      return x86_trig_f16_native_word<Kind, Unit, Tier, P, Index>(tag, value);
 #endif
     else
-      return x86_trig_narrow_word<Kind, Unit, Tier, Index>(tag, value);
+      return x86_trig_narrow_word<Kind, Unit, Tier, P, Index>(tag, value);
   }
 
   template <nint_t Index, FloatingTag Tag, typename Policy>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, Tier> op, Tag tag, NativeWordVec<Tag> value,
+      TrigOp<Kind, Unit, Tier, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
     const auto safe = blend(
         tag, fill_word(tag, ElementOf<Tag>(0)), mask, value);
@@ -831,35 +843,35 @@ struct X86TrigWordImpl {
   }
 };
 
-template <TrigUnit Unit, Accuracy Tier>
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P>
 struct X86SinCosWordImpl {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE void call(
-      SinCosOp<Unit, Tier>, Tag tag, NativeWordVec<Tag> value,
+      SinCosOp<Unit, Tier, P>, Tag tag, NativeWordVec<Tag> value,
       NativeWordVec<Tag>& sin_out, NativeWordVec<Tag>& cos_out) {
     if constexpr (
         std::same_as<ElementOf<Tag>, float32_t> ||
         std::same_as<ElementOf<Tag>, float64_t>)
-      x86_sincos_word<Unit, Tier>(tag, value, sin_out, cos_out);
+      x86_sincos_word<Unit, Tier, P>(tag, value, sin_out, cos_out);
 #if defined(HAS_AVX512_FP16)
     else if constexpr (std::same_as<ElementOf<Tag>, float16_t> &&
                        Tier != Accuracy::Strict)
-      x86_sincos_f16_native_word<Unit, Tier, Index>(
+      x86_sincos_f16_native_word<Unit, Tier, P, Index>(
           tag, value, sin_out, cos_out);
 #endif
     else
-      x86_sincos_narrow_word<Unit, Tier, Index>(
+      x86_sincos_narrow_word<Unit, Tier, P, Index>(
           tag, value, sin_out, cos_out);
   }
 };
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier>
-struct NativeWordImpl<X86Backend, TrigOp<Kind, Unit, Tier>>
-    : X86TrigWordImpl<Kind, Unit, Tier> {};
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P>
+struct NativeWordImpl<X86Backend, TrigOp<Kind, Unit, Tier, P>>
+    : X86TrigWordImpl<Kind, Unit, Tier, P> {};
 
-template <TrigUnit Unit, Accuracy Tier>
-struct NativeWordImpl<X86Backend, SinCosOp<Unit, Tier>>
-    : X86SinCosWordImpl<Unit, Tier> {};
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P>
+struct NativeWordImpl<X86Backend, SinCosOp<Unit, Tier, P>>
+    : X86SinCosWordImpl<Unit, Tier, P> {};
 
 } // namespace vecops::vec::details
 

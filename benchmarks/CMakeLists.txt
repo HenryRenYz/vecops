@@ -1,6 +1,6 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/VecopsMultiarchTargets.cmake")
 
-add_compile_definitions(VECOPS_MATH_ASSUME_VALID_INPUTS)
+
 add_executable(VecopsResidentBarrierBench sync/ResidentBarrier.cpp)
 target_link_libraries(VecopsResidentBarrierBench PRIVATE vecops::vecops ${CMAKE_DL_LIBS})
 
@@ -345,6 +345,12 @@ vecops_add_benchmark(
     NAME LogBench
     FILES ${CMAKE_CURRENT_SOURCE_DIR}/vec/LogBench.cpp
     ARCH Native
+)
+
+vecops_add_benchmark(
+    NAME RandomBench
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/vec/RandomBench.cpp
+    ARCH ${VECOPS_ARCH_LIST}
 )
 
 set(INSTRUCTION_BENCH_FILES

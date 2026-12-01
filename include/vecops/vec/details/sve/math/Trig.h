@@ -187,7 +187,7 @@ VECOPS_NOINLINE inline svfloat64_t sve_trig_scalar_fallback_f64(
   return svld1_f64(pt, output);
 }
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P>
 VECOPS_ALWAYS_INLINE svfloat32x2_t sve_radian_sincos_f32(
     svfloat32_t x, svbool_t pg) {
   const auto reduced = sve_trig_reduce_f32(x);
@@ -196,10 +196,12 @@ VECOPS_ALWAYS_INLINE svfloat32x2_t sve_radian_sincos_f32(
   const auto cos_q = svadd_n_u32_x(svptrue_b32(), sin_q, 1);
   auto sin_y = sve_trig_component_f32<Tier>(r, sin_q);
   auto cos_y = sve_trig_component_f32<Tier>(r, cos_q);
-  const auto special = svacge_n_f32(pg, x, 0x1p20f);
-  if (svptest_any(pg, special)) {
-    sin_y = sve_trig_scalar_fallback_f32<TrigKind::Sin>(special, x, sin_y);
-    cos_y = sve_trig_scalar_fallback_f32<TrigKind::Cos>(special, x, cos_y);
+  if constexpr (!P.bounded_trig) {
+    const auto special = svacge_n_f32(pg, x, 0x1p20f);
+    if (svptest_any(pg, special)) {
+      sin_y = sve_trig_scalar_fallback_f32<TrigKind::Sin>(special, x, sin_y);
+      cos_y = sve_trig_scalar_fallback_f32<TrigKind::Cos>(special, x, cos_y);
+    }
   }
   const auto zero = svcmpeq_n_f32(pg, x, 0.0f);
   sin_y = svsel_f32(zero, x, sin_y);
@@ -207,7 +209,7 @@ VECOPS_ALWAYS_INLINE svfloat32x2_t sve_radian_sincos_f32(
   return svcreate2_f32(sin_y, cos_y);
 }
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P>
 VECOPS_ALWAYS_INLINE svfloat64x2_t sve_radian_sincos_f64(
     svfloat64_t x, svbool_t pg) {
   const auto reduced = sve_trig_reduce_f64(x);
@@ -216,10 +218,12 @@ VECOPS_ALWAYS_INLINE svfloat64x2_t sve_radian_sincos_f64(
   const auto cos_q = svadd_n_u64_x(svptrue_b64(), sin_q, 1);
   auto sin_y = sve_trig_component_f64<Tier>(r, sin_q);
   auto cos_y = sve_trig_component_f64<Tier>(r, cos_q);
-  const auto special = svacge_n_f64(pg, x, 0x1p23);
-  if (svptest_any(pg, special)) {
-    sin_y = sve_trig_scalar_fallback_f64<TrigKind::Sin>(special, x, sin_y);
-    cos_y = sve_trig_scalar_fallback_f64<TrigKind::Cos>(special, x, cos_y);
+  if constexpr (!P.bounded_trig) {
+    const auto special = svacge_n_f64(pg, x, 0x1p23);
+    if (svptest_any(pg, special)) {
+      sin_y = sve_trig_scalar_fallback_f64<TrigKind::Sin>(special, x, sin_y);
+      cos_y = sve_trig_scalar_fallback_f64<TrigKind::Cos>(special, x, cos_y);
+    }
   }
   const auto zero = svcmpeq_n_f64(pg, x, 0.0);
   sin_y = svsel_f64(zero, x, sin_y);
@@ -227,25 +231,27 @@ VECOPS_ALWAYS_INLINE svfloat64x2_t sve_radian_sincos_f64(
   return svcreate2_f64(sin_y, cos_y);
 }
 
-template <TrigKind Kind, Accuracy Tier>
+template <TrigKind Kind, Accuracy Tier, MathPolicy P>
 VECOPS_ALWAYS_INLINE svfloat32_t sve_radian_trig_f32(
     svfloat32_t x, svbool_t pg) {
-  const auto sc = sve_radian_sincos_f32<Tier>(x, pg);
+  const auto sc = sve_radian_sincos_f32<Tier, P>(x, pg);
   if constexpr (Kind == TrigKind::Sin) return svget2_f32(sc, 0);
   else if constexpr (Kind == TrigKind::Cos) return svget2_f32(sc, 1);
   else {
     auto y = svdiv_f32_x(pg, svget2_f32(sc, 0), svget2_f32(sc, 1));
-    const auto special = svacge_n_f32(pg, x, 0x1p15f);
-    if (svptest_any(pg, special))
-      y = sve_trig_scalar_fallback_f32<TrigKind::Tan>(special, x, y);
+    if constexpr (!P.bounded_trig) {
+      const auto special = svacge_n_f32(pg, x, 0x1p15f);
+      if (svptest_any(pg, special))
+        y = sve_trig_scalar_fallback_f32<TrigKind::Tan>(special, x, y);
+    }
     return svsel_f32(svcmpeq_n_f32(pg, x, 0.0f), x, y);
   }
 }
 
-template <TrigKind Kind, Accuracy Tier>
+template <TrigKind Kind, Accuracy Tier, MathPolicy P>
 VECOPS_ALWAYS_INLINE svfloat64_t sve_radian_trig_f64(
     svfloat64_t x, svbool_t pg) {
-  const auto sc = sve_radian_sincos_f64<Tier>(x, pg);
+  const auto sc = sve_radian_sincos_f64<Tier, P>(x, pg);
   if constexpr (Kind == TrigKind::Sin) return svget2_f64(sc, 0);
   else if constexpr (Kind == TrigKind::Cos) return svget2_f64(sc, 1);
   else {
@@ -651,7 +657,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_f16_native(
   const auto sc = sve_sincos_f16_native_hot<Unit, Tier>(x);
   const auto sin_x = svget2_f16(sc, 0);
   const auto cos_x = svget2_f16(sc, 1);
-  auto y = [&] {
+  auto y = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Kind == TrigKind::Sin) return sin_x;
     else if constexpr (Kind == TrigKind::Cos) return cos_x;
     else return svdiv_f16_x(pg, sin_x, cos_x);
@@ -697,23 +703,23 @@ VECOPS_ALWAYS_INLINE svfloat16x2_t sve_sincos_f16_native(
   return svcreate2_f16(sin_x, cos_x);
 }
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, FloatingTag Tag>
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_trig_dispatch(
     Tag, NativeWordVec<Tag> value, svbool_t pg) {
   using T = ElementOf<Tag>;
   const auto raw = sve_basic_raw_word(value);
   const auto f32_op = [](svfloat32_t x) VECOPS_INLINE_LAMBDA {
     if constexpr (Unit == TrigUnit::Radians)
-      return sve_radian_trig_f32<Kind, Tier>(x, svptrue_b32());
+      return sve_radian_trig_f32<Kind, Tier, P>(x, svptrue_b32());
     else return sve_pi_trig_f32<Kind, Tier>(x, svptrue_b32());
   };
   if constexpr (std::same_as<T, float32_t>) {
     if constexpr (Unit == TrigUnit::Radians)
-      return sve_basic_wrap_word<Tag>(sve_radian_trig_f32<Kind, Tier>(raw, pg));
+      return sve_basic_wrap_word<Tag>(sve_radian_trig_f32<Kind, Tier, P>(raw, pg));
     else return sve_basic_wrap_word<Tag>(sve_pi_trig_f32<Kind, Tier>(raw, pg));
   } else if constexpr (std::same_as<T, float64_t>) {
     if constexpr (Unit == TrigUnit::Radians)
-      return sve_basic_wrap_word<Tag>(sve_radian_trig_f64<Kind, Tier>(raw, pg));
+      return sve_basic_wrap_word<Tag>(sve_radian_trig_f64<Kind, Tier, P>(raw, pg));
     else return sve_basic_wrap_word<Tag>(sve_pi_trig_f64<Kind, Tier>(raw, pg));
   } else if constexpr (std::same_as<T, float16_t>) {
     if constexpr (Tier == Accuracy::Strict)
@@ -722,12 +728,12 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_trig_dispatch(
       return sve_basic_wrap_word<Tag>(
           sve_trig_f16_native<Kind, Unit, Tier>(raw, pg, f32_op));
   } else {
-    return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16(
+    return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<P.preserve_subnormals>(
         f32_op(sve_bf16_to_f32_lo(raw)), f32_op(sve_bf16_to_f32_hi(raw))));
   }
 }
 
-template <TrigUnit Unit, Accuracy Tier, FloatingTag Tag>
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
     Tag, NativeWordVec<Tag> value, NativeWordVec<Tag>& sin_out,
     NativeWordVec<Tag>& cos_out) {
@@ -735,7 +741,7 @@ VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
   const auto raw = sve_basic_raw_word(value);
   const auto f32_op = [](svfloat32_t x) VECOPS_INLINE_LAMBDA {
     if constexpr (Unit == TrigUnit::Radians)
-      return sve_radian_sincos_f32<Tier>(x, svptrue_b32());
+      return sve_radian_sincos_f32<Tier, P>(x, svptrue_b32());
     else return sve_pi_sincos_f32<Tier>(x, svptrue_b32());
   };
   if constexpr (std::same_as<T, float32_t>) {
@@ -743,15 +749,15 @@ VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
     sin_out = sve_basic_wrap_word<Tag>(svget2_f32(sc, 0));
     cos_out = sve_basic_wrap_word<Tag>(svget2_f32(sc, 1));
   } else if constexpr (std::same_as<T, float64_t>) {
-    const auto sc = [&] {
+    const auto sc = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (Unit == TrigUnit::Radians)
-        return sve_radian_sincos_f64<Tier>(raw, svptrue_b64());
+        return sve_radian_sincos_f64<Tier, P>(raw, svptrue_b64());
       else return sve_pi_sincos_f64<Tier>(raw, svptrue_b64());
     }();
     sin_out = sve_basic_wrap_word<Tag>(svget2_f64(sc, 0));
     cos_out = sve_basic_wrap_word<Tag>(svget2_f64(sc, 1));
   } else if constexpr (std::same_as<T, float16_t>) {
-    const auto sc = [&] {
+    const auto sc = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (Tier == Accuracy::Strict)
         return sve_sincos_f16_via_f32(raw, f32_op);
       else
@@ -763,50 +769,50 @@ VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
   } else {
     const auto low_sc = f32_op(sve_bf16_to_f32_lo(raw));
     const auto high_sc = f32_op(sve_bf16_to_f32_hi(raw));
-    sin_out = sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16(
+    sin_out = sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<P.preserve_subnormals>(
         svget2_f32(low_sc, 0), svget2_f32(high_sc, 0)));
-    cos_out = sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16(
+    cos_out = sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<P.preserve_subnormals>(
         svget2_f32(low_sc, 1), svget2_f32(high_sc, 1)));
   }
 }
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier>
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P>
 struct SVETrigWordImpl {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, Tier>, Tag tag, NativeWordVec<Tag> value) {
-    return sve_trig_dispatch<Kind, Unit, Tier>(
+      TrigOp<Kind, Unit, Tier, P>, Tag tag, NativeWordVec<Tag> value) {
+    return sve_trig_dispatch<Kind, Unit, Tier, P>(
         tag, value, sve_full_predicate<ElementOf<Tag>>());
   }
 
   template <nint_t Index, FloatingTag Tag, typename Policy>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, Tier> op, Tag tag, NativeWordVec<Tag> value,
+      TrigOp<Kind, Unit, Tier, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
     if constexpr (sizeof(ElementOf<Tag>) >= 4) {
-      const auto computed = sve_trig_dispatch<Kind, Unit, Tier>(
+      const auto computed = sve_trig_dispatch<Kind, Unit, Tier, P>(
           tag, value, sve_basic_raw_word(mask));
       return blend(tag, inactive, mask, computed);
     } else {
       return masked_unary_word(
-          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) {
+          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) VECOPS_INLINE_LAMBDA {
             return call<Index>(op, tag, safe);
           });
     }
   }
 };
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier>
-struct NativeWordImpl<SVEBackend, TrigOp<Kind, Unit, Tier>>
-    : SVETrigWordImpl<Kind, Unit, Tier> {};
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P>
+struct NativeWordImpl<SVEBackend, TrigOp<Kind, Unit, Tier, P>>
+    : SVETrigWordImpl<Kind, Unit, Tier, P> {};
 
-template <TrigUnit Unit, Accuracy Tier>
-struct NativeWordImpl<SVEBackend, SinCosOp<Unit, Tier>> {
+template <TrigUnit Unit, Accuracy Tier, MathPolicy P>
+struct NativeWordImpl<SVEBackend, SinCosOp<Unit, Tier, P>> {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE void call(
-      SinCosOp<Unit, Tier>, Tag tag, NativeWordVec<Tag> value,
+      SinCosOp<Unit, Tier, P>, Tag tag, NativeWordVec<Tag> value,
       NativeWordVec<Tag>& sin_out, NativeWordVec<Tag>& cos_out) {
-    sve_sincos_dispatch<Unit, Tier>(tag, value, sin_out, cos_out);
+    sve_sincos_dispatch<Unit, Tier, P>(tag, value, sin_out, cos_out);
   }
 };
 

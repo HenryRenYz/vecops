@@ -39,6 +39,12 @@
  * op(view, x_spec, y_spec);
  * @endcode
  *
+ * `SoftmaxConfig<ComputeType, Accuracy, AllowOnline, Subnormals>` selects the
+ * compute type, vec::exp_neg accuracy, online normalization policy and
+ * exponential cache's subnormal mode. The accuracy bounds in vec/Math.h
+ * apply to each exponential. The normalized result also incurs reduction,
+ * division and output storage rounding.
+ *
  * A third form takes an `ExecutionScope&` first argument and reuses an
  * already-active hardware region; nested calls under a compatible scope
  * compile to no additional resource transition.

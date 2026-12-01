@@ -4,6 +4,7 @@
 #define VECOPS_VEC_OPTIONS_H
 
 #include <cstddef>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -57,7 +58,92 @@ enum class OverflowMode { Wrap, Saturate };
 
 } // namespace vecops::vec
 
+namespace vecops::vec::fp {
+
+struct NoNaN {};
+struct Finite {};
+/** Active input lanes may be finite or infinite. */
+inline constexpr NoNaN no_nan{};
+/** Every active input lane is finite, including signed zero and subnormals. */
+inline constexpr Finite finite{};
+
+enum class Endpoints { Closed, Open, LeftOpen, RightOpen };
+
+/** An exact finite binary endpoint, represented as significand * 2^exponent.
+ * Significands use at most 53 bits and exponents are in [-1074, 971], so the
+ * endpoint is exact even when long double has binary64 precision.
+ */
+struct Bound {
+  long long significand;
+  int exponent;
+
+  constexpr Bound(long long value, int power = 0)
+      : significand(value), exponent(power) {}
+
+  constexpr bool valid() const {
+    return exponent >= -1074 && exponent <= 971 &&
+           significand > -(1LL << 53) && significand < (1LL << 53);
+  }
+
+  constexpr long double value() const {
+    if (!valid()) return 0;
+    long double result = significand;
+    for (int i = 0; i < exponent; ++i) result *= 2;
+    for (int i = 0; i > exponent; --i) result *= 0.5L;
+    return result;
+  }
+};
+
+template <long long Significand, int Exponent>
+inline constexpr Bound dyadic{Significand, Exponent};
+
+template <Bound Lo, Bound Hi, Endpoints Ends>
+struct Interval {
+  static_assert(Lo.valid() && Hi.valid(), "vec interval has an invalid endpoint");
+  static constexpr auto lower = Lo.value();
+  static constexpr auto upper = Hi.value();
+  static constexpr bool lower_open =
+      Ends == Endpoints::Open || Ends == Endpoints::LeftOpen;
+  static constexpr bool upper_open =
+      Ends == Endpoints::Open || Ends == Endpoints::RightOpen;
+  static_assert(lower < upper || (lower == upper && !lower_open && !upper_open),
+                "vec input interval is empty");
+};
+
+template <Bound Lo, Bound Hi, Endpoints Ends = Endpoints::Closed>
+inline constexpr Interval<Lo, Hi, Ends> interval{};
+
+template <Bound Lo, Bound Hi>
+inline constexpr auto closed_interval = interval<Lo, Hi>;
+
+/** Result storage policy. Supported modes are defined by each operation. */
+enum class Subnormals { Preserve, FlushResults };
+
+} // namespace vecops::vec::fp
+
 namespace vecops::vec::opt {
+
+/** Compile-time facts supplied by the caller for the active logical lanes.
+ * Violating a fact has unspecified results. Debug assertions can diagnose a
+ * violated fact. Each operation defines which facts it accepts.
+ */
+template <typename... Facts>
+struct Assume {};
+
+template <typename... Facts>
+  requires (sizeof...(Facts) != 0)
+constexpr auto assume(Facts...) { return Assume<Facts...>{}; }
+
+namespace fp {
+template <vec::fp::Subnormals Mode>
+struct SubnormalOption {
+  static constexpr auto mode = Mode;
+};
+
+template <vec::fp::Subnormals Mode>
+inline constexpr SubnormalOption<Mode> subnormals{};
+} // namespace fp
+
 
 /** Selects one compile-time integer overflow behavior. */
 template <OverflowMode Mode>
@@ -103,6 +189,17 @@ inline constexpr auto fast = accuracy<Accuracy::Fast>;
 inline constexpr auto estimate = accuracy<Accuracy::Estimate>;
 
 } // namespace math
+
+namespace random {
+
+/** Selects the size of the pre-expanded AES schedule (10, 12 or 14 rounds). */
+template <std::size_t N>
+struct Rounds {};
+
+template <std::size_t N>
+inline constexpr Rounds<N> rounds{};
+
+} // namespace random
 
 /**
  * Selects zero for every inactive output lane of a masked vector operation.
@@ -387,6 +484,10 @@ struct Lane {
  */
 struct Saturate {};
 
+/** The unsaturated rounded integer fits the destination. */
+struct FitsDestination {};
+inline constexpr FitsDestination fits_destination{};
+
 /**
  * Keeps only the low destination-width bits of a narrowing integer
  * conversion. Valid only for integer-source, narrower-integer-destination
@@ -502,6 +603,99 @@ namespace vecops::vec::details {
 /* **************************************************************************** */
 //    Detection traits for operation-level options: masking, population         //
 /* **************************************************************************** */
+
+/** Widen both narrow formats via f32, preserving their exact values. */
+template <typename T>
+constexpr long double widen_fp_for_contract(T x) {
+  if constexpr (sizeof(T) < sizeof(float))
+    return static_cast<float>(x);
+  else
+    return static_cast<long double>(x);
+}
+
+struct MathPolicy {
+  bool no_nan = false;
+  bool bounded_trig = false;
+  bool preserve_subnormals = false;
+};
+
+template <typename T> struct IsAssumeOption : std::false_type {};
+template <typename... Facts>
+struct IsAssumeOption<opt::Assume<Facts...>> : std::true_type {};
+
+template <typename T> struct IsSubnormalOption : std::false_type {};
+template <vec::fp::Subnormals M>
+struct IsSubnormalOption<opt::fp::SubnormalOption<M>> : std::true_type {};
+
+template <typename Fact> struct IsFPInterval : std::false_type {};
+template <fp::Bound L, fp::Bound H, fp::Endpoints E>
+struct IsFPInterval<fp::Interval<L, H, E>> : std::true_type {};
+
+template <typename Fact>
+inline constexpr bool is_math_fact_v = IsFPInterval<Fact>::value ||
+    std::same_as<Fact, fp::NoNaN> || std::same_as<Fact, fp::Finite>;
+
+template <typename T> struct IsMathAssumption : std::false_type {};
+template <typename... Facts>
+struct IsMathAssumption<opt::Assume<Facts...>>
+    : std::bool_constant<(sizeof...(Facts) > 0 && (is_math_fact_v<Facts> && ...))> {};
+
+template <typename... Facts>
+consteval MathPolicy math_input_policy(opt::Assume<Facts...>) {
+  struct Intersection {
+    long double lower = -std::numeric_limits<long double>::infinity();
+    long double upper = std::numeric_limits<long double>::infinity();
+    bool lower_open = false;
+    bool upper_open = false;
+  };
+  constexpr auto range = [] {
+    Intersection x;
+    ([&] {
+      if constexpr (IsFPInterval<Facts>::value) {
+        if (Facts::lower > x.lower) {
+          x.lower = Facts::lower;
+          x.lower_open = Facts::lower_open;
+        } else if (Facts::lower == x.lower) x.lower_open |= Facts::lower_open;
+        if (Facts::upper < x.upper) {
+          x.upper = Facts::upper;
+          x.upper_open = Facts::upper_open;
+        } else if (Facts::upper == x.upper) x.upper_open |= Facts::upper_open;
+      }
+    }(), ...);
+    return x;
+  }();
+  static_assert(range.lower < range.upper ||
+                (range.lower == range.upper && !range.lower_open && !range.upper_open),
+                "vec input intervals have an empty intersection");
+  return {.no_nan = true,
+          .bounded_trig = range.lower >= -8 && range.upper <= 8};
+}
+
+template <typename... Options>
+consteval MathPolicy selected_math_policy() {
+  MathPolicy result{};
+  ([&] {
+    using Option = std::remove_cvref_t<Options>;
+    if constexpr (IsMathAssumption<Option>::value) {
+      const auto input = math_input_policy(Option{});
+      result.no_nan = input.no_nan;
+      result.bounded_trig = input.bounded_trig;
+    }
+    if constexpr (IsSubnormalOption<Option>::value)
+      result.preserve_subnormals = Option::mode == fp::Subnormals::Preserve;
+  }(), ...);
+  return result;
+}
+
+template <typename... Options>
+inline constexpr bool conversion_fits_destination_v =
+    (std::same_as<std::remove_cvref_t<Options>,
+                  opt::Assume<cvt::FitsDestination>> || ...);
+
+template <typename... Options>
+inline constexpr bool preserves_subnormals_v =
+    (std::same_as<std::remove_cvref_t<Options>,
+                  opt::fp::SubnormalOption<fp::Subnormals::Preserve>> || ...);
 
 /** Detects opt::math::AccuracyOption<A> and exposes A as accuracy. */
 template <typename>

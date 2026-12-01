@@ -88,25 +88,31 @@ VECOPS_ALWAYS_INLINE __m512i x86_cast_bfloat16_to_si512(__m512bh value) {
 #endif
 #endif
 
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE void x86_bfloat16_to_float32_pair(
     __m128i value, __m128& low, __m128& high) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  const auto widened = _mm256_cvtpbh_ps(x86_cast_si128_to_bfloat16(value));
-  low = _mm256_castps256_ps128(widened);
-  high = _mm256_extractf128_ps(widened, 1);
-#else
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    const auto widened = _mm256_cvtpbh_ps(x86_cast_si128_to_bfloat16(value));
+    low = _mm256_castps256_ps128(widened);
+    high = _mm256_extractf128_ps(widened, 1);
+    return;
+  }
+#endif
   low = _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(value), 16));
   high = _mm_castsi128_ps(_mm_slli_epi32(
       _mm_cvtepu16_epi32(_mm_srli_si128(value, 8)), 16));
-#endif
 }
 
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE __m128i x86_float32_pair_to_bfloat16(
     __m128 low, __m128 high) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  return x86_cast_bfloat16_to_si128(_mm_cvtne2ps_pbh(high, low));
-#else
-  const auto convert_value = [](__m128 value) {
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    return x86_cast_bfloat16_to_si128(_mm_cvtne2ps_pbh(high, low));
+  }
+#endif
+  const auto convert_value = [](__m128 value) VECOPS_INLINE_LAMBDA {
     const auto bits = _mm_castps_si128(value);
     const auto lsb = _mm_and_si128(
         _mm_srli_epi32(bits, 16), _mm_set1_epi32(1));
@@ -117,32 +123,37 @@ VECOPS_ALWAYS_INLINE __m128i x86_float32_pair_to_bfloat16(
         _mm_set1_epi32(0x7fc0), rounded, ordered);
   };
   return _mm_packus_epi32(convert_value(low), convert_value(high));
-#endif
 }
 
 #if VEC_WIDTH >= 256
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE void x86_bfloat16_to_float32_pair(
     __m256i value, __m256& low, __m256& high) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  const auto widened = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(value));
-  low = _mm512_castps512_ps256(widened);
-  high = _mm512_extractf32x8_ps(widened, 1);
-#else
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    const auto widened = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(value));
+    low = _mm512_castps512_ps256(widened);
+    high = _mm512_extractf32x8_ps(widened, 1);
+    return;
+  }
+#endif
   const auto low128 = _mm256_castsi256_si128(value);
   const auto high128 = _mm256_extractf128_si256(value, 1);
   low = _mm256_castsi256_ps(
       _mm256_slli_epi32(_mm256_cvtepu16_epi32(low128), 16));
   high = _mm256_castsi256_ps(
       _mm256_slli_epi32(_mm256_cvtepu16_epi32(high128), 16));
-#endif
 }
 
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE __m256i x86_float32_pair_to_bfloat16(
     __m256 low, __m256 high) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  return x86_cast_bfloat16_to_si256(_mm256_cvtne2ps_pbh(high, low));
-#else
-  const auto convert_value = [](__m256 value) {
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    return x86_cast_bfloat16_to_si256(_mm256_cvtne2ps_pbh(high, low));
+  }
+#endif
+  const auto convert_value = [](__m256 value) VECOPS_INLINE_LAMBDA {
     const auto bits = _mm256_castps_si256(value);
     const auto lsb = _mm256_and_si256(
         _mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
@@ -155,42 +166,46 @@ VECOPS_ALWAYS_INLINE __m256i x86_float32_pair_to_bfloat16(
   };
   const auto packed = _mm256_packus_epi32(convert_value(low), convert_value(high));
   return _mm256_permute4x64_epi64(packed, 0xd8);
-#endif
 }
 #endif
 
 #if VEC_WIDTH >= 512
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE void x86_bfloat16_to_float32_pair(
     __m512i value, __m512& low, __m512& high) {
   const auto low256 = _mm512_castsi512_si256(value);
   const auto high256 = _mm512_extracti64x4_epi64(value, 1);
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  low = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(low256));
-  high = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(high256));
-#else
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    low = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(low256));
+    high = _mm512_cvtpbh_ps(x86_cast_si256_to_bfloat16(high256));
+    return;
+  }
+#endif
   low = _mm512_castsi512_ps(
       _mm512_slli_epi32(_mm512_cvtepu16_epi32(low256), 16));
   high = _mm512_castsi512_ps(
       _mm512_slli_epi32(_mm512_cvtepu16_epi32(high256), 16));
-#endif
 }
 
+template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE __m512i x86_float32_pair_to_bfloat16(
     __m512 low, __m512 high) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
-  return x86_cast_bfloat16_to_si512(_mm512_cvtne2ps_pbh(high, low));
-#else
+#if defined(HAS_AVX512_BF16)
+  if constexpr (!Preserve) {
+    return x86_cast_bfloat16_to_si512(_mm512_cvtne2ps_pbh(high, low));
+  }
+#endif
   const auto low_low = _mm512_castps512_ps256(low);
   const auto low_high = _mm512_extractf32x8_ps(low, 1);
   const auto high_low = _mm512_castps512_ps256(high);
   const auto high_high = _mm512_extractf32x8_ps(high, 1);
   const auto packed_low =
-      x86_float32_pair_to_bfloat16(low_low, low_high);
+      x86_float32_pair_to_bfloat16<Preserve>(low_low, low_high);
   const auto packed_high =
-      x86_float32_pair_to_bfloat16(high_low, high_high);
+      x86_float32_pair_to_bfloat16<Preserve>(high_low, high_high);
   return _mm512_inserti64x4(
       _mm512_castsi256_si512(packed_low), packed_high, 1);
-#endif
 }
 #endif
 
@@ -398,15 +413,15 @@ VECOPS_ALWAYS_INLINE Raw x86_small_float_binary_simd(
   static_assert(
       std::same_as<T, float16_t> || std::same_as<T, bfloat16_t>);
   const auto expand = []<typename Float>(
-                          Raw value, Float& low, Float& high) {
+                          Raw value, Float& low, Float& high) VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, bfloat16_t>)
       x86_bfloat16_to_float32_pair(value, low, high);
     else
       x86_float16_to_float32_pair(value, low, high);
   };
-  const auto narrow = []<typename Float>(Float low, Float high) -> Raw {
+  const auto narrow = []<typename Float>(Float low, Float high) VECOPS_INLINE_LAMBDA -> Raw {
     if constexpr (std::same_as<T, bfloat16_t>) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
       return x86_float32_pair_to_bfloat16(
           x86_canonicalize_float32_nan(low),
           x86_canonicalize_float32_nan(high));
@@ -454,15 +469,15 @@ VECOPS_ALWAYS_INLINE Raw x86_small_float_clamp_simd(
   static_assert(
       std::same_as<T, float16_t> || std::same_as<T, bfloat16_t>);
   const auto expand = []<typename Float>(
-                          Raw input, Float& low, Float& high) {
+                          Raw input, Float& low, Float& high) VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<T, bfloat16_t>)
       x86_bfloat16_to_float32_pair(input, low, high);
     else
       x86_float16_to_float32_pair(input, low, high);
   };
-  const auto narrow = []<typename Float>(Float low, Float high) -> Raw {
+  const auto narrow = []<typename Float>(Float low, Float high) VECOPS_INLINE_LAMBDA -> Raw {
     if constexpr (std::same_as<T, bfloat16_t>) {
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
       return x86_float32_pair_to_bfloat16(
           x86_canonicalize_float32_nan(low),
           x86_canonicalize_float32_nan(high));
@@ -473,7 +488,7 @@ VECOPS_ALWAYS_INLINE Raw x86_small_float_clamp_simd(
       return x86_float32_pair_to_float16(low, high);
     }
   };
-  const auto clamp_part = [](auto input, auto low, auto high) {
+  const auto clamp_part = [](auto input, auto low, auto high) VECOPS_INLINE_LAMBDA {
     return x86_float32_binary<MinOp>(
         x86_float32_binary<MaxOp>(input, low), high);
   };
@@ -578,7 +593,7 @@ struct X86ArithmeticWordImpl {
     using T = ElementOf<Tag>;
     using Raw = decltype(a.value);
     static_assert(Index >= 0 && Index < Traits::word_count);
-    const auto result = [&]() {
+    const auto result = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<T, bfloat16_t>) {
         return x86_small_float_binary_simd<T, Op>(a.value, b.value);
       } else if constexpr (std::same_as<T, float16_t>) {
@@ -727,7 +742,7 @@ struct X86ArithmeticWordImpl {
     using T = ElementOf<Tag>;
     using Raw = decltype(a.value);
 #if defined(CPU_CAPABILITY_AVX512)
-    const auto masked = [&]() {
+    const auto masked = [&]() VECOPS_INLINE_LAMBDA {
 #define VECOPS_VEC_X86_MASK_BINARY(Width, Name, Suffix)                  \
       if constexpr (std::same_as<Op, AddOp>) {                            \
         if constexpr (std::same_as<Policy, ZeroArithmeticInactive>)      \
@@ -995,7 +1010,7 @@ struct X86SaturatingArithmeticWordImpl {
       return NativeWordVec<Tag>{
           x86_native_saturating_add_sub<Op, T>(a.value, b.value)};
     } else {
-      const auto wrapped = [&] {
+      const auto wrapped = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (std::same_as<Op, SaturatedAddOp>)
           return NativeWordImpl<X86Backend, AddOp>::template call<Index>(
               AddOp{}, tag, a, b).value;
@@ -1189,7 +1204,7 @@ VECOPS_ALWAYS_INLINE Raw x86_extrema_epi64_fallback(Raw a, Raw b, Op) {
       compare_a = _mm_xor_si128(compare_a, sign);
       compare_b = _mm_xor_si128(compare_b, sign);
     }
-    const auto select_a = [&] {
+    const auto select_a = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<Op, MinOp>)
         return _mm_cmpgt_epi64(compare_b, compare_a);
       else if constexpr (std::same_as<Op, MaxOp>)
@@ -1209,7 +1224,7 @@ VECOPS_ALWAYS_INLINE Raw x86_extrema_epi64_fallback(Raw a, Raw b, Op) {
       compare_a = _mm256_xor_si256(compare_a, sign);
       compare_b = _mm256_xor_si256(compare_b, sign);
     }
-    const auto select_a = [&] {
+    const auto select_a = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<Op, MinOp>)
         return _mm256_cmpgt_epi64(compare_b, compare_a);
       else if constexpr (std::same_as<Op, MaxOp>)
@@ -1233,7 +1248,7 @@ struct X86ExtremaWordImpl {
     using T = ElementOf<Tag>;
     using Raw = decltype(a.value);
     static_assert(Index >= 0 && Index < num_words(tag));
-    const auto result = [&]() {
+    const auto result = [&]() VECOPS_INLINE_LAMBDA {
 #define VECOPS_VEC_X86_EXTREMA(Width, Suffix)                           \
       if constexpr (std::same_as<Op, MinOp>)                            \
         return _mm##Width##_min_##Suffix(a.value, b.value);             \
@@ -1543,7 +1558,7 @@ struct X86UnaryArithmeticWordImpl {
     using T = ElementOf<Tag>;
     using Raw = decltype(value.value);
     static_assert(Index >= 0 && Index < Traits::word_count);
-    const auto result = [&]() {
+    const auto result = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (
           std::same_as<T, bfloat16_t> || std::same_as<T, float16_t>) {
         if constexpr (sizeof(Raw) == 16) {
@@ -1721,7 +1736,7 @@ struct X86FloatingUnaryWordImpl {
     using T = ElementOf<Tag>;
     using Raw = decltype(value.value);
     static_assert(Index >= 0 && Index < num_words(tag));
-    const auto result = [&]() {
+    const auto result = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<T, bfloat16_t>) {
         if constexpr (sizeof(Raw) == 16) {
           __m128 low;
@@ -2096,6 +2111,26 @@ template <>
 struct NativeWordImpl<X86Backend, FnmaddOp> : X86FmaWordImpl<FnmaddOp> {};
 template <>
 struct NativeWordImpl<X86Backend, FnmsubOp> : X86FmaWordImpl<FnmsubOp> {};
+
+template <typename Op, VectorTag Tag, typename... Words>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> bf16_gradual_word(
+    Op op, Tag, Words... input) {
+  using Raw = decltype(NativeWordVec<Tag>{}.value);
+  using FloatTag = FixedTag<float32_t, sizeof(Raw) / sizeof(float32_t)>;
+  using Wide = NativeWordVec<FloatTag>;
+  const auto part = []<bool High>(auto word) VECOPS_INLINE_LAMBDA {
+    decltype(Wide{}.value) low, high;
+    x86_bfloat16_to_float32_pair<true>(word.value, low, high);
+    if constexpr (High) return Wide{high};
+    else return Wide{low};
+  };
+  const auto low = execute_word<0, X86Backend>(
+      op, FloatTag{}, part.template operator()<false>(input)...);
+  const auto high = execute_word<0, X86Backend>(
+      op, FloatTag{}, part.template operator()<true>(input)...);
+  return NativeWordVec<Tag>{
+      x86_float32_pair_to_bfloat16<true>(low.value, high.value)};
+}
 
 } // namespace vecops::vec::details
 

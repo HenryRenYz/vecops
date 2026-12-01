@@ -84,22 +84,14 @@ VECOPS_ALWAYS_INLINE vec::Vec<PanelTag<T>> postprocess_panel(
   using MemoryTag = PanelTag<Memory>;
   using OutputTag = PanelTag<T>;
   if constexpr (std::same_as<Transform, tensor::NoTransform>) {
-    if constexpr (std::same_as<Memory, T>) return input;
-    else return vec::convert(OutputTag{}, MemoryTag{}, input);
+    return vec::convert(OutputTag{}, MemoryTag{}, input);
   } else {
     using TransformInTag = vec::Rebind<typename Transform::TIn, MemoryTag>;
     using TransformOutTag = vec::Rebind<typename Transform::TOut, MemoryTag>;
-    const auto transform_input = [&]() VECOPS_INLINE_LAMBDA_NOEXCEPT {
-      if constexpr (std::same_as<Memory, typename Transform::TIn>) return input;
-      else return vec::convert(TransformInTag{}, MemoryTag{}, input);
-    }();
+    const auto transform_input = vec::convert(TransformInTag{}, MemoryTag{}, input);
     const auto transformed = source.spec().transform()(
         TransformOutTag{}, transform_input);
-    if constexpr (std::same_as<typename Transform::TOut, T>) {
-      return transformed;
-    } else {
-      return vec::convert(OutputTag{}, TransformOutTag{}, transformed);
-    }
+    return vec::convert(OutputTag{}, TransformOutTag{}, transformed);
   }
 }
 

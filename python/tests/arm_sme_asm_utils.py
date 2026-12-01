@@ -16,7 +16,7 @@ import re
 def assembly_functions(assembly: str) -> dict[str, str]:
   """Read complete function ranges, including internal and cold labels."""
   result = {}
-  for declaration in re.finditer(r"^\s*\.type\s+([^,\s]+),\s*@function\s*$", assembly, re.MULTILINE):
+  for declaration in re.finditer(r"^\s*\.type\s+([^,\s]+),\s*[@%]function\s*$", assembly, re.MULTILINE):
     name = declaration[1]
     end = re.search(rf"^\s*\.size\s+{re.escape(name)},", assembly[declaration.end() :], re.MULTILINE)
     assert end is not None, f"missing function boundary: {name}"
@@ -29,7 +29,7 @@ def _instructions(body: str):
   instructions, labels = [], {}
   for line in body.splitlines():
     line = line.split("//", 1)[0].strip()
-    if not line:
+    if not line or line in {"#APP", "#NO_APP"}:
       continue
     label = re.fullmatch(r"([^\s:]+):", line)
     if label:
@@ -37,7 +37,11 @@ def _instructions(body: str):
       labels[label[1]] = len(instructions)
     elif not line.startswith("."):
       parts = line.split(None, 1)
-      instructions.append((parts[0], parts[1].strip() if len(parts) == 2 else ""))
+      op = parts[0]
+      # GNU AArch64 prints bne, beq, etc. LLVM spells these b.ne, b.eq.
+      if re.fullmatch(r"b(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)", op):
+        op = f"b.{op[1:]}"
+      instructions.append((op, parts[1].strip() if len(parts) == 2 else ""))
   assert instructions, "empty owner"
   return instructions, labels
 

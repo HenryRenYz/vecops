@@ -16,11 +16,11 @@ VECOPS_ALWAYS_INLINE T scalar_iota_value(
     T start, T step, nint_t index) {
   if constexpr (std::integral<T>) {
     using U = std::make_unsigned_t<T>;
-    const U start_bits = [&] {
+    const U start_bits = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(start);
       else return start;
     }();
-    const U step_bits = [&] {
+    const U step_bits = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(step);
       else return step;
     }();

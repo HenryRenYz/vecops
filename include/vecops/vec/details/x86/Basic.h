@@ -21,9 +21,7 @@
 #include <cstring>
 #include <type_traits>
 
-#if defined(VECOPS_KERNEL_AMX_INLINE_METADATA)
 #include "vecops/util/Math.h"
-#endif
 #include "vecops/vec/details/Dispatch.h"
 #include "vecops/vec/details/Wordwise.h"
 
@@ -49,12 +47,8 @@ template <nint_t ElementBytes, typename Raw>
 
 VECOPS_ALWAYS_INLINE Raw x86_vector_mask_prefix(nint_t count) {
   constexpr nint_t lanes = static_cast<nint_t>(sizeof(Raw)) / ElementBytes;
-#if defined(VECOPS_KERNEL_AMX_INLINE_METADATA)
-  // Native matrix kernels keep tail metadata inline across vector spills.
+  // Keep tail metadata inline when this also runs inside an AMX owner.
   count = ::vecops::clamp<nint_t>(count, 0, lanes);
-#else
-  count = std::clamp<nint_t>(count, 0, lanes);
-#endif
   if constexpr (sizeof(Raw) == 16) {
     if constexpr (ElementBytes == 1) {
       const auto index = _mm_setr_epi8(
@@ -111,12 +105,8 @@ VECOPS_ALWAYS_INLINE Raw x86_mask_prefix(nint_t count) {
 #else
       static_cast<nint_t>(sizeof(Raw)) / element_bytes;
 #endif
-#if defined(VECOPS_KERNEL_AMX_INLINE_METADATA)
-  // Native matrix kernels keep tail metadata inline across vector spills.
+  // Keep tail metadata inline when this also runs inside an AMX owner.
   count = ::vecops::clamp<nint_t>(count, 0, lanes);
-#else
-  count = std::clamp<nint_t>(count, 0, lanes);
-#endif
 #if defined(CPU_CAPABILITY_AVX512)
   if (count == 0) return Raw{0};
   if (count == lanes) return static_cast<Raw>(~Raw{0});
@@ -275,7 +265,7 @@ struct NativeWordImpl<X86Backend, FillOp> {
     using Raw = typename Traits::RawVec;
     static_assert(Index >= 0 && Index < Traits::word_count);
 
-    const auto fill_i8 = []<typename R = Raw>(int8_t x) -> R {
+    const auto fill_i8 = []<typename R = Raw>(int8_t x) VECOPS_INLINE_LAMBDA -> R {
       if constexpr (sizeof(R) == 16) return _mm_set1_epi8(x);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(R) == 32) return _mm256_set1_epi8(x);
@@ -285,7 +275,7 @@ struct NativeWordImpl<X86Backend, FillOp> {
 #endif
       else static_assert(dispatch_dependent_false<R>, "unsupported x86 word width");
     };
-    const auto fill_i16 = []<typename R = Raw>(int16_t x) -> R {
+    const auto fill_i16 = []<typename R = Raw>(int16_t x) VECOPS_INLINE_LAMBDA -> R {
       if constexpr (sizeof(R) == 16) return _mm_set1_epi16(x);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(R) == 32) return _mm256_set1_epi16(x);
@@ -295,7 +285,7 @@ struct NativeWordImpl<X86Backend, FillOp> {
 #endif
       else static_assert(dispatch_dependent_false<R>, "unsupported x86 word width");
     };
-    const auto fill_i32 = []<typename R = Raw>(int32_t x) -> R {
+    const auto fill_i32 = []<typename R = Raw>(int32_t x) VECOPS_INLINE_LAMBDA -> R {
       if constexpr (sizeof(R) == 16) return _mm_set1_epi32(x);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(R) == 32) return _mm256_set1_epi32(x);
@@ -305,7 +295,7 @@ struct NativeWordImpl<X86Backend, FillOp> {
 #endif
       else static_assert(dispatch_dependent_false<R>, "unsupported x86 word width");
     };
-    const auto fill_i64 = []<typename R = Raw>(int64_t x) -> R {
+    const auto fill_i64 = []<typename R = Raw>(int64_t x) VECOPS_INLINE_LAMBDA -> R {
       if constexpr (sizeof(R) == 16) return _mm_set1_epi64x(x);
 #if VEC_WIDTH >= 256
       else if constexpr (sizeof(R) == 32) return _mm256_set1_epi64x(x);
@@ -444,7 +434,7 @@ struct NativeWordImpl<X86Backend, BlendOp> {
     else static_assert(dispatch_dependent_false<T>, "unsupported x86 blend element type");
 #undef VECOPS_VEC_X86_RETURN_BLEND
 #else
-    const auto blend_integer = []<typename R, typename M>(R a, M m, R b) -> R {
+    const auto blend_integer = []<typename R, typename M>(R a, M m, R b) VECOPS_INLINE_LAMBDA -> R {
       if constexpr (sizeof(R) == 16) {
         return _mm_blendv_epi8(a, b, m);
       }
@@ -611,7 +601,7 @@ struct NativeWordImpl<X86Backend, GetVecLaneOp> {
     using T = ElementOf<Tag>;
     static_assert(Index >= 0 && Index < Traits::word_count);
     constexpr std::size_t lanes = sizeof(typename Traits::RawVec) / sizeof(T);
-    alignas(64) T values[lanes];
+    alignas(x86_native_bytes) T values[lanes];
     std::memcpy(values, &value.value, sizeof(value.value));
     return values[static_cast<std::size_t>(lane)];
   }
@@ -627,7 +617,7 @@ struct NativeWordImpl<X86Backend, SetVecLaneOp> {
     using T = ElementOf<Tag>;
     static_assert(Index >= 0 && Index < Traits::word_count);
     constexpr std::size_t lanes = sizeof(typename Traits::RawVec) / sizeof(T);
-    alignas(64) T values[lanes];
+    alignas(x86_native_bytes) T values[lanes];
     std::memcpy(values, &value.value, sizeof(value.value));
     values[static_cast<std::size_t>(lane)] = replacement;
     std::memcpy(&value.value, values, sizeof(value.value));
@@ -680,7 +670,7 @@ struct NativeWordImpl<X86Backend, BitCastOp> {
     static_assert(
         sizeof(FromRaw) == sizeof(typename ToTraits::RawVec),
         "word bitcast requires equal physical word widths");
-    const auto bits = [&] {
+    const auto bits = [&]() VECOPS_INLINE_LAMBDA {
       constexpr auto domain = x86_reg_domain_of_v<From>;
       if constexpr (domain == x86_reg_domain::f32) {
         if constexpr (sizeof(FromRaw) == 16) return _mm_castps_si128(value.value);
@@ -991,21 +981,21 @@ struct NativeImpl<X86Backend, ConcatOp, Tag> {
       constexpr int logical_bytes = static_cast<int>(
           OutTraits::logical_lanes * static_cast<nint_t>(sizeof(T)));
       constexpr int half_bytes = logical_bytes / 2;
-      const auto lower_bits = [&] {
+      const auto lower_bits = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (std::same_as<T, float32_t>)
           return _mm_castps_si128(lower_value.value);
         else if constexpr (std::same_as<T, float64_t>)
           return _mm_castpd_si128(lower_value.value);
         else return lower_value.value;
       }();
-      const auto upper_bits = [&] {
+      const auto upper_bits = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (std::same_as<T, float32_t>)
           return _mm_castps_si128(upper_value.value);
         else if constexpr (std::same_as<T, float64_t>)
           return _mm_castpd_si128(upper_value.value);
         else return upper_value.value;
       }();
-      const auto bits = [&] {
+      const auto bits = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (half_bytes == 1)
           return _mm_unpacklo_epi8(lower_bits, upper_bits);
         else if constexpr (half_bytes == 2)
@@ -1038,7 +1028,7 @@ struct NativeImpl<X86Backend, ConcatOp, Tag> {
       else if constexpr (std::same_as<T, uint64_t>) return Vec<Tag>{bits};
       else static_assert(dispatch_dependent_false<T>, "unsupported x86 concat element type");
     } else {
-      const auto concat_integer = []<typename R>(R lower_raw, R upper_raw) {
+      const auto concat_integer = []<typename R>(R lower_raw, R upper_raw) VECOPS_INLINE_LAMBDA {
         if constexpr (sizeof(OutRaw) == 32)
           return _mm256_inserti128_si256(
               _mm256_castsi128_si256(lower_raw), upper_raw, 1);
@@ -1108,7 +1098,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
   constexpr int select16 = Odd ? _MM_SHUFFLE(3, 1, 3, 1)
                                : _MM_SHUFFLE(2, 0, 2, 0);
 
-  const auto f32 = []<typename R>(R av, R bv) -> R {
+  const auto f32 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       if constexpr (logical_bytes <= 8) {
         if constexpr (Odd) {
@@ -1138,7 +1128,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
     }
 #endif
   };
-  const auto f64 = []<typename R>(R av, R bv) -> R {
+  const auto f64 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       return _mm_shuffle_pd(av, bv, Odd ? 3 : 0);
     }
@@ -1157,7 +1147,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
     }
 #endif
   };
-  const auto i16 = []<typename R>(R av, R bv) -> R {
+  const auto i16 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       if constexpr (logical_bytes <= 4) {
         if constexpr (Odd)
@@ -1205,7 +1195,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
     }
 #endif
   };
-  const auto i8 = []<typename R>(R av, R bv) -> R {
+  const auto i8 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       if constexpr (logical_bytes <= 2) {
         if constexpr (Odd)
@@ -1213,7 +1203,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
               _mm_srli_si128(av, 1), _mm_srli_si128(bv, 1));
         else return _mm_unpacklo_epi8(av, bv);
       } else {
-        const auto index = [&] {
+        const auto index = [&]() VECOPS_INLINE_LAMBDA {
           if constexpr (logical_bytes <= 4)
             return Odd
                 ? _mm_set1_epi16(0x0301)
@@ -1276,7 +1266,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
     }
 #endif
   };
-  const auto i32 = [&]<typename R>(R av, R bv) -> R {
+  const auto i32 = [&]<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_castps_si128(f32(
           _mm_castsi128_ps(av), _mm_castsi128_ps(bv)));
@@ -1290,7 +1280,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_concat_parity(Vec<Tag> a, Vec<Tag> b) {
         _mm512_castsi512_ps(av), _mm512_castsi512_ps(bv)));
 #endif
   };
-  const auto i64 = [&]<typename R>(R av, R bv) -> R {
+  const auto i64 = [&]<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_castpd_si128(f64(
           _mm_castsi128_pd(av), _mm_castsi128_pd(bv)));
@@ -1410,7 +1400,7 @@ struct NativeImpl<X86Backend, InterleaveOp, Tag> {
       InterleaveOp, Tag, Vec<Half<Tag>> a, Vec<Half<Tag>> b) {
     using T = ElementOf<Tag>;
     using OutRaw = typename RepresentationTraits<X86Backend, Tag>::RawVec;
-    const auto f32 = []<typename R>(R av, R bv) {
+    const auto f32 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(OutRaw) == 16) {
         return _mm_unpacklo_ps(av, bv);
       }
@@ -1436,7 +1426,7 @@ struct NativeImpl<X86Backend, InterleaveOp, Tag> {
       }
 #endif
     };
-    const auto f64 = []<typename R>(R av, R bv) {
+    const auto f64 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(OutRaw) == 16) {
         return _mm_unpacklo_pd(av, bv);
       }
@@ -1462,7 +1452,7 @@ struct NativeImpl<X86Backend, InterleaveOp, Tag> {
       }
 #endif
     };
-    const auto integer = []<int ElementBytes, typename R>(R av, R bv) {
+    const auto integer = []<int ElementBytes, typename R>(R av, R bv) VECOPS_INLINE_LAMBDA {
       if constexpr (sizeof(OutRaw) == 16) {
         if constexpr (ElementBytes == 1) return _mm_unpacklo_epi8(av, bv);
         else if constexpr (ElementBytes == 2) return _mm_unpacklo_epi16(av, bv);
@@ -1594,7 +1584,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_interleave_parity_word(
   using Raw = typename Traits::RawVec;
   static_assert(Index >= 0 && Index < Traits::word_count);
 
-  const auto f32 = []<typename R>(R av, R bv) -> R {
+  const auto f32 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     constexpr int select = Odd ? _MM_SHUFFLE(3, 1, 3, 1)
                                : _MM_SHUFFLE(2, 0, 2, 0);
     if constexpr (sizeof(R) == 16) {
@@ -1614,7 +1604,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_interleave_parity_word(
     }
 #endif
   };
-  const auto f64 = []<typename R>(R av, R bv) -> R {
+  const auto f64 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_shuffle_pd(av, bv, Odd ? 0x3 : 0x0);
 #if VEC_WIDTH >= 256
@@ -1625,7 +1615,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_interleave_parity_word(
     else return _mm512_shuffle_pd(av, bv, Odd ? 0xff : 0x00);
 #endif
   };
-  const auto i16 = []<typename R>(R av, R bv) -> R {
+  const auto i16 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     constexpr int select = Odd ? _MM_SHUFFLE(3, 3, 1, 1)
                                : _MM_SHUFFLE(2, 2, 0, 0);
     if constexpr (sizeof(R) == 16) {
@@ -1655,7 +1645,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_interleave_parity_word(
     }
 #endif
   };
-  const auto i8 = []<typename R>(R av, R bv) -> R {
+  const auto i8 = []<typename R>(R av, R bv) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       if constexpr (Odd) {
         return _mm_or_si128(
@@ -1808,7 +1798,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
       sizeof(Raw) ==
       sizeof(typename RepresentationTraits<X86Backend, IndexTag<Tag>>::RawVec));
 
-  const auto shuffle_i8 = []<typename R>(R v, R i) -> R {
+  const auto shuffle_i8 = []<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) return _mm_shuffle_epi8(v, i);
 #if VEC_WIDTH >= 256
     else if constexpr (sizeof(R) == 32) return _mm256_shuffle_epi8(v, i);
@@ -1817,7 +1807,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
     else return _mm512_shuffle_epi8(v, i);
 #endif
   };
-  const auto shuffle_i16 = [&]<typename R>(R v, R i) -> R {
+  const auto shuffle_i16 = [&]<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) {
       const auto doubled = _mm_slli_epi32(i, 1);
       const auto high_bytes = _mm_slli_epi32(i, 9);
@@ -1858,7 +1848,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
     }
 #endif
   };
-  const auto shuffle_f32 = []<typename R, typename I>(R v, I i) -> R {
+  const auto shuffle_f32 = []<typename R, typename I>(R v, I i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16) return _mm_permutevar_ps(v, i);
 #if VEC_WIDTH >= 256
     else if constexpr (sizeof(R) == 32) return _mm256_permutevar_ps(v, i);
@@ -1867,7 +1857,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
     else return _mm512_permutevar_ps(v, i);
 #endif
   };
-  const auto shuffle_f64 = []<typename R, typename I>(R v, I i) -> R {
+  const auto shuffle_f64 = []<typename R, typename I>(R v, I i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_permutevar_pd(v, _mm_slli_epi64(i, 1));
 #if VEC_WIDTH >= 256
@@ -1878,7 +1868,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
     else return _mm512_permutevar_pd(v, _mm512_slli_epi64(i, 1));
 #endif
   };
-  const auto shuffle_i32 = [&]<typename R>(R v, R i) -> R {
+  const auto shuffle_i32 = [&]<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_castps_si128(shuffle_f32(_mm_castsi128_ps(v), i));
 #if VEC_WIDTH >= 256
@@ -1890,7 +1880,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_local_shuffle_word(
         shuffle_f32(_mm512_castsi512_ps(v), i));
 #endif
   };
-  const auto shuffle_i64 = [&]<typename R>(R v, R i) -> R {
+  const auto shuffle_i64 = [&]<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
     if constexpr (sizeof(R) == 16)
       return _mm_castpd_si128(shuffle_f64(_mm_castsi128_pd(v), i));
 #if VEC_WIDTH >= 256
@@ -1958,7 +1948,7 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
     if constexpr (sizeof(Raw) == 16) {
       return x86_local_shuffle_word<Index>(tag, value, indices);
     } else {
-      const auto shuffle_i8 = []<typename R>(R v, R i) -> R {
+      const auto shuffle_i8 = []<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32) {
 #ifdef HAS_AVX512VBMI
           return _mm256_permutexvar_epi8(i, v);
@@ -2006,7 +1996,7 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
         }
 #endif
       };
-      const auto to_byte_indices = []<typename R>(R i) -> R {
+      const auto to_byte_indices = []<typename R>(R i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32) {
           const auto doubled = _mm256_slli_epi32(i, 1);
           const auto high_bytes = _mm256_slli_epi32(i, 9);
@@ -2030,7 +2020,7 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
         }
 #endif
       };
-      const auto shuffle_i16 = [&]<typename R>(R v, R i) -> R {
+      const auto shuffle_i16 = [&]<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32) {
 #ifdef HAS_AVX512BW
           return _mm256_permutexvar_epi16(i, v);
@@ -2042,21 +2032,21 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
         else return _mm512_permutexvar_epi16(i, v);
 #endif
       };
-      const auto shuffle_f32 = []<typename R, typename I>(R v, I i) -> R {
+      const auto shuffle_f32 = []<typename R, typename I>(R v, I i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32)
           return _mm256_permutevar8x32_ps(v, i);
 #if VEC_WIDTH >= 512
         else return _mm512_permutexvar_ps(i, v);
 #endif
       };
-      const auto shuffle_i32 = []<typename R>(R v, R i) -> R {
+      const auto shuffle_i32 = []<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32)
           return _mm256_permutevar8x32_epi32(v, i);
 #if VEC_WIDTH >= 512
         else return _mm512_permutexvar_epi32(i, v);
 #endif
       };
-      const auto shuffle_f64 = []<typename R, typename I>(R v, I i) -> R {
+      const auto shuffle_f64 = []<typename R, typename I>(R v, I i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32) {
 #ifdef HAS_AVX512F
           return _mm256_permutexvar_pd(i, v);
@@ -2074,7 +2064,7 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
         else return _mm512_permutexvar_pd(i, v);
 #endif
       };
-      const auto shuffle_i64 = [&]<typename R>(R v, R i) -> R {
+      const auto shuffle_i64 = [&]<typename R>(R v, R i) VECOPS_INLINE_LAMBDA -> R {
         if constexpr (sizeof(R) == 32) {
 #ifdef HAS_AVX512F
           return _mm256_permutexvar_epi64(i, v);
@@ -2118,6 +2108,34 @@ struct NativeWordImpl<X86Backend, ShuffleOp> {
             "unsupported x86 shuffle element type");
       }
     }
+  }
+};
+
+template <>
+struct NativeWordImpl<X86Backend, LocalShufflePatternOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      LocalShufflePatternOp, Tag tag, NativeWordVec<Tag> value,
+      const IndexElement<ElementOf<Tag>>* pattern) {
+    using IndexRaw = typename RepresentationTraits<X86Backend, IndexTag<Tag>>::RawVec;
+    const auto block = _mm_load_si128(reinterpret_cast<const __m128i*>(pattern));
+    const auto indices = [&]() VECOPS_INLINE_LAMBDA {
+      if constexpr (sizeof(IndexRaw) == 16) return block;
+#if VEC_WIDTH >= 256
+      else if constexpr (sizeof(IndexRaw) == 32) {
+#if defined(HAS_AVX2)
+        return _mm256_broadcastsi128_si256(block);
+#else
+        return _mm256_insertf128_si256(_mm256_castsi128_si256(block), block, 1);
+#endif
+      }
+#endif
+#if VEC_WIDTH >= 512
+      else return _mm512_broadcast_i32x4(block);
+#endif
+    }();
+    return x86_local_shuffle_word<Index>(
+        tag, value, NativeWordVec<IndexTag<Tag>>{indices});
   }
 };
 

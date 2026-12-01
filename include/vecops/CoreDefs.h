@@ -8,12 +8,6 @@
 #error "VecOps requires C++20 or newer"
 #endif
 
-/**
- * Define VECOPS_PRESERVE_SUBNORMALS consistently for every translation unit
- * to make strict vector operations preserve representable subnormal results.
- * The default build permits hardware FTZ/DAZ behavior for maximum throughput.
- */
-
 #include <csignal>
 
 #include "vecops/platform/Features.h"

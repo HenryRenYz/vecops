@@ -27,9 +27,6 @@ set_target_properties(vecops PROPERTIES
 )
 
 target_compile_definitions(vecops PUBLIC "$<$<CONFIG:Debug>:VECOPS_DEBUG>")
-if(VECOPS_PRESERVE_SUBNORMALS)
-    target_compile_definitions(vecops PUBLIC VECOPS_PRESERVE_SUBNORMALS=1)
-endif()
 target_compile_options(vecops PUBLIC
     "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-Wno-ignored-attributes>")
 find_package(Threads REQUIRED)

@@ -384,9 +384,9 @@ private:
         bias, MatrixPolicy{}, workspace);
     auto output_access = tensor::bind(out, OutputPolicy{}, workspace);
 
-    auto run_pack = [&](const auto& operation, const auto& input, const auto& output) {
-      workspace.with_subworkspace(0, [&](auto& inner) {
-        execution::with_workspace(scope, inner, [&](auto& active) { operation(active, input, output); });
+    auto run_pack = [&](const auto& operation, const auto& input, const auto& output) VECOPS_INLINE_LAMBDA {
+      workspace.with_subworkspace(0, [&](auto& inner) VECOPS_INLINE_LAMBDA {
+        execution::with_workspace(scope, inner, [&](auto& active) VECOPS_INLINE_LAMBDA { operation(active, input, output); });
       });
     };
 
@@ -416,9 +416,9 @@ private:
               tensor::with_unordered_access(
                   output_access, [&](auto uout) {
                 MatmulOp matmul_op{config.matmul};
-            auto run_matmul = [&](auto&, auto&&... operands) {
-              workspace.with_subworkspace(0, [&](auto& inner) {
-                execution::with_workspace(scope, inner, [&](auto& active) {
+            auto run_matmul = [&](auto&, auto&&... operands) VECOPS_INLINE_LAMBDA {
+              workspace.with_subworkspace(0, [&](auto& inner) VECOPS_INLINE_LAMBDA {
+                execution::with_workspace(scope, inner, [&](auto& active) VECOPS_INLINE_LAMBDA {
                   matmul_op(active, std::forward<decltype(operands)>(operands)...);
                 });
               });
@@ -433,7 +433,7 @@ private:
                       lq, begin, [&](auto row_extent) {
                   auto q_block = tensor::narrow_view<0>(
                       q, begin, row_extent);
-                  auto q_operand = [&] {
+                  auto q_operand = [&]() VECOPS_INLINE_LAMBDA {
                     if constexpr (CacheSparsePacks) {
                       auto qp = tensor::make_tensor(cached_q,
                           matmul::packed_layout<Atom, matmul::Operand::A>(q_block.input_layout()));
@@ -476,12 +476,12 @@ private:
                     auto score_tensor = tensor::make_tensor(
                         scores,
                         tensor::make_shape(row_extent, column_extent));
-                    auto k_operand = [&] {
+                    auto k_operand = [&]() VECOPS_INLINE_LAMBDA {
                       if constexpr (CacheSparsePacks) return tensor::make_tensor(cached_k + block_index * k_capacity,
                           matmul::packed_layout<Atom, matmul::Operand::B>(k_block.input_layout()));
                       else return k_block;
                     }();
-                    auto v_operand = [&] {
+                    auto v_operand = [&]() VECOPS_INLINE_LAMBDA {
                       if constexpr (CacheSparsePacks) return tensor::make_tensor(cached_v + block_index * v_capacity,
                           matmul::packed_layout<Atom, matmul::Operand::B>(v_transposed.input_layout()));
                       else return v_transposed;

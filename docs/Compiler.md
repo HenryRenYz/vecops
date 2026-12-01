@@ -533,3 +533,41 @@ shadow artifact requests must not alter the memory graph. A selector miss at
 real capture retains the ordinary preparation path and shared build budget.
 The build-session report records discovered kernel families and request count;
 Ninja logs remain the authority for actual object builds and deduplication.
+
+
+### Vector option migration validation
+
+The x86 mask-prefix helper now uses the same forced-inline clamp as the
+previous AMX metadata path. CPU source lowering emits no AMX metadata
+preamble. The SVE placement preamble remains tied to actual SME ownership.
+Outlined exp/log/reciprocal tails in ordinary SVE code and inline tails in
+manual SME owners are separate code-placement requirements.
+
+For a before/after comparison, use the same CPU, compiler revision, vector
+length, compiler flags, and DSL workload. Regenerate the C++ and native
+artifact with each checkout. Compare branch targets and machine code
+excluding file paths, symbols, and assembly labels.
+
+| Target | Cases | Acceptance |
+| --- | --- | --- |
+| Local x86 AVX-512/AMX | Full tiles and masked M/N/K tails, direct vector fallback and outlined fallback, normal and exceptional grouped bf16 inputs | No new calls inside AMX ownership or changed loads/stores. Compare the tile body, tail-mask path, and spill/reload counts. Retest the affected shapes with paired runs. |
+| 920f-4 SVE/SME | SVE-only kernels and actual SME owners, normal inputs plus exp/log/rcp/rsqrt exceptional lanes, equal and unequal VL/SVL when supported | Verify the existing disassembly gate for each SME owner and private compute body. Compare outlined SVE tails, inline SME tails, and streaming/ZA lifetime. |
+| Vec option codegen | AVX/AVX2/AVX-512 and 920f-4 SVE, enclosing loop compiled with `NDEBUG`, each assumption compared with the unrestricted route | Check disappearance of the applicable NaN, large-angle, or saturation work. Include trig near roots and poles, signed negative reciprocal inputs, subword and multiword shuffle patterns, and inactive lanes containing invalid inputs. |
+
+For the old opt-in bf16 grouped-dot configuration on the DSL side, compile
+with `pass_options={"cpu_preserve_bf16_dot_subnormals": True}`. This emits a
+typed option on bf16-to-f32 grouped dots. The default backend selection and
+native dot path remain in use for ordinary calls. Start with
+`test_dsl_outline_vector_fallback.py`, `test_dsl_math_placement.py`, and
+`test_dsl_private_widening_bf16_specials.py`. Measure throughput and latency
+on the relevant target before declaring performance parity.
+
+One local source-to-object comparison covered auto `dot` with both fallback
+placements, auto tiled `matmul`, and explicit vector `dot`. GCC with
+`-O3 -DNDEBUG -march=native` emitted identical instructions and relocations
+before and after removing the AMX metadata preamble. This comparison used the
+same source and headers except for the AMX placement change. For a
+fixed-width SVE build, set the test process to the matching vector length
+before entering fixed-width code and verify the vector length on that
+process. The default shell vector length can differ from the core's
+maximum.

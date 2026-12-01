@@ -96,7 +96,7 @@ def test_public_float_integer_conversion_scalar_oracle(tmp_path, fast_math):
     flags.append(f"-msve-vector-bits={get_vector_state().sve_bytes * 8}")
   if fast_math:
     flags.append("-ffast-math")
-  command = cpp_compile_command(root / "tests/vec/FloatIntegerSaturatingConversionTest.cpp", executable, flags=flags)
+  command = cpp_compile_command(root / "tests/vec/conversion/fixtures/FloatIntegerSaturatingConversionProbe.cpp", executable, flags=flags)
   build = subprocess.run(command, capture_output=True, text=True)
   assert build.returncode == 0, build.stderr
   run = subprocess.run([str(executable)], capture_output=True, text=True)

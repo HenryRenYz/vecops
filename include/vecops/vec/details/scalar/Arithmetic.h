@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #include "vecops/vec/details/Dispatch.h"
 #include "vecops/vec/details/scalar/Basic.h"
@@ -44,16 +45,16 @@ VECOPS_ALWAYS_INLINE T scalar_arithmetic_binary(
       std::same_as<T, bfloat16_t> || std::same_as<T, float16_t> ||
       std::same_as<T, float32_t> || std::same_as<T, float64_t>) {
     return operation(a, b);
-  } else if constexpr (std::same_as<T, int8_t>) {
-    return ::vecops::bitcast<T>(static_cast<uint8_t>(operation(
-        ::vecops::bitcast<uint8_t>(a), ::vecops::bitcast<uint8_t>(b))));
-  } else if constexpr (std::same_as<T, uint8_t>) {
-    return static_cast<T>(operation(a, b));
-  } else if constexpr (std::same_as<T, int16_t>) {
-    return ::vecops::bitcast<T>(static_cast<uint16_t>(operation(
-        ::vecops::bitcast<uint16_t>(a), ::vecops::bitcast<uint16_t>(b))));
-  } else if constexpr (std::same_as<T, uint16_t>) {
-    return static_cast<T>(operation(a, b));
+  } else if constexpr (sizeof(T) == 1 || sizeof(T) == 2) {
+    // Narrow integers are widened to uint32_t before the operation: the
+    // operands would otherwise promote to (signed) int, and a 16-bit product
+    // such as 0xffff * 0xffff overflows INT_MAX (undefined behavior). The
+    // truncation back to the element type preserves modular wrap-around.
+    using U = std::make_unsigned_t<T>;
+    const uint32_t wide = operation(
+        static_cast<uint32_t>(::vecops::bitcast<U>(a)),
+        static_cast<uint32_t>(::vecops::bitcast<U>(b)));
+    return ::vecops::bitcast<T>(static_cast<U>(wide));
   } else if constexpr (std::same_as<T, int32_t>) {
     return ::vecops::bitcast<T>(static_cast<uint32_t>(operation(
         ::vecops::bitcast<uint32_t>(a), ::vecops::bitcast<uint32_t>(b))));
@@ -86,13 +87,13 @@ struct ScalarArithmeticWordImpl {
     for (nint_t lane = 0; lane < Traits::word_lanes; ++lane) {
       if constexpr (std::same_as<Op, AddOp>) {
         a[lane] = scalar_arithmetic_binary<T>(
-            a[lane], b[lane], [](auto x, auto y) { return x + y; });
+            a[lane], b[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x + y; });
       } else if constexpr (std::same_as<Op, SubOp>) {
         a[lane] = scalar_arithmetic_binary<T>(
-            a[lane], b[lane], [](auto x, auto y) { return x - y; });
+            a[lane], b[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x - y; });
       } else if constexpr (std::same_as<Op, MulOp>) {
         a[lane] = scalar_arithmetic_binary<T>(
-            a[lane], b[lane], [](auto x, auto y) { return x * y; });
+            a[lane], b[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x * y; });
       } else if constexpr (std::same_as<Op, DivOp>) {
         static_assert(::vecops::is_float_v<T>);
         a[lane] = static_cast<T>(a[lane] / b[lane]);
@@ -126,18 +127,85 @@ template <>
 struct NativeWordImpl<ScalarBackend, SubOp>
     : ScalarArithmeticWordImpl<SubOp> {};
 
+template <std::integral T>
+VECOPS_ALWAYS_INLINE std::pair<T, T> scalar_mul_lohi(T a, T b) {
+  using U = std::make_unsigned_t<T>;
+  constexpr auto bits = std::numeric_limits<U>::digits;
+  const auto ua = static_cast<U>(a);
+  const auto ub = static_cast<U>(b);
+  U lo;
+  U hi;
+  if constexpr (sizeof(T) < sizeof(uint64_t)) {
+    const uint64_t product = uint64_t(ua) * ub;
+    lo = static_cast<U>(product);
+    hi = static_cast<U>(product >> bits);
+  } else {
+#if defined(__SIZEOF_INT128__)
+    const auto product = static_cast<__uint128_t>(ua) * ub;
+    lo = static_cast<U>(product);
+    hi = static_cast<U>(product >> bits);
+#else
+    const uint64_t a0 = uint32_t(ua), a1 = ua >> 32;
+    const uint64_t b0 = uint32_t(ub), b1 = ub >> 32;
+    const uint64_t low_product = a0 * b0;
+    const uint64_t cross0 = a1 * b0 + (low_product >> 32);
+    const uint64_t cross1 = a0 * b1 + uint32_t(cross0);
+    lo = (cross1 << 32) | uint32_t(low_product);
+    hi = a1 * b1 + (cross0 >> 32) + (cross1 >> 32);
+#endif
+  }
+  if constexpr (std::is_signed_v<T>) {
+    if (a < 0) hi = static_cast<U>(hi - ub);
+    if (b < 0) hi = static_cast<U>(hi - ua);
+  }
+  return {::vecops::bitcast<T>(lo), ::vecops::bitcast<T>(hi)};
+}
+
+template <>
+struct NativeWordImpl<ScalarBackend, MulHiOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      MulHiOp, Tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b) {
+    for (nint_t lane = 0; lane < RepresentationTraits<ScalarBackend, Tag>::word_lanes; ++lane)
+      a[lane] = scalar_mul_lohi(a[lane], b[lane]).second;
+    return a;
+  }
+
+  template <nint_t Index, VectorTag Tag, typename Policy>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      MulHiOp op, Tag tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b,
+      NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
+    return scalar_masked_merge<Index>(
+        tag, call<Index>(op, tag, a, b), mask, inactive);
+  }
+};
+
+template <>
+struct NativeWordImpl<ScalarBackend, MulLoHiOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE void call(
+      MulLoHiOp, Tag, NativeWordVec<Tag> a, NativeWordVec<Tag> b,
+      NativeWordVec<Tag>& lo, NativeWordVec<Tag>& hi) {
+    for (nint_t lane = 0; lane < RepresentationTraits<ScalarBackend, Tag>::word_lanes; ++lane) {
+      const auto [low, high] = scalar_mul_lohi(a[lane], b[lane]);
+      lo[lane] = low;
+      hi[lane] = high;
+    }
+  }
+};
+
 template <typename Op, std::integral T>
 VECOPS_ALWAYS_INLINE T scalar_saturating_add_sub(T a, T b) {
   using U = std::make_unsigned_t<T>;
-  const U ua = [&] {
+  const U ua = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(a);
     else return a;
   }();
-  const U ub = [&] {
+  const U ub = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::is_signed_v<T>) return ::vecops::bitcast<U>(b);
     else return b;
   }();
-  const U wrapped = [&] {
+  const U wrapped = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (std::same_as<Op, SaturatedAddOp>)
       return static_cast<U>(ua + ub);
     else
@@ -151,7 +219,7 @@ VECOPS_ALWAYS_INLINE T scalar_saturating_add_sub(T a, T b) {
       return ua < ub ? T{0} : wrapped;
   } else {
     constexpr U sign = U{1} << (sizeof(T) * 8 - 1);
-    const bool overflow = [&] {
+    const bool overflow = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (std::same_as<Op, SaturatedAddOp>)
         return (((ua ^ wrapped) & (ub ^ wrapped)) & sign) != 0;
       else
@@ -317,21 +385,21 @@ struct ScalarFmaWordImpl {
           static_assert(dispatch_dependent_false<Op>);
       } else {
         const T product = scalar_arithmetic_binary<T>(
-            a[lane], b[lane], [](auto x, auto y) { return x * y; });
+            a[lane], b[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x * y; });
         if constexpr (std::same_as<Op, FmaddOp>)
           a[lane] = scalar_arithmetic_binary<T>(
-              product, c[lane], [](auto x, auto y) { return x + y; });
+              product, c[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x + y; });
         else if constexpr (std::same_as<Op, FmsubOp>)
           a[lane] = scalar_arithmetic_binary<T>(
-              product, c[lane], [](auto x, auto y) { return x - y; });
+              product, c[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x - y; });
         else if constexpr (std::same_as<Op, FnmaddOp>)
           a[lane] = scalar_arithmetic_binary<T>(
-              c[lane], product, [](auto x, auto y) { return x - y; });
+              c[lane], product, [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x - y; });
         else if constexpr (std::same_as<Op, FnmsubOp>) {
           const T sum = scalar_arithmetic_binary<T>(
-              product, c[lane], [](auto x, auto y) { return x + y; });
+              product, c[lane], [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x + y; });
           a[lane] = scalar_arithmetic_binary<T>(
-              T{}, sum, [](auto x, auto y) { return x - y; });
+              T{}, sum, [](auto x, auto y) VECOPS_INLINE_LAMBDA { return x - y; });
         } else
           static_assert(dispatch_dependent_false<Op>);
       }

@@ -32,6 +32,9 @@ enum class SDPAStrategy {
  * types. Tensor memory element types remain independent and are converted by
  * DataAccess. QueryBlock and KeyValueBlock are semantic sparse-block extents;
  * materialized SDPA also uses QueryBlock as its score-panel height.
+ * ExpAccuracy selects the vec::exp_neg contract in vec/Math.h for
+ * exponential weights and rescaling. Attention output also depends on the
+ * dot products, reduction order and probability/output element types.
  */
 template <typename MatmulConfigT, int QueryBlock = 32,
           int KeyValueBlock = 32,
@@ -349,10 +352,10 @@ private:
     tensor::with_optional_unordered_access(
         [&](auto uqm, auto ukm, auto uam, auto ubias) {
             MatmulOp matmul_op{config.matmul};
-        auto run_matmul = [&](auto&, auto&&... operands) {
-          workspace.with_subworkspace(0, [&](auto& inner) {
+        auto run_matmul = [&](auto&, auto&&... operands) VECOPS_INLINE_LAMBDA {
+          workspace.with_subworkspace(0, [&](auto& inner) VECOPS_INLINE_LAMBDA {
             execution::with_workspace(
-              scope, inner, [&](auto& active) { matmul_op(active, std::forward<decltype(operands)>(operands)...); });
+              scope, inner, [&](auto& active) VECOPS_INLINE_LAMBDA { matmul_op(active, std::forward<decltype(operands)>(operands)...); });
           });
         };
             auto v_transposed = tensor::transpose_view<0, 1>(v);

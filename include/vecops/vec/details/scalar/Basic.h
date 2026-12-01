@@ -548,6 +548,20 @@ VECOPS_VEC_DEFINE_SCALAR_SHUFFLE(LocalShuffleOp, true);
 
 #undef VECOPS_VEC_DEFINE_SCALAR_SHUFFLE
 
+template <>
+struct NativeWordImpl<ScalarBackend, LocalShufflePatternOp> {
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      LocalShufflePatternOp, Tag tag, NativeWordVec<Tag> value,
+      const IndexElement<ElementOf<Tag>>* pattern) {
+    using ITag = IndexTag<Tag>;
+    NativeWordVec<ITag> indices{};
+    for (nint_t lane = 0; lane < 16 / sizeof(ElementOf<Tag>); ++lane)
+      indices[lane] = pattern[lane];
+    return execute_word<Index, ScalarBackend>(LocalShuffleOp{}, tag, value, indices);
+  }
+};
+
 } // namespace vecops::vec::details
 
 #endif // VECOPS_VEC_DETAILS_SCALAR_BASIC_H

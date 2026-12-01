@@ -22,6 +22,7 @@ communication = ["torch>=2.9", "tomli>=2; python_version<'3.11'"]
 test = [
   "numpy>=1.23",
   "pytest>=7",
+  "ml_dtypes>=0.4",
 ]
 dev = ["ruff==0.16.10"]
 

@@ -1055,7 +1055,7 @@ def main(argv=None):
   parser.add_argument("--target", default="Native")
   parser.add_argument("--cc")
   parser.add_argument("--cxx")
-  parser.add_argument("--cflag", action="append", default=["-DVECOPS_MATH_ASSUME_VALID_INPUTS"])
+  parser.add_argument("--cflag", action="append", default=[])
   parser.add_argument("--retry-failed", action="store_true")
   parser.add_argument("--keep-work", action="store_true")
   parser.add_argument("--worker", choices=("build", "time"), help=argparse.SUPPRESS)

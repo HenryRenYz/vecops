@@ -20,6 +20,9 @@
  * | Fast     | ULP error <= 4              |
  * | Estimate | ULP error <= 4 or relative error <= 0.006 |
  *
+ * Finite normal reference results must remain finite, including the top
+ * binade around the overflow boundary.
+ *
  * `exp_strict`, `exp_fast`, and `exp_est` (and the `exp2_*` / `exp10_*`
  * spellings) are convenience forwarding CPOs.  Their `*_neg_*` counterparts
  * select the same accuracy while assuming every active input lane is
@@ -28,12 +31,12 @@
  * selected by a template parameter.
  *
  * The negative-only family skips the overflow-test path. Active positive lanes
- * therefore have unspecified results. `VECOPS_MATH_ASSUME_VALID_INPUTS` also
- * skips NaN propagation checks on this path.
+ * therefore have unspecified results. `opt::assume(fp::no_nan)` permits
+ * omitting NaN checks on either exponential path. Inf is allowed by no_nan.
  *
  * By default every tier flushes subnormal outputs to zero.
- * When `VECOPS_PRESERVE_SUBNORMALS` is defined, Strict preserves representable
- * subnormal results. Fast and Estimate always flush subnormal outputs to zero.
+ * `opt::fp::subnormals<fp::Subnormals::Preserve>` selects gradual output with
+ * Strict. Fast and Estimate always flush subnormal outputs to zero.
  * The output storage format determines this policy, including widened narrow
  * implementations. Flushing is independent of FPCR/MXCSR; a caller enabling
  * hardware flush can still suppress Strict's gradual results.
@@ -67,7 +70,7 @@
  *
  * Special inputs are tier-independent: rcp(+-0) = +-inf, rcp(+-inf) = +-0,
  * rsqrt(+-0) = +inf, rsqrt(x < 0) = NaN, and NaN propagates. When
- * `VECOPS_PRESERVE_SUBNORMALS` is defined, Strict produces gradual subnormal
+ * the Preserve option is selected, Strict produces gradual subnormal
  * results (rcp of huge inputs); Fast and Estimate always flush subnormal
  * outputs to signed zero (as does default Strict). The storage-format and
  * hardware-mode rules above apply here too. Accuracy options apply as for
@@ -112,9 +115,8 @@
  *
  * Special inputs are tier-independent: log(+-0) = -inf, log(+inf) = +inf,
  * log(x < 0) = NaN (including -inf), NaN propagates, and log(1) = +0
- * exactly. Logarithm outputs are never subnormal, so the tiers differ from
- * `VECOPS_PRESERVE_SUBNORMALS` builds only through their accuracy; subnormal
- * *inputs* are handled exactly in every tier. Accuracy options apply
+ * exactly. Logarithm handles subnormal inputs in every tier and its outputs
+ * are never subnormal. Accuracy options apply
  * exactly as for the exponential family, including combination with masking
  * options.
  *
@@ -194,7 +196,7 @@ namespace details {
  * combination. The operator() entries below are the token-level call
  * surface used inside the details layer.
  */
-template <ExpBase Base, Accuracy A, bool NegativeOnly>
+template <ExpBase Base, Accuracy A, bool NegativeOnly, MathPolicy P = {}>
 struct ExpOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const {
@@ -228,21 +230,25 @@ struct ExpOp {
  * Shadows the public vec::exp inside details, forcing internal callers to
  * name their accuracy tier instead of silently using the strict default.
  */
-template <ExpBase Base, Accuracy A, bool NegativeOnly>
-inline constexpr ExpOp<Base, A, NegativeOnly> exp{};
+template <ExpBase Base, Accuracy A, bool NegativeOnly, MathPolicy P = {}>
+inline constexpr ExpOp<Base, A, NegativeOnly, P> exp{};
 
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_exp_options_for() {
   constexpr std::size_t accuracy_count =
       option_count_v<IsMathAccuracyOption, Options...>;
-  if constexpr (accuracy_count > 1) return false;
+  constexpr auto assumptions = option_count_v<IsAssumeOption, Options...>;
+  constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
+  if constexpr (accuracy_count > 1 || assumptions > 1 || subnormals > 1) return false;
   if constexpr (!((is_math_accuracy_option_v<Options> ||
+                    IsMathAssumption<std::remove_cvref_t<Options>>::value ||
+                    IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
                     is_arithmetic_option_for_v<Tag, Options> ||
                     is_first_option_v<Options>) && ...))
     return false;
 
   constexpr std::size_t arithmetic_count =
-      sizeof...(Options) - accuracy_count;
+      sizeof...(Options) - accuracy_count - assumptions - subnormals;
   if constexpr (arithmetic_count == 0) return true;
 
   constexpr std::size_t masked_count =
@@ -345,7 +351,7 @@ struct FixedAccuracyExpCpo {
 namespace details {
 
 /** One related implementation token for every reciprocal accuracy tier. */
-template <Accuracy A>
+template <Accuracy A, MathPolicy P = {}>
 struct RsqrtOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const {
@@ -373,7 +379,7 @@ struct RsqrtOp {
   }
 };
 
-template <Accuracy A>
+template <Accuracy A, MathPolicy P = {}>
 struct RcpOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const {
@@ -402,10 +408,10 @@ struct RcpOp {
 };
 
 /** Token-level entries for internal use; see details::exp above. */
-template <Accuracy A>
-inline constexpr RsqrtOp<A> rsqrt{};
-template <Accuracy A>
-inline constexpr RcpOp<A> rcp{};
+template <Accuracy A, MathPolicy P = {}>
+inline constexpr RsqrtOp<A, P> rsqrt{};
+template <Accuracy A, MathPolicy P = {}>
+inline constexpr RcpOp<A, P> rcp{};
 
 /**
  * Option rules for rcp/rsqrt mirror the exp family: at most one accuracy
@@ -414,20 +420,29 @@ inline constexpr RcpOp<A> rcp{};
  */
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_reciprocal_options_for() {
-  return valid_exp_options_for<Tag, Options...>();
+  return option_count_v<IsAssumeOption, Options...> == 0 &&
+      valid_exp_options_for<Tag, Options...>();
+}
+
+template <typename Token, FloatingTag Tag, typename... Options>
+consteval bool valid_unary_math_options_for() {
+  return (std::same_as<Token, RcpOp<Accuracy::Strict>> ||
+          std::same_as<Token, RsqrtOp<Accuracy::Strict>> ||
+          option_count_v<IsSubnormalOption, Options...> == 0) &&
+      valid_reciprocal_options_for<Tag, Options...>();
 }
 
 } // namespace details
 
 /** Canonical unary-math CPO shared by rcp and rsqrt. */
-template <template <Accuracy> class OpToken>
+template <template <Accuracy, details::MathPolicy> class OpToken>
 struct UnaryMathCpo {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const;
 
   template <Accuracy A, FloatingTag Tag, typename... ArithmeticOptions>
     requires ((!details::is_math_accuracy_option_v<ArithmeticOptions>) && ... &&
-              details::valid_reciprocal_options_for<
+              details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>,
                   Tag,
                   opt::math::AccuracyOption<A>,
                   ArithmeticOptions...>())
@@ -439,12 +454,12 @@ struct UnaryMathCpo {
 
   template <FloatingTag Tag, typename... Options>
     requires (sizeof...(Options) > 0 &&
-              details::valid_reciprocal_options_for<Tag, Options...>())
+              details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>, Tag, Options...>())
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Options&&... options) const;
 
   template <FloatingVectorValue V, typename... Options>
-    requires (details::valid_reciprocal_options_for<VecToTag<V>, Options...>())
+    requires (details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>, VecToTag<V>, Options...>())
   VECOPS_ALWAYS_INLINE V operator()(V value, Options&&... options) const {
     return (*this)(
         VecToTag<V>{}, value, std::forward<Options>(options)...);
@@ -452,11 +467,11 @@ struct UnaryMathCpo {
 };
 
 /** Fixed-accuracy forwarding CPO used by rsqrt_fast/rcp_est/etc. */
-template <template <Accuracy> class OpToken, Accuracy A>
+template <template <Accuracy, details::MathPolicy> class OpToken, Accuracy A>
 struct FixedAccuracyUnaryMathCpo {
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
-              details::valid_reciprocal_options_for<
+              details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>,
                   Tag, Options..., decltype(opt::math::accuracy<A>)>())
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Options&&... options) const {
@@ -467,7 +482,7 @@ struct FixedAccuracyUnaryMathCpo {
 
   template <FloatingVectorValue V, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
-              details::valid_reciprocal_options_for<
+              details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>,
                   VecToTag<V>, Options...,
                   decltype(opt::math::accuracy<A>)>())
   VECOPS_ALWAYS_INLINE V operator()(V value, Options&&... options) const {
@@ -526,7 +541,9 @@ inline constexpr LogOp<Base, A> log{};
  */
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_log_options_for() {
-  return valid_exp_options_for<Tag, Options...>();
+  return option_count_v<IsAssumeOption, Options...> == 0 &&
+      option_count_v<IsSubnormalOption, Options...> == 0 &&
+      valid_exp_options_for<Tag, Options...>();
 }
 
 } // namespace details
@@ -595,7 +612,7 @@ struct FixedAccuracyLogCpo {
 namespace details {
 
 /** One unary implementation token for every function/unit/accuracy tuple. */
-template <TrigKind Kind, TrigUnit Unit, Accuracy A>
+template <TrigKind Kind, TrigUnit Unit, Accuracy A, MathPolicy P = {}>
 struct TrigOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const {
@@ -621,7 +638,7 @@ struct TrigOp {
 };
 
 /** Fused sin/cos token; output references also support sizeless SVE values. */
-template <TrigUnit Unit, Accuracy A>
+template <TrigUnit Unit, Accuracy A, MathPolicy P = {}>
 struct SinCosOp {
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE void operator()(
@@ -631,15 +648,18 @@ struct SinCosOp {
   }
 };
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy A>
-inline constexpr TrigOp<Kind, Unit, A> trig{};
+template <TrigKind Kind, TrigUnit Unit, Accuracy A, MathPolicy P = {}>
+inline constexpr TrigOp<Kind, Unit, A, P> trig{};
 
-template <TrigUnit Unit, Accuracy A>
-inline constexpr SinCosOp<Unit, A> sincos{};
+template <TrigUnit Unit, Accuracy A, MathPolicy P = {}>
+inline constexpr SinCosOp<Unit, A, P> sincos{};
 
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_trig_options_for() {
-  return valid_exp_options_for<Tag, Options...>();
+  return (option_count_v<IsSubnormalOption, Options...> == 0 ||
+          (std::same_as<ElementOf<Tag>, bfloat16_t> &&
+           preserves_subnormals_v<Options...>)) &&
+      valid_exp_options_for<Tag, Options...>();
 }
 
 } // namespace details
@@ -951,6 +971,123 @@ VECOPS_VEC_DECLARE_SINCOS_CPOS(sincospi, Pi);
 
 #undef VECOPS_VEC_DECLARE_SINCOS_CPOS
 
+namespace details {
+
+enum class SpecialMathKind {
+  Log1p, Expm1, Erf, Erfc, ErfInv, ErfcInv, Ndtr, Ndtri
+};
+
+template <SpecialMathKind Kind, Accuracy A>
+struct SpecialMathOp {
+  template <FloatingTag Tag>
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const {
+    return execute(*this, tag, value);
+  }
+
+  template <FloatingTag Tag, typename Policy>
+    requires arithmetic_inactive_policy<Policy>
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, Vec<Tag> value, Mask<Tag> mask, Vec<Tag> inactive,
+      Policy policy) const {
+    return execute(*this, tag, value, mask, inactive, policy);
+  }
+};
+
+template <SpecialMathKind Kind>
+struct SpecialMathFamily {
+  template <Accuracy A, MathPolicy = {}>
+  using Op = SpecialMathOp<Kind, A>;
+};
+
+} // namespace details
+
+#define VECOPS_VEC_DECLARE_SPECIAL_MATH(Name, Kind)                          \
+  inline constexpr UnaryMathCpo<                                           \
+      details::SpecialMathFamily<details::SpecialMathKind::Kind>::template  \
+          Op> Name{};                                                      \
+  inline constexpr FixedAccuracyUnaryMathCpo<                              \
+      details::SpecialMathFamily<details::SpecialMathKind::Kind>::template  \
+          Op, Accuracy::Strict> Name##_strict{};                           \
+  inline constexpr FixedAccuracyUnaryMathCpo<                              \
+      details::SpecialMathFamily<details::SpecialMathKind::Kind>::template  \
+          Op, Accuracy::Fast> Name##_fast{};                               \
+  inline constexpr FixedAccuracyUnaryMathCpo<                              \
+      details::SpecialMathFamily<details::SpecialMathKind::Kind>::template  \
+          Op, Accuracy::Estimate> Name##_est{}
+
+/**
+ * @name Compensated and Gaussian functions
+ * Accept one opt::math::accuracy<A> option, defaulting to Strict. The unary
+ * overloads also accept the ordinary unary masking and population options.
+ *
+ * | Functions (f32 / f64) | Strict | Fast | Estimate |
+ * |---|---|---|---|
+ * | log1p, expm1, erf, erfc, ndtr | 2 / 4 ULP | relative error <= 2^-13 | relative error <= 2^-10 |
+ * | erfinv, erfcinv, ndtri | 2 / 4 ULP | 8 / 32 ULP | abs(error) <= 2^-12 * max(1, abs(exact)) |
+ *
+ * For f16 and bf16, the bounds are 1, 2 and 4 destination ULPs respectively.
+ * ULP distance counts representable steps from the correctly rounded
+ * reference. Relative bounds apply to normal nonzero outputs and use the
+ * exact function value as reference. Subnormal forward results use the Strict
+ * ULP bound in all tiers. These contracts assume round-to-nearest with gradual
+ * underflow. Tiers may share an implementation that satisfies each bound.
+ * @{
+ */
+/** Natural logarithm of one plus x. Returns -inf at -1 and NaN below -1.
+ * Preserves signed zero and small arguments.
+ */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(log1p, Log1p);
+/** Natural exponential minus one. Maps -inf to -1 and preserves signed zero. */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(expm1, Expm1);
+/** Error function. Maps infinities to +/-1 and preserves signed zero. */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(erf, Erf);
+/** Complementary error function. Maps -inf to 2 and +inf to +0. */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(erfc, Erfc);
+/** Inverse error function on [-1, 1]. Preserves signed zero and returns
+ * signed infinities at the endpoints and NaN outside the interval.
+ */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(erfinv, ErfInv);
+/** Inverse complementary error function on [0, 2]. Returns +inf at 0,
+ * -inf at 2, +0 at 1, and NaN outside the interval.
+ */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(erfcinv, ErfcInv);
+/** Standard normal CDF. Maps -inf to +0 and +inf to 1. */
+VECOPS_VEC_DECLARE_SPECIAL_MATH(ndtr, Ndtr);
+#undef VECOPS_VEC_DECLARE_SPECIAL_MATH
+
+/** Standard normal quantile. Returns -inf at 0, +inf at 1 and NaN outside [0, 1]. */
+struct NormalQuantileCpo
+    : UnaryMathCpo<details::SpecialMathFamily<details::SpecialMathKind::Ndtri>::Op> {
+  using UnaryMathCpo::operator();
+
+  /**
+   * Computes the quantile from an independently rounded centered probability
+   * (p - 0.5) and small tail probability (min(p, 1 - p)). This form lets
+   * fixed-point input retain the center and tails even when p rounds to
+   * 0, 0.5, or 1. The two terms must be independent roundings of the
+   * distances for a single p in [0, 1]. A zero tail denotes an endpoint,
+   * with the infinity's sign taken from centered. Bounds are given in the
+   * compensated and Gaussian accuracy table. This overload evaluates all lanes.
+   */
+  template <FloatingTag Tag, Accuracy A = Accuracy::Strict>
+    requires (sizeof(ElementOf<Tag>) >= 4)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, Vec<Tag> centered, Vec<Tag> tail,
+      opt::math::AccuracyOption<A> = {}) const;
+};
+
+inline constexpr NormalQuantileCpo ndtri{};
+inline constexpr FixedAccuracyUnaryMathCpo<
+    details::SpecialMathFamily<details::SpecialMathKind::Ndtri>::Op,
+    Accuracy::Strict> ndtri_strict{};
+inline constexpr FixedAccuracyUnaryMathCpo<
+    details::SpecialMathFamily<details::SpecialMathKind::Ndtri>::Op,
+    Accuracy::Fast> ndtri_fast{};
+inline constexpr FixedAccuracyUnaryMathCpo<
+    details::SpecialMathFamily<details::SpecialMathKind::Ndtri>::Op,
+    Accuracy::Estimate> ndtri_est{};
+/** @} */
+
 } // namespace vecops::vec
 
 #include "vecops/vec/details/Dispatch.h"
@@ -963,7 +1100,19 @@ VECOPS_VEC_DECLARE_SINCOS_CPOS(sincospi, Pi);
 #include "vecops/vec/details/sve/Math.h"
 #endif
 
+#include "vecops/vec/details/SpecialMath.h"
+
 namespace vecops::vec {
+
+template <FloatingTag Tag, Accuracy A>
+  requires (sizeof(ElementOf<Tag>) >= 4)
+VECOPS_ALWAYS_INLINE Vec<Tag> NormalQuantileCpo::operator()(
+    Tag tag, Vec<Tag> centered, Vec<Tag> tail,
+    opt::math::AccuracyOption<A>) const {
+  return details::execute(
+      details::SpecialMathOp<details::SpecialMathKind::Ndtri, A>{},
+      tag, centered, tail);
+}
 
 template <ExpBase Base, bool NegativeOnly>
 template <FloatingTag Tag>
@@ -985,28 +1134,8 @@ VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base, NegativeOnly>::operator()(
     Vec<Tag> value,
     opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  (void)accuracy;
-  if constexpr (sizeof...(ArithmeticOptions) == 0) {
-    return details::execute(
-        details::ExpOp<Base, A, NegativeOnly>{}, tag, value);
-  } else if constexpr (
-      details::option_count_v<
-          details::IsFirstOption, ArithmeticOptions...> == 1) {
-    const nint_t count = details::find_option<details::IsFirstOption>(
-        arithmetic_options...).count;
-    const auto mask = mwhilelt(tag, 0, count);
-    return details::invoke_replacing_first(
-        [&](auto&&... lowered_options) -> Vec<Tag> {
-          return details::execute_unary_arithmetic_options(
-              details::ExpOp<Base, A, NegativeOnly>{}, tag, value,
-              std::forward<decltype(lowered_options)>(lowered_options)...);
-        },
-        mask, std::forward<ArithmeticOptions>(arithmetic_options)...);
-  } else {
-    return details::execute_unary_arithmetic_options(
-        details::ExpOp<Base, A, NegativeOnly>{}, tag, value,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
-  }
+  return details::execute_exp_options<Base, NegativeOnly>(
+      tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
 }
 
 template <ExpBase Base, bool NegativeOnly>
@@ -1047,17 +1176,17 @@ VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base, NegativeOnly>::operator()(
 //    rcp / rsqrt definitions                                                  //
 /* **************************************************************************** */
 
-template <template <Accuracy> class OpToken>
+template <template <Accuracy, details::MathPolicy> class OpToken>
 template <FloatingTag Tag>
 VECOPS_ALWAYS_INLINE Vec<Tag> UnaryMathCpo<OpToken>::operator()(
     Tag tag, Vec<Tag> value) const {
-  return details::execute(OpToken<Accuracy::Strict>{}, tag, value);
+  return details::execute(OpToken<Accuracy::Strict, details::MathPolicy{}>{}, tag, value);
 }
 
-template <template <Accuracy> class OpToken>
+template <template <Accuracy, details::MathPolicy> class OpToken>
 template <Accuracy A, FloatingTag Tag, typename... ArithmeticOptions>
   requires ((!details::is_math_accuracy_option_v<ArithmeticOptions>) && ... &&
-            details::valid_reciprocal_options_for<
+            details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>,
                 Tag,
                 opt::math::AccuracyOption<A>,
                 ArithmeticOptions...>())
@@ -1066,32 +1195,14 @@ VECOPS_ALWAYS_INLINE Vec<Tag> UnaryMathCpo<OpToken>::operator()(
     Vec<Tag> value,
     opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  // Re-read the tier from the option type instead of relying on the
-  // deduced A through deep inline chains.
-  constexpr Accuracy tier =
-      details::IsMathAccuracyOption<opt::math::AccuracyOption<A>>::accuracy;
-  if constexpr (sizeof...(ArithmeticOptions) == 0) {
-    return details::execute(OpToken<tier>{}, tag, value);
-  } else if constexpr (
-      details::option_count_v<
-          details::IsFirstOption, ArithmeticOptions...> == 1) {
-    // opt::first is the only masking option in a valid pack; lower it
-    // explicitly (details::execute_unary_math_options has the spelled-out
-    // population branches).
-    return details::execute_unary_math_options<OpToken>(
-        tag, value, opt::math::accuracy<tier>,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
-  } else {
-    return details::execute_unary_arithmetic_options(
-        OpToken<tier>{}, tag, value,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
-  }
+  return details::execute_unary_math_options<OpToken>(
+      tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
 }
 
-template <template <Accuracy> class OpToken>
+template <template <Accuracy, details::MathPolicy> class OpToken>
 template <FloatingTag Tag, typename... Options>
   requires (sizeof...(Options) > 0 &&
-            details::valid_reciprocal_options_for<Tag, Options...>())
+            details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>, Tag, Options...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> UnaryMathCpo<OpToken>::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
   return details::execute_unary_math_options<OpToken>(
@@ -1213,15 +1324,6 @@ VECOPS_ALWAYS_INLINE void SinCosCpo<Unit>::operator()(
       tag, value, sin_out, cos_out,
       std::forward<Options>(options)...);
 }
-
-
-
-
-
-
-
-
-
 
 
 

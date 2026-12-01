@@ -163,7 +163,7 @@ VECOPS_ALWAYS_INLINE T scalar_radian_trig_value(T value) {
       return static_cast<T>(std::tan(x));
   } else {
     const float x = static_cast<float>(value);
-    const float result = [&] {
+    const float result = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (Kind == TrigKind::Sin) return std::sin(x);
       else if constexpr (Kind == TrigKind::Cos) return std::cos(x);
       else return std::tan(x);
@@ -187,11 +187,11 @@ VECOPS_ALWAYS_INLINE T scalar_trig_value(T value) {
   }
 }
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy A>
+template <TrigKind Kind, TrigUnit Unit, Accuracy A, MathPolicy P>
 struct ScalarTrigWordImpl {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, A>, Tag, NativeWordVec<Tag> value) {
+      TrigOp<Kind, Unit, A, P>, Tag, NativeWordVec<Tag> value) {
     using Traits = RepresentationTraits<ScalarBackend, Tag>;
     using T = ElementOf<Tag>;
     static_assert(Index >= 0 && Index < Traits::word_count);
@@ -202,22 +202,22 @@ struct ScalarTrigWordImpl {
 
   template <nint_t Index, FloatingTag Tag, typename Policy>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      TrigOp<Kind, Unit, A> op, Tag tag, NativeWordVec<Tag> value,
+      TrigOp<Kind, Unit, A, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
     return scalar_masked_merge<Index>(
         tag, call<Index>(op, tag, value), mask, inactive);
   }
 };
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy A>
-struct NativeWordImpl<ScalarBackend, TrigOp<Kind, Unit, A>>
-    : ScalarTrigWordImpl<Kind, Unit, A> {};
+template <TrigKind Kind, TrigUnit Unit, Accuracy A, MathPolicy P>
+struct NativeWordImpl<ScalarBackend, TrigOp<Kind, Unit, A, P>>
+    : ScalarTrigWordImpl<Kind, Unit, A, P> {};
 
-template <TrigUnit Unit, Accuracy A>
-struct NativeWordImpl<ScalarBackend, SinCosOp<Unit, A>> {
+template <TrigUnit Unit, Accuracy A, MathPolicy P>
+struct NativeWordImpl<ScalarBackend, SinCosOp<Unit, A, P>> {
   template <nint_t Index, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE void call(
-      SinCosOp<Unit, A>, Tag, NativeWordVec<Tag> value,
+      SinCosOp<Unit, A, P>, Tag, NativeWordVec<Tag> value,
       NativeWordVec<Tag>& sin_out, NativeWordVec<Tag>& cos_out) {
     using Traits = RepresentationTraits<ScalarBackend, Tag>;
     using T = ElementOf<Tag>;

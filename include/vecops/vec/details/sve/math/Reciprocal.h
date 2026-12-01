@@ -53,9 +53,9 @@
 namespace vecops::vec::details {
 
 /** True for the tiers that must produce gradual subnormal results if enabled. */
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 constexpr bool sve_recip_gradual() {
-  return math_preserves_subnormals<Tier>();
+  return math_preserves_subnormals<Tier, P>();
 }
 
 /* **************************************************************************** */
@@ -190,7 +190,7 @@ VECOPS_SVE_MATH_SPECIAL svfloat64_t sve_rsqrt_f64_special(
  * otherwise form. Non-preserving tiers flush subnormal outputs to signed
  * zero (subnormal * 0.0 rounds to a correctly signed zero).
  */
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_rcp_f32_special(
     svbool_t pg, svfloat32_t x) {
   const auto full = svptrue_b32();
@@ -208,7 +208,7 @@ VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_rcp_f32_special(
       svcmpeq_n_f32(pg, svabs_f32_x(pg, x),
                     std::numeric_limits<float>::infinity()));
   y = svsel_f32(extreme, svrecpe_f32(x), y);
-  if constexpr (!sve_recip_gradual<Tier>()) {
+  if constexpr (!sve_recip_gradual<Tier, P>()) {
     const auto flush = svand_b_z(
         pg, svcmpne_n_f32(pg, y, 0.0f),
         svnot_b_z(pg, svacge_n_f32(pg, y, 0x1p-126f)));
@@ -217,7 +217,7 @@ VECOPS_SVE_MATH_SPECIAL svfloat32_t sve_rcp_f32_special(
   return y;
 }
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_SVE_MATH_SPECIAL svfloat64_t sve_rcp_f64_special(
     svbool_t pg, svfloat64_t x) {
   const auto full = svptrue_b64();
@@ -235,7 +235,7 @@ VECOPS_SVE_MATH_SPECIAL svfloat64_t sve_rcp_f64_special(
       svcmpeq_n_f64(pg, svabs_f64_x(pg, x),
                     std::numeric_limits<double>::infinity()));
   y = svsel_f64(extreme, svrecpe_f64(x), y);
-  if constexpr (!sve_recip_gradual<Tier>()) {
+  if constexpr (!sve_recip_gradual<Tier, P>()) {
     const auto flush = svand_b_z(
         pg, svcmpne_n_f64(pg, y, 0.0),
         svnot_b_z(pg, svacge_n_f64(pg, y, 0x1p-1022)));
@@ -268,21 +268,21 @@ VECOPS_ALWAYS_INLINE svfloat64_t sve_rsqrt_f64(svfloat64_t x, svbool_t pg) {
   return sve_rsqrt_f64_core<Tier>(x);
 }
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat32_t sve_rcp_f32(svfloat32_t x, svbool_t pg) {
   const svbool_t special =
       svorr_b_z(pg, svnot_b_z(pg, svacge_n_f32(pg, x, 0x1p-126f)),
                 svacgt_n_f32(pg, x, 0x1p126f));
-  if (svptest_any(special, special)) return sve_rcp_f32_special<Tier>(pg, x);
+  if (svptest_any(special, special)) return sve_rcp_f32_special<Tier, P>(pg, x);
   return sve_rcp_f32_core<Tier>(x);
 }
 
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat64_t sve_rcp_f64(svfloat64_t x, svbool_t pg) {
   const svbool_t special =
       svorr_b_z(pg, svnot_b_z(pg, svacge_n_f64(pg, x, 0x1p-1022)),
                 svacgt_n_f64(pg, x, 0x1p1022));
-  if (svptest_any(special, special)) return sve_rcp_f64_special<Tier>(pg, x);
+  if (svptest_any(special, special)) return sve_rcp_f64_special<Tier, P>(pg, x);
   return sve_rcp_f64_core<Tier>(x);
 }
 
@@ -295,7 +295,7 @@ VECOPS_ALWAYS_INLINE svfloat64_t sve_rcp_f64(svfloat64_t x, svbool_t pg) {
  * halves, and narrows back. Every f16 value (including subnormals) is normal
  * in f32, so the f32 special routine already owns all f16 tails exactly.
  */
-template <Accuracy Tier, bool IsRsqrt>
+template <Accuracy Tier, bool IsRsqrt, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat16_t sve_recip_f16_via_f32(svfloat16_t raw) {
   const auto low = svcvt_f32_f16_x(svptrue_b32(), raw);
 #if defined(__ARM_FEATURE_SVE2)
@@ -312,8 +312,8 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_recip_f16_via_f32(svfloat16_t raw) {
     result_low = sve_rsqrt_f32<Tier>(low, svptrue_b32());
     result_high = sve_rsqrt_f32<Tier>(high, svptrue_b32());
   } else {
-    result_low = sve_rcp_f32<Tier>(low, svptrue_b32());
-    result_high = sve_rcp_f32<Tier>(high, svptrue_b32());
+    result_low = sve_rcp_f32<Tier, P>(low, svptrue_b32());
+    result_high = sve_rcp_f32<Tier, P>(high, svptrue_b32());
   }
   const auto packed_low = svcvt_f16_f32_z(svptrue_b32(), result_low);
 #if defined(__ARM_FEATURE_SVE2)
@@ -331,9 +331,9 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_recip_f16_via_f32(svfloat16_t raw) {
  * with FPCR.FZ16 enabled, a floating comparison can read a stored subnormal
  * as zero and skip the flush. Preserve the sign without floating arithmetic.
  */
-template <Accuracy Tier>
+template <Accuracy Tier, MathPolicy P = {}>
 VECOPS_ALWAYS_INLINE svfloat16_t sve_recip_f16_flush(svfloat16_t y) {
-  if constexpr (!sve_recip_gradual<Tier>()) {
+  if constexpr (!sve_recip_gradual<Tier, P>()) {
     const auto bits = svreinterpret_u16_f16(y);
     const auto exponent = svand_n_u16_x(svptrue_b16(), bits, 0x7c00);
     const auto flush = svcmpeq_n_u16(svptrue_b16(), exponent, 0);
@@ -348,7 +348,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_recip_f16_flush(svfloat16_t y) {
 //    dispatch and word-impl registration                                      //
 /* **************************************************************************** */
 
-template <Accuracy Tier, bool IsRsqrt, FloatingTag Tag>
+template <Accuracy Tier, bool IsRsqrt, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_recip_dispatch(
     Tag, NativeWordVec<Tag> value, svbool_t pg) {
   using T = ElementOf<Tag>;
@@ -356,16 +356,16 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_recip_dispatch(
   if constexpr (std::same_as<T, float32_t>) {
     if constexpr (IsRsqrt) return sve_basic_wrap_word<Tag>(
         sve_rsqrt_f32<Tier>(raw, pg));
-    else return sve_basic_wrap_word<Tag>(sve_rcp_f32<Tier>(raw, pg));
+    else return sve_basic_wrap_word<Tag>(sve_rcp_f32<Tier, P>(raw, pg));
   } else if constexpr (std::same_as<T, float64_t>) {
     if constexpr (IsRsqrt) return sve_basic_wrap_word<Tag>(
         sve_rsqrt_f64<Tier>(raw, pg));
-    else return sve_basic_wrap_word<Tag>(sve_rcp_f64<Tier>(raw, pg));
+    else return sve_basic_wrap_word<Tag>(sve_rcp_f64<Tier, P>(raw, pg));
   } else if constexpr (std::same_as<T, float16_t>) {
     // The f32 pipeline covers every f16 input and output tail; only the
     // subnormal-flush contract is f16-specific.
     return sve_basic_wrap_word<Tag>(
-        sve_recip_f16_flush<Tier>(sve_recip_f16_via_f32<Tier, IsRsqrt>(raw)));
+        sve_recip_f16_flush<Tier, P>(sve_recip_f16_via_f32<Tier, IsRsqrt, P>(raw)));
   } else {
     // bf16 shares the f32 exponent range, so the f32 pipeline's own bounds
     // and flush behavior already implement the bf16 subnormal contract.
@@ -377,11 +377,11 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_recip_dispatch(
       result_low = sve_rsqrt_f32<Tier>(low, svptrue_b32());
       result_high = sve_rsqrt_f32<Tier>(high, svptrue_b32());
     } else {
-      result_low = sve_rcp_f32<Tier>(low, svptrue_b32());
-      result_high = sve_rcp_f32<Tier>(high, svptrue_b32());
+      result_low = sve_rcp_f32<Tier, P>(low, svptrue_b32());
+      result_high = sve_rcp_f32<Tier, P>(high, svptrue_b32());
     }
     return sve_basic_wrap_word<Tag>(
-        sve_f32_pair_to_bf16(result_low, result_high));
+        sve_f32_pair_to_bf16<sve_recip_gradual<Tier, P>()>(result_low, result_high));
   }
 }
 
@@ -392,14 +392,14 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_recip_dispatch(
  * conversions; sanitize inactive lanes first so the widening (and the
  * special-tail tests inside it) cannot observe stale values.
  */
-template <Accuracy A, bool IsRsqrt>
+template <Accuracy A, bool IsRsqrt, MathPolicy P = {}>
 struct SVERecipWordImpl {
   template <nint_t Index, FloatingTag Tag, typename Op>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
       Op, Tag tag, NativeWordVec<Tag> value) {
     static_assert(
-        std::same_as<Op, RsqrtOp<A>> || std::same_as<Op, RcpOp<A>>);
-    return sve_recip_dispatch<A, IsRsqrt>(
+        std::same_as<Op, RsqrtOp<A, P>> || std::same_as<Op, RcpOp<A, P>>);
+    return sve_recip_dispatch<A, IsRsqrt, P>(
         tag, value, sve_full_predicate<ElementOf<Tag>>());
   }
 
@@ -409,25 +409,25 @@ struct SVERecipWordImpl {
       NativeWordVec<Tag> inactive, Policy) {
     if constexpr (sizeof(ElementOf<Tag>) >= 4) {
       const auto computed =
-          sve_recip_dispatch<A, IsRsqrt>(tag, value, sve_basic_raw_word(mask));
+          sve_recip_dispatch<A, IsRsqrt, P>(tag, value, sve_basic_raw_word(mask));
       return blend(tag, inactive, mask, computed);
     } else {
       return masked_unary_word(
-          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) {
-            return sve_recip_dispatch<A, IsRsqrt>(
+          tag, mask, inactive, value, [&](NativeWordVec<Tag> safe) VECOPS_INLINE_LAMBDA {
+            return sve_recip_dispatch<A, IsRsqrt, P>(
                 tag, safe, sve_full_predicate<ElementOf<Tag>>());
           });
     }
   }
 };
 
-template <Accuracy A>
-struct NativeWordImpl<SVEBackend, RsqrtOp<A>>
-    : SVERecipWordImpl<A, true> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<SVEBackend, RsqrtOp<A, P>>
+    : SVERecipWordImpl<A, true, P> {};
 
-template <Accuracy A>
-struct NativeWordImpl<SVEBackend, RcpOp<A>>
-    : SVERecipWordImpl<A, false> {};
+template <Accuracy A, MathPolicy P>
+struct NativeWordImpl<SVEBackend, RcpOp<A, P>>
+    : SVERecipWordImpl<A, false, P> {};
 
 } // namespace vecops::vec::details
 

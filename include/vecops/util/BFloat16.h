@@ -51,7 +51,7 @@ struct alignas(2) BFloat16 : SmallFloatOps<BFloat16> {
     return b;
   }
 
-  VECOPS_INLINE constexpr uint16_t to_bits() const {
+  VECOPS_ALWAYS_INLINE constexpr uint16_t to_bits() const {
     return x;
   }
 

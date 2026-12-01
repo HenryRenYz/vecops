@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include "MatmulTestArch.h"
+#include "TestUtils.h"
 #include "vecops/execution/WorkspaceContext.h"
 #if defined(HAS_AMX_BF16) || defined(HAS_SME)
 #include "vecops/execution/BufferPlan.h"
@@ -114,7 +115,7 @@ void run_dtype_combo() {
   auto x_spec = input<ComputeT>(x_t);
   auto y_spec = output<ComputeT>(y_t);
   const nint_t workspace_bytes = op.required_workspace(x_spec, y_spec);
-  EXPECT_EQ(workspace_bytes, align_up(n * static_cast<nint_t>(sizeof(ComputeT)), vec::DEFAULT_ALIGNMENT));
+  EXPECT_EQ(workspace_bytes, kernel::WorkspaceView::allocation_bytes<ComputeT>(n));
   Workspace workspace(workspace_bytes);
   auto view = workspace.view();
   op(view, x_spec, y_spec);
@@ -539,7 +540,16 @@ std::vector<SoftmaxPackValue> make_softmax_pack_logits() {
 
 struct SoftmaxPackResult {
   std::vector<SoftmaxPackValue> weights;
-  std::vector<SoftmaxPackValue> packed;
+  std::unique_ptr<SoftmaxPackValue, decltype(&std::free)> packed_owner;
+  std::span<SoftmaxPackValue> packed;
+
+  SoftmaxPackResult(const std::vector<SoftmaxPackValue>& logits, std::size_t count,
+                    SoftmaxPackValue fill = {})
+    : weights(logits),
+      packed_owner(test_utils::alloc_aligned<SoftmaxPackValue>(count, matmul::packed_workspace_align), &std::free),
+      packed(packed_owner.get(), count) {
+    std::ranges::fill(packed, fill);
+  }
 };
 
 struct ConcurrentSoftmaxPackThreadPool {
@@ -590,9 +600,7 @@ SoftmaxPackResult run_legacy_softmax_pack(
   const nint_t matrix_elements = SoftmaxPackN * SoftmaxPackN;
   const nint_t packed_elements = numel(packed_layout);
   SoftmaxPackResult result{
-      logits,
-      std::vector<SoftmaxPackValue>(
-          static_cast<std::size_t>(SoftmaxPackSlices * packed_elements))};
+      logits, static_cast<std::size_t>(SoftmaxPackSlices * packed_elements)};
   auto softmax_op = softmax();
   auto pack_op = matmul_pack(MatmulPackConfig<
       SoftmaxPackTestAtom, matmul::Operand::A>{});
@@ -617,10 +625,7 @@ SoftmaxPackResult run_prepared_softmax_pack_once(
   const nint_t matrix_elements = SoftmaxPackN * SoftmaxPackN;
   const nint_t packed_elements = numel(packed_layout);
   SoftmaxPackResult result{
-      logits,
-      std::vector<SoftmaxPackValue>(
-          static_cast<std::size_t>(SoftmaxPackSlices * packed_elements),
-          SoftmaxPackValue{-17.0f})};
+      logits, static_cast<std::size_t>(SoftmaxPackSlices * packed_elements), SoftmaxPackValue{-17.0f}};
   auto sample_weight = make_tensor(result.weights.data(), matrix_layout);
   auto sample_packed = make_tensor(result.packed.data(), packed_layout);
   auto prepared_softmax = softmax().template prepare<Parallelism>(
@@ -670,7 +675,7 @@ run_prepared_softmax_pack_trace_replay(
   kernel::Workspace arena(placement.fast_bytes);
   auto arena_view = arena.view();
   void* arena_base = arena_view.allocate(
-      placement.fast_bytes, vec::DEFAULT_ALIGNMENT);
+      placement.fast_bytes, execution::worker_buffer_alignment(execution::arena_min_align));
   execution::BoundBufferPlan bound{
       placement, arena_base, placement.fast_bytes, nullptr, 0};
   execution::WorkspaceContext replay{
@@ -796,7 +801,7 @@ TEST(SoftmaxPreparedTest, SupportsRankTwoBfloat16InPlaceWithMaskedColumns) {
   kernel::Workspace arena(placement.fast_bytes);
   auto arena_view = arena.view();
   void* arena_base = arena_view.allocate(
-      placement.fast_bytes, vec::DEFAULT_ALIGNMENT);
+      placement.fast_bytes, execution::worker_buffer_alignment(execution::arena_min_align));
   execution::BoundBufferPlan bound{
       placement, arena_base, placement.fast_bytes, nullptr, 0};
   execution::WorkspaceContext replay{
@@ -922,7 +927,7 @@ TEST(SoftmaxOnlineOptionTest, PreservesRegularNonFiniteSemantics) {
   run_online_nonfinite_equivalence_case(true);
 }
 
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16)
 TEST(SoftmaxSveBf16PackedOutputTest, CoversLargeMultiRowTensorWithTailAndGuards) {
   using ComputeT = vecops::float32_t;
   using Tag = vec::ScalableTag<ComputeT, 0>;
@@ -1120,7 +1125,7 @@ TEST(SoftmaxCompositionTest, AcceptsRawTensorsAndBoundRowAccesses) {
 
   auto x_spec = input<float32_t>(x_t);
   auto y_spec = output<float32_t>(bound_y_t);
-  kernel::Workspace access_storage(n * static_cast<nint_t>(sizeof(float32_t)) + vec::DEFAULT_ALIGNMENT);
+  kernel::Workspace access_storage(n * static_cast<nint_t>(sizeof(float32_t)) + execution::arena_min_align);
   auto workspace = access_storage.view();
   auto* exp_cache = workspace.allocate<float32_t>(n);
   auto x_access = bind(x_spec, InputAccessPolicy<0, 2, AccessPlan::direct>{}, workspace);

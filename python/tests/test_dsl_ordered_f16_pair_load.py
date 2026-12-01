@@ -98,6 +98,8 @@ def _cross(tmp_path, source, *, bits="scalable", arch="armv9-a+sve2+bf16"):
     str(root / "include"),
     "-I",
     str(root / "include/vecops"),
+    "-I",
+    str(root / "tests"),
     *arm_cross_cxx_include_flags(sysroot),
     "-S",
     str(cpp),
@@ -160,14 +162,14 @@ def test_ordered_f16_pair_load_real_cross_separates_ordinary_and_streaming_geome
 @pytest.mark.parametrize("bits", ("scalable", "128", "512"))
 def test_public_ordered_f16_load_guard_fixture_real_cross(tmp_path, bits):
   root = Path(__file__).resolve().parents[2]
-  _cross(tmp_path, (root / "tests/vec/OrderedF16PairLoadTest.cpp").read_text(), bits=bits)
+  _cross(tmp_path, (root / "tests/vec/conversion/fixtures/OrderedF16PairLoadProbe.cpp").read_text(), bits=bits)
 
 
 def test_public_ordered_f16_load_native_scalar_oracle_and_guard_pages(tmp_path):
   root = Path(__file__).resolve().parents[2]
   executable = tmp_path / "ordered-pair-load"
   command = cpp_compile_command(
-    root / "tests/vec/OrderedF16PairLoadTest.cpp",
+    root / "tests/vec/conversion/fixtures/OrderedF16PairLoadProbe.cpp",
     executable,
     flags=(
       "-std=c++20",
@@ -179,6 +181,8 @@ def test_public_ordered_f16_load_native_scalar_oracle_and_guard_pages(tmp_path):
       str(root / "include"),
       "-I",
       str(root / "include/vecops"),
+      "-I",
+      str(root / "tests"),
     ),
   )
   result = subprocess.run(command, capture_output=True, text=True, check=False)

@@ -508,6 +508,11 @@
   #define HAS_SVE2_AES 1
 #endif
 
+// Multi-vector AES with a selected shared round key.
+#if defined(__ARM_FEATURE_SVE_AES2)
+  #define HAS_SVE_AES2 1
+#endif
+
 // SVE2 Bitperm extension
 #if defined(__ARM_FEATURE_SVE2_BITPERM)
   #define HAS_SVE2_BITPERM 1

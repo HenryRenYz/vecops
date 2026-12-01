@@ -556,7 +556,9 @@ Visible `T.library` helpers now include:
 - `rmsnorm(x, eps=1e-5, axis=-1, unroll=2)`: float32 accumulation for fp16/bf16.
 - `masked_softmax(x, mask=None, axis=-1, accuracy="fast", unroll=2)`:
   nonzero numeric/predicate masks; finite valid logits; fully masked/empty
-  rows give zero. Rank-two last-axis RMSNorm and masked softmax hoist row
+  rows give zero. The accuracy selects the native exponential and, for
+  Fast/Estimate, reciprocal tiers. Strict uses typed division for row
+  normalization. Rank-two last-axis RMSNorm and masked softmax hoist row
   statistics and preserve their elementwise tails for dot/packing/store
   fusion rather than recomputing them inside microtiles.
 - `scaled_dot_product_attention(Q, K, V, output, block_k=64, ...)`: rank-two

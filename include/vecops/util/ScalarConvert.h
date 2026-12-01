@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include "CoreTypes.h"
+#include "vecops/util/Bitcast.h"
 #include "TypeTraits.h"
 
 namespace vecops {
@@ -76,7 +77,7 @@ VECOPS_INLINE constexpr TOut convert(TIn v) {
     constexpr Bits sign = Bits(1) << (sizeof(Bits) * 8 - 1);
     constexpr Bits infinity = sizeof(Bits) == 4 ? Bits(0x7f800000u) : Bits(0x7ff0000000000000ull);
     // Bit classification survives -ffast-math; isnan alone does not.
-    if ((std::bit_cast<Bits>(f) & ~sign) > infinity) return TOut(0);
+    if ((::vecops::bitcast<Bits>(f) & ~sign) > infinity) return TOut(0);
     constexpr auto hi = TPromoteIn(std::numeric_limits<TOut>::max());
     constexpr auto lo = TPromoteIn(std::numeric_limits<TOut>::min());
     // Return the integer endpoint directly. Its floating representation can

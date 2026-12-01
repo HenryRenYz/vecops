@@ -39,7 +39,7 @@ inline constexpr bool is_x86_conversion_element_v =
     std::same_as<T, int32_t> || std::same_as<T, uint32_t> ||
     std::same_as<T, int64_t> || std::same_as<T, uint64_t>;
 
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
 template <typename Integer, typename BFloat>
 VECOPS_ALWAYS_INLINE Integer x86_conversion_bfloat_bits(BFloat value) {
   static_assert(sizeof(Integer) == sizeof(BFloat));
@@ -65,7 +65,7 @@ VECOPS_ALWAYS_INLINE Mask<Half<Tag>> x86_conversion_mask_lower(
 
   if constexpr (InTraits::word_count > 1) {
     return construct_mask_words<X86Backend>(
-        OutTag{}, [&]<nint_t Index>(OutTag) {
+        OutTag{}, [&]<nint_t Index>(OutTag) VECOPS_INLINE_LAMBDA {
           return ::vecops::vec::get_word<Index>(Tag{}, value);
         });
   } else {
@@ -94,7 +94,7 @@ VECOPS_ALWAYS_INLINE Mask<Half<Tag>> x86_conversion_mask_upper(
   if constexpr (InTraits::word_count > 1) {
     constexpr nint_t offset = OutTraits::word_count;
     return construct_mask_words<X86Backend>(
-        OutTag{}, [&]<nint_t Index>(OutTag) {
+        OutTag{}, [&]<nint_t Index>(OutTag) VECOPS_INLINE_LAMBDA {
           return ::vecops::vec::get_word<Index + offset>(Tag{}, value);
         });
   } else {
@@ -127,7 +127,7 @@ VECOPS_ALWAYS_INLINE Mask<Tag> x86_conversion_mask_concat(
   if constexpr (OutTraits::word_count > 1) {
     constexpr nint_t split = InTraits::word_count;
     return construct_mask_words<X86Backend>(
-        Tag{}, [&]<nint_t Index>(Tag) {
+        Tag{}, [&]<nint_t Index>(Tag) VECOPS_INLINE_LAMBDA {
           if constexpr (Index < split) {
             return ::vecops::vec::get_word<Index>(InTag{}, lower_value);
           } else {
@@ -300,8 +300,8 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_scalar_word(
       sizeof(typename FromTraits::RawVec) / sizeof(From);
   constexpr std::size_t to_lanes =
       sizeof(typename ToTraits::RawVec) / sizeof(To);
-  alignas(64) From input[from_lanes];
-  alignas(64) To output[to_lanes]{};
+  alignas(x86_native_bytes) From input[from_lanes];
+  alignas(x86_native_bytes) To output[to_lanes]{};
   std::memcpy(input, &value.value, sizeof(value.value));
   for (nint_t lane = 0; lane < ToTraits::logical_lanes; ++lane) {
     if constexpr (Wrap) {
@@ -327,7 +327,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_narrow_integer_wrap_step(
   static_assert(std::integral<To> && std::integral<From>);
   static_assert(sizeof(From) == 2 * sizeof(To));
 
-  const auto narrow128 = [](__m128i input) {
+  const auto narrow128 = [](__m128i input) VECOPS_INLINE_LAMBDA {
     if constexpr (sizeof(From) == 2) {
       return _mm_packus_epi16(
           _mm_and_si128(input, _mm_set1_epi16(0x00ff)),
@@ -456,7 +456,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_narrow_integer_vec_native(
   }
 }
 
-template <VectorTag ToTag, VectorTag FromTag>
+template <bool Fits = false, bool Preserve = false, VectorTag ToTag, VectorTag FromTag>
 VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
     ToTag to, FromTag from, Vec<FromTag> value);
 
@@ -598,21 +598,27 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_single_word(
       std::same_as<To, float64_t> &&
       (std::same_as<From, int64_t> || std::same_as<From, uint64_t>)) {
 #if defined(CPU_CAPABILITY_AVX512)
-#define VECOPS_VEC_X86_I64_TO_PD(Prefix)                               \
-    if constexpr (sizeof(ToRaw) == 16)                                  \
-      return Vec<ToTag>{_mm_cvte##Prefix##64_pd(value.value)};           \
-    else if constexpr (sizeof(ToRaw) == 32)                             \
-      return Vec<ToTag>{_mm256_cvte##Prefix##64_pd(value.value)};        \
-    else                                                                \
-      return Vec<ToTag>{_mm512_cvte##Prefix##64_pd(value.value)}
-    if constexpr (std::same_as<From, int64_t>) {
-      VECOPS_VEC_X86_I64_TO_PD(pi);
-    } else {
-      VECOPS_VEC_X86_I64_TO_PD(pu);
+    if constexpr (sizeof(ToRaw) == 64) {
+      if constexpr (std::is_signed_v<From>)
+        return Vec<ToTag>{_mm512_cvtepi64_pd(value.value)};
+      else return Vec<ToTag>{_mm512_cvtepu64_pd(value.value)};
     }
-#undef VECOPS_VEC_X86_I64_TO_PD
-#else
-    const auto convert_u32_pair = [](__m128i lanes) {
+#if defined(HAS_AVX512VL)
+    else if constexpr (sizeof(ToRaw) == 16) {
+      if constexpr (std::is_signed_v<From>)
+        return Vec<ToTag>{_mm_cvtepi64_pd(value.value)};
+      else return Vec<ToTag>{_mm_cvtepu64_pd(value.value)};
+    } else {
+      if constexpr (std::is_signed_v<From>)
+        return Vec<ToTag>{_mm256_cvtepi64_pd(value.value)};
+      else return Vec<ToTag>{_mm256_cvtepu64_pd(value.value)};
+    }
+#endif
+#endif
+#if !defined(CPU_CAPABILITY_AVX512) || !defined(HAS_AVX512VL)
+    // The EVEX 128/256-bit forms require AVX-512VL. Use the exact
+    // 32-bit decomposition for narrow words on targets without VL.
+    const auto convert_u32_pair = [](__m128i lanes) VECOPS_INLINE_LAMBDA {
       const auto signed_value = _mm_cvtepi32_pd(lanes);
       const auto negative32 = _mm_srai_epi32(lanes, 31);
       const auto negative64 = _mm_unpacklo_epi32(negative32, negative32);
@@ -622,13 +628,13 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_single_word(
               _mm_castsi128_pd(negative64),
               _mm_set1_pd(4294967296.0)));
     };
-    const auto convert_i64_pair = [&](const __m128i lanes) {
+    const auto convert_i64_pair = [&](const __m128i lanes) VECOPS_INLINE_LAMBDA {
       const auto low32 = _mm_shuffle_epi32(
           lanes, _MM_SHUFFLE(2, 0, 2, 0));
       const auto high32 = _mm_shuffle_epi32(
           lanes, _MM_SHUFFLE(3, 1, 3, 1));
       const auto low = convert_u32_pair(low32);
-      const auto high = [&] {
+      const auto high = [&]() VECOPS_INLINE_LAMBDA {
         if constexpr (std::same_as<From, int64_t>)
           return _mm_cvtepi32_pd(high32);
         else
@@ -641,7 +647,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_single_word(
       return Vec<ToTag>{convert_i64_pair(value.value)};
     }
 #if VEC_WIDTH >= 256
-    else {
+    else if constexpr (sizeof(ToRaw) == 32) {
       return Vec<ToTag>{_mm256_set_m128d(
           convert_i64_pair(_mm256_extractf128_si256(value.value, 1)),
           convert_i64_pair(_mm256_castsi256_si128(value.value)))};
@@ -972,7 +978,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_lane_native(
     constexpr bool wraps =
         (std::same_as<std::remove_cvref_t<Options>, cvt::Wrap> || ...);
     using CompactTag = Rebind<ElementOf<ToTag>, FromTag>;
-    const auto compact = [&] {
+    const auto compact = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (wraps)
         return x86_convert_vec_wrap_native(CompactTag{}, from, value);
       else
@@ -991,7 +997,40 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_lane_native(
   }
 }
 
-template <VectorTag ToTag, VectorTag FromTag>
+template <VectorTag Tag>
+VECOPS_ALWAYS_INLINE Mask<Tag> x86_conversion_nan_mask(Tag tag, Vec<Tag> value) {
+  using T = ElementOf<Tag>;
+#if defined(HAS_AVX512DQ) && defined(HAS_AVX512VL) && defined(CPU_CAPABILITY_AVX512)
+  // Classify quiet and signaling NaN without a self-comparison that the
+  // compiler may eliminate under finite-math assumptions.
+  constexpr int nan_classes = 0x81;
+  constexpr auto width = sizeof(value.value);
+  if constexpr (std::same_as<T, float32_t>) {
+    if constexpr (width == 16) return {_mm_fpclass_ps_mask(value.value, nan_classes)};
+    else if constexpr (width == 32) return {_mm256_fpclass_ps_mask(value.value, nan_classes)};
+    else return {_mm512_fpclass_ps_mask(value.value, nan_classes)};
+  } else {
+    if constexpr (width == 16) return {_mm_fpclass_pd_mask(value.value, nan_classes)};
+    else if constexpr (width == 32) return {_mm256_fpclass_pd_mask(value.value, nan_classes)};
+    else return {_mm512_fpclass_pd_mask(value.value, nan_classes)};
+  }
+#elif (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ > 0) || defined(__FAST_MATH__)
+  using Bits = std::conditional_t<sizeof(T) == 4, int32_t, int64_t>;
+  constexpr Bits infinity = sizeof(T) == 4 ? Bits{0x7f800000}
+      : static_cast<Bits>(0x7ff0000000000000ll);
+  constexpr Rebind<Bits, Tag> bits{};
+  const auto magnitude = x86_vec_and(
+      bitcast(bits, tag, value).value,
+      fill(bits, std::numeric_limits<Bits>::max()).value);
+  using RawMask = decltype(Mask<Tag>{}.value);
+  return {x86_compare_integer<CmpGtOp, Bits, RawMask>(
+      CmpGtOp{}, magnitude, fill(bits, infinity).value)};
+#else
+  return isnan(tag, value);
+#endif
+}
+
+template <bool Fits, bool Preserve, VectorTag ToTag, VectorTag FromTag>
 VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
     ToTag to, FromTag from, Vec<FromTag> value) {
   using ToTraits = RepresentationTraits<X86Backend, ToTag>;
@@ -1005,6 +1044,13 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
       std::same_as<ElementOf<ToTag>, bfloat16_t> &&
       std::same_as<ElementOf<FromTag>, float32_t> &&
       ToTraits::logical_lanes > 4;
+#if !defined(HAS_F16C)
+  constexpr bool split_float16_software = ToTraits::logical_lanes > 4 &&
+      ((std::same_as<To, float16_t> && std::same_as<From, float32_t>) ||
+       (std::same_as<To, float32_t> && std::same_as<From, float16_t>));
+#else
+  constexpr bool split_float16_software = false;
+#endif
   using ToWordTag = FixedTag<To, ToTraits::word_lanes>;
   using FromChunkTag = Rebind<From, ToWordTag>;
   using FromChunkTraits = RepresentationTraits<X86Backend, FromChunkTag>;
@@ -1023,14 +1069,14 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
                 OutputIndex * FromChunkTraits::word_count + InputIndex;
             return ::vecops::vec::get_word<source_index>(from, value);
           });
-      const auto converted = x86_convert_vec_native(
+      const auto converted = x86_convert_vec_native<Fits, Preserve>(
           ToWordTag{}, FromChunkTag{}, input);
       return ::vecops::vec::get_word<0>(ToWordTag{}, converted);
     });
   } else
-#if defined(HAS_AVX512_BF16) && !defined(VECOPS_PRESERVE_SUBNORMALS)
+#if defined(HAS_AVX512_BF16)
   if constexpr (
-      split_bfloat32_narrowing && ToTraits::logical_lanes <= 32) {
+      !Preserve && split_bfloat32_narrowing && ToTraits::logical_lanes <= 32) {
     if constexpr (ToTraits::logical_lanes <= 8) {
       return Vec<ToTag>{x86_conversion_bfloat_bits<__m128i>(
           _mm256_cvtneps_pbh(value.value))};
@@ -1048,8 +1094,8 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
 #endif
   if constexpr (
       ToTraits::word_count == 1 && FromTraits::word_count == 1 &&
-      !split_bfloat32_narrowing) {
-    if constexpr (std::integral<To> && sizeof(To) >= 4 &&
+      !split_bfloat32_narrowing && !split_float16_software) {
+    if constexpr (!Fits && std::integral<To> && sizeof(To) >= 4 &&
                   (std::same_as<From, float32_t> || std::same_as<From, float64_t>)) {
       // x86 truncating instructions return an indefinite integer on overflow.
       // Sanitize those lanes before conversion and restore exact integer
@@ -1057,7 +1103,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
       // Sub-32-bit destinations already narrow through this saturated path.
       const auto high = cmpge(from, value, fill(from, static_cast<From>(std::numeric_limits<To>::max())));
       const auto low = cmple(from, value, fill(from, static_cast<From>(std::numeric_limits<To>::min())));
-      const auto nan = isnan(from, value);
+      const auto nan = x86_conversion_nan_mask(from, value);
       const auto zero = fill(from, From{0});
       const auto safe = blend(from, blend(from, blend(from, value, high, zero), low, zero), nan, zero);
       const auto converted = x86_convert_vec_single_word(to, from, safe);
@@ -1070,9 +1116,9 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> x86_convert_vec_native(
   } else {
     using ToHalf = Half<ToTag>;
     using FromHalf = Half<FromTag>;
-    const auto lower_value = x86_convert_vec_native(
+    const auto lower_value = x86_convert_vec_native<Fits, Preserve>(
         ToHalf{}, FromHalf{}, lower(from, value));
-    const auto upper_value = x86_convert_vec_native(
+    const auto upper_value = x86_convert_vec_native<Fits, Preserve>(
         ToHalf{}, FromHalf{}, upper(from, value));
     return concat(to, lower_value, upper_value);
   }
@@ -1091,21 +1137,30 @@ struct NativeImpl<X86Backend, ConvertOp, ToTag> {
         (std::same_as<std::remove_cvref_t<Options>, cvt::Wrap> || ...);
     constexpr bool masked =
         (IsMaskedOption<std::remove_cvref_t<Options>>::value || ...);
-    const auto converted = [&] {
+    const auto converted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (lane_layout) {
         return x86_convert_vec_lane_native(
             to, from, value, std::forward<Options>(options)...);
       } else if constexpr (wraps) {
         return x86_convert_vec_wrap_native(to, from, value);
       } else {
-        return x86_convert_vec_native(to, from, value);
+        constexpr bool fits = conversion_fits_destination_v<Options...>;
+        constexpr bool preserve = preserves_subnormals_v<Options...>;
+        if constexpr (fits && masked) {
+          // The fact covers only active lanes. Keep invalid inactive operands
+          // away from the unsaturated instruction and its FP exceptions.
+          const auto& mask = find_option<IsMaskedOption>(options...).value;
+          const auto source_mask = x86_convert_mask_native(from, to, mask);
+          value = blend(from, fill(from, ElementOf<FromTag>{}), source_mask, value);
+        }
+        return x86_convert_vec_native<fits, preserve>(to, from, value);
       }
     }();
     if constexpr (masked) {
       const auto inactive = conversion_population<X86Backend>(
           to, std::forward<Options>(options)...);
       const Mask<ToTag>* mask = nullptr;
-      ([&]<typename Option>(Option&& option) {
+      ([&]<typename Option>(Option&& option) VECOPS_INLINE_LAMBDA {
         if constexpr (IsMaskedOption<
                           std::remove_cvref_t<Option>>::value)
           mask = &option.value;

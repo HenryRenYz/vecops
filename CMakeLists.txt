@@ -25,8 +25,6 @@ set(_VECOPS_SME_MATMUL_LEAF_SOURCES
 
 # ---------------------------------- Options -----------------------------------
 set(VECOPS_GITHUB_ENDPOINT "https://github.com" CACHE STRING "Set endpoint address for GitHub repositories")
-option(VECOPS_PRESERVE_SUBNORMALS
-       "Preserve representable subnormal results in strict vector operations" OFF)
 option(VECOPS_ENABLE_OPENMP
        "Use OpenMP for vecops CPU parallel execution" ON)
 option(VECOPS_BUILD_COMPILER "Build the C++ kernel compiler" ON)
@@ -44,6 +42,13 @@ endif()
 option(VECOPS_BUILD_NUMA_LOADER "Build the optional Linux/glibc LD_AUDIT NUMA loader" OFF)
 option(VECOPS_BUILD_TESTING "Build Vecops tests" OFF)
 option(VECOPS_BUILD_BENCHMARKS "Build Vecops benchmarks" OFF)
+# Test-only instrumentation. These are OFF by default and never touch the
+# production library or the default build flags; they are applied by
+# tests/cmake/VecopsTestTargets.cmake to the test executables only.
+option(VECOPS_TEST_COVERAGE
+    "Instrument test targets with GCC/Clang --coverage" OFF)
+option(VECOPS_TEST_UBSAN
+    "Instrument test targets with -fsanitize=undefined" OFF)
 set(VECOPS_BUILD_MEMORY "AUTO" CACHE STRING
     "Build heterogeneous-memory support: AUTO, ON, or OFF")
 set_property(CACHE VECOPS_BUILD_MEMORY PROPERTY STRINGS AUTO ON OFF)

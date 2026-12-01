@@ -19,7 +19,7 @@
  *    from a Tag.
  *
  * 3. **Operations** (Arithmetic.h, Rounding.h, Sequence.h, Basic.h, Bit.h,
- *    Comparison.h, Conversion.h, WideningDot.h, Math.h, Memory.h,
+ *    Comparison.h, Conversion.h, WideningDot.h, Math.h, AES.h, Random.h, Memory.h,
  *    Reduction.h): Each operation is a callable CPO object (e.g., add, mul,
  *    load) dispatched
  *    through backend-specialized NativeImpl / NativeWordImpl with automatic
@@ -41,6 +41,8 @@
 #include "vecops/vec/WideningDot.h"
 #include "vecops/vec/ConversionMemory.h"
 #include "vecops/vec/Math.h"
+#include "vecops/vec/AES.h"
+#include "vecops/vec/Random.h"
 #include "vecops/vec/Memory.h"
 #include "vecops/vec/Prefetch.h"
 #include "vecops/vec/Reduction.h"

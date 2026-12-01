@@ -85,6 +85,34 @@ copyright and MIT notices are retained. The original license is in
   Copyright 2019 Google LLC
   ```
 
+## Random123
+
+The Threefry/Philox algorithm constants in
+`include/vecops/vec/details/random/threefry/Constants.h` and
+`include/vecops/vec/details/random/philox/Constants.h` are adapted from
+`include/Random123/threefry.h` and `include/Random123/philox.h`. The
+known-answer values in `tests/vec/random/CounterVectors.h` come from
+`tests/kat_vectors`. The upstream revision is
+[`9545ff6413f258be2f04c1d319d99aaef7521150`](https://github.com/DEShawResearch/random123/tree/9545ff6413f258be2f04c1d319d99aaef7521150).
+Copyright notices are 2010-2011 and 2010-2012, respectively, D. E. Shaw
+Research. The original BSD-3-Clause text is retained in
+[LICENSES/Random123-BSD-3-Clause.txt](LICENSES/Random123-BSD-3-Clause.txt).
+Locally, constants and test vectors are typed C++ arrays, with independent
+vector round implementations.
+
+## Special function coefficients
+
+`include/vecops/vec/details/SpecialMathCoefficients.h` groups coefficients
+from the following sources for register-wise evaluation in vecops. The
+local code packs the coefficients into ordered arrays and uses vector
+arithmetic, masks and range handling.
+
+| Source | Original notice and retained terms | Local material |
+|---|---|---|
+| [Boost.Math `include/boost/math/special_functions/detail/erf_inv.hpp`](https://github.com/boostorg/math/blob/5e088ffe2ed0e237b9069e3a7352865283d8f196/include/boost/math/special_functions/detail/erf_inv.hpp), commit `5e088ffe2ed0e237b9069e3a7352865283d8f196` | (C) Copyright John Maddock 2006. (C) Copyright Matt Borland 2024. Boost Software License, Version 1.0, text in [LICENSES/SLEEF-BSL-1.0.txt](LICENSES/SLEEF-BSL-1.0.txt), byte-identical to Boost's license file. | Inverse error rational coefficients for the binary64 center, shoulder and four tails. |
+| [OpenLibm `src/s_erf.c`](https://github.com/JuliaMath/openlibm/blob/9fbeafcd4f1b6ef6aa3946c1c8faead50f38a94d/src/s_erf.c), commit `9fbeafcd4f1b6ef6aa3946c1c8faead50f38a94d` | Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved. Developed at SunPro, a Sun Microsystems, Inc. business. The SunPro grant is preserved in the coefficient header and [LICENSES/FDLIBM-SunPro.txt](LICENSES/FDLIBM-SunPro.txt). | Forward error and complementary error rational coefficients. |
+| [Arm optimized-routines `math/aarch64/sve/pa/erfinvf.c`](https://github.com/ARM-software/optimized-routines/blob/b7699ace53d8a525802036282d989f13f762911c/math/aarch64/sve/pa/erfinvf.c), commit `b7699ace53d8a525802036282d989f13f762911c` | Copyright (c) 2024-2026, Arm Limited. MIT OR Apache-2.0 WITH LLVM-exception. See [LICENSES/Arm-optimized-routines.txt](LICENSES/Arm-optimized-routines.txt). | Binary32 inverse error function coefficients. |
+
 ## Arm optimized-routines
 
 Local material:

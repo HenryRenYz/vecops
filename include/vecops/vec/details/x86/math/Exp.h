@@ -332,7 +332,7 @@ consteval const double* x86_exp_f16_estimate() {
   else return kX86ExpF16EstimateB10;
 }
 
-template <ExpBase Base, Accuracy Tier, nint_t Index, FloatingTag Tag>
+template <ExpBase Base, Accuracy Tier, nint_t Index, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_poly(
     Tag tag, NativeWordVec<Tag> r) {
   using T = ElementOf<Tag>;
@@ -414,16 +414,21 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_poly(
         2.4801587159235472998791e-5, 2.75572362911928827629423e-6,
         2.75573911234900471893338e-7, 2.51112930892876518610661e-8,
         2.08860621107283687536341e-9};
-    const auto pair = [&](int low) {
-      return fmadd(
-          tag, fill_word(tag, T(coefficients[low + 1])), r,
-          fill_word(tag, T(coefficients[low])));
-    };
-    const auto p0 = pair(0);
-    const auto p1 = pair(2);
-    const auto p2 = pair(4);
-    const auto p3 = pair(6);
-    const auto p4 = pair(8);
+    const auto p0 = fmadd(
+        tag, fill_word(tag, T(coefficients[1])), r,
+        fill_word(tag, T(coefficients[0])));
+    const auto p1 = fmadd(
+        tag, fill_word(tag, T(coefficients[3])), r,
+        fill_word(tag, T(coefficients[2])));
+    const auto p2 = fmadd(
+        tag, fill_word(tag, T(coefficients[5])), r,
+        fill_word(tag, T(coefficients[4])));
+    const auto p3 = fmadd(
+        tag, fill_word(tag, T(coefficients[7])), r,
+        fill_word(tag, T(coefficients[6])));
+    const auto p4 = fmadd(
+        tag, fill_word(tag, T(coefficients[9])), r,
+        fill_word(tag, T(coefficients[8])));
     const auto p5 = fill_word(tag, T(coefficients[10]));
     const auto r4 = mul(tag, r2, r2);
     const auto r8 = mul(tag, r4, r4);
@@ -437,15 +442,16 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_poly(
   } else {
     constexpr const double* k =
         Base == ExpBase::Base2 ? kX86ExpF64PolyB2 : kX86ExpF64PolyB10;
-    const auto pair = [&](int low) {
-      return fmadd(
-          tag, fill_word(tag, T(k[low + 1])), r, fill_word(tag, T(k[low])));
-    };
-    const auto p0 = pair(1);
-    const auto p1 = pair(3);
-    const auto p2 = pair(5);
-    const auto p3 = pair(7);
-    const auto p4 = pair(9);
+    const auto p0 = fmadd(
+        tag, fill_word(tag, T(k[2])), r, fill_word(tag, T(k[1])));
+    const auto p1 = fmadd(
+        tag, fill_word(tag, T(k[4])), r, fill_word(tag, T(k[3])));
+    const auto p2 = fmadd(
+        tag, fill_word(tag, T(k[6])), r, fill_word(tag, T(k[5])));
+    const auto p3 = fmadd(
+        tag, fill_word(tag, T(k[8])), r, fill_word(tag, T(k[7])));
+    const auto p4 = fmadd(
+        tag, fill_word(tag, T(k[10])), r, fill_word(tag, T(k[9])));
     const auto r4 = mul(tag, r2, r2);
     const auto r8 = mul(tag, r4, r4);
     const auto q = fmadd(
@@ -459,7 +465,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_poly(
   }
 }
 
-template <ExpBase Base, Accuracy Tier, bool NegativeOnly, nint_t Index,
+template <ExpBase Base, Accuracy Tier, bool NegativeOnly, nint_t Index, MathPolicy P = {},
           FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
     Tag tag, NativeWordVec<Tag> x) {
@@ -467,7 +473,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
   using Raw = decltype(x.value);
   using D = X86ExpDomain<Base, T>;
   constexpr bool estimate = Tier == Accuracy::Estimate;
-  constexpr bool gradual = math_preserves_subnormals<Tier>();
+  constexpr bool gradual = math_preserves_subnormals<Tier, P>();
   const T overflow = T(D::overflow);
   const T lower = T(gradual ? D::zero_limit : D::normal_limit);
 
@@ -488,9 +494,14 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
     qf = x86_exp_round_nearest<Tag>(
         mul(tag, xc, fill_word(tag, T(log2_base))));
     if constexpr (Base == ExpBase::E) {
+      // At q=1024 the largest finite f64 input equals 1024 times the
+      // nearest double ln(2). Round the Estimate constant up so its
+      // one-FMA reduction still produces a negative remainder there.
+      constexpr double estimate_ln2 = !NegativeOnly && std::same_as<T, float64_t>
+          ? 0x1.62e42fefa39f0p-1 : 0.693147180559945309417232121458;
       r = fmadd(
           tag, qf,
-          fill_word(tag, estimate ? T(-0.693147180559945309417232121458)
+          fill_word(tag, estimate ? T(-estimate_ln2)
                                 : std::same_as<T, float16_t>
                                       ? T(-0.693359375)
                                       : std::same_as<T, float32_t>
@@ -509,9 +520,15 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
       }
     } else {
       using R = X86ExpReduction<ExpBase::Base10>;
+      // The truncated high part is paired with a second FMA in the
+      // other tiers. Estimate uses the rounded one-part f32 constant;
+      // dropping the low term of the split can overflow before x reaches
+      // the largest finite-result argument.
+      constexpr float estimate_log10_2 = 0x1.344136p-2f;
       const auto hi = std::same_as<T, float16_t> ? T(R::inv_hi_f16)
-          : std::same_as<T, float32_t> ? T(R::inv_hi_f32)
-                                       : T(R::inv_hi);
+          : std::same_as<T, float32_t>
+              ? (estimate && !NegativeOnly ? T(estimate_log10_2) : T(R::inv_hi_f32))
+              : T(R::inv_hi);
       const auto lo = std::same_as<T, float16_t> ? T(R::inv_lo_f16)
           : std::same_as<T, float32_t> ? T(R::inv_lo_f32)
                                        : T(R::inv_lo);
@@ -520,7 +537,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
         r = fmadd(tag, qf, fill_word(tag, -lo), r);
     }
   }
-  const auto poly = x86_exp_poly<Base, Tier, Index>(tag, r);
+  const auto poly = x86_exp_poly<Base, Tier, Index, P>(tag, r);
   NativeWordVec<Tag> y;
 #if defined(CPU_CAPABILITY_AVX512)
   // Fuse the output cutoff into reconstruction; no extra zero blend and no
@@ -530,7 +547,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
   // builds. The necessary check cost about 2-4% in some Strict/Fast ExpBench
   // cases on the local Sapphire Rapids target (2026-10); removing it solely
   // for throughput would restore that correctness bug. Any replacement must
-  // pass MathSubnormalTest with/without VECOPS_PRESERVE_SUBNORMALS and FTZ/DAZ,
+  // pass MathSubnormalTest with both subnormal options and FTZ/DAZ,
   // including signed zeros and preservation of masked inactive values.
   // For a negative threshold, unsigned IEEE bit ordering accepts every
   // nonnegative input and reverses the negative magnitude order. Use the
@@ -589,9 +606,18 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
   }
 #endif
   if constexpr (!NegativeOnly) {
-    y = blend(
-        tag, y, cmpgt(tag, x, fill_word(tag, overflow)),
-        fill_word(tag, std::numeric_limits<T>::infinity()));
+    const auto infinity = fill_word(tag, std::numeric_limits<T>::infinity());
+    if constexpr (estimate) {
+      // Estimate's range reduction and polynomial can overshoot max() in
+      // the top binade. Cap finite-domain lanes before selecting infinity.
+      // AVX-512 fuses the cap and the overflow selection into a masked min.
+      const auto finite = cmple(tag, x, fill_word(tag, overflow));
+      y = X86ExtremaWordImpl<MinOp>::template call<Index>(
+          min, tag, y, fill_word(tag, std::numeric_limits<T>::max()),
+          finite, infinity, MergeArithmeticInactive{});
+    } else {
+      y = blend(tag, y, cmpgt(tag, x, fill_word(tag, overflow)), infinity);
+    }
   }
 #if !defined(CPU_CAPABILITY_AVX512)
   {
@@ -602,23 +628,22 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
         fill_word(tag, T(0)));
   }
 #endif
-#ifndef VECOPS_MATH_ASSUME_VALID_INPUTS
-  y = blend(tag, y, cmpne(tag, x, x), add(tag, x, x));
-#endif
+  if constexpr (!P.no_nan)
+    y = blend(tag, y, cmpne(tag, x, x), add(tag, x, x));
   return y;
 }
 
 /** Apply the storage-format flush contract to widened narrow results. */
-template <Accuracy Tier, FloatingTag Tag>
+template <Accuracy Tier, MathPolicy P = {}, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_flush_narrow(
     Tag tag, NativeWordVec<Tag> value) {
-  if constexpr (math_preserves_subnormals<Tier>()) return value;
+  if constexpr (math_preserves_subnormals<Tier, P>()) return value;
   return blend(tag, value,
       cmplt(tag, value, fill_word(tag, std::numeric_limits<ElementOf<Tag>>::min())),
       fill_word(tag, ElementOf<Tag>(0)));
 }
 
-template <ExpBase Base, Accuracy Tier, bool NegativeOnly, nint_t Index,
+template <ExpBase Base, Accuracy Tier, bool NegativeOnly, nint_t Index, MathPolicy P = {},
           FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_low_precision(
     Tag tag, NativeWordVec<Tag> x) {
@@ -635,21 +660,21 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_low_precision(
     __m128 low;
     __m128 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
     const auto result_low = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low});
     const auto result_high = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return x86_exp_flush_narrow<Tier>(tag,
-          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return x86_exp_flush_narrow<Tier, P>(tag,
+          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
               result_low.value, result_high.value)});
     else
-      return x86_exp_flush_narrow<Tier>(tag,
+      return x86_exp_flush_narrow<Tier, P>(tag,
           NativeWordVec<Tag>{x86_float32_pair_to_float16(
               result_low.value, result_high.value)});
   }
@@ -658,21 +683,21 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_low_precision(
     __m256 low;
     __m256 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
     const auto result_low = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low});
     const auto result_high = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return x86_exp_flush_narrow<Tier>(tag,
-          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return x86_exp_flush_narrow<Tier, P>(tag,
+          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
               result_low.value, result_high.value)});
     else
-      return x86_exp_flush_narrow<Tier>(tag,
+      return x86_exp_flush_narrow<Tier, P>(tag,
           NativeWordVec<Tag>{x86_float32_pair_to_float16(
               result_low.value, result_high.value)});
   }
@@ -682,21 +707,21 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_low_precision(
     __m512 low;
     __m512 high;
     if constexpr (std::same_as<T, bfloat16_t>)
-      x86_bfloat16_to_float32_pair(x.value, low, high);
+      x86_bfloat16_to_float32_pair<math_preserves_subnormals<Tier, P>()>(x.value, low, high);
     else
       x86_float16_to_float32_pair(x.value, low, high);
     const auto result_low = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{low});
     const auto result_high = x86_exp_family<
-        Base, compute_tier, NegativeOnly, 0>(
+        Base, compute_tier, NegativeOnly, 0, P>(
             float_tag, NativeWordVec<FloatTag>{high});
     if constexpr (std::same_as<T, bfloat16_t>)
-      return x86_exp_flush_narrow<Tier>(tag,
-          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16(
+      return x86_exp_flush_narrow<Tier, P>(tag,
+          NativeWordVec<Tag>{x86_float32_pair_to_bfloat16<math_preserves_subnormals<Tier, P>()>(
               result_low.value, result_high.value)});
     else
-      return x86_exp_flush_narrow<Tier>(tag,
+      return x86_exp_flush_narrow<Tier, P>(tag,
           NativeWordVec<Tag>{x86_float32_pair_to_float16(
               result_low.value, result_high.value)});
   }
@@ -707,11 +732,11 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_low_precision(
 //                    Exponential word implementation                        //
 /* **************************************************************************** */
 
-template <Accuracy A, bool NegativeOnly>
+template <Accuracy A, bool NegativeOnly, MathPolicy P = {}>
 struct X86ExpWordImpl {
   template <nint_t Index, ExpBase Base, FloatingTag Tag>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      ExpOp<Base, A, NegativeOnly>, Tag tag, NativeWordVec<Tag> value) {
+      ExpOp<Base, A, NegativeOnly, P>, Tag tag, NativeWordVec<Tag> value) {
     if constexpr (
         std::same_as<ElementOf<Tag>, float32_t> ||
         std::same_as<ElementOf<Tag>, float64_t>
@@ -719,14 +744,14 @@ struct X86ExpWordImpl {
         || std::same_as<ElementOf<Tag>, float16_t>
 #endif
         )
-      return x86_exp_family<Base, A, NegativeOnly, Index>(tag, value);
+      return x86_exp_family<Base, A, NegativeOnly, Index, P>(tag, value);
     else
-      return x86_exp_low_precision<Base, A, NegativeOnly, Index>(tag, value);
+      return x86_exp_low_precision<Base, A, NegativeOnly, Index, P>(tag, value);
   }
 
   template <nint_t Index, ExpBase Base, FloatingTag Tag, typename Policy>
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
-      ExpOp<Base, A, NegativeOnly> op, Tag tag, NativeWordVec<Tag> value,
+      ExpOp<Base, A, NegativeOnly, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
     const auto zero = fill_word(tag, ElementOf<Tag>{});
     const auto safe = blend(
@@ -736,9 +761,9 @@ struct X86ExpWordImpl {
   }
 };
 
-template <ExpBase Base, Accuracy A, bool NegativeOnly>
-struct NativeWordImpl<X86Backend, ExpOp<Base, A, NegativeOnly>>
-    : X86ExpWordImpl<A, NegativeOnly> {};
+template <ExpBase Base, Accuracy A, bool NegativeOnly, MathPolicy P>
+struct NativeWordImpl<X86Backend, ExpOp<Base, A, NegativeOnly, P>>
+    : X86ExpWordImpl<A, NegativeOnly, P> {};
 } // namespace vecops::vec::details
 
 #endif // VECOPS_VEC_DETAILS_X86_MATH_EXP_H

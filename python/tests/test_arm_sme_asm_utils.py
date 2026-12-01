@@ -31,6 +31,15 @@ def test_private_bridge_and_loop_cfg_are_checked():
   assert_sme_owners(_bridge(body=body), 1, equal_domains=False)
 
 
+def test_gnu_spelling_checks_both_condition_edges():
+  body = "#APP\nsmstart\n#NO_APP\nbne .Lother\nsmstop\nret\n.Lother:\nsmstop\nret"
+  assembly = _function("with_streaming_za_probe", body).replace("@function", "%function")
+  assert_sme_owners(assembly, 1, equal_domains=True)
+  broken = assembly.replace(".Lother:\nsmstop\nret", ".Lother:\nret")
+  with pytest.raises(AssertionError, match="unbalanced return"):
+    assert_sme_owners(broken, 1, equal_domains=True)
+
+
 @pytest.mark.parametrize("bridge", (False, True))
 def test_mutually_exclusive_close_blocks_preserve_one_exit_per_path(bridge):
   operand = " za" if bridge else ""
