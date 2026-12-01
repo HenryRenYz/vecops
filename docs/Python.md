@@ -3457,8 +3457,9 @@ attestation and scratch allocation are setup work, outside steady replay.
 
 ### Optional NUMA-group dynamic-library loader
 
-The independent Linux/glibc `vecops_numa_loader` CMake target is enabled with
-`VECOPS_BUILD_NUMA_LOADER=ON` (default OFF). Set `LD_AUDIT` to its installed DSO
+On Linux/glibc the Python SDK builds and installs the `vecops_numa_loader`
+target by default. Standalone builds enable it with `VECOPS_BUILD_NUMA_LOADER=ON`.
+Set `LD_AUDIT` to its installed DSO
 and configure `VECOPS_NUMA_RULES` before exec. Each library matches a rule by
 basename or path and receives a content-verified copy per configured NUMA
 group. Members share one inode. The module runs at load time and uses the

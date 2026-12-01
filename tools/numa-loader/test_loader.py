@@ -229,7 +229,8 @@ return v.a!=42||v.b!=43||v.c!=44;}
     for path in ('relative', str(self.lib), '/proc/vecops-nonexistent'):
       actual, _ = self.run_probe({'VECOPS_NUMA_CACHE_DIR': path})
       self.assertEqual(actual, self.lib)
-    self.cache.mkdir(mode=0o755)
+    self.cache.mkdir()
+    self.cache.chmod(0o755)
     actual, _ = self.run_probe()
     self.assertEqual(actual, self.lib)
 

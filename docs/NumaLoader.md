@@ -22,8 +22,9 @@ cmake --install build-numa-loader --prefix ~/.local --component numa-loader
 Use explicit `clang`/`clang++` paths on ARM. Other SDK options can remain enabled;
 to configure just portable dependencies, additionally disable
 `VECOPS_BUILD_COMPILER`, `VECOPS_ENABLE_OPENMP`, and `VECOPS_BUILD_MEMORY`.
-The default loader option is OFF. Python wheel builds with the option enabled
-also install the DSO into `vecops/_sdk/lib` (component `python`).
+Linux/glibc Python SDK builds enable the loader by default and install it into
+`vecops/_sdk/lib` (component `python`). Standalone builds opt in with
+`VECOPS_BUILD_NUMA_LOADER=ON`.
 
 ## Environment, before exec
 
@@ -64,10 +65,10 @@ numactl --cpunodebind=4 env \
   python inference.py
 ```
 
-AF3's direct profile selects hot vecops library families per NUMA and leaves
-Torch and other runtimes at their original paths. Its worker binds then execs
-once before creating console threads or importing Torch. Preparation loads
-kernels and executors for inference replay.
+AF3's 920f and LX inference profiles select hot vecops library families per NUMA.
+The worker finds the loader in its Python SDK, binds the rank, and execs once
+with that DSO before creating console threads or importing Torch. Torch and
+other unmatched runtimes use their original paths.
 
 Old AArch64 glibc audit ABI v1 does not preserve the x8 indirect-result register
 on lazy PLT calls, **even without function audit callbacks**. This is upstream
