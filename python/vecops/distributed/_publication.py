@@ -6,8 +6,31 @@ from collections import Counter
 from dataclasses import replace
 import json
 import math
+import threading
 import weakref
 import warnings
+
+
+class PublicationState:
+    """Own the group sequence and retained roots of read-only publications."""
+
+    def __init__(self, compiler, store, rank, size, authority, page):
+        self.compiler = compiler
+        self.store, self.rank, self.size = store, rank, size
+        self.authority, self.page = authority, page
+        self.lock = threading.RLock()
+        self.ordinal = 0
+        self.roots = []
+        self.last = None
+
+    def next_ordinal(self):
+        ordinal = self.ordinal
+        self.ordinal += 1
+        return ordinal
+
+    def reap(self):
+        self.roots[:] = [(readers, roots) for readers, roots in self.roots
+                        if not self.store.check(readers)]
 
 
 class _PublicationPhaseError(RuntimeError):
@@ -34,25 +57,22 @@ def _context(group):
     from ._routing import for_backend
 
     native = backend(group)
-    planner = for_backend(native)
-    if planner is None:
+    routes = for_backend(native)
+    if routes is None:
         raise RuntimeError('publication requires an initialized vecops group')
+    publication = routes.publication
     runtime = current_runtime() or default_runtime()
-    if runtime.native.capacity_authority() != planner.publication_authority:
+    if runtime.native.capacity_authority() != publication.authority:
         raise RuntimeError('publication runtime is outside the process-group capacity authority')
-    return native, planner, runtime
+    return native, publication, runtime
 
-
-def _reap(planner):
-    planner.publication_roots[:] = [(readers, roots)
-        for readers, roots in planner.publication_roots if not planner.store.check(readers)]
 
 
 def reap_readonly_publications(*, group=None):
     """Release local roots after all consumer storages have retired."""
     _, planner, _ = _context(group)
-    with planner.publication_lock:
-        _reap(planner)
+    with planner.lock:
+        planner.reap()
 
 
 def _cohorts(graph, rows, src, across_domains):
@@ -214,7 +234,7 @@ def _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, readers)
         raise
     if roots:
         reader_keys = [retire + str(reader) for reader in readers]
-        planner.publication_roots.append((reader_keys, roots))
+        planner.roots.append((reader_keys, roots))
     return views
 
 
@@ -252,10 +272,9 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
 
     from ._publication_placement import shared_read_cost
     native, planner, runtime = _context(group)
-    with planner.publication_lock:
-        _reap(planner)
-        ordinal = planner.publication_ordinal
-        planner.publication_ordinal += 1
+    with planner.lock:
+        planner.reap()
+        ordinal = planner.next_ordinal()
         prefix = f'vecops/readonly/{ordinal}/'
         rank = planner.rank
         view = runtime.view()
@@ -296,7 +315,7 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
                 if rank == src and (allocation is None or size != allocation.info.requested_bytes):
                     raise ValueError('publication shape/dtype does not cover source allocation')
             return {'kind': 'broadcast', 'src': src, 'pool': pool, 'alloc': view.allocatable_pools,
-                    'access': view.accessible_pools, 'page': planner.publication_page,
+                    'access': view.accessible_pools, 'page': planner.page,
                     'participant': runtime.participant,
                     'size': size, 'metadata': metadata, 'stripe': stripe_bytes,
                     'borrow': layout is not None, 'optimize_placement': optimize_placement,
@@ -373,7 +392,7 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
         copied = 0
         if leader == rank and layout is None:
             copied = sum(item[3] for item in metadata) if rank == src else size
-        planner.publication_last = {
+        planner.last = {
             'route': 'borrow_source' if layout is not None else
                      'share_across_domains' if across_domains else 'share_within_domain',
             'owner': leader,
@@ -477,10 +496,9 @@ def publish_readonly_chunks(allocation, shape=None, dtype=None, *, group=None, s
     import torch
 
     _, planner, runtime = _context(group)
-    with planner.publication_lock:
-        _reap(planner)
-        ordinal = planner.publication_ordinal
-        planner.publication_ordinal += 1
+    with planner.lock:
+        planner.reap()
+        ordinal = planner.next_ordinal()
         prefix = f'vecops/readonly/{ordinal}/'
         roots = []
 
@@ -511,7 +529,7 @@ def publish_readonly_chunks(allocation, shape=None, dtype=None, *, group=None, s
             return torch.empty(metadata[0], dtype=getattr(torch, metadata[1]))
         readers = list(range(planner.size))
         views = _map_and_retain(runtime, planner, prefix, receipt, [metadata], roots, readers)
-        planner.publication_last = {
+        planner.last = {
             'route': 'borrow_chunks',
             'owners': [rank for rank, row in enumerate(rows) if row['receipt'] is not None],
             'readers': readers,

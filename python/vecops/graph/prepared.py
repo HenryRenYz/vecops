@@ -30,6 +30,10 @@ from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
 _session = ContextVar('vecops_prepared_graph_session', default=None)
 
 
+class _MetadataTemplateMiss(Exception):
+  """A symbolic region cannot join a distributed template restore."""
+
+
 def current_session():
   return _session.get()
 
@@ -358,6 +362,9 @@ class SessionPolicy:
   seed_position: Callable = lambda: 0
   advance_seed: Callable = lambda position: None
   dump_directory: Callable = lambda: None
+  address_only_template_restore: bool = False
+  phase_local_cache: Callable = lambda region, phase: False
+  phase_local_output: Callable = lambda region, phase, requirement: False
 
 
 class PreparedSession:
@@ -385,6 +392,9 @@ class PreparedSession:
     self.logical_calls = {}
     self.metadata_preparing = False
     self.metadata_programs = []
+    self._restore_templates_only = False
+    self._address_only_restore = False
+    self._skip_metadata_template_load = False
     self.preparation_mode = 'real'
     self.metadata_trace_seconds = self.metadata_bind_seconds = 0.
     self.native_metadata_plans = []
@@ -429,6 +439,10 @@ class PreparedSession:
           seen.add(id(lease));lease.suspend_buffers()
       for lease in self.native_metadata_plans:
         if hasattr(lease,'close'):lease.close()
+      for program in self.programs.values():
+        for executable in (program.initialize,program.steady):
+          if executable is not None:
+            executable.close()
       self.programs.clear();self.variants.clear();self.metadata_programs.clear()
       self.native_metadata_plans.clear();self._scoped_native.clear();self._invariants.clear()
       if self.memory_program is not None:self.memory_program.close()
@@ -439,9 +453,16 @@ class PreparedSession:
     finally:
       if acquired:self._invocation_lock.release()
 
-  def prepare_metadata_model(self, model, example, *, regions=None):
-    """Record a model or reuse its discovered region inputs, then bind storage."""
+  @contextmanager
+  def _metadata_trace_context(self, workspace_requests):
     from vecops.graph._metadata import metadata_mode
+    with torch.compiler.set_stance('force_eager'), metadata_mode() as mode:
+      with self.policy.execution_context(), workspace_requests:
+        yield mode
+
+  def prepare_metadata_model(self, model, example, *, regions=None):
+    """Record a model or restore its verified templates, then bind storage."""
+    import torch.distributed as dist
     from .metadata_regions import NativeWorkspaceRequests
     from vecops import _C
     # Weight packing may have used ordinary eager instances before the model
@@ -456,16 +477,23 @@ class PreparedSession:
     self.metadata_preparing = True
     self._native_thread = threading.get_ident()
     try:
-      with torch.inference_mode(), torch.compiler.set_stance('force_eager'):
-        with metadata_mode() as mode:
-          with self.policy.execution_context(), workspace_requests:
+      with torch.inference_mode():
+        address_only = (self.policy.address_only_template_restore
+            and self.template_cache is not None and regions is not None
+            and (not dist.is_initialized() or str(dist.get_backend()).lower() == 'vecops')
+            and regions.supports_address_only_restore())
+        if address_only:
+          workspace_requests, _ = regions.prepare(
+              self, address_only_restore=True, restore_regions=self._prepare_restored_regions)
+        else:
+          with self._metadata_trace_context(workspace_requests) as mode:
             if regions is None:
               fake_example = tree_map(lambda x: mode.from_tensor(x) if isinstance(x,torch.Tensor) else x,example)
               result=model(fake_example)
               # Keep returned aliases alive through the final lifetime receipt.
               workspace_requests.framework.export()
             else:
-              workspace_requests, _ = regions.prepare(self)
+              workspace_requests, _ = regions.prepare(self, restore_regions=self._prepare_restored_regions)
     except BaseException:
       self.close(_during_prepare=True)
       raise
@@ -514,6 +542,60 @@ class PreparedSession:
     self.captures+=2
     self.metadata_projection_regions+=1
 
+  def _prepare_restored_regions(self, prepare, *, address_only=False):
+    """Agree on template restore before any rank binds collective resources."""
+    import torch.distributed as dist
+    distributed = dist.is_initialized() and str(dist.get_backend()).lower() == 'vecops'
+    if not distributed and not address_only:
+      return prepare()
+    from copy import copy
+
+    previous_programs = self.programs.copy()
+    previous_variants = {name: values.copy() for name, values in self.variants.items()}
+    previous_entries = self.metadata_programs.copy()
+    if self.template_cache is not None:
+      previous_cache = copy(self.template_cache)
+    self._restore_templates_only = True
+    self._address_only_restore = address_only
+    try:
+      try:
+        with _without_dispatch_modes() if address_only else nullcontext():
+          prepare(address_only=address_only)
+      except _MetadataTemplateMiss:
+        restored = False
+      except OSError:
+        if not address_only:
+          raise
+        restored = False
+      else:
+        restored = True
+    finally:
+      self._restore_templates_only = False
+      self._address_only_restore = False
+    if distributed:
+      from vecops.distributed import backend
+      restored = backend().preparation_consensus(restored)
+    if restored:
+      return
+
+    self.programs = previous_programs
+    self.variants = previous_variants
+    self.metadata_programs = previous_entries
+    if self.template_cache is not None:
+      self.template_cache.hits = previous_cache.hits
+      self.template_cache.misses = previous_cache.misses
+      self.template_cache.loaded_entry = previous_cache.loaded_entry
+      self.template_cache.reason = 'peer region template unavailable; rebuilding together'
+    self._skip_metadata_template_load = True
+    try:
+      if not address_only:
+        return prepare()
+      from .metadata_regions import NativeWorkspaceRequests
+      with self._metadata_trace_context(NativeWorkspaceRequests()):
+        return prepare()
+    finally:
+      self._skip_metadata_template_load = False
+
   def _set_metadata_execution_count(self, region):
     """Attach discovery frequency to the exact owner/geometry variant."""
     if region.logical_calls is None:
@@ -541,7 +623,9 @@ class PreparedSession:
   def _bind_metadata_programs_impl(self,workspace_requests):
     from dataclasses import replace
     from vecops import memory,planner
-    from vecops.graph._metadata import bind_projected_sources,resolve_projected_functions
+    from vecops.graph._metadata import (
+        bind_projected_sources, is_template_prototype, resolve_projected_functions,
+    )
     from vecops.graph._replay import _Ref
     prepare_resident_state, self._prepare_resident_state = self._prepare_resident_state, None
     runtime=memory.current_runtime() or memory.default_runtime()
@@ -578,7 +662,7 @@ class PreparedSession:
         if value is None:continue
         raw=value.untyped_storage()
         source=getattr(capture,'_metadata_sources',{}).get(raw._cdata)
-        if source is None and not is_fake(value):source=value
+        if source is None and not (is_fake(value) or is_template_prototype(value)):source=value
         if source is None:source=getattr(value,'constant',None)
         canonical=source.untyped_storage() if source is not None else raw
         result=identities.setdefault(canonical._cdata,logical)
@@ -619,12 +703,13 @@ class PreparedSession:
                             bindings=bindings,requirements=requirements))
     # Initializer/steady cache and input aliases are an explicit frontend
     # contract, including restored templates whose spans are synthetic offsets.
+    cache_scopes = []
     for initial,steady in zip(records[::2],records[1::2]):
       initial_tape=initial['capture']._torch_replay_tape
       steady_tape=steady['capture']._torch_replay_tape
       initial_args,_=tree_unflatten(initial_tape.input_refs,initial_tape.input_spec)
       steady_args,_=tree_unflatten(steady_tape.input_refs,steady_tape.input_spec)
-      _result,cache_refs=tree_unflatten(initial_tape.output_leaves,initial_tape.output_spec)
+      result,cache_refs=tree_unflatten(initial_tape.output_leaves,initial_tape.output_spec)
       pairs=list(zip(initial_args[0],steady_args[0]))+list(zip(cache_refs,steady_args[1]))
       pairs.append((initial_args[-1],steady_args[-1]))
       if len(initial_args[0])!=len(steady_args[0]) or len(cache_refs)!=len(steady_args[1]):
@@ -635,6 +720,70 @@ class PreparedSession:
         source_storage=initial['plan'].execution.tensors[source.id].storage_id
         target_storage=steady['plan'].execution.tensors[target.id].storage_id
         steady['bindings'][target_storage]=initial['bindings'][source_storage]
+      entry = initial['entry']
+      if self.policy.phase_local_cache(entry['name'], entry.get('phase')):
+        # This opt-in covers initializer cache outputs only. Ordinary graph
+        # outputs can be held by uncaptured code or returned to the caller.
+        initial_execution = initial['plan'].execution
+        steady_execution = steady['plan'].execution
+        initial_boundary = (*tree_flatten(result)[0], *initial_tape.input_refs)
+        excluded = {
+            initial['bindings'][initial_execution.tensors[ref.id].storage_id]
+            for ref in initial_boundary if isinstance(ref, _Ref)
+        }
+        excluded.update(
+            steady['bindings'][steady_execution.tensors[ref.id].storage_id]
+            for ref in steady_tape.output_leaves if isinstance(ref, _Ref)
+        )
+        cache_ids = {
+            initial['bindings'][initial_execution.tensors[ref.id].storage_id]
+            for ref in cache_refs if isinstance(ref, _Ref)
+        }
+        owned_ids = {
+            initial['bindings'][req.id] for req in initial['requirements']
+            if req.external_role == 'output' and req.allocated and req.id in initial['bindings']
+            and not req.export_to and req.sharing_contract is None
+        }
+        cache_scopes.append((initial, steady, (cache_ids & owned_ids) - excluded))
+    phase_order=tuple(getattr(workspace_requests,'phase_order',()))
+    if len(set(phase_order))!=len(phase_order):
+      raise ValueError('model memory phases require unique ordered identifiers')
+    phase_enabled=bool(phase_order) and all(record['entry'].get('phase') in phase_order for record in records)
+    phase_local_ids = set()
+    phase_output_uses = {}
+    if phase_enabled:
+      for initial, steady, ids in cache_scopes:
+        phase = initial['entry']['phase']
+        other_records = [record for record in records if record is not initial and record is not steady]
+        if (any(record['entry']['phase'] == phase for record in other_records)
+            or initial['plan'].communication_providers() or steady['plan'].communication_providers()):
+          # Other variants can interleave at replay; transports may hold
+          # references past the recorded phase.
+          continue
+        for record in other_records:
+          ids.difference_update(record['bindings'].values())
+        phase_local_ids.update(ids)
+      for record in records:
+        if record['stage'] != 'steady' or record['plan'].communication_providers():
+          continue
+        entry = record['entry']
+        phase = entry['phase']
+        for req in record['requirements']:
+          if (req.external_role != 'output' or not req.allocated or req.export_to
+              or req.sharing_contract is not None or req.independent_mapping
+              or not self.policy.phase_local_output(entry['name'], phase, req)):
+            continue
+          identity = record['bindings'][req.id]
+          if any(identity in other['bindings'].values() for other in records if other is not record):
+            continue
+          phase_local_ids.add(identity)
+          # An uncaptured consumer runs after replay and before leaving this
+          # phase. A borrowed use keeps the owner's slot live across the gap.
+          uses = phase_output_uses.setdefault(phase, {})
+          slot = str(len(uses))
+          uses[slot] = (identity, planner.BufferRequirement(
+              id=slot, bytes=req.bytes, boundary='external', external_role='input',
+              ownership='borrowed', alignment=req.alignment))
     # The seed is an explicit mutable input, owned by this model's resource plan.
     seed_ids=set()
     for record in records:
@@ -646,10 +795,17 @@ class PreparedSession:
     programs={};calls=[];framework=[];framework_phases=[];cursor=0
     for record in records:
       call=record['call'];plan=record['plan'];entry=record['entry']
-      requirements=tuple(replace(req,ownership='runtime_owned',retained=True)
-          if record['bindings'].get(req.id) in seed_ids else
-          replace(req,retained=True) if req.external_role=='output' and req.allocated else req
-          for req in record['requirements'])
+      requirements = []
+      for req in record['requirements']:
+        identity = record['bindings'].get(req.id)
+        if identity in seed_ids:
+          req = replace(req, ownership='runtime_owned', retained=True)
+        elif identity in phase_local_ids:
+          req = replace(req, retained=False)
+        elif req.external_role == 'output' and req.allocated:
+          req = replace(req, retained=True)
+        requirements.append(req)
+      requirements = tuple(requirements)
       programs[call]=requirements
       repeats=(max(1,(entry['program'].logical_calls or entry['program'].calls)
                    - (0 if entry['program'].shared_body else 1))
@@ -666,10 +822,6 @@ class PreparedSession:
       cursor+=duration*repeats
     eager=workspace_requests.describe()
     from vecops.planner.compiler import ScopedNativeLease,call_time_domains
-    phase_order=tuple(getattr(workspace_requests,'phase_order',()))
-    if len(set(phase_order))!=len(phase_order):
-      raise ValueError('model memory phases require unique ordered identifiers')
-    phase_enabled=bool(phase_order) and all(record['entry'].get('phase') in phase_order for record in records)
     self._phase_order=phase_order if phase_enabled else ()
     phase_ranges={}
     if phase_enabled:
@@ -683,6 +835,12 @@ class PreparedSession:
       for index,phase in enumerate(phase_order):
         ordered.append(planner.ProgramCall('model-phase:'+str(index),'model-phase-anchor'))
         ordered.extend(call for call in calls if by_call[call.id]==phase)
+        if uses := phase_output_uses.get(phase):
+          consumer = 'model-phase-outputs:'+str(index)
+          programs[consumer] = tuple(req for _, req in uses.values())
+          ordered.append(planner.ProgramCall(consumer, consumer,
+              bindings={slot: identity for slot, (identity, _) in uses.items()}))
+          by_call[consumer] = phase
       calls=ordered
       domains=call_time_domains(programs,calls,serialized=True)
       for index,phase in enumerate(phase_order):
@@ -746,7 +904,7 @@ class PreparedSession:
       from vecops.distributed import backend as communication_backend
       default_transport=communication_backend()
       consensus=default_transport.preparation_consensus
-    elif backend_name == 'mpi':
+    elif backend_name in {'mpi', 'vecops_mpi'}:
       consensus = _mpi_preparation_consensus
     # Own metadata leases before either admission can fail. Cleanup must not
     # depend on collection of a traceback retaining preparation locals.
@@ -756,7 +914,12 @@ class PreparedSession:
         preferred_alignment_bytes=contract.buffer_alignment)
     # Placement-aware communication can add publication/relay roots. Close that
     # cold resource fixed point before graph capacity is admitted or mapped.
-    from vecops.graph import provision_communication_capacity
+    from vecops.graph._replay import provision_communication_capacity
+    workspaces = None
+    if consensus is not None:
+      from vecops.distributed._workspace import CollectiveWorkspaces
+      workspaces = CollectiveWorkspaces(((record['call'],record['plan']) for record in records),
+          programs,calls,consensus)
     communication_storages = set()
     unresolved_communication_state = False
     def configure_resources(proposed):
@@ -785,7 +948,7 @@ class PreparedSession:
           for tensor_id in storage.tensors:
             value = tape.tensors.get(tensor_id)
             if value is not None:
-              if is_fake(value):
+              if is_fake(value) or is_template_prototype(value):
                 value = storage_sources.get(value.untyped_storage()._cdata)
               if value is not None:
                 found = True
@@ -795,10 +958,12 @@ class PreparedSession:
     def provision_resources(_proposed,*,allow_growth):
       changed=provision_communication_capacity((record['plan'] for record in records),
           providers=(default_transport,) if default_transport is not None else (),
-          allow_growth=allow_growth)
+          allow_growth=allow_growth, planned=workspaces.ids if workspaces is not None else ())
       if not changed:
         for record in records:record['plan'].finalize_communication_contract()
       return changed
+    def shared_storage_rewrites():
+      return {key:value for record in records for key,value in record['plan'].shared_rewrites.items()}
     # The default-group coordinator spans all model participants, including
     # graphs whose individual communication providers use smaller subgroups.
     layout_options={}
@@ -817,6 +982,8 @@ class PreparedSession:
         scoped_requirements=tuple(eager_requirements),configure_resources=configure_resources,
         probe_resources=lambda p:provision_resources(p,allow_growth=False),
         finalize_resources=lambda p:provision_resources(p,allow_growth=True),
+        resource_requirements=workspaces.requirements if workspaces is not None else None,
+        resource_rewrites=shared_storage_rewrites if workspaces is not None else None,
         preparation_consensus=consensus,**layout_options)
     resource_program=prepared.program
     self.memory_program,self.resource_program=prepared,resource_program
@@ -909,12 +1076,17 @@ class PreparedSession:
       tensor(record,storage.tensors[0])
     # Both native and framework capacity are now admitted. Acquire and map
     # graph roots using their accepted reservations.
-    prepared.materialize(external=external)
     try:
+      if workspaces is None:
+        prepared.materialize(external=external)
+      else:
+        workspaces.materialize(prepared,external=external)
       scoped_ids={id(scope.lease) for scope,_first,_last in scoped}
       for index,lease in enumerate(eager):
         if id(lease) not in scoped_ids:
           planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
+      from vecops.distributed._graph_contracts import prepare_replay_communication
+      prepare_replay_communication(record['plan'] for record in records)
       for record in records:
         capture=record['capture']
         capture._executor_recipe_enabled=bool(
@@ -1002,13 +1174,20 @@ class PreparedSession:
         return entry['result']
     positional,keywords = tree_unflatten(leaves,spec)
     seed = torch.empty((1,),dtype=torch.int64, device='cpu')
+    prototype_storage = None
+    if self._address_only_restore:
+      from ._metadata import template_prototype_storage
+      prototype_storage = template_prototype_storage
+      seed = seed.set_(prototype_storage(seed.element_size()), 0, (1,), (1,))
     variant_name = name if not variants else f'{name}:variant-{len(variants)}'
     cache = self.template_cache
     cache_key = cache.key('metadata-v1:'+variant_name,spec,metadata,static,
         (borrow_outputs,native_pointwise,cache_read_only,self.native_donation,
          torch.get_float32_matmul_precision()) + ((initializer,) if initializer is not None else ())
         + (('auto-cache-v1',) if auto_cache else ())) if cache else None
-    payload = cache.load(cache_key) if cache_key else None
+    payload = cache.load(cache_key) if cache_key and not self._skip_metadata_template_load else None
+    if cache_key and self._skip_metadata_template_load:
+      cache.misses += 1
     if payload is not None:
       from vecops.graph import _template
       parent = getattr(cache, 'loaded_entry', None)
@@ -1023,10 +1202,13 @@ class PreparedSession:
         initial,steady = GraphCapture(variant_name+':initialize'),GraphCapture(variant_name+':steady')
         restore = (_template._metadata_restorer(owner) if hasattr(_template, '_metadata_restorer')
                    else partial(_template.restore_metadata_capture, owner=owner))
+        restore_options = dict(bind_sources=True)
+        if prototype_storage is not None:
+          restore_options['prototype_storage'] = prototype_storage
         result,values = restore(initial,payload['initialize'],args=(tensors,seed),
-            output_layout=payload['initialize_output'],bind_sources=True)
+            output_layout=payload['initialize_output'],**restore_options)
         body_result=restore(steady,payload['steady'],args=(tensors,values,seed),
-            bind_sources=True,return_outputs=shared_body)
+            return_outputs=shared_body,**restore_options)
         if shared_body:result=body_result
         # The metadata restorer constructs only symbolic tapes. Restore the
         # optional lowering hints alongside the initializer/steady contract;
@@ -1060,6 +1242,8 @@ class PreparedSession:
                 native_donation=self.native_donation and native_pointwise)))
         cache.hits += 1
         return result
+    if self._restore_templates_only:
+      raise _MetadataTemplateMiss(name)
     def invoke():
       return function(*positional,**keywords)
     def cold(flat,seed):

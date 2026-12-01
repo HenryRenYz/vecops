@@ -47,7 +47,10 @@ relay_threshold_bytes=0
     outputs=[torch.empty_like(value) for _ in range(size)]
     key=native.plan_key('all_gather',outputs,[value])
     profile=root/'routes.json'
-    evidence=write_profile(profile,[{'key':key,'selected':[1]}])
+    positions=torch.arange(65539,dtype=torch.float32)
+    partial=positions+rank
+    evidence=write_profile(profile,[
+        {'key':key,'selected':[1]}, {'key':f'sum/{partial.nbytes}','selected':1}])
     assert evidence['schema_version']==2 and evidence['runtime_context']==signature
     assert json.loads(native.tuning_context)==signature
     dist.barrier();dist.destroy_process_group()
@@ -60,6 +63,10 @@ relay_threshold_bytes=0
     assert any('stale' in str(row.message) for row in caught)
     dist.all_gather(outputs,value)
     assert [x.item() for x in outputs]==list(range(size))
+    before=vd.statistics()['copy_bytes']
+    dist.all_reduce(partial)
+    assert vd.statistics()['copy_bytes']-before==partial.nbytes
+    assert torch.equal(partial,positions*size+size*(size-1)//2)
     dist.destroy_process_group()
     os.environ.pop('VECOPS_COMM_TUNING_TAG',None)
     with warnings.catch_warnings(record=True) as caught:
@@ -67,6 +74,11 @@ relay_threshold_bytes=0
     assert not any('stale' in str(row.message) for row in caught)
     dist.all_gather(outputs,value+10)
     assert [x.item() for x in outputs]==list(range(10,10+size))
+    partial.copy_(positions+rank+10)
+    before=vd.statistics()['copy_bytes']
+    dist.all_reduce(partial)
+    assert vd.statistics()['copy_bytes']-before==2*partial.nbytes
+    assert torch.equal(partial,(positions+10)*size+size*(size-1)//2)
     dist.barrier()
   finally:
     if dist.is_initialized():dist.destroy_process_group()

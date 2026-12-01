@@ -13,6 +13,7 @@ import statistics
 
 _OPERATION = 'vecops_comm::run'
 _BORROWED = 'vecops_comm::consume'
+_WAIT_PUBLICATION = 'vecops_comm::wait_publication'
 _VIEW = {
     'aten::alias', 'aten::detach', 'aten::view', 'aten::_unsafe_view',
     'aten::reshape', 'aten::reshape_as', 'aten::slice', 'aten::narrow',
@@ -185,8 +186,9 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
         any(execution.tensors[x].escapes or x in plan.replacements for x in storage.tensors)):
       return reject('collective storage is not private and graph-owned')
 
-  src_uses = [(n,u) for n,u in uses[src] if n != ordinal]
-  dst_uses = [(n,u) for n,u in uses[dst] if n != ordinal] if not borrowed else ()
+  start, _ = plan.deferred_publications.get(ordinal, (None, False))
+  src_uses = [(n,u) for n,u in uses[src] if n not in (start,ordinal)]
+  dst_uses = [(n,u) for n,u in uses[dst] if n not in (start,ordinal)] if not borrowed else ()
   writers = [(n,u) for n,u in src_uses if u.access.writes]
   if (len(writers) != 1 or (not borrowed and not dst_uses) or
       any(n <= ordinal or u.access.value != 'read' for n,u in dst_uses)):
@@ -208,6 +210,8 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
   target_placement = [prepared_endpoints(ref) for ref in outputs]
   interval, references, addresses = [], set(), [plan.prepared_cache[ordinal][0].abi_address]
   for index in range(first,last+1):
+    if index == start:
+      continue
     if index == ordinal:
       interval.append({'collective':kind})
       if borrowed:
@@ -246,9 +250,7 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
       if any(execution.tensors[ref.id].storage_id in (src,dst) for ref in _refs(args)):
         return reject('intervening collective uses shared storage')
       addresses.append(prepared[0].abi_address)
-      interval.append({'kernel':name,'route':list(prepared[0].native.route_modes),
-                       'shares_publication':prepared[0].native.capacity_provider_id ==
-                           plan.prepared_cache[ordinal][0].native.capacity_provider_id})
+      interval.append({'kernel':name,'route':list(prepared[0].native.route_modes)})
       continue
     if prepared is None or registration is None or registration.library_path is None:
       return reject('operator has no native plan in producer-consumer interval: '+name)
@@ -318,28 +320,62 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
        'copy_route':list(plan.prepared_cache[ordinal][0].native.route_modes)})
 
 
-def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
-  """Return selected cold leases; keys cover all ranks' geometry and placement."""
-  from . import PageExchange, backend, load_communication
+def enabled():
+  return os.environ.get('VECOPS_GRAPH_RESIDENT_COMM','1') != '0' and (
+      os.environ.get('VECOPS_SHARED_PAGE_PROFILE') or os.environ.get('VECOPS_SHARED_PAGE_AUDIT'))
+
+
+@dataclass(frozen=True)
+class _SharedSite:
+  candidate: _Candidate
+  group: object
+  route: str
+  case: str
+  owner: str
+  last_reader: int
+  existing_fence: bool
+  page: int
+  pool: str
+  audit: dict
+  rank: int
+
+  @property
+  def storages(self):
+    return {self.candidate.source, self.candidate.target}
+
+
+def prepare(plan, placement, workspaces, eligible):
+  """Select and describe physical owner, borrowed aliases and last-reader edge."""
+  from . import backend
   from ._routing import for_backend
   from ._template import live_group
   from .tuning import profile_context, _complete_performance_context
   from vecops.graph._replay import _is_identity_tensor_instruction
-  import torch
-
   audit = os.environ.get('VECOPS_SHARED_PAGE_AUDIT')
   tape = plan.capture._torch_replay_tape
   execution = plan.execution
-  indexed = [(index,i) for index,i in enumerate(tape.instructions)
-             if i.function._schema.name in {_OPERATION,_BORROWED}]
+  indexed = []
+  for index, instruction in enumerate(tape.instructions):
+    name = instruction.function._schema.name
+    if name in {_OPERATION,_BORROWED}:
+      indexed.append((index,instruction,name,instruction.arguments[0]))
+    elif name == _WAIT_PUBLICATION:
+      indexed.append((index,instruction,_OPERATION,instruction.arguments[-1]))
   if not indexed:
     return (), {}
-  groups = {i.arguments[0]:live_group(i.function._schema.name,i.arguments[0]) for _,i in indexed}
+  groups = {handle:live_group(name,handle) for _,_,name,handle in indexed}
   groups = {handle:(group,backend(group)) for handle,group in groups.items() if group is not None}
   planners = {handle:for_backend(native) for handle,(_,native) in groups.items()}
   if not audit and not any(p and p.shared_profile for p in planners.values()):
     return (), {}
-  view_ordinals, uses = set(), defaultdict(list)
+  view_ordinals, alias_nodes, uses = set(), set(), defaultdict(list)
+  anchors = defaultdict(list)
+  for identity in (*plan.bound_order, *plan.static_factories,
+                  *(ref.id for ref in tape.input_refs if hasattr(ref,'id')),
+                  *(descriptor[3].id for ordinal,descriptor in plan.pointwise.items()
+                    if ordinal not in plan.pointwise_inplace)):
+    tensor = execution.tensors[identity]
+    anchors[tensor.storage_id].append(identity)
   events = {event.id:event for event in execution.events}
   for index,instruction in enumerate(tape.instructions):
     if plan.options['native_pointwise'] and _is_identity_tensor_instruction(instruction):
@@ -356,19 +392,29 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
       if (outputs and all(execution.tensors[ref.id].storage_id in inputs for ref in outputs) and
           not any(use.access.writes for use in event.uses)):
         view_ordinals.add(index)
+        if all(any(execution.tensors[root].metadata.dtype == execution.tensors[ref.id].metadata.dtype
+                   and plan.tensor_spans[root][0] <= plan.tensor_spans[ref.id][0]
+                   and plan.tensor_spans[ref.id][1] <= plan.tensor_spans[root][1]
+                   for root in anchors[execution.tensors[ref.id].storage_id]) for ref in outputs):
+          alias_nodes.add(index)
         continue
     for use in event.uses:
       if use.access.value not in {'allocate','alias'}:
         uses[execution.tensors[use.tensor_id].storage_id].append((index,use))
-  selected, measurements, regions, last = [], {}, {}, -1
-  for ordinal,instruction in indexed:
-    handle = instruction.arguments[0]
+  from ._template import _plans
+  barriers = []
+  for index,_,name,handle in indexed:
+    if name == _OPERATION and _plans[(_OPERATION,handle)][1]['kind'] == 'barrier':
+      entry = plan.prepared_cache.get(index)
+      if entry is not None:
+        barriers.append((index, entry[0]))
+  selected, measurements, last = [], {}, -1
+  for ordinal,instruction,name,handle in indexed:
     planner = planners.get(handle)
     prepared = plan.prepared_cache.get(ordinal)
     if planner is None:
       continue
-    from ._template import _plans
-    if instruction.function._schema.name == _BORROWED:
+    if name == _BORROWED:
       recipe = dict(kind='borrowed_all_gather',
                     options=dict(input_splits=(),output_splits=(),root=0,copy_levels=None))
     else:
@@ -383,7 +429,12 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
                             view_ordinals,alias_nodes,reasons.append)
                  if prepared is not None else None)
     row = None
-    if candidate is not None and candidate.first > last:
+    fence, fence_site = None, 0
+    if candidate is not None and candidate.first > last and {candidate.source,candidate.target} <= eligible:
+      for index,lease in barriers:
+        if index > candidate.last and lease.capacity_provider_id == prepared[0].capacity_provider_id:
+          fence, fence_site = index, lease.logical_site
+          break
       row = {**candidate.contract, 'payload_pool':native.payload_pool}
       scopes = [scope.removeprefix('vecops.calibration:')
                 for scope in events[instruction.event_id].scope
@@ -397,22 +448,21 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
       # Check the stable graph location without putting it into the empirical
       # route fingerprint, which is reusable across equivalent graph sites.
       site = prepared[0].logical_site if prepared is not None else 0
-      planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'site':site,'candidate':row}))
+      planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'site':site,'candidate':row,'fence':fence_site}))
 
       peers = [json.loads(planner.store.get(key+str(rank))) for rank in range(planner.size)]
       if any(p['kind'] != recipe['kind'] for p in peers) or len({p['site'] for p in peers if p['site']}) > 1:
         raise ValueError('shared-page collective preparation order differs between ranks')
       rows = [p['candidate'] for p in peers]
+      if not fence_site or any(p['fence'] != fence_site for p in peers):
+        fence = None
     else:
       rows = [row]
     complete = (all(rows) and len({(r['bytes'],r['dtype'],tuple(r['stripe_layout'])) for r in rows}) == 1 and
                 all(all(arg.get('placement') is not None for entry in r['interval'] for arg in entry.get('arguments',[])
                         if isinstance(arg,dict)) for r in rows))
-    reuse_publication = (complete and candidate.operation in {'borrowed_all_gather','all_to_all'} and
-        plan._communication_finalized and all(not entry.get('shares_publication')
-        for row in rows for entry in row['interval']))
     context = profile_context(native) if complete else None
-    case = (hashlib.sha256(_json({'context':context,'rows':rows,'reuse_publication':bool(reuse_publication)}).encode()).hexdigest()
+    case = (hashlib.sha256(_json({'context':context,'rows':rows,'last_reader_barrier':fence is not None}).encode()).hexdigest()
             if context and _complete_performance_context(context) else None)
     route = (_choose(planner.shared_profile.get(case),candidate.operation,
                      planner.policy.get('minimum_gain',.05)) if case is not None else None)
@@ -423,57 +473,67 @@ def prepare(plan, placement, workspaces, runtime, view, alias_nodes):
     if recording:
       route = measure if measure in {'source','destination'} and (
           measure == 'source' or candidate.operation == 'all_to_all') else None
-      measurements[ordinal] = (candidate,case,'copy',planner.rank,planner.size)
+      measurements[ordinal] = (candidate,case,'copy',planner.rank,planner.size,
+          candidate.last if fence is None else fence)
       last = candidate.last
-    if route and candidate.operation in {'borrowed_all_gather','all_to_all'}:
+    if route:
       owner = 'source_placement' if route == 'source' else 'target_placement'
       if not all(row[owner] and all(endpoint and set(endpoint)=={row['payload_pool']}
                                     for endpoint in row[owner]) for row in rows):
         reasons.append('shared backing would change the owning endpoint placement')
         route = None
-    def record(selected=None, observed=None, backing=None):
-      if audit:
-        with open(f'{audit}.{planner.rank}.jsonl','a') as stream:
-          print(_json({'graph':plan.capture.name,'ordinal':ordinal,'kind':recipe['kind'],
-                       'local_candidate':candidate is not None,'case':case,'rows':rows,
-                       'selected':selected,'observed_shared_pages':observed,
-                       'shared_backing':backing,'reuses_publication':bool(reuse_publication),'reasons':reasons}),file=stream)
+    audit_row = dict(graph=plan.capture.name,ordinal=ordinal,kind=recipe['kind'],
+        local_candidate=candidate is not None,case=case,rows=rows,selected=route,
+        observed_shared_pages=None,shared_backing=None,reasons=reasons,
+        last_reader_barrier=fence is not None)
     if route is None:
-      record()
+      _record(audit_row,planner.rank)
       continue
-    # A finalized communicator owns a publication window for the copy path.
-    # When the interval contains no other user of that window, reuse its
-    # physical backing and synchronize at both ends of the shared lease.
-    reuse_key = (planner,candidate.operation,candidate.block_bytes,candidate.dtype,
-                 candidate.stripe_layout,route,reuse_publication)
-    if reuse_key not in regions:
-      if not reuse_publication:
-        charged = candidate.block_bytes*(planner.size if candidate.operation == 'all_to_all' else 1)
-        available = next((pool.allocatable_bytes for pool in runtime.snapshot(view,[]).pools
-                          if pool.pool == native.payload_pool),0)
-        if not native.preparation_consensus(available >= charged):
-          reasons.append('insufficient shared backing capacity')
-          record()
-          continue
-      dtype = getattr(torch,candidate.dtype.removeprefix('torch.'))
-      try:
-        operation = 'all_gather' if candidate.operation == 'borrowed_all_gather' else candidate.operation
-        region = PageExchange((candidate.block_bytes//torch.empty((),dtype=dtype).element_size(),),
-            dtype,group=group,operation=operation,placement=route,_stripe_layout=candidate.stripe_layout,
-            _reuse_publication=reuse_publication)
-      except load_communication().ExchangeCapacityError as error:
-        reasons.append(str(error))
-        record()
-        continue
-      observed = _observe_pages(runtime,view,region) if audit else None
-      regions[reuse_key] = (region,observed,len(regions))
-    region,observed,backing = regions[reuse_key]
     if recording:
-      measurements[ordinal] = (candidate,case,route,planner.rank,planner.size)
-    selected.append((candidate,region,case,route))
+      measurements[ordinal] = (candidate,case,route,planner.rank,planner.size,
+          candidate.last if fence is None else fence)
+    owner = candidate.source if route == 'source' else candidate.target
+    selected.append(_SharedSite(candidate,group,route,case,owner,
+        candidate.last if fence is None else fence,fence is not None,native.payload_page,
+        native.payload_pool,audit_row,planner.rank))
     last = candidate.last
-    record(route,observed,backing)
   return selected, measurements
+
+
+def _record(row, rank):
+  if audit := os.environ.get('VECOPS_SHARED_PAGE_AUDIT'):
+    with open(f'{audit}.{rank}.jsonl','a') as stream:
+      print(_json(row),file=stream)
+
+
+def bind(plan, program, bindings):
+  """Import graph-planned backing and bind private logical tensors to its views."""
+  from . import PageExchange
+  import torch
+
+  aliases, regions = {}, []
+  for site in plan.shared_sites:
+    candidate = site.candidate
+    dtype = getattr(torch,candidate.dtype.removeprefix('torch.'))
+    operation = 'all_gather' if candidate.operation == 'borrowed_all_gather' else candidate.operation
+    backing = program.export_shared_range(bindings.get(site.owner,site.owner))
+    region = PageExchange((candidate.block_bytes//torch.empty((),dtype=dtype).element_size(),),
+        dtype,group=site.group,operation=operation,placement=site.route,
+        _stripe_layout=candidate.stripe_layout,_backing=backing)
+    program.retain_binding(region)
+    roots = {candidate.source:region.producer()}
+    if candidate.operation != 'borrowed_all_gather':
+      roots[candidate.target] = region.consumer()
+    for storage, root in roots.items():
+      for identity in plan.execution.storages[storage].tensors:
+        meta = plan.execution.tensors[identity].metadata
+        aliases[identity] = root.as_strided(meta.shape,meta.strides,meta.storage_offset)
+    if os.environ.get('VECOPS_SHARED_PAGE_AUDIT'):
+      slot = program.program.bindings[bindings.get(site.owner,site.owner)]
+      _record(site.audit | dict(observed_shared_pages=_observe_pages(program.runtime,program.view,region),
+                               shared_backing=[slot.slot,slot.view_offset_bytes]),site.rank)
+    regions.append((site,region))
+  return aliases, regions
 
 
 def _observe_pages(runtime, view, region):

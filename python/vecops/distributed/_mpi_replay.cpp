@@ -11,15 +11,16 @@ using vecops::comm::MpiSharedSlot;
 
 MpiSharedSlot& slot(const at::Tensor& control, const at::Tensor& input,
                     const at::Tensor& output, at::IntArrayRef geometry) {
+  const auto control_bytes = MpiSharedSlot::storage_bytes();
   TORCH_CHECK(control.device().is_cpu() && control.scalar_type() == at::kByte &&
-              control.is_contiguous() && control.nbytes() == sizeof(MpiSharedSlot),
+              control.is_contiguous() && control.nbytes() == control_bytes,
               "MPI replay requires the agent's mapped control slot");
   TORCH_CHECK(geometry.size() == 4, "invalid MPI replay geometry");
   const auto base = reinterpret_cast<uintptr_t>(control.mutable_data_ptr());
-  TORCH_CHECK(base % alignof(MpiSharedSlot) == 0, "unaligned MPI control slot");
+  TORCH_CHECK(base % control_bytes == 0, "unaligned MPI control slot");
   const auto* storage = control.storage().unsafeGetStorageImpl();
   auto validate = [&](const at::Tensor& tensor, int64_t offset, int64_t count) {
-    TORCH_CHECK(offset >= int64_t(sizeof(MpiSharedSlot)) && count >= 0 &&
+    TORCH_CHECK(offset >= int64_t(control_bytes) && count >= 0 &&
                 tensor.device().is_cpu() && tensor.is_contiguous() &&
                 uint64_t(count) == tensor.nbytes() &&
                 tensor.storage().unsafeGetStorageImpl() == storage &&

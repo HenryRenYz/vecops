@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "Plan.h"
+
+namespace vecops::comm {
+
+template<class Address>
+void Plan::State::build_push_jobs(const void* const* sources,const std::vector<size_t>& offsets,
+                                 const Address& address) {
+  auto& publish=use_push_waves?push_jobs:jobs;
+  publish.clear();
+  for(size_t peer=0;peer<inputs.size();++peer)
+    publish.push_back({&inputs[peer],static_cast<const char*>(sources[peer]),
+                       address(peer)+offsets[peer],true,0,static_cast<int>(peer)});
+}
+
+inline void Plan::State::build_inbox_outputs(void* const* destinations,char* inbox) {
+  for(size_t source=0;source<outputs.size();++source)
+    jobs.push_back({&outputs[source],inbox+receive_offsets[source],
+                    static_cast<char*>(destinations[source]),false,0});
+}
+
+template<class Address>
+void Plan::State::build_relay_jobs(size_t level,const std::vector<int>& groups,int rank,
+                                  const Address& address) {
+  jobs.clear();
+  for(size_t source=0;source<groups.size();++source) {
+    if(groups[source]==groups[rank])continue;
+    const int rep=relay_targets[level][source];
+    const int origin=origins[source];
+    const char* from=address(origin,replicas[source]?source+1:0);
+    char* to=address(rep,source+1);
+    if(rep==rank && from!=to)jobs.push_back({&relay_shapes[source],from,to,true,0,origin});
+    origins[source]=rep;replicas[source]=1;
+  }
+}
+
+template<class Address>
+void Plan::State::build_gather_outputs(void* const* destinations,bool borrow_outputs,const Address& address) {
+  for(size_t source=0;source<outputs.size();++source) {
+    const int publisher=replicas[source]?origins[source]:static_cast<int>(source);
+    const char* base=address(publisher,replicas[source]?source+1:0);
+    borrowed[source]=base;
+    if(!borrow_outputs)
+      jobs.push_back({&outputs[source],base,static_cast<char*>(destinations[source]),false,0,publisher});
+  }
+}
+
+inline void Plan::State::select_gather_rows(bool same_pool_cpu,Statistics& stats) {
+  if(!interleaved_rows || jobs.size()<2)return;
+  const auto first=reinterpret_cast<uintptr_t>(jobs.front().destination);
+  team_rows=!packed_row_alignment || (same_pool_cpu && !relay && first%packed_row_alignment==0);
+  const auto run=jobs.front().shape->run;
+  for(size_t peer=0;peer<jobs.size();++peer)
+    team_rows &= reinterpret_cast<uintptr_t>(jobs[peer].destination)==first+peer*run;
+  if(team_rows) {
+    const auto bytes=shm::mul(shm::mul(interleaved_rows,run),jobs.size());
+    stats.copy_bytes+=bytes;
+    stats.row_copy_bytes+=bytes;
+    ++stats.row_copy_calls;
+  }
+}
+
+} // namespace vecops::comm

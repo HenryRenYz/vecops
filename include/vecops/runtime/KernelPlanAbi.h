@@ -91,6 +91,12 @@ typedef struct VecopsPreparedKernelV1 {
    * running instances reject suspension. Destroy prepared state before unmap. */
   int32_t (*suspend_buffers)(void*, VecopsError*);
 
+  /** Optional resident composition contract. The same team must execute
+   * immediately adjacent actions. The alternate entry relies on the
+   * predecessor having completed its final all-worker join. */
+  uint32_t ends_with_team_join;
+  int32_t (*run_lane_after_team_join)(void*, const VecopsTeamContextV1*, VecopsError*);
+
 } VecopsPreparedKernelV1;
 
 typedef struct VecopsKernelPlanDescriptorV1 {

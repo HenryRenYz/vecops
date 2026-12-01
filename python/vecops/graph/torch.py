@@ -18,6 +18,18 @@ from .capture import GraphCapture
 from .ir import AccessKind, TensorKind, TensorMetadata
 
 
+# These operators may bind a static view when the captured result aliases an
+# operand. For example, reshape and flatten may instead copy the payload.
+STATIC_VIEW_OPS = frozenset({
+    'aten::view', 'aten::_unsafe_view', 'aten::reshape', 'aten::reshape_as',
+    'aten::select', 'aten::slice', 'aten::narrow', 'aten::unsqueeze', 'aten::squeeze',
+    'aten::expand', 'aten::transpose', 'aten::permute', 'aten::detach',
+    'aten::alias', 'aten::broadcast_to', 'aten::unflatten',
+    'aten::movedim', 'aten::flatten', 'aten::split', 'aten::split_with_sizes', 'aten::unbind',
+})
+TENSOR_METADATA_QUERIES = frozenset({'prim::device', 'prim::dtype', 'prim::layout'})
+
+
 def _dimension(value: Any) -> int | str:
   try:
     return int(value)
@@ -284,6 +296,8 @@ class TorchDispatchRecorder:
           for tensor in outputs
         )
         attributes = {"schema": str(schema) if schema is not None else None}
+        if schema is not None and schema.name in TENSOR_METADATA_QUERIES:
+          attributes["metadata_query"] = True
         if produces_storage:
           source = _source_location()
           if source is not None:

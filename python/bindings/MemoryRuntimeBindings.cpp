@@ -246,6 +246,15 @@ void bind_memory_runtime(py::module_& m) {
     return {handle.name, handle.physical_identity, info.segments.front().pool, info.address_space,
             handle.backing_offset_bytes, info.mapped_bytes, info.page_bytes};
   });
+  m.def("_export_shared_backing", [](std::shared_ptr<SharedBacking> backing) {
+    namespace bridge = vecops::memory::bridge;
+    auto exported = bridge::export_backing(std::move(backing));
+    py::capsule capsule(exported.get(), bridge::backing_capsule_name, [](void* pointer) {
+      bridge::ReleaseDescriptor{}(static_cast<bridge::Descriptor*>(pointer));
+    });
+    exported.release();
+    return capsule;
+  });
   m.def("_map_shared_tensor_window",
         [](MemoryRuntime& runtime, const std::vector<SharedBackingDescriptor>& handles,
            const std::vector<std::array<std::uint64_t, 3>>& spans,

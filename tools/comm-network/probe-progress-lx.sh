@@ -33,7 +33,7 @@ numactl --hardware
 clang++ --version
 mpicc --showme:version
 ucx_info -v
-files=(src/comm/MpiProgress.cpp src/comm/MpiSharedPlan.cpp src/comm/MpiSharedSlot.cpp src/comm/HostTransfers.cpp
+files=(src/CacheInfo.cpp src/comm/MpiProgress.cpp src/comm/MpiSharedPlan.cpp src/comm/MpiSharedSlot.cpp src/comm/HostTransfers.cpp
        tools/comm-network/mpi_progress_probe.cpp)
 sha256sum "${files[@]}" include/vecops/comm/{MpiProgress,MpiSharedPlan,HostTransfers}.h
 read -r -a mpi_compile <<< "$(mpicc --showme:compile)"

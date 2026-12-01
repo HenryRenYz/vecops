@@ -93,7 +93,7 @@ if(VECOPS_BUILD_MPI AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MPI_FOUND)
         $<BUILD_INTERFACE:${VECOPS_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
     set_target_properties(vecops_mpi PROPERTIES EXPORT_NAME mpi POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(vecops_mpi PRIVATE MPI::MPI_CXX Threads::Threads)
+    target_link_libraries(vecops_mpi PRIVATE vecops MPI::MPI_CXX Threads::Threads)
     if(VECOPS_BUILD_BENCHMARKS)
         add_executable(vecops-mpi-progress-probe "${VECOPS_SOURCE_DIR}/tools/comm-network/mpi_progress_probe.cpp")
         target_link_libraries(vecops-mpi-progress-probe PRIVATE vecops::mpi MPI::MPI_CXX Threads::Threads)
@@ -107,19 +107,18 @@ if(VECOPS_BUILD_COMMUNICATION)
         message(FATAL_ERROR "Communication payloads require VECOPS_BUILD_MEMORY")
     endif()
     find_package(Threads REQUIRED)
-    add_library(vecops_comm comm/Communication.cpp)
+    add_library(vecops_comm ${VECOPS_COMM_core} ${VECOPS_COMM_private_headers})
     add_library(vecops::comm ALIAS vecops_comm)
     target_compile_features(vecops_comm PUBLIC cxx_std_20)
     target_include_directories(vecops_comm PUBLIC
         "$<BUILD_INTERFACE:${VECOPS_SOURCE_DIR}/include>"
         "$<BUILD_INTERFACE:${VECOPS_SOURCE_DIR}/include/vecops>"
         "$<INSTALL_INTERFACE:include>")
-    target_sources(vecops_comm PRIVATE comm/CopyDispatch.cpp)
     # All variants share one vec implementation. Runtime selection is cold;
     # the portable variant keeps prebuilt libraries safe on older CPUs.
     function(vecops_comm_copy_variant variant)
         set(copy_target vecops_comm_copy_${variant})
-        add_library(${copy_target} OBJECT comm/Copy.cpp)
+        add_library(${copy_target} OBJECT ${VECOPS_COMM_copy})
         target_compile_features(${copy_target} PRIVATE cxx_std_20)
         target_include_directories(${copy_target} PRIVATE
             "${VECOPS_SOURCE_DIR}/include" "${VECOPS_SOURCE_DIR}/include/vecops")
@@ -141,7 +140,7 @@ if(VECOPS_BUILD_COMMUNICATION)
         target_compile_definitions(vecops_comm PRIVATE VECOPS_COMM_COPY_SVE=1)
     endif()
     set_target_properties(vecops_comm PROPERTIES EXPORT_NAME comm POSITION_INDEPENDENT_CODE ON)
-    target_link_libraries(vecops_comm PUBLIC vecops_memory Threads::Threads rt)
+    target_link_libraries(vecops_comm PUBLIC vecops_memory Threads::Threads rt PRIVATE vecops)
 endif()
 
 if(VECOPS_BUILD_COMPILER)

@@ -55,6 +55,13 @@ target_include_directories(VecopsCommunicationProgressTest PRIVATE "${VECOPS_SOU
 target_link_libraries(VecopsCommunicationProgressTest PRIVATE vecops::vecops)
 add_test(NAME VecopsCommunicationProgressTest COMMAND VecopsCommunicationProgressTest)
 set_tests_properties(VecopsCommunicationProgressTest PROPERTIES TIMEOUT 15)
+if(TARGET vecops::mpi)
+    find_package(MPI REQUIRED COMPONENTS CXX)
+    add_executable(VecopsMpiExecutorTest comm/MpiExecutorTest.cpp)
+    target_include_directories(VecopsMpiExecutorTest PRIVATE "${VECOPS_SOURCE_DIR}/src")
+    target_link_libraries(VecopsMpiExecutorTest PRIVATE vecops::mpi MPI::MPI_CXX)
+endif()
+
 vecops_add_test(NAME TensorTest FILES tensor/TensorTest.cpp FOLDER tensor/tensor)
 vecops_add_test(NAME LayoutTest FILES tensor/LayoutTest.cpp FOLDER tensor/layout)
 # GCC 13.3 miscompiles LayoutTest at -O2/-O3: the TestBody of
@@ -376,6 +383,7 @@ vecops_add_test(
 # Framework-neutral transport and bounded shared/page-alias lifetime checks.
 if(TARGET vecops::comm)
     add_executable(VecopsCommunicationTest comm/CommunicationTest.cpp)
+    target_include_directories(VecopsCommunicationTest PRIVATE "${VECOPS_SOURCE_DIR}/src")
     target_compile_features(VecopsCommunicationTest PRIVATE cxx_std_20)
     target_link_libraries(VecopsCommunicationTest PRIVATE vecops::comm)
     if(TARGET vecops_comm_copy_avx2)

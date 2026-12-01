@@ -127,6 +127,11 @@ def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, le
     reader = DiscoveryCache(model, MetadataRegions(), store, planning_summary=True,
                             defer_planning_graph=True)
     reader.load(collector)
+  if legacy_full_graph:
+    assert not reader.hit
+    assert 'unsupported discovery cache version' in reader.reason
+    assert reads == ['discovery']
+    return
   assert reader.hit, reader.reason
   assert reader.planning_graph_loader().content_digest() == graph.state_access_summary().content_digest()
   assert reads == ["discovery"]

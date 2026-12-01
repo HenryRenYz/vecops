@@ -25,8 +25,8 @@ class DiscoveryCache:
     try:
       from vecops._prepare_cache import restore_requests
       from vecops.graph import ExecutionGraph
-      version=payload['discovery_version']
-      if version not in (2,3):raise ValueError('unsupported discovery cache version')
+      if payload['discovery_version'] != 4:
+        raise ValueError('unsupported discovery cache version')
       restore_requests(collector,payload['requests'])
       self.regions.restore(payload['regions'],self.model)
       if self.planning_summary:
@@ -37,8 +37,7 @@ class DiscoveryCache:
           try:
             self.regions.resident_state_facts = ResidentStateFacts.from_packet(resident['facts'])
           except (KeyError, TypeError, ValueError):
-            # The graph remains the source of planning facts for older or
-            # unreadable optional projections.
+            # The planning graph is also the source of these derived facts.
             pass
         def load_summary():
           summary=ExecutionGraph.from_planning_packet(packet)
@@ -50,8 +49,7 @@ class DiscoveryCache:
         else:
           self.planning_graph=load_summary()
         full_key=payload['full_graph_key']
-        suffix='-full' if version==2 else '-full-rows'
-        if full_key!=self.key+suffix:raise ValueError('full graph cache key mismatch')
+        if full_key!=self.key+'-full-rows':raise ValueError('full graph cache key mismatch')
         def load_full():
           from ._template_ir import load_graph
           full=self.cache.load(full_key)
@@ -85,13 +83,10 @@ class DiscoveryCache:
     if self.key is None:return
     try:
       from vecops._prepare_cache import export_requests
-      payload=dict(discovery_version=2,requests=export_requests(collector),
+      payload=dict(discovery_version=4,requests=export_requests(collector),
           regions=self.regions.export(self.model))
       if self.planning_summary:
         from ._template_ir import pack_graph
-        # Keep the legacy sidecar readable while older processes finish using
-        # its header. They will reject the newer header on their next load.
-        payload['discovery_version']=3
         full_key=self.key+'-full-rows'
         writes=self.cache.writes
         self.cache.save(full_key,dict(graph=pack_graph(graph)))

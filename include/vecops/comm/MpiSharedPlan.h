@@ -4,7 +4,9 @@
 #pragma once
 
 #include "vecops/comm/MpiProgress.h"
+#include "vecops/platform/Isolation.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 
@@ -13,9 +15,14 @@ namespace vecops::comm {
 struct HostTransfers;
 
 /** Shared control word for one producer, one MPI agent, and one in-flight
- * batch. Construct it in a shared mapping before attaching either endpoint.
+ * batch. Construct it at a storage_bytes() boundary in a shared mapping,
+ * reserving the entire slot before placing payload or another control.
  * The producer holds the lease on all local readers until retire(). */
-struct alignas(64) MpiSharedSlot {
+struct MpiSharedSlot {
+  /** Runtime storage quantum, distinct from the atomic's natural alignment. */
+  static std::size_t storage_bytes() {
+    return std::max(alignof(MpiSharedSlot), platform::isolation().inter_numa);
+  }
   [[nodiscard]] bool start() noexcept;
   /** True once receive buffers are readable. Sends may still be outstanding. */
   [[nodiscard]] bool receive_ready() const noexcept;

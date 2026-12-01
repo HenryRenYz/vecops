@@ -6,7 +6,6 @@ import json
 import hashlib
 from pathlib import Path
 import statistics
-import threading
 
 _registry={}
 _binary_hashes={}
@@ -46,8 +45,10 @@ def consumer_profile_key(rows):
 
 
 def install_profiles(backend,routes):
-  """Separate materialization profiles from exact borrowed-consumer evidence."""
-  backend.configure_routes({key:value for key,value in routes.items() if not key.startswith('consumer/')})
+  """Install the different collective schedules from the same matched context."""
+  backend.configure_routes(
+      {key:value for key,value in routes.items() if not key.startswith(('consumer/','sum/'))},
+      {int(key.removeprefix('sum/')):value for key,value in routes.items() if key.startswith('sum/')})
   planner=for_backend(backend)
   if planner is not None:
     planner.consumer_routes={key:value for key,value in routes.items() if key.startswith('consumer/')}
@@ -58,12 +59,12 @@ def for_backend(backend):
   # c10d may reconstruct the Python wrapper around its intrusive C++ Backend.
   # Neither Python object identity nor wrapper attributes are lifetime receipts.
   for identity,planner in list(_registry.items()):
-    if not planner.lifetime.alive and not planner.publication_roots:del _registry[identity]
+    if not planner.lifetime.alive and not planner.publication.roots:del _registry[identity]
   return _registry.get(backend._routing_id)
 
 
 class RoutePlanner:
-  def __init__(self, backend, compiler, store, rank, size, policy, synchronization):
+  def __init__(self, backend, compiler, store, rank, size, policy, synchronization, *, authority, page):
     self.lifetime=backend._routing_lifetime
     self.compiler,self.store,self.rank,self.size=compiler,store,rank,size
     self.policy,self.synchronization=policy,synchronization
@@ -73,12 +74,10 @@ class RoutePlanner:
     self.consumer_routes={}
     self.shared_profile={}
     self.shared_ordinal=0
-    self.publication_ordinal=0
-    self.publication_lock=threading.RLock()
-    self.metadata_lock=threading.Lock()
-    self.metadata_ordinals={}
-    self.publication_roots=[]
-    self.publication_last=None
+    from ._publication import PublicationState
+    from ._metadata_broadcast import MetadataBroadcast
+    self.publication=PublicationState(compiler,store,rank,size,authority,page)
+    self.metadata=MetadataBroadcast(store,rank,size)
     self.shared_audit=False
     self.shared_measure=None
     self.shared_cases=()
@@ -142,7 +141,7 @@ class RoutePlanner:
     return result
 
 
-def install(backend,compiler,store,rank,size,policy):
+def install(backend,compiler,store,rank,size,policy,*,authority,page):
   synchronization=None
   if compiler.topology.partitions and compiler.stage_us is None and policy.get('algorithm','auto')=='auto':
     warmup,rounds=policy.get('sync_warmup',3),policy.get('sync_rounds',7)
@@ -157,4 +156,4 @@ def install(backend,compiler,store,rank,size,policy):
   elif compiler.stage_us is not None:
     synchronization={'source':'policy.stage_us','unit':'us','estimate_us':compiler.stage_us}
   for_backend(backend)  # prune stopped groups before retaining another cold store
-  _registry[backend._routing_id]=RoutePlanner(backend,compiler,store,rank,size,policy,synchronization)
+  _registry[backend._routing_id]=RoutePlanner(backend,compiler,store,rank,size,policy,synchronization,authority=authority,page=page)

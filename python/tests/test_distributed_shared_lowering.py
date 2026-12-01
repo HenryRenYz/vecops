@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Ordinary collective lowering is geometry-, lifetime- and evidence-gated."""
+import gc
 import json
 import os
+import time
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -14,6 +17,7 @@ def _worker(rank, directory):
   import torch
   import torch.distributed as dist
   from vecops import distributed as vd
+  from vecops.distributed import _progress
   from vecops.distributed._routing import for_backend
   from vecops.graph import GraphCapture
   from vecops.graph._pointwise import kernel
@@ -26,6 +30,8 @@ def _worker(rank, directory):
     native = vd.backend()
     planner = for_backend(native)
     count = native.payload_page//4
+    publication = vd.load_communication()
+    qualifies_deferred = publication.qualifies_deferred
 
     def neg(shape):
       sample = torch.zeros(shape)
@@ -41,11 +47,14 @@ def _worker(rank, directory):
     scope = 'first-use'
     for kind in ('all_gather','all_to_all','all_gather_into_tensor','all_to_all_single','all_gatherv'):
       gathered = kind.startswith('all_gather')
+      split = kind == 'all_to_all_single'
+      publication.qualifies_deferred = (lambda handle: True) if split else qualifies_deferred
       def program():
         inp = torch.empty((count,) if gathered else (2,count))
         sender = torch.empty_like(inp)
         receiver = torch.empty((2,count))
         result = torch.empty_like(receiver)
+        independent = torch.empty_like(inp) if split else None
         inp.fill_(rank+10)
         if gathered:
           neg_row(inp,sender)
@@ -55,8 +64,15 @@ def _worker(rank, directory):
         inputs = list(sender.unbind()) if kind == 'all_to_all' else [sender]
         options = {'output_splits':[count,count]} if kind == 'all_gatherv' else {}
         with vd.calibration_scope(scope):
-          vd.launch(kind,outputs,inputs,**options)
+          if split:
+            work = vd.launch(kind,outputs,inputs,async_op=True)
+            neg_rows(inp,independent)
+            work.wait()
+          else:
+            vd.launch(kind,outputs,inputs,**options)
         neg_rows(receiver,result)
+        if kind == 'all_gather':
+          vd.launch('barrier', [], [])
         return result
 
       def compile_graph():
@@ -67,6 +83,8 @@ def _worker(rank, directory):
       planner.shared_profile.clear()
       original = compile_graph()
       assert original.allocator_policy['shared_page_collectives'] == []
+      if split:
+        assert 'vecops_comm::start_publication' in original.ir
       audit = [json.loads(line) for line in Path(f'{directory}/audit.{rank}.jsonl').read_text().splitlines()]
       row = audit[-1]
       assert row['case'] is not None, row
@@ -78,16 +96,21 @@ def _worker(rank, directory):
       planner.shared_profile[row['case']] = {'copy':[100,102,101], 'source':[70,72,71],
                                              'destination':[50,51,52]}
       shared = compile_graph()
+      if split:
+        assert 'vecops_comm::start_publication' not in shared.ir
       expected = torch.arange(10,12,dtype=torch.float32)[:,None].expand(2,count)
       choice, = shared.allocator_policy['shared_page_collectives']
       assert choice['route'] == ('source' if gathered else 'destination')
-      assert max(shared.allocator_policy['native_island_sizes']) >= 5
+      assert choice['uses_existing_barrier'] == (kind == 'all_gather')
+      assert max(shared.allocator_policy['native_island_sizes']) >= 4
       if kind == 'all_to_all_single':
         scope = 'other-use'
         other = compile_graph()
         assert other.allocator_policy['shared_page_collectives'] == []
         scope = 'first-use'
-      for _ in range(3):
+      for step in range(3):
+        if rank == step % 2:
+          time.sleep(.01)
         assert torch.equal(original(),expected)
         assert torch.equal(fallback(),expected)
         before = vd.statistics()['copy_bytes']
@@ -96,14 +119,28 @@ def _worker(rank, directory):
       if kind == 'all_gather':
         for route in ('copy','source'):
           planner.shared_measure = route
-          measured = compile_graph()
-          assert torch.equal(measured(),expected)
+          progress = Mock(dedicated=True)
+          progress.cooperative_hook.return_value = (0, 0)
+          progress.run_replay.side_effect = lambda run, *args: run(*args)
+          with patch.object(_progress, '_context', progress):
+            measured = compile_graph()
+            assert torch.equal(measured(),expected)
+          progress.run_replay.assert_called_once()
           samples = [json.loads(line) for line in
               Path(f'{directory}/audit.samples.{os.getpid()}.jsonl').read_text().splitlines()]
           assert samples[-1]['route'] == route
           assert samples[-1]['case'] == row['case']
           assert samples[-1]['elapsed_us'] > 0
+          measured.close()
         planner.shared_measure = None
+      region, = shared.memory_program._derived_bindings
+      if rank:
+        time.sleep(.02)
+      shared.close()
+      assert region._binding is None
+      assert not shared.memory_program._derived_bindings
+      with pytest.raises(RuntimeError, match='closed'):
+        shared()
 
     neg_tiles = neg((2,2,count))
     def tiled():
@@ -139,11 +176,13 @@ def _worker(rank, directory):
       planner.shared_profile.update({case:{'copy':[100,102,101],route:[50,51,52]} for case in cases})
       shared = compile_tiled()
       assert [row['route'] for row in shared.allocator_policy['shared_page_collectives']] == [route,route]
-      assert [json.loads(line)['shared_backing'] for line in audit.read_text().splitlines()[-2:]] == [0,0]
+      backing = [json.loads(line)['shared_backing'] for line in audit.read_text().splitlines()[-2:]]
+      assert backing[0] == backing[1] and backing[0] is not None
       before = vd.statistics()['copy_bytes']
       for _ in range(3):
         assert all(torch.equal(output,expected+step) for output,step in zip(shared(),(0,1000)))
       assert vd.statistics()['copy_bytes'] == before
+      shared.close()
 
     import vecops.language as T
 
@@ -156,14 +195,14 @@ def _worker(rank, directory):
         Delay
       return pack
 
-    pack = pack_factory(2, count, 0)
+    pack = pack_factory(2, count, int(rank == 1))
     sample = torch.full((count,), rank+10, dtype=torch.float32)
     pack.explicit_torch_function()(torch.tensor([sample.data_ptr()]*2), torch.empty(2,count))
     operation, specs = pack.explicit_torch_binding()
 
-    def borrowed():
+    def borrowed(step):
       inp = torch.empty((count,))
-      inp.fill_(rank+10)
+      inp.fill_(-(rank+10)).sub_(step)
       sender = torch.empty_like(inp)
       result = torch.empty((2,count))
       neg_row(inp,sender)
@@ -172,7 +211,7 @@ def _worker(rank, directory):
 
     def compile_borrowed():
       graph = GraphCapture('borrowed-shared-producer')
-      graph.capture_torch(borrowed)
+      graph.capture_torch(borrowed, torch.zeros(()))
       return graph.compile_torch(borrow_outputs=True,native_operators=vd.native_operators())
 
     planner.shared_profile.clear()
@@ -183,30 +222,23 @@ def _worker(rank, directory):
     direct = compile_borrowed()
     choice, = direct.allocator_policy['shared_page_collectives']
     assert choice['route'] == 'source'
-    for _ in range(3):
-      expected = baseline().clone()
-      before = vd.statistics()['copy_bytes']
-      assert torch.equal(direct(),expected)
-      assert vd.statistics()['copy_bytes'] == before
+    expected = baseline(torch.zeros(())).clone()
+    before = vd.statistics()['copy_bytes']
+    for step in range(7):
+      # A native reader is delayed on rank 1. Distinct payloads make it
+      # possible to detect a producer that overwrites the previous replay.
+      assert torch.equal(direct(torch.tensor(float(step))),expected+step)
+    assert vd.statistics()['copy_bytes'] == before
 
-    # Use the already admitted primary publication between ordinary
-    # collectives, including a reader delayed on one rank before retirement.
-    import time
-    window = vd.PageExchange((count,), torch.float32, operation='all_gather',
-                             _reuse_publication=True)
-    for step in range(3):
-      window.begin()
-      window.producer().fill_(rank+step*10)
-      window.publish()
-      if rank:
-        time.sleep(.02)
-      expected = torch.arange(2,dtype=torch.float32)[:,None].expand(2,count)+step*10
-      assert torch.equal(window.consumer(),expected)
-      window.retire()
-      sender = torch.full((count,),rank+100,dtype=torch.float32)
-      receiver = [torch.empty_like(sender) for _ in range(2)]
-      dist.all_gather(receiver,sender)
-      assert torch.equal(torch.stack(receiver),expected+100-step*10)
+    # Rank zero destroys the graph before its peer is allowed to do so.
+    if not rank:
+      del direct
+      gc.collect()
+    dist.barrier()
+    if rank:
+      del direct
+      gc.collect()
+    dist.barrier()
   finally:
     dist.destroy_process_group()
 

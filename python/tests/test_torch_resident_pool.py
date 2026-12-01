@@ -19,6 +19,7 @@ def probe(tmp_path_factory):
 #include "vecops/runtime/CallAbi.h"
 #include <atomic>
 #include <stdexcept>
+#include <thread>
 #include <sys/syscall.h>
 #include <unistd.h>
 struct Work { unsigned values[64]{}; unsigned answer=0; int fail; };
@@ -60,10 +61,57 @@ extern "C" int check_nested(const VecopsThreadPoolV1* pool,unsigned n,unsigned* 
   Nested work{pool};auto result=pool->team_executor->run(pool->context,n,&work,nested_outer,nullptr);
   *flags=work.flags.load();return result;
 }
+
+const VecopsTeamExecutorV1* original;
+bool off_caller;
+int32_t alternate_run(void* provider, uint32_t workers, void* context,
+                      VecopsTeamBodyFn callback, VecopsError* error) {
+  if (off_caller) {
+    int32_t result;
+    std::thread([&] { result = original->run(provider, workers, context, callback, error); }).join();
+    return result;
+  }
+  struct Invocation { void* context; VecopsTeamBodyFn callback; } call{context, callback};
+  return original->run(provider, workers, &call, [](void* opaque, const VecopsTeamContextV1* team) {
+    auto& call = *static_cast<Invocation*>(opaque);
+    auto reassigned = *team;
+    if (reassigned.worker_count > 1 && reassigned.worker_id < 2) reassigned.worker_id ^= 1;
+    call.callback(call.context, &reassigned);
+  }, error);
+}
+extern "C" const VecopsThreadPoolV1* alternate_team(const VecopsThreadPoolV1* pool, bool detached) {
+  static VecopsThreadPoolV1 wrapper;
+  static VecopsTeamExecutorV1 executor;
+  original = pool->team_executor;
+  off_caller = detached;
+  executor = *original;
+  executor.run = alternate_run;
+  wrapper = *pool;
+  wrapper.team_executor = &executor;
+  return &wrapper;
+}
+struct Calls {
+  std::thread::id caller = std::this_thread::get_id();
+  std::atomic<unsigned> count{0}, foreign{0};
+};
+extern "C" void sample_progress(void* data) {
+  auto& calls = *static_cast<Calls*>(data);
+  calls.count.fetch_add(1, std::memory_order_relaxed);
+  if (std::this_thread::get_id() != calls.caller) calls.foreign.fetch_add(1, std::memory_order_relaxed);
+}
+extern "C" Calls* progress_calls() {
+  static Calls calls;
+  calls.count = 0;
+  calls.foreign = 0;
+  return &calls;
+}
+extern "C" unsigned read_progress(const Calls* calls, bool foreign) {
+  return foreign ? calls->foreign.load() : calls->count.load();
+}
 ''')
   sdk = Path(__file__).resolve().parents[2]
   library = root/'probe.so'
-  subprocess.run(['g++','-std=c++20','-O2','-shared','-fPIC','-I'+str(sdk/'include'),
+  subprocess.run(['g++','-std=c++20','-O2','-shared','-fPIC','-pthread','-I'+str(sdk/'include'),
                   str(source),'-o',str(library)],check=True)
   return library
 
@@ -136,6 +184,45 @@ with torch.inference_mode():
     env.update(VECOPS_TORCH_BRIDGE_CC='gcc',VECOPS_TORCH_BRIDGE_CXX='g++')
   subprocess.run([sys.executable,'-c',code],env=env,check=True,
       timeout=int(os.environ.get('VECOPS_TEST_BUILD_TIMEOUT','180')))
+
+
+@pytest.mark.parametrize('detached', (False, True))
+def test_cooperative_progress_stays_on_replay_caller(probe, detached):
+  code = r'''
+import ctypes
+import sys
+import torch
+from vecops import _torch_pool
+from vecops.distributed import _progress
+from vecops.graph import GraphCapture
+
+torch.set_num_threads(4)
+probe = ctypes.CDLL(sys.argv[1])
+probe.alternate_team.argtypes = (ctypes.c_void_p, ctypes.c_bool)
+probe.alternate_team.restype = ctypes.c_void_p
+probe.progress_calls.restype = ctypes.c_void_p
+probe.read_progress.argtypes = (ctypes.c_void_p, ctypes.c_bool)
+probe.read_progress.restype = ctypes.c_uint
+detached = sys.argv[2] == 'True'
+pool = probe.alternate_team(_torch_pool.address(), detached)
+_torch_pool.address = lambda: ctypes.c_void_p(pool)
+calls = probe.progress_calls()
+progress = ctypes.cast(probe.sample_progress, ctypes.c_void_p).value
+_progress.replay_progress = lambda: (probe, (calls, progress))
+with torch.inference_mode():
+    source = torch.randn(4, 257)
+    graph = GraphCapture('external-team-progress')
+    graph.capture_torch(lambda x: ((x+1)*2).relu(), source)
+    executable = graph.compile_torch(native_pointwise=True, borrow_outputs=True)
+    sizes = executable.allocator_policy['resident_island_sizes']
+    assert len(sizes) == 1 and sizes[0] >= 3, sizes
+    torch.testing.assert_close(executable(source), ((source+1)*2).relu())
+    assert probe.read_progress(calls, True) == 0, 'cooperative progress ran on a foreign thread'
+    assert probe.read_progress(calls, False) == (1 if detached else sizes[0])
+'''
+  env = dict(os.environ, VECOPS_THREAD_POOL='torch', VECOPS_TORCH_RESIDENT_TEAM='1', OMP_DYNAMIC='FALSE')
+  subprocess.run([sys.executable, '-c', code, str(probe), str(detached)], env=env, check=True,
+                 timeout=int(os.environ.get('VECOPS_TEST_BUILD_TIMEOUT', '180')))
 
 
 def test_one_worker_team_is_nested_and_logical_tasks_remain_serial(probe):

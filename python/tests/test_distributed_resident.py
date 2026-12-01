@@ -3,6 +3,7 @@
 """Compute/collective islands: repeated plans, rebinding and lease readers."""
 import os
 from pathlib import Path
+import time
 import pytest
 
 
@@ -44,14 +45,51 @@ def _worker(rank, size, store, provider):
       executable = capture.compile_torch(native_pointwise=True, borrow_outputs=True,
                                           native_operators=vd.native_operators())
       assert max(executable.allocator_policy['native_island_sizes']) >= 5
+      layout = executable.memory_program.program
+      windows = [binding for name,binding in layout.bindings.items()
+                 if name.startswith('collective-workspace:')]
+      assert len(windows) == 2
+      assert (windows[0].slot,windows[0].view_offset_bytes) == (windows[1].slot,windows[1].view_offset_bytes)
       before = vd.statistics()
       for iteration in range(4):
+        if size > 1 and rank == iteration % size:
+          time.sleep(0.001)
         actual = executable(source+iteration)
         expected = torch.stack([3*(torch.arange(17)+peer*100+iteration)+5 for peer in range(size)])
         assert torch.equal(actual, expected)
       after = vd.statistics()
       assert after['calls']-before['calls'] == 8
       assert after['capacity_growths'] == before['capacity_growths']
+
+      # Model-level admission must skip provider-owned capacity provisioning
+      # for workspaces already included in its joint graph memory plan.
+      from vecops.graph.prepared import PreparedSession
+
+      class Gather(torch.nn.Module):
+        def forward(self, x):
+          result = torch.empty((size, x.numel()), dtype=x.dtype, device=x.device)
+          vd.launch('all_gather', list(result.unbind()), [x])
+          return result
+
+      session, gather = PreparedSession(), Gather()
+
+      def model_gather(x):
+        return session.call('model-gather', gather, gather.forward, x,
+                            native_operators=vd.native_operators())
+
+      try:
+        with session.scope(prepare=True):
+          session.prepare_metadata_model(model_gather, source)
+        assert any(name.startswith('collective-workspace:') for name in session.resource_program.bindings)
+        with session.scope():
+          expected = torch.stack([torch.arange(17) + peer*100 for peer in range(size)])
+          assert torch.equal(model_gather(source), expected)
+      finally:
+        session.close()
+      # Closing another graph on this group must neither replace nor clear
+      # the standalone graph's imported workspace.
+      assert torch.equal(executable(source),torch.stack(
+          [3*(torch.arange(17)+peer*100)+5 for peer in range(size)]))
 
       # Ragged/zero traffic also retains strided destination semantics.
       class Ragged(torch.nn.Module):
@@ -67,10 +105,15 @@ def _worker(rank, size, store, provider):
       ragged = GraphCapture('resident-ragged')
       ragged.capture_torch(Ragged(), sends)
       replay = ragged.compile_torch(native_operators=vd.native_operators())
+      assert any(name.startswith('collective-workspace:') for name in replay.memory_program.program.bindings)
+      seen_growths = vd.statistics()['capacity_growths']
       for iteration in range(3):
         result = replay([x+iteration for x in sends])
         for peer, x in enumerate(result):
           assert torch.equal(x, torch.full_like(x, peer*10+rank+iteration))
+      assert vd.statistics()['capacity_growths'] == seen_growths
+      replay.close()
+      assert not replay.memory_program._derived_bindings
 
       def sum_and_barrier(x):
         vd.launch('sum', [x], [x])
@@ -193,5 +236,6 @@ def test_resident_collectives(size, provider, tmp_path):
   import torch.multiprocessing as mp
   from vecops.distributed._build import load
   load()
-  (tmp_path/'store.toml').write_text('[communication]\nearly_snapshot=true\n')
+  early_snapshot = 'false' if size > 1 and provider == 'native' else 'true'
+  (tmp_path/'store.toml').write_text(f'[communication]\nearly_snapshot={early_snapshot}\n')
   mp.spawn(_worker, args=(size, str(tmp_path/'store'), provider), nprocs=size, join=True)

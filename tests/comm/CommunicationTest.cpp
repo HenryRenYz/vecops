@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 // Standalone fork test: no Torch/Python/GTest or external transport dependency.
 #include "vecops/comm/Communication.h"
+#include "vecops/comm/details/AllToAll.h"
 #include "vecops/comm/details/ReplicaRouting.h"
 #include "vecops/comm/Copy.h"
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/details/SharedCapacityAuthority.h"
+#include "comm/collective/CopyEngine.h"
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
@@ -25,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <linux/mempolicy.h>
+#include <sched.h>
 #include <unistd.h>
 using namespace vecops::comm;
 namespace vecops::comm::detail::portable { const CopyBackend& backend() noexcept; }
@@ -32,9 +35,9 @@ namespace vecops::comm::detail::portable { const CopyBackend& backend() noexcept
 namespace vecops::comm::detail::avx2 { const CopyBackend& backend() noexcept; }
 #endif
 namespace {
-constexpr int ranks=3, phases=128;
+constexpr int ranks=3, phases=160;
 struct Bootstrap {
-  struct Record {std::atomic<int> ready{0};char value[1024]{};} values[ranks][phases];
+  struct Record {std::atomic<int> ready{0};size_t bytes=0;char value[4096]{};} values[ranks][phases];
   std::atomic<int> cold_provision_entered{0},cold_reader_stopped{0};
 };
 void check(bool result,const std::source_location where=std::source_location::current()) {
@@ -59,6 +62,80 @@ void replica_routing() {
   const std::vector<uint64_t> overflow{0,UINT64_MAX,1};rejected=false;
   try{detail::balanced_relay_targets(one,0,overflow);}catch(const std::overflow_error&){rejected=true;}
   check(rejected);
+}
+void packed_all_to_all_routing() {
+  using namespace vecops::memory::model;
+  const std::vector<int> cut{8,4,8,4,4};
+  const std::vector<detail::AllToAllMember> members{
+    {"cpu-a","pool-a",6},{"cpu-b","pool-b",2},{"cpu-c","pool-c",5},
+    {"cpu-d","pool-d",7},{"cpu-e","pool-e",9}};
+  ResourceGraph graph;
+  Resource link{};
+  link.id="fabric/link";
+  link.rule="measured-cut";
+  graph.resources.push_back(link);
+  Resource payload_service{};
+  payload_service.id="memory/controller";
+  payload_service.rule="calibrated-memory";
+  graph.resources.push_back(payload_service);
+  for(const auto& member:members) {
+    MemoryPool pool{};
+    pool.id=member.pool;
+    pool.read_service=payload_service.id;
+    pool.write_service=payload_service.id;
+    graph.pools.push_back(std::move(pool));
+  }
+  for (size_t source=0;source<members.size();++source)
+    for (size_t target=0;target<members.size();++target) {
+      AccessConnection edge{};
+      edge.agent=members[source].agent;
+      edge.pool=members[target].pool;
+      edge.access={AccessMode::read};
+      if(cut[source]!=cut[target])edge.read_fabric={link.id};
+      graph.access.push_back(edge);
+      edge.access={AccessMode::write}; // separate allowed direction
+      edge.read_fabric.clear();
+      if(cut[source]!=cut[target])edge.write_fabric={link.id};
+      graph.access.push_back(edge);
+    }
+  AllToAllCalibration tune{};
+  tune.fabric_rule=link.rule;
+  tune.payload_service_rule=payload_service.rule;
+  tune.min_remote_peers=2;
+  tune.min_lane_pressure=12;
+  tune.push_min_bytes=1024;
+  tune.push_max_bytes=2048;
+  tune.push_wave_peers=1;
+  tune.pull_min_bytes=1024;
+  tune.pull_lane_numerator=2;
+  tune.pull_lane_denominator=3;
+  detail::AllToAllPlanner planner(tune,members,{cut},graph);
+  std::vector<std::vector<unsigned>> destinations(members.size());
+  for(unsigned rank=0;rank<members.size();++rank) {
+    const auto prepared=planner.prepare(rank,1536,true,false);
+    check(prepared.push_waves.size()==members.size());
+    for(size_t wave=0;wave<prepared.push_waves.size();++wave) {
+      check(prepared.push_waves[wave].size()==1);
+      destinations[wave].push_back(prepared.push_waves[wave].front());
+    }
+  }
+  for(auto& wave:destinations) {
+    std::ranges::sort(wave);
+    check(wave==std::vector<unsigned>({0,1,2,3,4}));
+  }
+  check(planner.prepare(0,1536,false,true).pull_lanes==4);
+  check(planner.prepare(1,1536,false,true).pull_lanes==0);
+  check(planner.prepare(0,512,true,true).push_waves.empty());
+  check(planner.prepare(0,1536,true,true,true).push_waves.empty());
+  auto ambiguous=graph.access[1];
+  ambiguous.pool=members[1].pool;
+  graph.access.push_back(ambiguous);
+  detail::AllToAllPlanner unresolved(tune,members,{cut},graph);
+  check(unresolved.prepare(0,1536,true,false).push_waves.empty());
+  check(unresolved.prepare(0,1536,false,true).pull_lanes==4);
+  graph.pools.back().write_service.reset();
+  detail::AllToAllPlanner different_memory(tune,members,{cut},graph);
+  check(different_memory.prepare(0,1536,false,true).pull_lanes==0);
 }
 struct Guarded {
   void* mapping;
@@ -109,11 +186,87 @@ template<class T>T take(mm::Result<T> result) {
   if(!result){const auto& error=std::get<mm::Error>(result.state);throw std::runtime_error(error.code+": "+error.message);}
   return std::move(result).value();
 }
+void deferred_device_cancel(int cpu) {
+  using DmaResult=mm::details::DmaResult;
+  using DmaSpan=mm::details::DmaSpan;
+  struct Script {
+    std::atomic<bool> submitted{false}, confirmed{false};
+    DmaResult result=DmaResult::unavailable;
+  } state;
+  struct FakeDevice final:mm::details::SdmaCopy {
+    Script& script;
+    DmaSpan span{};
+    explicit FakeDevice(Script& value):script(value){}
+    int device()const noexcept override{return 0;}
+    bool local_controller()const noexcept override{return true;}
+    void submit(std::span<const DmaSpan> batch,std::chrono::steady_clock::time_point)noexcept override {
+      if(batch.size()!=1)std::terminate();
+      span=batch.front();
+      script.submitted.store(true,std::memory_order_release);
+    }
+    std::optional<DmaResult> query()noexcept override {
+      if(!script.confirmed.load(std::memory_order_acquire))return {};
+      if(script.result==DmaResult::completed)
+        std::memcpy(span.destination,span.source,span.bytes);
+      return script.result;
+    }
+  };
+  auto progress=std::make_shared<ProgressExecutor>(ProgressExecutor::Options{cpu,1,0});
+  collective::CopyEngine engine;
+  engine.sdma_min_bytes=1;
+  engine.dma_devices={0,1};
+  Options policy;
+  const auto line=static_cast<int64_t>(vecops::platform::isolation().line_bytes);
+  collective::CopyShape strided(Layout{{2,line},{2*line,1},1},policy);
+  check(!engine.qualifies_dma_shape(strided,0,policy,0,8));
+  check(!engine.qualifies_dma_shape(strided,1,policy,0,1));
+  check(engine.qualifies_dma_shape(strided,1,policy,0,2));
+  policy.sdma_min_strided_run_bytes=0;
+  check(!engine.qualifies_dma_shape(strided,1,policy,0,2));
+  const auto reset=[&] {
+    state.confirmed.store(false,std::memory_order_relaxed);
+    state.submitted.store(false,std::memory_order_relaxed);
+    engine.dma=collective::SdmaProgress::bind(std::make_unique<FakeDevice>(state),progress);
+  };
+  const auto release=[&] {
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+    while(!state.submitted.load(std::memory_order_acquire)) {
+      check(std::chrono::steady_clock::now()<deadline);
+      std::this_thread::yield();
+    }
+    state.confirmed.store(true,std::memory_order_release);
+  };
+  std::array<char,64> source{}, output{};
+  source.fill(9);
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+  const collective::DmaRegion region{output.data(),source.data(),source.size(),{},{}};
+  Statistics stats;
+  reset();
+  engine.dma_regions.push_back(region);
+  engine.start_dma(deadline);
+  check(output.front()==0);
+  release();
+  engine.cancel_dma(stats,{});
+  check(stats.sdma_fallbacks==1 && !engine.dma && output.front()==0 && engine.dma_regions.empty());
+
+  reset();
+  state.result=DmaResult::completed;
+  engine.dma_regions.push_back(region);
+  engine.start_dma(deadline);
+  check(output.front()==0);
+  release();
+  engine.finish_dma(stats,{},collective::CopyEngine::DmaCompletion::deferred);
+  check(output==source && stats.sdma_bytes==source.size() && stats.sdma_batches==1 &&
+        stats.sdma_deferred_bytes==source.size() && stats.sdma_deferred_batches==1);
+}
 void worker(int rank,Bootstrap* store,const std::string& directory) {
   size_t phase=0;
   Exchange exchange=[&](const std::string& value) {
-    check(phase<phases && value.size()<1024);
-    auto& record=store->values[rank][phase];std::memcpy(record.value,value.c_str(),value.size()+1);
+    check(phase<phases);
+    auto& record=store->values[rank][phase];
+    check(value.size()<=sizeof(record.value));
+    record.bytes=value.size();
+    std::memcpy(record.value,value.data(),value.size());
     record.ready.store(1,std::memory_order_release);
     std::vector<std::string> values;
     auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
@@ -122,7 +275,8 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
         if(std::chrono::steady_clock::now()>deadline)throw std::runtime_error("test bootstrap timeout");
         std::this_thread::yield();
       }
-      values.emplace_back(store->values[peer][phase].value);
+      const auto& completed=store->values[peer][phase];
+      values.emplace_back(completed.value,completed.bytes);
     }
     ++phase;return values;
   };
@@ -152,10 +306,13 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   };
   options.replica_levels={{0,0,1},{0,1,2}};options.copy_levels={1,1};
   options.threads=4;
+  std::vector<uint32_t> copy_lanes;
   VecopsThreadPoolV1 executor{};
   executor.abi_major=VECOPS_THREAD_POOL_ABI_MAJOR;
   executor.struct_size=sizeof(executor);
-  executor.parallel_for=[](void*,uint32_t lanes,void* payload,VecopsParallelTaskFn task,VecopsError*) -> int {
+  executor.context=&copy_lanes;
+  executor.parallel_for=[](void* context,uint32_t lanes,void* payload,VecopsParallelTaskFn task,VecopsError*) -> int {
+    static_cast<std::vector<uint32_t>*>(context)->push_back(lanes);
     std::vector<std::thread> workers;
     for(uint32_t lane=1;lane<lanes;++lane)workers.emplace_back([=]{task(payload,lane,lanes);});
     task(payload,0,lanes);
@@ -207,7 +364,15 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     auto publication=cold->prepare(broadcast);
     std::array<uint8_t,17> small{};if(!rank)small.fill(73);
     const void* small_in[]{small.data()};void* small_out[]{small.data()};
+    auto copy_before=cold->statistics().copy_bytes;
     publication->execute(small_out,small_in);for(auto byte:small)check(byte==73);
+    check(cold->statistics().copy_bytes-copy_before==small.size()*(rank==0?2:1));
+    std::array<uint8_t,17> separate{};
+    void* separate_out[]{separate.data()};
+    copy_before=cold->statistics().copy_bytes;
+    publication->execute(separate_out,small_in);
+    for(auto byte:separate)check(byte==73);
+    check(cold->statistics().copy_bytes-copy_before==small.size()*(rank==0?2:1));
     const size_t bytes=page*4+17;
     Specification flat;flat.operation=Operation::AllGather;
     flat.inputs={Layout{{static_cast<int64_t>(bytes)},{1},1}};
@@ -294,6 +459,7 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     check(snapshot.roots.empty() && snapshot.grants.empty());
     check(snapshot.groups.front().committed_bytes==0 && snapshot.groups.front().pending_bytes==0);
   }
+  options.small_copy=SmallCopyChunks{96,32};
   auto comm=Communicator::create(rank,ranks,options,exchange,&executor);
   // This CPU-only hardware fixture leaves the threshold unset. Automatic
   // discovery must leave SDMA disabled without a bound device.
@@ -303,6 +469,20 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   // space is sparse until a registered route actually requires its segment.
   const auto initial_charge=charged();exchange("initial-source-roots-observed");
   check(initial_charge==ranks*options.initial_capacity);
+  for (int64_t bytes : {96, 97}) {
+    Specification broadcast;
+    broadcast.operation=Operation::Broadcast;
+    broadcast.inputs=broadcast.outputs={Layout{{bytes},{1},1}};
+    auto plan=comm->prepare(broadcast);
+    std::vector<uint8_t> source(bytes,rank==0?42:0), destination(bytes,0);
+    const void* input[]{source.data()};
+    void* output[]{destination.data()};
+    copy_lanes.clear();
+    plan->execute(output,input);
+    const std::vector<uint32_t> expected(bytes==96?(rank==0?2:1):0,3);
+    check(copy_lanes==expected);
+    check(std::all_of(destination.begin(),destination.end(),[](uint8_t x){return x==42;}));
+  }
   // Three ranks, independent pointer rebinding, non-vector tails, empty and
   // single rows, canary padding, and unsupported large-run fallback.
   for(int run:{16,17,32,192,256,512})for(int rows:{0,1,13}) {
@@ -328,6 +508,25 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     }
   }
   check(comm->statistics().row_copy_calls>0);
+  {
+    constexpr int count=65539;
+    Specification partial_sum;
+    partial_sum.operation=Operation::SumFloat32;
+    partial_sum.inputs={Layout{{count},{1},sizeof(float)}};
+    partial_sum.outputs=partial_sum.inputs;
+    auto reduction=comm->prepare(partial_sum);
+    std::vector<float> values(count, rank==0?1e20f:rank==1?-1e20f:3.0f);
+    std::vector<float> result(count+2,-5.0f);
+    const void* source[]{values.data()};
+    void* target[]{result.data()+1};
+    for(bool resident:{false,true}) {
+      if(resident)on_team([&](const auto& team){reduction->execute_on_team(target,source,team);});
+      else reduction->execute(target,source);
+      check(result.front()==-5.0f && result.back()==-5.0f);
+      for(auto i=1;i<=count;++i)check(result[i]==3.0f);
+      std::fill(result.begin()+1,result.end()-1,0.0f);
+    }
+  }
   std::array<float,17> input;input.fill(rank+1);
   Specification spec;spec.operation=Operation::AllGather;
   spec.inputs={Layout{{17},{1},4}};spec.outputs.assign(ranks,spec.inputs[0]);
@@ -347,14 +546,6 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   } catch(const ExchangeCapacityError& error) {
     const std::string text=error.what();
     check(text.find("backing admission")!=std::string::npos && text.find("rank 0")!=std::string::npos);
-  }
-  try {
-    (void)comm->prepare_exchange(64ULL<<20,1,PagePlacement::Source,PageExchangeKind::AllGather,{},true);
-    check(false);
-  } catch(const ExchangeCapacityError&) {
-    check(false);
-  } catch(const std::runtime_error& error) {
-    check(std::string(error.what()).find("publication backing is too small")!=std::string::npos);
   }
   try {
     (void)comm->prepare_exchange(17*sizeof(float),1,PagePlacement::Source,PageExchangeKind::AllGather,
@@ -405,6 +596,128 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   comm->close();exchange("all-roots-refunded");
   check(charged()==0);
   try{comm->prepare(spec);check(false);}catch(const std::runtime_error&){}
+  for(auto op:{Operation::AllToAll,Operation::AllGather}) {
+    // Keep actual graph-planned backing through a delayed push or through
+    // materialization from peer/replica pages, including graph reuse.
+    const bool gather=op==Operation::AllGather;
+    auto split=Communicator::create(rank,ranks,options,exchange,&executor);
+    const Layout layout{{17},{1},sizeof(float)};
+    Specification deferred_spec;
+    deferred_spec.operation=op;
+    deferred_spec.inputs.assign(gather?1:ranks,layout);
+    deferred_spec.outputs.assign(ranks,layout);
+    auto plan=split->prepare(deferred_spec,true);
+    auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
+    auto sizes=plan->workspace_sizes();
+    std::vector<mm::Allocation> allocations;
+    allocations.reserve(sizes.size());
+    CollectiveWorkspaceSite site{plan,77,std::vector<SharedWorkspaceRange>(sizes.size())};
+    for(size_t segment=0;segment<sizes.size();++segment) {
+      if(!sizes[segment])continue;
+      allocations.push_back(take(options.memory_runtime->allocate(view,mm::BackingRequest{
+          "split-test-"+std::to_string(segment),options.memory_runtime->participant(),options.payload_pool,
+          sizes[segment],page,mm::BackingMode::shareable_remappable,{}})));
+      site.ranges[segment].backing=take(allocations.back().export_backing());
+    }
+    auto workspace=split->bind_graph_workspace({site});
+    auto deferred=plan->prepare_deferred(workspace,0,77);
+    using Payload=std::array<std::array<float,17>,ranks>;
+    auto result=std::make_shared<Payload>();
+    for(int step=0;step<3;++step) {
+      struct Lease { Payload input; std::shared_ptr<Payload> output; };
+      auto lease=std::make_shared<Lease>();
+      lease->output=result;
+      for(int peer=0;peer<ranks;++peer) {
+        lease->input[peer].fill(static_cast<float>(step*100+rank*10+peer));
+        (*result)[peer].fill(-1);
+      }
+      std::weak_ptr<Lease> retained=lease;
+      std::shared_ptr<const void> owner=lease;
+      std::array<void*,ranks> destinations;
+      std::array<const void*,ranks> sources;
+      for(int peer=0;peer<ranks;++peer) {
+        destinations[peer]=(*result)[peer].data();
+        sources[peer]=lease->input[peer].data();
+      }
+      on_team([&](const auto& team){deferred->start_on_team(destinations.data(),sources.data(),team,owner);});
+      lease.reset();owner.reset();
+      check(!retained.expired());
+      check(split->statistics().calls==static_cast<uint64_t>(step));
+      for(int peer=0;peer<ranks;++peer) {
+        const float expected=gather?static_cast<float>(step*100+peer*10):-1;
+        check(std::ranges::all_of((*result)[peer],[&](float value){return value==expected;}));
+      }
+      try{workspace->close();check(false);}catch(const std::runtime_error& error){
+        check(std::string(error.what()).find("incomplete collective publication")!=std::string::npos);
+      }
+      try{split->close();check(false);}catch(const std::runtime_error& error){
+        check(std::string(error.what()).find("incomplete collective publication")!=std::string::npos);
+      }
+      if(step==2) {
+        deferred->cancel();
+        deferred->cancel();
+        check(retained.expired() && split->statistics().calls==2);
+        break;
+      }
+      if(rank==1)std::this_thread::sleep_for(std::chrono::milliseconds(3));
+      on_team([&](const auto& team){deferred->wait_on_team(team);});
+      check(retained.expired());
+      for(int peer=0;peer<ranks;++peer)
+        check(std::ranges::all_of((*result)[peer],[&](float value){
+          return value==step*100+peer*10+(gather?0:rank);
+        }));
+    }
+    workspace->close();
+    split->close();
+    exchange("split-workspace-closed");
+  }
+  exchange("split-collective-roots-refunded");
+  check(charged()==0);
+
+  {
+    // A graph-resident reducer keeps result shards separate from the peer
+    // input publications. It must preserve each rank's FP32 add order.
+    auto graph_comm=Communicator::create(rank,ranks,options,exchange,&executor);
+    const size_t count=65539;
+    Specification sum;
+    sum.operation=Operation::SumFloat32;
+    sum.sum_publication_tasks=1;
+    sum.inputs={Layout{{static_cast<int64_t>(count)},{1},sizeof(float)}};
+    sum.outputs=sum.inputs;
+    auto plan=graph_comm->prepare(sum,true);
+    const auto sizes=plan->workspace_sizes();
+    check(sizes.size()==ranks+1 && sizes.front() && sizes[rank+1]);
+    check(std::ranges::count_if(sizes,[](size_t size){return size!=0;})==2);
+    auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
+    CollectiveWorkspaceSite site{plan,89,std::vector<SharedWorkspaceRange>(sizes.size())};
+    for(size_t segment=0;segment<sizes.size();++segment) {
+      if(!sizes[segment])continue;
+      auto block=take(options.memory_runtime->allocate(view,mm::BackingRequest{
+          "sum-graph-"+std::to_string(segment),options.memory_runtime->participant(),options.payload_pool,
+          sizes[segment],page,mm::BackingMode::shareable_remappable,{}}));
+      site.ranges[segment].backing=take(block.export_backing());
+    }
+    auto workspace=graph_comm->bind_graph_workspace({site});
+    site.ranges.clear();
+    std::vector<float> input(count+2,-5.0f), output(count+2,-5.0f);
+    for(int replay=0;replay<5;++replay) {
+      auto value=[&](size_t index){return static_cast<float>((index%103)+127*replay);};
+      for(size_t i=0;i<count;++i)input[i+1]=rank==0?1e20f:rank==1?-1e20f:value(i);
+      auto& target=replay%2?input:output;
+      const void* sources[]={input.data()+1};
+      void* destinations[]={target.data()+1};
+      on_team([&](const auto& team){
+        plan->execute_on_team(destinations,sources,team,nullptr,89,workspace.get(),0);
+      });
+      for(size_t i=0;i<count;++i)check(target[i+1]==value(i));
+      check(target.front()==-5.0f && target.back()==-5.0f);
+    }
+    check(graph_comm->statistics().copy_bytes==5*2*count*sizeof(float));
+    workspace->close();
+    graph_comm->close();
+  }
+  exchange("sum-graph-workspace-roots-refunded");
+  check(charged()==0);
   // A shared planning failure can abort every otherwise idle group. Staggered
   // cleanup must await stopped acknowledgements rather than reject the abort
   // flags and leak named physical roots. Exercise page aliases as well.
@@ -449,7 +762,10 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
 int main(int argc,char** argv) {
   (void)argc;
   try {
+    deferred_device_cancel(-1);
+    deferred_device_cancel(sched_getcpu());
     replica_routing();
+    packed_all_to_all_routing();
     copy_boundaries(detail::copy_backend());
     copy_boundaries(detail::portable::backend());
 #if defined(VECOPS_TEST_COMM_COPY_AVX2)

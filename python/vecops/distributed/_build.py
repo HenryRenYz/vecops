@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import importlib.util
+import json
 import os
 import platform
 from pathlib import Path
@@ -56,24 +57,24 @@ def load():
   from vecops._cache_lock import file_lock
   sdk, _ = _sdk()
   checkout = Path(__file__).resolve().parents[3]
-  if (checkout/'include/vecops/comm/Communication.h').is_file():
-    sdk = checkout
-  source = Path(__file__).with_name('_torch.cpp')
-  core = sdk / 'src/comm/Communication.cpp'
-  if not core.exists():
-    core = Path(__file__).with_name('_core.cpp')
-  header = sdk / 'include/vecops/comm/Communication.h'
-  copy_source = sdk / 'src/comm/Copy.cpp'
-  if not copy_source.exists():
-    copy_source = Path(__file__).with_name('_copy.cpp')
-  copy_dispatch = sdk / 'src/comm/CopyDispatch.cpp'
-  if not copy_dispatch.exists():
-    copy_dispatch = Path(__file__).with_name('_copy_dispatch.cpp')
-  slot_source = sdk / 'src/comm/MpiSharedSlot.cpp'
-  if not slot_source.exists():
-    slot_source = Path(__file__).with_name('_mpi_slot.cpp')
-  mpi_replay = Path(__file__).with_name('_mpi_replay.cpp').read_bytes()
-  mpi_slot = slot_source.read_bytes()
+  source_root = checkout if (checkout/'src/comm/Sources.json').is_file() else sdk/'comm-native'
+  include = checkout/'include' if source_root == checkout else sdk/'include'
+  manifest = (source_root/'src/comm/Sources.json').read_bytes()
+  sources = json.loads(manifest)
+  mpi_wrapper = os.environ.get('VECOPS_COMM_MPI_CXX')
+  mpi_flags = []
+  if mpi_wrapper:
+    wrapper = shutil.which(mpi_wrapper)
+    if wrapper is None:
+      raise RuntimeError('VECOPS_COMM_MPI_CXX does not name an executable MPI wrapper')
+    options = shlex.split(subprocess.check_output([wrapper, '-show'], text=True))
+    if len(options) < 2:
+      raise RuntimeError('MPI wrapper did not report its compiler and options')
+    mpi_flags = options[1:]
+  native_sources = (*sources['core'], *sources['torch'], *(sources['mpi'] if mpi_wrapper else ()))
+  copy_source, = sources['copy']
+  source_files = tuple((name, (source_root/name).read_bytes())
+                       for name in (*native_sources, *sources['private_headers'], copy_source))
   arch = platform.machine().lower()
   variants = [('portable', ['-DCPU_CAPABILITY_GENERIC=1'])]
   if arch in {'x86_64','amd64'}:
@@ -81,21 +82,22 @@ def load():
                  ('avx512',['-mavx512f','-mavx512bw','-mavx512vl','-mavx512dq','-mavx512cd'])]
   elif arch in {'aarch64','arm64'}:
     variants += [('sve',['-march=armv8-a+sve'])]
-  headers = tuple((str(p.relative_to(sdk/'include')), p.read_bytes())
-                  for p in sorted((sdk/'include').rglob('*')) if p.is_file())
+  headers = tuple((str(p.relative_to(include)), p.read_bytes())
+                  for p in sorted(include.rglob('*')) if p.is_file())
   compiler = shlex.split(os.environ.get('VECOPS_COMM_CXX') or os.environ.get('CXX') or 'g++')
   compiler[0] = shutil.which(compiler[0]) or compiler[0]
   memory_library = _resolve_memory_library(sdk, _C.__file__, os.environ.get('VECOPS_MEMORY_LIBRARY'))
   memory_archive = memory_library.read_bytes()
+  core_library = sdk/'lib/libvecops.a'
+  if not core_library.is_file():
+    core_library = memory_library.with_name('libvecops.a')
+  core_archive = core_library.read_bytes()
   compile_flags = shlex.split(os.environ.get('VECOPS_COMM_CXXFLAGS', os.environ.get('CXXFLAGS', '')))
   link_flags = shlex.split(os.environ.get('VECOPS_COMM_LDFLAGS', os.environ.get('LDFLAGS', '')))
-  copy_text, dispatch_text = copy_source.read_bytes(), copy_dispatch.read_bytes()
-  identity = (source.read_bytes(), core.read_bytes(), header.read_bytes(),
-              (sdk/'include/vecops/runtime/CallAbi.h').read_bytes(),
-              torch.__version__, torch.compiled_with_cxx11_abi(), compiler,
-              subprocess.check_output(compiler + ['--version']),
-              copy_text, dispatch_text, mpi_slot, mpi_replay, variants, headers, compile_flags, link_flags,
-              hashlib.sha256(memory_archive).hexdigest())
+  identity = (manifest, source_files, headers, torch.__version__, torch.compiled_with_cxx11_abi(),
+              compiler, subprocess.check_output(compiler + ['--version']), variants, compile_flags, link_flags,
+              mpi_wrapper, mpi_flags,
+              hashlib.sha256(memory_archive).hexdigest(), hashlib.sha256(core_archive).hexdigest())
   key = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
   directory = default_cache_dir() / 'communication' / key
   directory.mkdir(parents=True, exist_ok=True)
@@ -104,46 +106,44 @@ def load():
     if not library.exists():
       temporary = directory / f'comm-{os.getpid()}.so'
       frozen = directory/'include/vecops'
-      (frozen/'comm').mkdir(parents=True, exist_ok=True)
-      (frozen/'runtime').mkdir(parents=True, exist_ok=True)
-      (directory/'torch.cpp').write_bytes(identity[0])
-      (directory/'core.cpp').write_bytes(identity[1])
-      (directory/'copy.cpp').write_bytes(copy_text)
-      (directory/'copy_dispatch.cpp').write_bytes(dispatch_text)
-      (directory/'mpi_slot.cpp').write_bytes(mpi_slot)
-      (directory/'mpi_replay.cpp').write_bytes(mpi_replay)
+      for relative, contents in source_files:
+        target = directory/relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
       (directory/'libvecops_memory.a').write_bytes(memory_archive)
+      (directory/'libvecops.a').write_bytes(core_archive)
       for relative, contents in headers:
         target=directory/'include'/relative
         target.parent.mkdir(parents=True,exist_ok=True)
         target.write_bytes(contents)
-      (frozen/'comm/Communication.h').write_bytes(identity[2])
-      (frozen/'runtime/CallAbi.h').write_bytes(identity[3])
       import sysconfig
       common = compiler + compile_flags + ['-std=c++20', '-O3', '-fPIC', '-pthread',
           '-DTORCH_EXTENSION_NAME=_vecops_comm',
           f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
           '-I'+str(directory/'include'), '-I'+str(directory/'include/vecops'), '-I'+sysconfig.get_path('include'),
           *['-I'+p for p in include_paths('cpu')]]
-      sources = ('torch', 'core', 'copy_dispatch', 'mpi_slot', 'mpi_replay')
-      objects = [str(directory / f'{name}.o') for name in sources]
+      objects = [str((directory/name).with_suffix('.o')) for name in native_sources]
       copies = [str(directory / f'copy-{variant}.o') for variant, _ in variants]
       defines = ['-DVECOPS_COMM_COPY_'+variant.upper()+'=1' for variant, _ in variants
                  if variant != 'portable']
+      if mpi_wrapper:
+        defines.append('-DVECOPS_COMM_HAS_MPI=1')
       command = common + ['-shared', *objects, '-o', str(temporary),
           *['-L'+p for p in library_paths('cpu')],
           *['-Wl,-rpath,'+p for p in library_paths('cpu')],
-          str(directory/'libvecops_memory.a'),
-          '-ltorch_python', '-ltorch_cpu', '-ltorch', '-lc10', '-lrt', '-ldl', *link_flags, *copies]
-      tasks = {name: common + defines + ['-c', str(directory / f'{name}.cpp'), '-o', output]
-               for name, output in zip(sources, objects)}
+          str(directory/'libvecops_memory.a'), str(directory/'libvecops.a'),
+          '-ltorch_python', '-ltorch_cpu', '-ltorch', '-lc10', '-lrt', '-ldl', *link_flags, *copies,
+          *mpi_flags]
+      tasks = {name: common + defines + (mpi_flags if name in sources['mpi'] else []) +
+                    ['-c', str(directory/name), '-o', output]
+               for name, output in zip(native_sources, objects)}
       for (variant, flags), output in zip(variants, copies):
         tasks[f'copy-{variant}'] = compiler + compile_flags + ['-std=c++20','-O3','-fPIC','-Wno-ignored-attributes',
             '-fvisibility=hidden','-fvisibility-inlines-hidden',
             f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
             '-DVECOPS_COMM_COPY_VARIANT='+variant,*flags,
             '-I'+str(directory/'include'),'-I'+str(directory/'include/vecops'),
-            '-c',str(directory/'copy.cpp'),'-o',output]
+            '-c',str(directory/copy_source),'-o',output]
       session = current_build_session()
       launcher = session.launcher_command() if session is not None and session.concurrent else []
       environment = {**os.environ, **session.compiler_environment()} if launcher else None
@@ -170,6 +170,10 @@ def load():
         temporary.unlink(missing_ok=True)
         for output in (*objects, *copies):
           Path(output).unlink(missing_ok=True)
+  return _load_library(library, key)
+
+
+def _load_library(library, key):
   spec = importlib.util.spec_from_file_location('_vecops_comm', library)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)

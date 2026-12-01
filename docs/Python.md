@@ -1926,6 +1926,9 @@ and communicator symbols. A `TemplateStore` accepts a validated identity
 chosen by the application, so it can save templates and sidecar lowering
 recipes without embedding current addresses. With that identity supplied,
 the same preparation entry point selects cold recording or warm restore.
+When a Vecops world restores a discovery continuation, every rank attempts
+symbolic regional restore before collective planning. If any rank misses,
+all ranks discard that attempt and record their regions together.
 For distributed `vecops.precompile`, pass the local `prepare_rank` and its
 ordered `prepare_exchange` together. Each rank validates and loads its native
 kernels and pending Torch bridges locally first. When every rank hits, only
@@ -2054,6 +2057,9 @@ before capture executes their operator.
 The executable uses Torch's C++ `Code`/`InterpreterState`, with direct,
 token-checked CPU `SafeKernelFunction` bindings. There is no Python node loop,
 model callback, profiling executor, fusion pass or dead-code elimination.
+Each process loads an already published executor directly. If its cache entry
+is missing, the builder rechecks under the publication lock and atomically
+publishes the compiled library.
 Void native calls and writes to externally supplied output buffers remain in
 recorded order. ATen kernels must have native packaged registration evidence;
 materialized vecops registrations and their modules remain strongly owned.
@@ -3510,14 +3516,45 @@ for the intended memory placements and worker count. With
 different engine are candidates. An optional `sdma_numa_nodes` list requires
 both endpoints' sampled Linux NUMA locations to match the calibrated set.
 In automatic mode, omitting the list uses the backend binding’s endpoint set.
-Small or strided copies and shared page borrowing retain their existing routes.
+Use `sdma_min_strided_run_bytes` for a separately calibrated minimum contiguous
+run in a strided copy. Zero disables strided SDMA. The copied rows must be
+disjoint and cache-line aligned, and a caller-driven transfer must fit its
+initial launch window. Shared page borrowing bypasses materialization.
 
-Pass `Options(sdma_progress_cpu=cpu)` or set `VECOPS_COMM_SDMA_CPU` per rank to
-run submissions and completion polling on a reserved communication CPU.
-The CPU must belong to the same engine. With no progress CPU the caller drives
-the device. Collective completion always waits for both CPU and SDMA work.
+Pass `Options(comm_cpu=cpu)` or let the launcher set `VECOPS_COMM_CPU` to
+run submissions and completion polling on the rank's communication owner.
+The CPU must be local to the selected SDMA engine. Without a reserved CPU the
+caller advances at submission, between replay kernels, and at completion.
+The rank owner visits MPI and SDMA with bounded submission quotas. The owner
+spins during replay and parks after a short idle spin in eager execution.
 `statistics()` exposes the selected device, completed SDMA batches and bytes,
 and recoverable fallback count.
+
+To use the optional MPI adapter, set `VECOPS_COMM_MPI_CXX` to the installed
+provider's MPI C++ wrapper before the communication bridge is loaded. Under an
+MPI launcher, call `vecops.distributed.mpi.initialize()` on each rank. A
+dedicated worker requires `MPI_THREAD_SERIALIZED` and a caller-driven owner
+requires `MPI_THREAD_FUNNELED`. The session owns MPI initialization and
+must finalize on the initializing thread after its process groups are
+destroyed. Graph packing and unpacking use ordinary tensor operations and
+their temporary tensors follow the graph memory plan.
+
+For applications that use the hybrid AllToAll overlay, a positive
+`mpi_hybrid_min_bytes` enables the calibrated threshold per peer for equal
+splits. Remote peers use the MPI plan. Certified host-local groups use the
+existing Vecops topology and shared-memory plan. The local and remote phases
+may execute concurrently. Set `mpi_hybrid_shm_workers` to a calibrated
+positive cap on the host-local communication team. The cap is bounded by the
+rank's existing thread budget and preserves the underlying compute provider's
+capacity. It applies only to the hybrid host-local groups.
+All MPI ranks agree on the collective routing settings before creating those
+groups. Leave the threshold unset until it has been calibrated for the
+relevant workload and provider.
+
+`mpi_compute_reduce_min_bytes` can select copy transport plus compute-team
+FP32 SUM when calibrated for a provider that reduces on its MPI caller.
+The temporary receive tensor follows the graph memory plan. The summation
+order may differ from the provider's direct AllReduce.
 
 The optional adapter links `libvecops_memory.a`. By default it first checks the
 selected SDK's `lib`, then `_sdk/lib` beside the active `vecops._C` extension.
@@ -3565,6 +3602,25 @@ an unresolved resource remains, discard the hierarchy conservatively. Crossing
 valid cuts and unprovable routes retain the flat candidate and report
 `missing_facts`; local deferral does not manufacture their intersections.
 
+An optional `communication.all_to_all` table calibrates shared-memory copy
+concurrency. `fabric_rule` names an opaque rule in the active memory resource
+graph. The policy compares directed remote peer and lane pressure against its
+measured floors. An eligible packed push restricts destination peers per wave.
+An eligible packed pull restricts the copy lanes within the existing team.
+The optional `payload_service_rule` qualifies both services of every payload
+pool. The supplied CPU calibration applies to the measured DDR service.
+Size windows match bytes per peer. A missing route, an unmatched size or a
+group below the measured pressure uses full copy concurrency. Existing
+materialized AllToAll uses the same planner when the policy explicitly sets
+`staged = true`. The supplied LX2 calibration covers the one-copy lease paths.
+
+Packed `PageExchange` can copy from a private contiguous tensor into a
+destination lease with `push_from`, or publish a filled source lease and copy
+into a private contiguous tensor with `pull_into`. The push consumer must
+retire the lease after its last reader. Both helpers are eager resident-team
+calls. Graph replay can adopt stable page aliases when its preparation proves
+the interval and ownership required by the shared-page protocol.
+
 For a known materialized AllGather layout, cold graph preparation obtains final
 placement from its materialized `PreparedProgram`, or observes fixed external
 CPU pages through `Runtime.observe_external`. Dynamic invocation inputs remain
@@ -3590,6 +3646,17 @@ relay threshold remains independent; to measure small copy candidates use
 `relay_threshold_bytes=0` in both tuning and deployment policy.
 
 Empirical calibration may replace the reference cost comparison.
+
+The same matched communication profile can select a sharded FP32 SUM for an
+exact packed payload size. A case such as
+`{"key":"sum/7864320","selected":8}` selects owner shards and caps the input
+publication at eight local copy tasks. This count applies only to the SUM
+input. Each rank reduces its own contiguous shard in rank order and publishes
+it in a separate MemoryRuntime-managed result segment. The result sizes and
+lifetimes are part of the graph workspace when a graph binds the plan. With
+no matching SUM case, the replicated reduction remains the default. Author
+SUM cases from measurements on the profile's participating ranks, CPU grants
+and transport build.
 
 The memory runtime's optional TOML overlay is separate from communication's
 consumer-specific calibration. `native.open_runtime(hardware_file,
@@ -3697,7 +3764,13 @@ and destination-placed outputs under native graph replay, including reuse=1/4.
 A synchronization-only microbenchmark cannot establish the benefit of aliases.
 
 Additional policy keys are `initial_capacity_bytes`, `chunk_bytes`, `timeout_ms`,
-`copy_schedule` and `early_snapshot`. Unknown keys, including old hardware
+`copy_schedule` and `early_snapshot`. A calibrated `[communication.small_copy]`
+table takes positive integer `max_bytes` and `chunk_bytes`. Prepared collectives
+use that chunk size for generic CPU copy jobs whose logical byte count is at
+or below the limit. Larger jobs use `communication.chunk_bytes`. The limit
+applies to each copy job, including ragged peer copies and relay segments.
+Row-owned copies, dedicated reduction work and SDMA retain their own scheduling.
+Unknown keys, including old hardware
 hierarchy sections, are rejected. Actual page placement and permissions belong
 to `MemoryRuntime` and its Linux backend. `Options.threads` selects participating
 lanes in the existing vecops native pool, not a second communication pool.
@@ -3729,13 +3802,24 @@ receive tensor. Send submission snapshots the input and receive wait
 materializes the output. Graph replay and borrowed receive views require
 additional lifetime support.
 
+An optional `[communication.p2p_add]` table with positive `max_bytes` and
+`chunk_bytes` calibrates the recognized FP32 graph producer
+`torch.add(left, right, out=slot)`. For prepared payloads up to the limit, the
+existing compute pool writes disjoint ranges directly into the shared slot.
+The chunk determines the number of participating lanes, bounded by the pool's
+capacity. Publication follows completion of all lanes. Other producers and
+unconfigured edges use the regular Torch operation.
+
 Standard c10d operations include CPU strided AllGather/AllToAll, contiguous
 single-tensor variants, broadcast, barrier, ragged gather through
 `all_gatherv_into_tensor`, and FP32 SUM all-reduce. Local strided outputs cannot
 overlap internally, and distinct output regions must be disjoint. Wire dtype,
 counts and sequence are validated across ranks. Inputs may alias outputs because
-publication completes before materialization. All outputs remain private,
-materialized tensors: hints never authorize shared aliases.
+publication completes before materialization. A single-rank CPU AllToAll
+copies contiguous disjoint spans directly. An identical input and output needs
+no copy. Partially overlapping and strided views continue to use a staging
+buffer. All outputs remain private, materialized tensors: hints never authorize
+shared aliases.
 `all_gatherv_to` selects which ranks materialize the joined tensor. All ranks
 publish their shard and ranks outside the receiver list pass an empty output.
 `broadcast_metadata` parks readers in the rendezvous store until small JSON
@@ -3816,10 +3900,22 @@ capacity growths and copied bytes. The initial implementation limits each group
 to 256 ranks and 1024 distinct cached plans. Groups are serialized; concurrent
 execution of one prepared instance is rejected. Errors poison the communicator
 and wake waiting peers; process loss is detected by the group timeout. Per-Work
-finite timeout overrides and multi-host transport are unsupported. The
-communication queue progresses at wait; an optional SDMA thread handles
-device progress within each active copy phase. Cold initialization uses a Torch Store; the hot payload and control
+finite timeout overrides and multi-host transport are unsupported by SHM.
+Its collective progresses at wait and enlists the rank communication owner
+for eligible SDMA copies. Cold initialization uses a Torch Store. The hot payload and control
 protocol use shared mappings and acquire/release atomics, without Store traffic.
+
+For eligible graph collectives, the compiler can start publication before
+independent local work and leave the device copy in flight. Publication may
+need peer arrivals, so the compiler keeps it at the caller's wait when the
+earlier position crosses a peer wait. The planned workspace enables the split
+only when every participant's graph permits it.
+
+Prepared SHM graph collectives bind graph-planned publication and relay
+storage for each site. A prepared session or standalone replay closes those
+mappings collectively with its graph resources. The arrival edge orders
+reuse within one participant group, including repeated replay. Early source
+snapshots preserve their separate completion edge.
 
 ### Explicit borrowing and page aliases
 
@@ -3855,8 +3951,8 @@ consist of regularly interleaved page-aligned stripes. With destination-owned
 pages the producer writes each destination's block directly, and the consumer
 reads local backing. With source-owned pages the producer writes local backing
 and the consumer reads through peer mappings. Preparation reports the failing rank and phase.
-Only explicit backing-capacity rejection permits automatic copy fallback.
-Geometry, permission and other preparation errors propagate.
+Geometry, permission and capacity errors during admission of the chosen plan
+propagate to every participant.
 
 `VECOPS_SHARED_PAGE_PROFILE` supplies measured producer-to-consumer samples for
 an exact case. The case binds native binaries, layouts, routing and placements.
@@ -3864,11 +3960,14 @@ Use `with vd.calibration_scope("attention-reshard"):` at capture time to
 distinguish regions that run identical kernels and collective layouts but have
 different readiness or contention. Stable scope names also distinguish logical
 collective sites during preparation and replay. They grant no alias permissions.
-Admission also checks the lease lifetime, owner placement and available backing
-capacity. For a finalized communicator, a nonoverlapping exchange can borrow
-its existing publication backing. Begin acquires the prior collective's
-completion and retire waits for all peer readers before releasing it to the
-ordinary collective path. This avoids adding another HBM allocation.
+The graph selects a route before backing admission. It keeps one owned range
+and binds the other logical storage to peer aliases. A same-group barrier
+after every last reader can cover the last-reader edge. Otherwise the graph
+emits a last-reader rendezvous. That edge orders the next use of the physical
+range, including the next replay's first write. Automatic lowering therefore
+needs no begin phase. A standalone replay's `close()` and model session close
+unbind derived mappings before releasing their backing. Explicit eager
+PageExchange still uses its slot lifetime contract.
 Set `VECOPS_SHARED_PAGE_AUDIT` to an output prefix to inspect candidate
 and admission decisions. With auditing enabled, `VECOPS_SHARED_PAGE_CALIBRATE`
 selects `copy`, `source`, or `destination` for a controlled measurement.
@@ -4479,9 +4578,14 @@ The private discovery recipe adapter serializes JSON schemas, source/compiler
 attestations and storage-free arguments. Its application must separately attest
 model code/structure, inputs and control configuration and agree on hits across
 all participating ranks. Restoring a recipe revalidates compiler, vector state
-and source dependencies. Address-free metadata tapes can also be restored under
-strict FakeTensorMode. Input-dependent initializer values still execute at real
-replay; post-lowering output slot geometry is cached, never output payloads.
+and source dependencies. On a complete CPU template hit, a prepared session may
+opt in with `SessionPolicy.address_only_template_restore` when the application
+has disabled Torch compilation. The restore creates temporary address-only
+views for checking shape, strides, offsets and aliases, then binds the actual
+runtime resources. If any VecOps rank cannot restore its template, all ranks
+discard their tentative state and return to strict FakeTensorMode capture.
+Input-dependent initializer values execute during real replay. Templates
+contain post-lowering output slot geometry and exclude output payloads.
 Identical complete compiler policies share one frozen snapshot only within a
 single declaration restoration. A build session also shares normalized header
 search paths for equivalent include policies and resolves them again at each

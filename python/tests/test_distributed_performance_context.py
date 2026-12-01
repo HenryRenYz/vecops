@@ -100,6 +100,32 @@ def test_legacy_profile_without_hardware_is_rejected(tmp_path,evidence):
   with pytest.raises(ValueError,match='schema'):tuning.load_profile(path,live)
 
 
+def test_sum_schedule_uses_a_matching_group_profile(tmp_path,evidence,monkeypatch):
+  from vecops.distributed import _routing
+  live,facts=evidence
+  path=tmp_path/'profile.json'
+  value=_profile(path,live,facts)
+  value['cases'].append({'key':'sum/7864320','selected':8})
+  path.write_text(json.dumps(value))
+  routes,_=tuning.load_profile(path,value['context'])
+  installed=[]
+  backend=SimpleNamespace(configure_routes=lambda modes,sums:installed.append((modes,sums)))
+  monkeypatch.setattr(_routing,'for_backend',lambda _backend:None)
+  _routing.install_profiles(backend,routes)
+  assert installed==[({'materialization':[1]},{7864320:8})]
+  with pytest.warns(RuntimeWarning,match='stale'):
+    stale,_=tuning.load_profile(path,{**value['context'],'threads':[2,2]})
+  assert not stale
+
+
+@pytest.mark.parametrize(('key','selected'),[
+    ('sum/0',8),('sum/07',8),('sum/7',8),('sum/8',True),
+    ('sum/8',[1]),('sum/8',0),('sum/8',2**32)])
+def test_sum_schedule_requires_aligned_bytes_and_positive_task_limit(key,selected):
+  with pytest.raises(ValueError,match='FP32 SUM'):
+    tuning._profile_routes({'cases':[{'key':key,'selected':selected}]})
+
+
 def test_stable_cpu_identity_ignores_live_clock_but_tracks_firmware(monkeypatch):
   values={'/proc/cpuinfo':'''processor : 0
 vendor_id : test-vendor
@@ -176,6 +202,7 @@ def test_lifetime_registry_survives_wrapper_reconstruction_and_write(tmp_path,mo
     def set(self,key,value):self.rows[key]=value.encode()
     def get(self,key):return self.rows[key]
   planner=SimpleNamespace(lifetime=SimpleNamespace(alive=True),rank=0,size=2,store=Store(),
+    publication=SimpleNamespace(roots={}),
     compiler=SimpleNamespace(topology=RoutingTopology(((0,1),),'reference')))
   monkeypatch.setattr(_routing,'_registry',{123:planner})
   monkeypatch.setattr(tuning,'_local_performance_facts',lambda *args:facts[0])

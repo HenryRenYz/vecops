@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+# CPU SHM copy calibration from topology-qualified jobs 2308452 and 2308494.
+# Matching the memory graph resource rule is required for tuning.
+schema = "communication-policy/0.1"
+
+[communication]
+algorithm = "auto"
+sdma_min_bytes = 0
+
+[communication.all_to_all]
+fabric_rule = "socket_link"
+payload_service_rule = "ddr"
+min_remote_peers = 6
+min_lane_pressure = 224
+push_min_bytes = 2097152
+push_max_bytes = 3145728
+push_wave_peers = 1
+pull_min_bytes = 2097152
+pull_lane_numerator = 2
+pull_lane_denominator = 3

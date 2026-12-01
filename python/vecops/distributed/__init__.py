@@ -35,6 +35,11 @@ def _payload_runtime():
   consumers=[agent.id for agent in view.graph.agents if agent.id in view.executable_agents
              and 'host_load_store' in agent.capabilities]
   if not consumers:raise ValueError('CPU communication requires an executable host_load_store agent')
+  bindings=native.describe_bindings()
+  cpu_nodes={binding.labels['os_numa'] for binding in bindings
+             if binding.backend=='linux_cpu' and binding.object in consumers and 'os_numa' in binding.labels}
+  pool_nodes={binding.object:binding.labels['os_numa'] for binding in bindings
+              if binding.backend=='linux_numa' and 'os_numa' in binding.labels}
   context=value('CostContext',view_epoch=view.epoch,execution_slots=view.execution_slots,active=[],
                 include_preparation=False)
   choices=[]
@@ -59,7 +64,9 @@ def _payload_runtime():
         else:
           unknown|=estimate.quality==module.CostQuality.incomplete or bool(estimate.missing_facts)
           cost+=estimate.total_us
-    choices.append(((unknown,cost,index),pool.id,page))
+    # Discovery can expose equally uncalibrated pools on every NUMA node.
+    # Prefer the rank's CPU locality when the access-cost evidence is equal.
+    choices.append(((unknown,cost,pool_nodes.get(pool.id) not in cpu_nodes,index),pool.id,page))
   if not choices:raise ValueError('no runtime pool supports shared communication page aliases')
   _,pool,page=min(choices)
   return runtime,pool,page
@@ -87,13 +94,16 @@ def _create(dist_options, pg_options=None):
   rank, size = dist_options.group_rank, dist_options.group_size
   store = dist_options.store
   extension = load()
-  threads = options.threads or int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads()))
-  if threads < 1:
+  pool_threads = options.threads or int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads()))
+  if pool_threads < 1:
     raise ValueError('vecops communication threads must be positive')
+  threads = min(pool_threads, options._team_thread_limit or pool_threads)
   policy = platform.communication
   from .tuning import context, load_profile, runtime_signature
   from .compiler import rank_facts, CommunicationCompiler
   from ._shared_lowering import profile_manifest
+  from ._progress import communication_cpu, progress_context
+  comm_cpu = communication_cpu(options.comm_cpu)
   try:
     shared_profile, shared_digest = profile_manifest()
     shared_error = None
@@ -102,6 +112,7 @@ def _create(dist_options, pg_options=None):
   local = {'resources':rank_facts(runtime,payload_pool,threads), 'host': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
            'platform': platform.fingerprint, 'binary': extension.build_id,
            'threads':threads, 'runtime':runtime_signature(),
+           'communication_cpu':comm_cpu,
            'payload_pool':payload_pool,'payload_page':payload_page,
            'capacity_authority':runtime.native.capacity_authority(),
            'calibration':bool(policy.get('calibration')),
@@ -153,9 +164,16 @@ def _create(dist_options, pg_options=None):
     from vecops._torch_pool import address
     pool_address = int(address().value)
   else:
-    pool_address = int(_C.native_thread_pool_address(threads))
+    # The native provider fixes its capacity at the first call.
+    # A smaller communication team must not shrink the process compute pool.
+    pool_address = int(_C.native_thread_pool_address(pool_threads))
   sdma_min_bytes = policy.get('sdma_min_bytes')
-  sdma_cpu = int(os.environ.get('VECOPS_COMM_SDMA_CPU', options.sdma_progress_cpu)) if sdma_min_bytes != 0 else -1
+  sdma_configured = sdma_min_bytes != 0 and any(
+      binding.backend == 'linux_sdma' and binding.object in runtime.view().executable_agents
+      for binding in runtime.native.describe_bindings())
+  progress = progress_context(comm_cpu) if sdma_configured else None
+  chunk_overrides = {key: (band['max_bytes'], band['chunk_bytes'])
+                     for key in ('small_copy', 'p2p_add') if (band := policy.get(key)) is not None}
   backend = extension.Backend(store, rank, size, timeout, threads,
       pool_address, runtime.native.export_bridge(), payload_pool, groups,
       int(policy.get('initial_capacity_bytes', 1 << 20)),
@@ -164,14 +182,14 @@ def _create(dist_options, pg_options=None):
       bool(levels),
       levels, modes,
       policy.get('copy_schedule','auto')!='peer', bool(policy.get('early_snapshot',False)),
-      sdma_min_bytes, sdma_cpu, policy.get('sdma_cross_engine_only', True),
-      policy.get('sdma_numa_nodes', []))
+      sdma_min_bytes, policy.get('sdma_min_strided_run_bytes'),
+      progress, policy.get('sdma_cross_engine_only', True),
+      policy.get('sdma_numa_nodes', []), policy.get('all_to_all'),
+      **chunk_overrides)
   backend.payload_page=payload_page
   from ._routing import install, for_backend
-  install(backend,compiler,store,rank,size,policy)
+  install(backend,compiler,store,rank,size,policy,authority=local["capacity_authority"],page=payload_page)
   shared_planner=for_backend(backend)
-  shared_planner.publication_authority=local["capacity_authority"]
-  shared_planner.publication_page=payload_page
   shared_planner.shared_profile=shared_profile
   shared_planner.shared_audit=local['shared_page_audit']
   shared_planner.shared_measure=local['shared_page_measure']
@@ -189,7 +207,7 @@ def _create(dist_options, pg_options=None):
     import hashlib
     try:
       routes, digest = load_profile(path, profile_context(backend))
-      if any(len(route)!=(len(levels) or 1) for route in routes.values()):
+      if any(len(route)!=(len(levels) or 1) for key,route in routes.items() if not key.startswith('sum/')):
         raise ValueError('calibrated route level count differs from generated resource partitions')
       status = {'digest':digest, 'routes':hashlib.sha256(
           json.dumps(routes,sort_keys=True).encode()).hexdigest(), 'error':None}
@@ -234,8 +252,8 @@ def statistics(group=None):
     result['routing']={'partitions':[list(p) for p in compiler.compiler.topology.partitions],
       'quality':compiler.compiler.topology.quality,'missing_facts':list(compiler.compiler.topology.missing_facts),
       'synchronization':compiler.synchronization,'plans':compiler.records}
-    if compiler.publication_last is not None:
-      result['read_only_publication']=dict(compiler.publication_last)
+    if compiler.publication.last is not None:
+      result['read_only_publication']=dict(compiler.publication.last)
   return result
 
 
@@ -290,12 +308,13 @@ def native_operators(group=None):
     return {name:(torch._C, group) for name in (
         '_c10d_functional::all_gather_into_tensor',
         '_c10d_functional::all_to_all_single', '_c10d_functional::wait_tensor')}
-  return {name: (load(), group) for name in ('vecops_comm::run', 'vecops_comm::consume', 'vecops_comm::exchange')}
+  return {f'vecops_comm::{name}': (load(), group) for name in (
+      'run', 'consume', 'exchange', 'start_publication', 'wait_publication')}
 
 
 def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits=(), root=0,
            group=None, async_op=False, copy_levels=None):
-  """Capture a prebound native plan; actual ordered progress happens at wait.
+  """Capture a prebound native plan and, when eligible, a separate publication.
 
   Used by a graph adapter only. Preparing the handle allocates layout state but
   does not communicate or inspect Tensor addresses (including FakeTensor).
@@ -319,12 +338,21 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
     tape = getattr(capture, '_torch_replay_tape', None)
     if tape is not None:
       tape.native_operators.update(native_operators(group))
+  ticket = None
+  if (async_op and capture is not None and tape is not None
+      and kind in {'all_to_all', 'all_to_all_single', 'all_gather', 'all_gather_into_tensor', 'all_gatherv'}):
+    from ._build import load
+    if load().qualifies_deferred(handle):
+      ticket = torch.ops.vecops_comm.start_publication.default(list(outputs), list(inputs), handle)
   class Work:
     def __init__(self):
       self.complete = False
     def wait(self):
       if not self.complete:
-        torch.ops.vecops_comm.run.default(handle, list(outputs), list(inputs))
+        if ticket is None:
+          torch.ops.vecops_comm.run.default(handle, list(outputs), list(inputs))
+        else:
+          torch.ops.vecops_comm.wait_publication.default(ticket, list(outputs), list(inputs), handle)
         self.complete = True
       return output
   work = Work()
@@ -358,33 +386,12 @@ def broadcast_metadata(value, *, src=0, group=None):
   before its readers finish, with at most one live publication per source.
   Tensor data uses the ordinary transport.
   """
-  import json
   from ._routing import for_backend
 
   planner = for_backend(backend(group))
   if planner is None:
     raise RuntimeError('metadata broadcast requires a live communicator')
-  if type(src) is not int or not 0 <= src < planner.size:
-    raise ValueError('metadata source is outside the communicator')
-  if planner.size == 1:
-    return value
-  with planner.metadata_lock:
-    ordinal = planner.metadata_ordinals.get(src, 0)
-    planner.metadata_ordinals[src] = ordinal + 1
-    prefix = f'vecops/metadata/{src}/{ordinal}/'
-    store = planner.store
-    if planner.rank == src:
-      if ordinal:
-        previous = f'vecops/metadata/{src}/{ordinal - 1}/'
-        store.wait([previous + 'done'])
-        for field in ('value', 'readers', 'done'):
-          store.delete_key(previous + field)
-      store.set(prefix + 'value', json.dumps(value).encode())
-      return value
-    result = json.loads(store.get(prefix + 'value'))
-    if store.add(prefix + 'readers', 1) == planner.size - 1:
-      store.set(prefix + 'done', b'1')
-    return result
+  return planner.metadata.broadcast(value, src)
 
 
 class Group:
@@ -565,7 +572,8 @@ class PageExchange:
   aliases. All producer/consumer readers must finish before shutdown.
   """
   def __init__(self, block_shape, dtype, *, slots=1, placement=None, group=None,
-               operation='all_to_all', _stripe_layout=(0,False,False), _reuse_publication=False):
+               operation='all_to_all', _stripe_layout=(0,False,False),
+               _backing=(None,0)):
     import torch.distributed as dist
     from vecops.graph.capture import current_capture
     if current_capture() is not None:
@@ -573,8 +581,15 @@ class PageExchange:
     if placement is None:
       placement = 'source' if operation == 'all_gather' else 'destination'
     self.group = group or dist.distributed_c10d._get_default_group()
-    self.handle, self.producers, self.consumers = backend(self.group).prepare_exchange(
-        list(block_shape), dtype, slots, placement, operation, *_stripe_layout, _reuse_publication)
+    self.handle, self.producers, self.consumers, self._binding = backend(self.group).prepare_exchange(
+        list(block_shape), dtype, slots, placement, operation, *_stripe_layout,
+        *_backing)
+
+  def close(self):
+    """Collectively unbind shared aliases owned by a stopped graph."""
+    if self._binding is not None:
+      load_communication().close_exchange(self.handle)
+      self._binding = None
 
   def producer(self, slot=0):
     return self.producers[slot]
@@ -602,6 +617,23 @@ class PageExchange:
 
   def retire(self, slot=0):
     self._phase(2, slot)
+
+  def push_from(self, tensor, slot=0, *, logical_site=0):
+    """Copy packed input into a destination lease and publish it.
+
+    Read consumer(slot), then retire the lease after its last reader.
+    """
+    from vecops.graph.capture import current_capture
+    if current_capture() is not None:
+      raise RuntimeError('packed push requires an eager resident submission')
+    load_communication().copy_exchange(self.handle, True, slot, tensor, logical_site)
+
+  def pull_into(self, tensor, slot=0):
+    """Publish a filled source lease, copy into packed output and retire it."""
+    from vecops.graph.capture import current_capture
+    if current_capture() is not None:
+      raise RuntimeError('packed pull requires an eager resident submission')
+    load_communication().copy_exchange(self.handle, False, slot, tensor, 0)
 
   def abort(self):
     """Poison this storage after a failed producer/consumer; wake peer waiters."""

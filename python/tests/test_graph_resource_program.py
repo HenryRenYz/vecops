@@ -205,6 +205,36 @@ def test_shared_slot_owner_pins_each_logical_storage_after_close(runtime):
   assert committed(runtime) == 0
 
 
+def test_imported_view_and_last_reader_limit_physical_reuse(runtime):
+  from dataclasses import replace
+
+  view = runtime.view(runtime.current_scope())
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  shared = BufferRequirement('shared', 4096, lifetimes=((1, 2),))
+  imported = BufferRequirement('peer', 4096, lifetimes=((2, 3),))
+  too_early = BufferRequirement('early', 4096, lifetimes=((3, 4),))
+  after_reader = BufferRequirement('late', 4096, lifetimes=((4, 5),))
+  plan = compiler.compile_model(
+      {'program':(shared,imported,too_early,after_reader)},
+      [ProgramCall('call','program')], serialized=True,
+      resource_rewrites={
+          ('call','shared'):replace(shared, lifetimes=((1, 4),), independent_mapping=True),
+          ('call','peer'):None,
+      })
+  bindings = plan.call_bindings['call']
+  assert bindings['peer'] not in plan.bindings
+  def location(name):
+    binding = plan.bindings[bindings[name]]
+    return binding.slot,binding.view_offset_bytes
+  assert location('shared') == location('late')
+  assert location('shared') != location('early')
+  prepared = plan.prepare(runtime,view)
+  prepared.materialize()
+  prepared.export_shared_range(bindings['shared'])
+  prepared.close()
+  assert committed(runtime) == 0
+
+
 def test_real_native_workspace_describe_compile_activate_and_replay(runtime,tmp_path,monkeypatch):
   import vecops.language as T
   from dsl_test_utils import make_compiler
@@ -358,6 +388,10 @@ def test_lowered_plan_separates_managed_factories_from_framework_demands(runtime
     executable=plan.compile(runtime=runtime)
     expected=torch.arange(16,dtype=torch.float32)
     torch.testing.assert_close(executable(expected),torch.softmax(expected,dim=-1))
+    scratch, = executable.memory_program.program.requirements
+    assert scratch.consumers == ('executor',)
+    logical, = plan._tensor_requirements
+    assert (scratch.read_bytes, scratch.write_bytes) == (logical.read_bytes, logical.write_bytes)
     assert executable.prepared_graph_plan is plan
 
 

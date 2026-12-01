@@ -2,17 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Record launch, receive readiness and retirement for a registered MPI slot."""
 from dataclasses import dataclass
+from functools import partial
+from ._transfer_leases import tensor_byte_span
 
 
 def validate_mpi_leases(execution, phases, outputs):
   """Qualify access to registered send and receive ranges across graph events."""
-  def span(tensor_id):
-    tensor = execution.tensors[tensor_id]
-    m = tensor.metadata
-    start = m.storage_offset*m.element_size
-    extent = 0 if not m.logical_bytes else (1+sum(
-        (size-1)*stride for size,stride in zip(m.shape,m.strides)))*m.element_size
-    return tensor.storage_id, start, start+extent
+  span = partial(tensor_byte_span, execution)
 
   def intersects(a, b):
     return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
@@ -74,7 +70,8 @@ class MpiReplay:
   """One externally prepared shared region, with byte offsets relative to its slot.
 
   The caller supplies tensor views over the same local mapping that the MPI
-  agent registered. Run start after writing the input, ready before reading
+  agent registered. The slot view spans the negotiated isolated storage
+  quantum, including the padding before payload. Run start after writing the input, ready before reading
   the output, and retire after the last read and before reusing the slot.
   Copy any escaping output before retiring. On failure the caller retains the
   mapping until the owning transport has drained or aborted the request.

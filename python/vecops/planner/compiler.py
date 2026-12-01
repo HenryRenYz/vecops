@@ -588,6 +588,7 @@ class BufferRequirement:
     retained: bool = False  # provider state survives calls until program destruction
     traffic_assumed: bool = False  # one-pass payload fallback, never a hardware measurement
     shared_stripe_bytes: int | None = None  # minimum stripe for automatic shared placement
+    reuse_domain: str = ''  # nonempty when reuse requires a provider-specific synchronization edge
 
     @property
     def allocated(self):
@@ -598,6 +599,8 @@ class BufferRequirement:
             raise ValueError("buffer identity cannot be empty")
         if not isinstance(self.retained, bool) or not isinstance(self.traffic_assumed,bool):
             raise ValueError('retained and traffic_assumed must be boolean')
+        if not isinstance(self.reuse_domain,str) or (self.reuse_domain and not self.independent_mapping):
+            raise ValueError('reuse domain requires independently mapped storage')
         _integer(self.bytes, 'buffer bytes', positive=True)
         _integer(self.alignment, 'buffer alignment', positive=True)
         if self.alignment & (self.alignment - 1):
@@ -1204,7 +1207,7 @@ class GraphMemoryCompiler:
             fields = entry[1]
         return (*fields, contract, backing,
                 tuple(sorted(requirement.export_to)) if requirement.export_to else (),
-                requirement.independent_mapping)
+                requirement.independent_mapping and requirement.retained, requirement.reuse_domain)
 
     def _append(self,slabs,requirement,plan,resolved,unknown,backing,*,prefer_page_alignment=False):
         """Trial immutable packing; optional page alignment never changes minima."""
@@ -1297,6 +1300,8 @@ class GraphMemoryCompiler:
         self._add_packed_range(slab, requirement, offset, reserved)
 
     def _add_packed_range(self, slab, requirement, offset, reserved):
+        if requirement.independent_mapping and not requirement.retained:
+            slab['transient_shared_range'] = True
         slab['entries'].append(requirement)
         slab['placed'].append((requirement,offset,reserved))
         slab['spatial'].add(offset,offset+reserved)
@@ -1428,6 +1433,7 @@ class GraphMemoryCompiler:
         demands = self._demands(slabs)
         current_fits = False
         spilled = False
+        transient_shared = False
         for requirement in allocated:
             candidates = (self._packing_candidates(requirement, demands) if self._ddr_stripe_fallback
                           else self._candidates(requirement, demands))
@@ -1436,6 +1442,18 @@ class GraphMemoryCompiler:
                     preferred = (resolved, unknown, backing)
                 candidate,key = self._append(slabs,requirement,plan,resolved,unknown,backing,
                                              prefer_page_alignment=prefer_page_alignment)
+                if (transient_shared and not requirement.retained and requirement.boundary == 'internal'
+                        and requirement.backing is None and backing == self.native.BackingMode.private_movable
+                        and requirement.sharing_contract is None and not requirement.export_to):
+                    mode = self.native.BackingMode.shareable_remappable
+                    shared = self._placement(plan, requirement.bytes, mode)
+                    shared_key = self._key(requirement, shared, mode)
+                    existing = slabs.get(shared_key)
+                    if existing is not None and existing.get('transient_shared_range'):
+                        alternative, _ = self._append(slabs, requirement, plan, shared, unknown, mode,
+                            prefer_page_alignment=prefer_page_alignment)
+                        if alternative['bytes'] == existing['bytes']:
+                            candidate, key, resolved, backing = alternative, shared_key, shared, mode
                 fits=self._accept_slab(demands, slabs.get(key), candidate, current_fits)
                 if not fits and prefer_page_alignment and requirement.bytes>=1<<20:
                     # Keep this cost-ordered placement before trying another pool.
@@ -1450,6 +1468,7 @@ class GraphMemoryCompiler:
                         borrowed_keys.remove(key)
                     self._commit(candidate)
                     slabs[key]=candidate
+                    transient_shared |= candidate.get('transient_shared_range', False)
                     choices.append((requirement,plan,resolved,unknown))
                     spilled |= index > 0 and not unknown
                     if index and spill_candidates is not None and self._can_move(requirement, unknown):
@@ -1617,6 +1636,7 @@ class GraphMemoryCompiler:
         requirements, sharing = self._normalize_requirements(requirements)
         allocated = sorted((r for r in requirements if r.allocated),
                            key=lambda r: (r.boundary != 'external',
+                                          not (r.independent_mapping and not r.retained),
                                           -(r.read_bytes + r.write_bytes), -r.bytes, r.id))
         large_graph = len(allocated) > self._MAX_COST_REPACK_BUFFERS
         spills = [] if large_graph and self._MAX_LOCAL_REPACK_TRIALS and len(self.pool_order) > 1 else None
@@ -1700,8 +1720,10 @@ class GraphMemoryCompiler:
                 if hasattr(self.queries, 'mapping_capabilities') else None)
             for segment_index, segment in enumerate(resolved.segments):
                 key = segment.pool, str(slab['backing']), slab['export_to'], resolved.page_bytes
-                if capability is not None and (
-                        not capability.partial_backing_map or not capability.multiple_mappings):
+                if slab.get('transient_shared_range') or (capability is not None and (
+                        not capability.partial_backing_map or not capability.multiple_mappings)):
+                    # An imported graph slab must be independently releasable
+                    # from model-retained collective publication backing.
                     key += (index, segment_index)
                 if key not in roots:
                     root_id = f'root-{len(roots)}'
@@ -1991,7 +2013,7 @@ class GraphMemoryCompiler:
 
     def compile_model(self, programs: Mapping[str, Sequence[BufferRequirement]], calls: Sequence[ProgramCall],
                       *, serialized: bool, scoped_requirements: Sequence[BufferRequirement] = (),
-                      _layout_cache=None, _layout_stage=0):
+                      resource_rewrites=None, _layout_cache=None, _layout_stage=0):
         """Link explicit call bindings before packing, including retained outputs.
 
         Serialized is an execution contract, not a guess from list order. A
@@ -2007,13 +2029,14 @@ class GraphMemoryCompiler:
         retention alone does not prove that two prepared states may alias.
         """
         linked = self._link_model(programs, calls, serialized=serialized,
-                                  scoped_requirements=scoped_requirements)
+                                  scoped_requirements=scoped_requirements, resource_rewrites=resource_rewrites)
         return self._compile_linked_model(linked, _layout_cache, _layout_stage)
 
     @staticmethod
-    def _link_model(programs, calls, *, serialized, scoped_requirements=()):
+    def _link_model(programs, calls, *, serialized, scoped_requirements=(), resource_rewrites=None):
         """Resolve model storage identities and lifetimes before reading placement budgets."""
         domains=call_time_domains(programs,calls,serialized=serialized)
+        rewrites = dict(resource_rewrites or {})
         combined={requirement.id:requirement for requirement in scoped_requirements}
         if len(combined)!=len(scoped_requirements):
             raise ValueError('scoped buffer identities must be unique')
@@ -2037,6 +2060,13 @@ class GraphMemoryCompiler:
                 if identity in scoped_ids:
                     raise ValueError('scoped buffer collides with a call binding')
                 call_bindings[call.id][requirement.id] = identity
+                key = (call.id, requirement.id)
+                if key in rewrites:
+                    requirement = rewrites.pop(key)
+                    if requirement is None:
+                        continue  # The local identity is an imported alias with no local backing.
+                    if requirement.id != key[1]:
+                        raise ValueError('resource rewrite changes its local buffer identity')
                 if serialized:
                     local_live = (((0,duration),) if call.repeat_count > 1 and requirement.boundary == 'external'
                                   else requirement.lifetimes)
@@ -2079,6 +2109,8 @@ class GraphMemoryCompiler:
                     raise ValueError('linked storage has incompatible sharing contracts')
                 if old.backing is not None and item.backing is not None and old.backing != item.backing:
                     raise ValueError('linked storage has incompatible backing modes')
+                if old.reuse_domain != item.reuse_domain:
+                    raise ValueError('linked storage has incompatible reuse domains')
                 stripe = old.shared_stripe_bytes or item.shared_stripe_bytes
                 if stripe is not None and (not (old.read_only and item.read_only)
                         or any(size not in (None, stripe) for size in
@@ -2095,6 +2127,8 @@ class GraphMemoryCompiler:
                     backing=old.backing if old.backing is not None else item.backing,
                     consumers=tuple(dict.fromkeys(old.consumers + item.consumers)),
                     read_bytes=old.read_bytes + item.read_bytes, write_bytes=old.write_bytes + item.write_bytes)
+        if rewrites:
+            raise ValueError('resource rewrite names an unknown call buffer')
         bindings = MappingProxyType({key: MappingProxyType(value) for key, value in call_bindings.items()})
         return tuple(combined.values()), bindings, tuple(call.id for call in calls)
 
@@ -2107,7 +2141,8 @@ class GraphMemoryCompiler:
 
     def prepare_model(self, programs, calls, *, serialized, admission_attempts=16,
                       configure_resources=None, probe_resources=None,
-                      finalize_resources=None, preparation_consensus=None, layout_cache=None, **options):
+                      finalize_resources=None, resource_requirements=None, resource_rewrites=None,
+                      preparation_consensus=None, layout_cache=None, **options):
         """Close cold resource capacity, then admit an offset-only model plan.
 
         ``finalize_resources(prepared)`` inspects proposed placements and may
@@ -2128,6 +2163,12 @@ class GraphMemoryCompiler:
         Program requirements and call bindings describe one input model for the
         entire preparation. Resource callbacks can change placement budgets;
         storage identities and lifetimes are linked once for those retries.
+        A resource_requirements callback describes model-scoped buffers before
+        the first proposal and again after placement-aware route selection.
+        A changed set invalidates the proposal before admission or acquisition.
+        The optional resource_rewrites callback replaces local requirements
+        by (call, buffer), or drops the backing requirement of an imported alias.
+        It preserves the logical binding and the original execution clock.
 
         An optional layout_cache has load(key), save(key, payload), and an
         identity attesting the model and immutable runtime cost contract.
@@ -2154,6 +2195,8 @@ class GraphMemoryCompiler:
             raise ValueError('admission_attempts must be in [1,64]')
         for name,callback in (('configure_resources',configure_resources),
                               ('probe_resources',probe_resources),('finalize_resources',finalize_resources),
+                              ('resource_requirements',resource_requirements),
+                              ('resource_rewrites',resource_rewrites),
                               ('preparation_consensus',preparation_consensus)):
             if callback is not None and not callable(callback):
                 raise TypeError(name+' must be callable')
@@ -2167,8 +2210,11 @@ class GraphMemoryCompiler:
         programs = {name: tuple(requirements) for name, requirements in programs.items()}
         calls = tuple(calls)
         options = dict(options)
-        if 'scoped_requirements' in options:
-            options['scoped_requirements'] = tuple(options['scoped_requirements'])
+        scoped = tuple(options.get('scoped_requirements', ()))
+        options['scoped_requirements'] = scoped
+        resources = ()
+        resources_initialized = resource_requirements is None
+        rewrites = {}
         capacity_errors = {
             'capacity_exhausted: pool capacity exhausted',
             'capacity_exhausted: hard capacity limit exceeded',
@@ -2205,6 +2251,10 @@ class GraphMemoryCompiler:
                 if prepared is None:
                     restored = False
                     try:
+                        if not resources_initialized:
+                            resources = tuple(resource_requirements())
+                            options['scoped_requirements'] = scoped + resources
+                            resources_initialized = True
                         if type(self) is GraphMemoryCompiler:
                             if linked_model is None:
                                 linked_model = self._link_model(programs, calls, serialized=serialized, **options)
@@ -2230,6 +2280,33 @@ class GraphMemoryCompiler:
                             error=failure
                         if not agree(error is None):
                             raise error if error is not None else RuntimeError('peer cold resource configuration failed')
+                    if resource_requirements is not None or resource_rewrites is not None:
+                        stable = False
+                        try:
+                            requested = tuple(resource_requirements()) if resource_requirements is not None else ()
+                            transformed = dict(resource_rewrites()) if resource_rewrites is not None else {}
+                            stable = requested == resources and transformed == rewrites
+                        except Exception as failure:
+                            error = failure
+                        if not agree(stable):
+                            if not agree(error is None):
+                                raise error if error is not None else RuntimeError('peer workspace description failed')
+                            resources = requested
+                            rewrites = transformed
+                            options['scoped_requirements'] = scoped + resources
+                            if resource_rewrites is not None:
+                                options['resource_rewrites'] = rewrites
+                            prepared.close()
+                            prepared = None
+                            held = False
+                            linked_model = None
+                            if request_encoding is not None:
+                                request_encoding.clear()
+                            agree(True)
+                            self.budgets = self.queries.snapshot(self.view,list(self.caches))
+                            if attempt+1 == admission_attempts:
+                                raise RuntimeError('communication workspace requirements did not stabilize')
+                            continue
                     needs_growth=finalize_resources is not None
                     if probe_resources is not None:
                         try:
@@ -2348,6 +2425,7 @@ class PreparedProgram:
         self._views = {}
         self._slot_views = {}
         self._pins = weakref.WeakSet()
+        self._derived_bindings=[]
         self._closed = False
 
     def _withdraw_admission(self):
@@ -2458,6 +2536,36 @@ class PreparedProgram:
                 return raw.narrow(0, offset, extent).reshape(shape)
             return raw.as_strided(shape, strides, offset)
 
+    def export_shared_range(self, buffer):
+        """Retain one contiguous, independently mappable physical buffer range."""
+        with self._lock:
+            if self._closed or self.backings is None:
+                raise RuntimeError('export requires a live materialized program')
+            binding = self.program.bindings[buffer]
+            if not binding.independent_mapping or binding.external is not None:
+                raise ValueError('export requires an owned independently mapped buffer')
+            slot = next(slot for slot in self.recipe.addresses.slots if slot.id == binding.slot)
+            start = slot.offset_bytes + binding.view_offset_bytes
+            end = start + binding.size_bytes
+            mappings = [mapping for mapping in self.recipe.mappings if
+                        mapping.region == slot.region and mapping.virtual_offset_bytes < end and
+                        start < mapping.virtual_offset_bytes + mapping.size_bytes]
+            if len(mappings) != 1:
+                raise ValueError('export requires one contiguous backing range')
+            mapping, = mappings
+            if start < mapping.virtual_offset_bytes or end > mapping.virtual_offset_bytes + mapping.size_bytes:
+                raise ValueError('export exceeds the mapped backing range')
+            offset = mapping.backing_offset_bytes + start - mapping.virtual_offset_bytes
+            backing = self.backings.owned_backing(mapping.backing)
+            return self.program._native._export_shared_backing(backing), offset
+
+    def retain_binding(self, binding):
+        """Close derived transport mappings before releasing their roots."""
+        with self._lock:
+            if self._closed or self.backings is None:
+                raise RuntimeError('derived mappings require a materialized program')
+            self._derived_bindings.append(binding)
+
     def placement(self,buffer,*,byte_offset=0,size_bytes=None):
         """Describe an actually materialized logical subrange by offsets/pools.
 
@@ -2519,6 +2627,9 @@ class PreparedProgram:
         with self._lock:
             if self._closed:
                 return
+            while self._derived_bindings:
+                self._derived_bindings[-1].close()
+                self._derived_bindings.pop()
             self._views.clear()
             self._slot_views.clear()
             if self.binding is not None:

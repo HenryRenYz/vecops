@@ -366,6 +366,11 @@ PreparedKernelLease::PreparedKernelLease(std::shared_ptr<PreparedKernel> kernel)
   abi.run_lane = [](void* p, const VecopsTeamContextV1* team, VecopsError* e) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); return inner.run_lane(inner.context, team, e);
   };
+  if (abi.run_lane_after_team_join) abi.run_lane_after_team_join = [](
+      void* p, const VecopsTeamContextV1* team, VecopsError* e) {
+    const auto& inner = static_cast<Record*>(p)->kernel->abi();
+    return inner.run_lane_after_team_join(inner.context, team, e);
+  };
   abi.leave = [](void* p, uint32_t ok) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); inner.leave(inner.context, ok);
   };

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -14,7 +15,8 @@ struct DmaSpan {
   std::uint32_t bytes;
 };
 enum class DmaResult { completed, unavailable, unsafe };
-/** Optional Linux SDMA channel. One caller at a time, one batch in flight.
+/** Optional Linux SDMA channel. The owner submits and queries one receipt at
+ * a time, keeping operands alive until the receipt completes.
  * An unavailable result certifies that CPU may write the same destination.
  * An unsafe result requires terminating the process before releasing operands.
  */
@@ -22,9 +24,9 @@ class SdmaCopy {
 public:
   virtual ~SdmaCopy() = default;
   virtual int device() const noexcept = 0;
-  virtual void start(std::span<const DmaSpan>, std::chrono::steady_clock::time_point) = 0;
-  virtual DmaResult finish() noexcept = 0;
+  virtual bool local_controller() const noexcept = 0;
+  virtual void submit(std::span<const DmaSpan>, std::chrono::steady_clock::time_point) noexcept = 0;
+  virtual std::optional<DmaResult> query() noexcept = 0;
 };
-std::unique_ptr<SdmaCopy> open_local_sdma(int rank, int progress_cpu,
-                                          std::span<const std::string> allowed_devices = {});
+std::unique_ptr<SdmaCopy> open_local_sdma(int rank, std::span<const std::string> allowed_devices = {});
 }

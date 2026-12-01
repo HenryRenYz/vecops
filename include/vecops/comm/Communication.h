@@ -19,9 +19,11 @@
 #include <vector>
 #include <stdexcept>
 #include "vecops/runtime/CallAbi.h"
+#include "vecops/comm/AllToAll.h"
 
-namespace vecops::memory::model { class MemoryRuntime; }
+namespace vecops::memory::model { class MemoryRuntime; class SharedBacking; }
 namespace vecops::comm {
+class ProgressExecutor;
 enum class Operation : uint32_t { Barrier, Broadcast, AllGather, AllToAll, SumFloat32 };
 struct Layout {
   std::vector<int64_t> sizes, strides; // nonnegative element strides
@@ -38,6 +40,15 @@ struct Specification {
   // For materialized AllGather, optionally deliver only to these ranks.
   // All ranks publish their local input. Nonreceivers declare zero outputs.
   std::vector<int> gather_receivers;
+  // For FP32 SUM, request owner shards and cap the local input publication
+  // tasks. Zero selects the replicated reduction. A sharded plan needs a
+  // nonempty inter-NUMA-aligned shard for each member.
+  uint32_t sum_publication_tasks = 0;
+};
+/** Optional calibrated CPU copy grain for a single copy at or below max_bytes. */
+struct SmallCopyChunks {
+  size_t max_bytes;
+  size_t chunk_bytes;
 };
 struct Options {
   uint32_t threads = 1;
@@ -52,9 +63,11 @@ struct Options {
   // preceding level's storage. Empty levels preserve locality_groups policy.
   std::vector<std::vector<int>> replica_levels;
   std::vector<int> copy_levels; // 0 share, 1 copy; one per replica level
+  std::optional<AllToAllCalibration> all_to_all_calibration;
   size_t initial_capacity = 1 << 20;
   size_t relay_threshold = 1 << 20;
   size_t chunk_bytes = 256 << 10;
+  std::optional<SmallCopyChunks> small_copy;
   uint64_t timeout_ms = 120000;
   bool relay = true;
   // Auto recognizes equal interleaved AllGather outputs and gives complete
@@ -70,9 +83,11 @@ struct Options {
   // Unset selects SDMA from the bound hardware configuration and its default
   // threshold. Zero disables it. Positive values select an explicit threshold.
   std::optional<size_t> sdma_min_bytes;
-  // Optional dedicated communication core. It must resolve to the same
-  // engine as the rank's compute thread. -1 uses the caller for progress.
-  int sdma_progress_cpu = -1;
+  /** Calibrated minimum bytes per contiguous row. Zero disables strided DMA. */
+  std::optional<size_t> sdma_min_strided_run_bytes;
+  /** Optional rank-wide progress owner. A dedicated owner must be local to
+   * the engine selected by the rank's compute placement. */
+  std::shared_ptr<ProgressExecutor> progress;
   // Only offload copies to/from a peer served by another SDMA engine.
   // Keep local publication and local receive copies on the CPU in this mode.
   bool sdma_cross_engine_only = true;
@@ -89,6 +104,8 @@ struct Statistics {
   // implicit loads are not counted here. SDMA bytes are a subset of copy_bytes.
   uint64_t row_copy_calls = 0, row_copy_bytes = 0;
   uint64_t sdma_batches = 0, sdma_bytes = 0, sdma_fallbacks = 0;
+  // Subset completed by a wait node after a separate graph submission.
+  uint64_t sdma_deferred_batches = 0, sdma_deferred_bytes = 0;
   uint64_t sends = 0, receives = 0, p2p_send_bytes = 0, p2p_receive_bytes = 0;
   uint64_t p2p_staging_slots = 0, p2p_dynamic_allocations = 0;
   uint64_t p2p_prepared_edges = 0, p2p_prepared_sends = 0, p2p_prepared_receives = 0;
@@ -103,6 +120,17 @@ struct Mailbox {
 };
 class Plan;
 class ExchangeBuffer;
+class CollectiveWorkspace;
+struct SharedWorkspaceRange {
+  std::shared_ptr<memory::model::SharedBacking> backing;
+  size_t offset = 0;
+};
+struct CollectiveWorkspaceSite {
+  std::shared_ptr<Plan> plan;
+  uint64_t logical_site = 0;
+  std::vector<SharedWorkspaceRange> ranges;
+  bool defer_publication = false;
+};
 struct PointToPointEdge {
   int source, destination, tag;
   size_t bytes;
@@ -158,6 +186,11 @@ public:
    * No exchange, allocation or remapping is added to unchanged hot replay.
    */
   bool provision_registered_capacity(bool allow_growth = true);
+  /** Cold-bind graph-owned workspace slices in graph site order. All peers
+   * agree on geometry and import aliases before execution. This leaves the
+   * independent eager publication unchanged. */
+  std::shared_ptr<CollectiveWorkspace> bind_graph_workspace(
+      const std::vector<CollectiveWorkspaceSite>&);
   /** Cold all-rank AND of a local planning/admission result, using only the
    * metadata exchange. Call in the same order after stopping local submissions
    * and draining work. False is a normal consensus result, not an abort. This
@@ -171,14 +204,15 @@ public:
    * Blocks are page padded, so callers must honor block_stride(). No payload
    * copy or mmap occurs in begin/publish/retire. Explicit producer/consumer
    * lifetime and read-only consumption are required; this is not a c10d output.
-   * With reuse_publication, callers must serialize the lease against every
-   * collective on this communicator. Begin acquires prior collective
-   * completion, and retire waits for every rank before releasing the window.
+   * A supplied workspace belongs to a graph. The graph orders the first
+   * write after the previous last-reader fence. Publish then needs no begin,
+   * and retire is a collective last-reader fence unless the graph provides
+   * an equivalent rendezvous. These ranges are never communicator staging.
    */
   std::shared_ptr<ExchangeBuffer> prepare_exchange(size_t block_bytes,
       uint32_t slots = 1, PagePlacement placement = PagePlacement::Destination,
       PageExchangeKind kind = PageExchangeKind::AllToAll, PageExchangeLayout layout = {},
-      bool reuse_publication = false);
+      SharedWorkspaceRange workspace = {});
   Statistics statistics() const;
   /** Collectively provision rank-local staging for bounded tagged sends.
    * Peers may reserve different bounds. Pass zero slots on ranks that only
@@ -236,10 +270,26 @@ private:
                                    size_t bytes,uint64_t type,bool sending);
   friend class Plan;
   friend class ExchangeBuffer;
+  friend class CollectiveWorkspace;
 };
-class Plan {
+class CollectiveWorkspace {
+public:
+  ~CollectiveWorkspace();
+  bool deferred_publication(size_t site) const;
+  /** Drop the local aliases and wait for peer unbinding before releasing
+   * physical owners. The owning executable has stopped submissions. */
+  void close();
+private:
+  struct State;
+  std::unique_ptr<State> state_;
+  explicit CollectiveWorkspace(std::unique_ptr<State>);
+  friend class Communicator;
+  friend class Plan;
+};
+class Plan : public std::enable_shared_from_this<Plan> {
 public:
   using Consumer = std::function<void(const void* const*, size_t)>;
+  class Deferred;
   ~Plan();
   /** Pointer arrays follow Specification order; no hot allocation or layout
    * construction. Null pointers are valid only for empty layouts. */
@@ -266,25 +316,77 @@ public:
   using TeamConsumer = std::function<void(const void* const*, size_t, const VecopsTeamContextV1&)>;
   void execute_on_team(void* const* outputs, const void* const* inputs,
       const VecopsTeamContextV1& team, const TeamConsumer* consumer = nullptr,
-      uint64_t logical_site = 0);
+      uint64_t logical_site = 0, const CollectiveWorkspace* workspace = nullptr,
+      size_t workspace_site = 0);
+  /** Bind a reusable split collective to an explicit graph workspace.
+   * AllToAll can defer its push receipt and AllGather its materialization.
+   * Every rank must use the same split site and run its wait before entering
+   * another collective on this communicator. Different communicators can
+   * make progress while the publication copy is in flight. */
+  std::unique_ptr<Deferred> prepare_deferred(std::shared_ptr<CollectiveWorkspace>,
+      size_t workspace_site, uint64_t logical_site);
+  bool qualifies_deferred_publication() const;
+  /** Exact primary and relay requirements for this route, with page envelopes.
+   * A pure barrier has no data requirements. */
+  std::vector<size_t> workspace_sizes() const;
   /** The retained provider and maximum width used by this plan. */
   const VecopsThreadPoolV1* thread_pool() const noexcept;
   uint32_t workers() const noexcept;
   const Specification& specification() const noexcept;
 private:
   struct State;
+  enum class RunPhase { synchronous, publish, complete };
   std::unique_ptr<State> state_;
   explicit Plan(std::unique_ptr<State>);
+  template<RunPhase>
+  [[gnu::visibility("hidden")]]
   void execute_impl(void* const*, const void* const*, const Consumer*,
-      const VecopsTeamContextV1* = nullptr, const TeamConsumer* = nullptr, uint64_t logical_site = 0);
+      const VecopsTeamContextV1* = nullptr, const TeamConsumer* = nullptr, uint64_t logical_site = 0,
+      const CollectiveWorkspace* = nullptr, size_t workspace_site = 0, Deferred* = nullptr,
+      const std::shared_ptr<const void>* payload_owner = nullptr);
   friend class Communicator;
+};
+class Plan::Deferred {
+public:
+  ~Deferred();
+  Deferred(const Deferred&) = delete;
+  Deferred& operator=(const Deferred&) = delete;
+  /** Every lane enters both operations. The replay owner provides a lease for
+   * all user buffers and calls cancel after joining the team on an error.
+   * On a caller-driven executor, wait/cancel/destruction run on the owner. */
+  void start_on_team(void* const* outputs, const void* const* inputs,
+      const VecopsTeamContextV1&, const std::shared_ptr<const void>& payload_owner);
+  void wait_on_team(const VecopsTeamContextV1&);
+  void cancel() noexcept;
+private:
+  friend class Plan;
+  Deferred(std::shared_ptr<Plan>, std::shared_ptr<CollectiveWorkspace>, size_t, uint64_t);
+  std::shared_ptr<Plan> plan_;
+  std::shared_ptr<CollectiveWorkspace> workspace_;
+  std::shared_ptr<const void> payload_owner_;
+  std::vector<void*> outputs_;
+  size_t workspace_site_;
+  uint64_t logical_site_;
 };
 class ExchangeBuffer {
 public:
   ~ExchangeBuffer();
+  /** One-copy packed AllToAll with a shared destination. Opens and publishes
+   * the slot. Keep the lease until the last reader has finished, then retire.
+   * Every resident lane must enter with the same packed input and site. */
+  void push_packed_on_team(uint32_t slot, const void* input, uint64_t logical_site,
+                           const VecopsTeamContextV1& team);
+  /** One-copy packed AllToAll with a shared source. The producer has begun
+   * the slot and written its shared input. Publishes, copies and retires.
+   * Every resident lane must enter with the same packed output. */
+  void pull_packed_on_team(uint32_t slot, void* output, const VecopsTeamContextV1& team);
   size_t block_stride() const noexcept;
   size_t block_bytes() const noexcept;
   uint32_t slots() const noexcept;
+  /** Prepared upper bound on copy lanes. A short copy or wave may use fewer. */
+  uint32_t packed_copy_lanes() const noexcept;
+  /** Number of prepared peer waves. Zero means one full-fanout copy phase. */
+  size_t packed_push_waves() const noexcept;
   void* producer(uint32_t slot) const;
   const void* consumer(uint32_t slot) const;
   /** begin waits for every previous reader of this slot. publish releases
@@ -308,6 +410,8 @@ public:
   void close();
   void abort() noexcept;
 private:
+  void copy_packed_on_team(uint32_t slot, const void* input, void* output, uint64_t logical_site,
+                           const VecopsTeamContextV1& team);
   struct State;
   std::unique_ptr<State> state_;
   explicit ExchangeBuffer(std::unique_ptr<State>);

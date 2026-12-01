@@ -157,7 +157,8 @@ def rebind(tape, execution):
     seen.add(index)
     instruction = tape.instructions[index]
     operation = instruction.function._schema.name
-    if operation != recipe['operation'] or instruction.arguments[0] is not None:
+    split = operation in {'vecops_comm::start_publication','vecops_comm::wait_publication'}
+    if operation != recipe['operation'] or instruction.arguments[-1 if split else 0] is not None:
       raise ValueError('collective relocation instruction changed')
     relocations.append((index, recipe))
   # Canonical JSON sorts string keys ("10" before "2"). Preparing in that
@@ -166,6 +167,7 @@ def rebind(tape, execution):
   # A tape can contain hundreds of sites on the same communicator. Keep the
   # resolution local to this rebind so later calls check the live groups again.
   groups = {}
+  publications = {}
   for index, recipe in sorted(relocations, key=lambda item: item[0]):
     instruction = tape.instructions[index]
     operation = instruction.function._schema.name
@@ -174,8 +176,10 @@ def rebind(tape, execution):
     if group is None:
       group = groups[selector] = _group_for(selector)
     arguments = instruction.arguments
-    if operation == 'vecops_comm::run':
-      outputs, inputs = [meta(x) for x in arguments[1]], [meta(x) for x in arguments[2]]
+    split = operation in {'vecops_comm::start_publication','vecops_comm::wait_publication'}
+    if operation in {'vecops_comm::run','vecops_comm::start_publication'}:
+      out, inp = arguments[:2] if split else arguments[1:3]
+      outputs, inputs = [meta(x) for x in out], [meta(x) for x in inp]
       options = dict(recipe['options'])
       levels = options.pop('copy_levels')
       if levels is None:
@@ -183,7 +187,13 @@ def rebind(tape, execution):
             options['output_splits'], options['input_splits'], options['root'])
       else:
         handle = backend(group).prepare_routed(recipe['kind'], outputs, inputs, levels)
-      remember(operation, handle, group, kind=recipe['kind'], options=recipe['options'])
+      remember('vecops_comm::run', handle, group, kind=recipe['kind'], options=recipe['options'])
+      if split:
+        publications[str(index)] = (handle, group)
+    elif operation == 'vecops_comm::wait_publication':
+      handle, owner = publications.pop(recipe['publication_start'])
+      if owner is not group:
+        raise ValueError('collective publication changed its bound group')
     elif operation == 'vecops_comm::consume':
       name = recipe['operator_name']
       registration = _schema_bridge._registrations.get(tuple(name.split('::',1)))
@@ -197,7 +207,10 @@ def rebind(tape, execution):
       raise ValueError('unsupported collective relocation operation')
     tape.native_operators.update({k:v for k,v in native_operators(group).items()
                                   if k not in tape.native_operators})
-    tape.instructions[index] = replace(instruction, arguments=(handle,*arguments[1:]))
+    relocated = (*arguments[:-1], handle) if split else (handle,*arguments[1:])
+    tape.instructions[index] = replace(instruction, arguments=relocated)
+  if publications:
+    raise ValueError('collective publication template is missing a wait')
   tape._collective_relocations = {}
 
 

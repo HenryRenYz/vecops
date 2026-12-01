@@ -524,6 +524,7 @@ class MetadataRegions:
     self._depth = 0
     self.workspaces.framework.include=lambda:self._depth==0
     self._consumed = False
+    self._restored = False
     self._tokens = itertools.count()
     self._objects = {}
     self._storages = {}
@@ -721,8 +722,10 @@ class MetadataRegions:
     self.regions,self._pending_workspaces=regions,pending
     self._phase_order=list(order)
     self._pending_workspace_phases,self._pending_workspace_calls=pending_phases,pending_calls
+    self._restored = True
 
   def discard_restore(self):
+    self._restored = False
     self.resident_state_facts = None
     self.workspaces=NativeWorkspaceRequests()
     self.workspaces.framework.include=lambda:self._depth==0
@@ -954,10 +957,20 @@ class MetadataRegions:
     self._record_execution(self._pending_workspace_events.setdefault(key, []),
         registration.library+'::'+registration.name)
 
-  def prepare(self, graphs):
+  def supports_address_only_restore(self):
+    """Check that the recorded continuation can use CPU-only template geometry."""
+    return self._restored and all(
+        not isinstance(value, _TensorGeometry) or value.device.type == 'cpu'
+        for region in self.regions for value in region.leaves)
+
+  def prepare(self, graphs, *, address_only_restore=False, restore_regions=None):
     from torch._guards import detect_fake_mode
     mode = detect_fake_mode()
-    if mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
+    if address_only_restore:
+      if (mode is not None or restore_regions is None
+          or not self.supports_address_only_restore()):
+        raise RuntimeError('address-only restore requires a restored CPU continuation')
+    elif mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
       raise RuntimeError('metadata regions require strict metadata_mode()')
     if self._consumed:
       raise RuntimeError('metadata regions have already been consumed')
@@ -978,19 +991,22 @@ class MetadataRegions:
     self._pending_workspace_calls.clear()
     # Recreate alias groups without allocating CPU payloads. Do not carry an
     # old FakeTensorMode's parameter memo across resource-backed state relocation.
-    storages, objects = {}, {}
-    def fresh(value):
-      if not isinstance(value, _TensorGeometry):
-        return value
-      if value.object_token not in objects:
-        if value.storage_token not in storages:
-          storages[value.storage_token] = torch.empty(value.storage_bytes, dtype=torch.uint8,
-                                                device=value.device).untyped_storage()
-        objects[value.object_token] = torch.empty(0, dtype=value.dtype, device=value.device).set_(
-            storages[value.storage_token], value.offset, value.shape, value.strides)
-      return objects[value.object_token]
-    started = time.perf_counter()
-    try:
+    def prepare_regions(*, address_only=False):
+      from ._metadata import template_prototype_storage
+      storages, objects = {}, {}
+      def fresh(value):
+        if not isinstance(value, _TensorGeometry):
+          return value
+        if value.object_token not in objects:
+          if value.storage_token not in storages:
+            storages[value.storage_token] = (
+                template_prototype_storage(value.storage_bytes) if address_only
+                else torch.empty(value.storage_bytes, dtype=torch.uint8,
+                                 device=value.device).untyped_storage())
+          objects[value.object_token] = torch.empty(0, dtype=value.dtype, device=value.device).set_(
+              storages[value.storage_token], value.offset, value.shape, value.strides)
+        return objects[value.object_token]
+
       for region in self.regions:
         if len(region.projections)==2:
           graphs._adopt_metadata_region(region)
@@ -1012,6 +1028,13 @@ class MetadataRegions:
         finally:
           torch.set_float32_matmul_precision(previous_precision)
           _phase.reset(phase_token)
+
+    started = time.perf_counter()
+    try:
+      if self._restored and restore_regions is not None:
+        restore_regions(prepare_regions, address_only=address_only_restore)
+      else:
+        prepare_regions()
     finally:
       self.regions.clear()
       self._objects.clear()

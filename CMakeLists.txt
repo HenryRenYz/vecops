@@ -16,6 +16,18 @@ set(CMAKE_VERBOSE_MAKEFILE ON)
 # Keep an explicit project root.  CMAKE_SOURCE_DIR belongs to the outermost
 # project and is therefore wrong when Vecops is consumed with add_subdirectory.
 set(VECOPS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(_vecops_comm_manifest "${VECOPS_SOURCE_DIR}/src/comm/Sources.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vecops_comm_manifest}")
+file(READ "${_vecops_comm_manifest}" _vecops_comm_sources)
+foreach(_kind IN ITEMS core private_headers torch copy mpi)
+    string(JSON _count LENGTH "${_vecops_comm_sources}" ${_kind})
+    math(EXPR _last "${_count} - 1")
+    foreach(_index RANGE ${_last})
+        string(JSON _source GET "${_vecops_comm_sources}" ${_kind} ${_index})
+        list(APPEND VECOPS_COMM_${_kind} "${VECOPS_SOURCE_DIR}/${_source}")
+        list(APPEND _vecops_comm_sdk_sources ${_source})
+    endforeach()
+endforeach()
 set(_VECOPS_SME_MATMUL_LEAF_SOURCES
     "${VECOPS_SOURCE_DIR}/src/arch/sme/FusedSkinnyF64.cpp"
     "${VECOPS_SOURCE_DIR}/src/arch/sme/RuntimeQuantInt8.cpp"
@@ -147,14 +159,11 @@ if(VECOPS_BUILD_PYTHON)
     install(FILES LICENSE THIRD_PARTY_NOTICES.md
         DESTINATION vecops/_sdk/share/licenses/vecops
         COMPONENT python)
-    install(FILES src/comm/Communication.cpp
-        DESTINATION vecops/distributed RENAME _core.cpp COMPONENT python)
-    install(FILES src/comm/Copy.cpp
-        DESTINATION vecops/distributed RENAME _copy.cpp COMPONENT python)
-    install(FILES src/comm/CopyDispatch.cpp
-        DESTINATION vecops/distributed RENAME _copy_dispatch.cpp COMPONENT python)
-    install(FILES src/comm/MpiSharedSlot.cpp
-        DESTINATION vecops/distributed RENAME _mpi_slot.cpp COMPONENT python)
+    foreach(_source IN LISTS _vecops_comm_sdk_sources)
+        get_filename_component(_directory "${_source}" DIRECTORY)
+        install(FILES "${_source}" DESTINATION "vecops/_sdk/comm-native/${_directory}" COMPONENT python)
+    endforeach()
+    install(FILES "${_vecops_comm_manifest}" DESTINATION vecops/_sdk/comm-native/src/comm COMPONENT python)
     install(DIRECTORY configs/communication/
         DESTINATION vecops/_sdk/share/vecops/communication COMPONENT python)
     if(TARGET vecops_comm)

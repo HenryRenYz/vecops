@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include "vecops/comm/Progress.h"
+
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -23,7 +27,29 @@ struct MpiTransfer {
   void* destination = nullptr;
 };
 
+enum class MpiOperation { barrier, broadcast, scatter, all_gather, all_gather_v, all_to_all, all_to_all_v, all_reduce };
+enum class MpiElement { byte, u8, i8, i16, i32, i64, f32, f64 };
+enum class MpiReduction { sum, product, minimum, maximum };
+
+/** Contiguous operands with counts and displacements in elements. Broadcast
+ * uses its destination in place. AllReduce may use identical source and
+ * destination. The other operations use disjoint source and destination.
+ * all_to_all has a single count per peer, agreed by the entire communicator.
+ */
+struct MpiCollective {
+  MpiOperation operation;
+  MpiElement element = MpiElement::byte;
+  MpiReduction reduction = MpiReduction::sum;
+  const void* source = nullptr;
+  void* destination = nullptr;
+  int count = 0;
+  int root = 0;
+  std::vector<int> send_counts, send_offsets;
+  std::vector<int> receive_counts, receive_offsets;
+};
+
 class MpiProgress;
+class MpiRelay;
 struct MpiNodeGroup;
 
 /** A reusable, prepared group of messages. Its progress engine outlives it.
@@ -34,26 +60,35 @@ struct MpiNodeGroup;
  */
 class MpiBatch {
 public:
+  ~MpiBatch();
+  static void operator delete(void* storage) noexcept;
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] bool receive_ready() const noexcept;
   void wait() const noexcept;
+  [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) const noexcept;
 
 private:
   friend class MpiProgress;
-  MpiBatch(const MpiProgress* owner, std::span<const MpiTransfer> transfers);
+  enum class Completion : unsigned char { complete, pending, received };
+  struct State;
+  explicit MpiBatch(State& state) noexcept : state_(state) {}
+  static std::size_t storage_stride();
+  template <class Request>
+  static std::unique_ptr<MpiBatch> create(const MpiProgress* owner, Request&& request);
+  size_t request_count() const noexcept;
+  void mark_submitted() noexcept;
+  void publish(Completion phase) noexcept;
 
-  const MpiProgress* owner_;
-  std::vector<MpiTransfer> transfers_;
-  size_t receive_count_ = 0;
-  std::atomic<bool> ready_{true};
-  std::atomic<bool> receive_ready_{true};
-  size_t remaining_ = 0;
-  size_t receive_remaining_ = 0;
+  // The polling path reads this slot directly while the owner mutates State.
+  std::atomic<Completion> completion_{Completion::complete};
+  State& state_;
 };
 
-/** Bounded nonblocking point-to-point engine for one MPI caller and one
- * submitter. Construction, progress and destruction belong to the same thread
- * that initialized MPI. Bind that thread before initializing MPI. The caller
+/** Bounded nonblocking MPI engine for one MPI caller and one
+ * submitter. In standalone mode the MPI initialization thread owns progress.
+ * An executor can own progress instead after MPI initializes. A dedicated
+ * executor requires at least MPI_THREAD_SERIALIZED and exclusive use of MPI
+ * while it is advancing requests. The caller
  * presents operations in matching per-peer/tag order and drives progress until
  * all batches finish. No MPI calls are made on the submitter's thread.
  * A window must fit all operations in a matching wave. In particular, a
@@ -65,10 +100,17 @@ private:
  * an active MPI context abort the job, since abandoning active requests would
  * allow their buffers to be reused before the transport has finished with them.
  */
-class MpiProgress {
+class MpiProgress : public ProgressSource {
 public:
   MpiProgress(size_t max_batches, size_t max_requests);
-  ~MpiProgress();
+  /** Call on the MPI initialization thread. The executor outlives the group. */
+  MpiProgress(ProgressExecutor& executor, size_t max_batches, size_t max_requests);
+  /** Every member supplies the same order and transport tag. The membership
+   * is expressed in MPI_COMM_WORLD ranks. Only members call this overload.
+   */
+  MpiProgress(ProgressExecutor& executor, std::span<const int> world_members,
+              int transport_tag, size_t max_batches, size_t max_requests);
+  ~MpiProgress() override;
   MpiProgress(const MpiProgress&) = delete;
   MpiProgress& operator=(const MpiProgress&) = delete;
 
@@ -83,21 +125,42 @@ public:
   /** Prepare and validate a fixed-size batch outside the submission loop.
    * Use multiple bounded batches for a larger transfer. */
   [[nodiscard]] std::unique_ptr<MpiBatch> prepare(std::span<const MpiTransfer> transfers) const;
+  /** Prepare counts and geometry before replay. Start collectives in the
+   * same order on each member of this communicator.
+   */
+  [[nodiscard]] std::unique_ptr<MpiBatch> prepare(MpiCollective collective) const;
+  /** Prepare a bounded broadcast on a matching context dedicated to this
+   * protocol. All participants give the same domain ID per group rank and
+   * submit broadcasts in identical order. The output aliases the payload.
+   */
+  [[nodiscard]] std::unique_ptr<MpiBatch> prepare_relay_broadcast(
+      std::span<std::byte> payload, int root, std::span<const int> domains,
+      std::size_t segment_bytes, std::size_t window) const;
   /** Submit from the producer thread. False means the queue is full, the
    * batch is still in flight, or it belongs to another engine. */
   [[nodiscard]] bool try_submit(MpiBatch& batch) noexcept;
+  /** Submit a ready batch, applying backpressure if its ingress is saturated.
+   * A caller-driven executor performs one bounded progress visit immediately.
+   */
+  void submit(MpiBatch& batch);
   /** Poll and dispatch on the MPI owner. True indicates useful progress. */
   bool progress() noexcept;
+  ProgressResult advance(std::size_t submit_budget) noexcept override;
+  [[noreturn]] void abort();
 
 private:
   friend class MpiBatch;
   friend class MpiSharedPlan;
   void wait(const MpiBatch& batch) const noexcept;
+  bool wait_until(const MpiBatch& batch, std::chrono::steady_clock::time_point deadline) const noexcept;
   bool try_start_on_owner(MpiBatch& batch) noexcept;
+  bool complete_request(MpiBatch& batch, bool receive) noexcept;
   void post(MpiBatch& batch) noexcept;
+  void attach(ProgressExecutor&);
   struct State;
   explicit MpiProgress(std::unique_ptr<State> state);
   std::unique_ptr<State> state_;
+  ProgressExecutor* executor_ = nullptr;
 };
 
 struct MpiNodeGroup {

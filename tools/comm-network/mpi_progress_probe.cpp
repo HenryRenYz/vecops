@@ -68,11 +68,18 @@ std::vector<int> allowed_cpus() {
 
 constexpr size_t max_payload = 64 << 20;
 struct SharedProbe {
-  vc::MpiSharedSlot slot;
   std::atomic<bool> done{false};
   double seconds = 0;
   int failure = 0;
-  alignas(64) std::byte payload[2 * max_payload];
+  static size_t bytes() { return 2 * vc::MpiSharedSlot::storage_bytes() + 2 * max_payload; }
+  vc::MpiSharedSlot& slot() {
+    auto* region = reinterpret_cast<std::byte*>(this);
+    return *reinterpret_cast<vc::MpiSharedSlot*>(region + vc::MpiSharedSlot::storage_bytes());
+  }
+  std::span<std::byte> payload() {
+    auto* region = reinterpret_cast<std::byte*>(this);
+    return {region + 2 * vc::MpiSharedSlot::storage_bytes(), 2 * max_payload};
+  }
 };
 
 struct Command {
@@ -96,11 +103,16 @@ bool read_command(int fd, Command& command) {
 
 struct Worker {
   explicit Worker(int cpu) {
+    const auto slot_bytes = vc::MpiSharedSlot::storage_bytes();
+    const auto page_bytes = sysconf(_SC_PAGESIZE);
+    if (slot_bytes < sizeof(SharedProbe) || page_bytes <= 0 || page_bytes % slot_bytes)
+      std::abort();
     const int backing = memfd_create("vecops-mpi-progress-probe", MFD_CLOEXEC);
-    if (backing < 0 || ftruncate(backing, sizeof(SharedProbe)) != 0) std::abort();
-    void* mapping = mmap(nullptr, sizeof(SharedProbe), PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
+    if (backing < 0 || ftruncate(backing, SharedProbe::bytes()) != 0) std::abort();
+    void* mapping = mmap(nullptr, SharedProbe::bytes(), PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0);
     if (mapping == MAP_FAILED) std::abort();
     shared = new (mapping) SharedProbe;
+    new (static_cast<std::byte*>(mapping) + slot_bytes) vc::MpiSharedSlot;
     int commands[2];
     if (pipe(commands) != 0) std::abort();
     pid = fork(); // All processes are created before initializing MPI.
@@ -110,18 +122,18 @@ struct Worker {
       pin(cpu);
       // Use a distinct mapping address so this exercises shared offsets.
       auto* view = static_cast<SharedProbe*>(
-          mmap(nullptr, sizeof(SharedProbe), PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0));
-      if (view == MAP_FAILED || munmap(mapping, sizeof(SharedProbe)) != 0) _exit(1);
+          mmap(nullptr, SharedProbe::bytes(), PROT_READ | PROT_WRITE, MAP_SHARED, backing, 0));
+      if (view == MAP_FAILED || munmap(mapping, SharedProbe::bytes()) != 0) _exit(1);
       close(backing);
       Command command;
       while (read_command(commands[0], command)) {
         const auto begin = Clock::now();
         for (int i = 0; i < command.rounds; ++i) {
-          if (command.source_byte) view->payload[0] = std::byte(command.source_byte);
-          if (!view->slot.start() ||
-              (command.wait_receive && !view->slot.wait_receive_for(10s)) ||
-              (command.source_byte && view->payload[max_payload] != std::byte(command.expected_byte)) ||
-              !view->slot.wait_for(10s) || !view->slot.retire()) {
+          if (command.source_byte) view->payload()[0] = std::byte(command.source_byte);
+          if (!view->slot().start() ||
+              (command.wait_receive && !view->slot().wait_receive_for(10s)) ||
+              (command.source_byte && view->payload()[max_payload] != std::byte(command.expected_byte)) ||
+              !view->slot().wait_for(10s) || !view->slot().retire()) {
             view->failure = 1;
             break;
           }
@@ -141,7 +153,7 @@ struct Worker {
     int status = 0;
     if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
       std::abort();
-    munmap(shared, sizeof(SharedProbe));
+    munmap(shared, SharedProbe::bytes());
   }
 
   double exchange(vc::MpiProgress& engine, vc::MpiSharedPlan& plan, int rounds,
@@ -330,7 +342,7 @@ double queued(vc::MpiProgress& engine, vc::MpiBatch& batch, int cpu, int rounds,
 
 void benchmark(vc::MpiProgress& engine, const Worker& worker, int cpu, int bytes, int tiles = 1) {
   const int me = engine.rank(), peer = 1 - me;
-  auto* source = reinterpret_cast<uint8_t*>(worker.shared->payload);
+  auto* source = reinterpret_cast<uint8_t*>(worker.shared->payload().data());
   auto* output = source + max_payload;
   std::fill_n(source, bytes, uint8_t(me + 1));
   std::fill_n(output, bytes, uint8_t(0));
@@ -344,7 +356,7 @@ void benchmark(vc::MpiProgress& engine, const Worker& worker, int cpu, int bytes
     shared_messages.push_back({peer, 0, max_payload + offset, tile_bytes, true});
     shared_messages.push_back({peer, 0, offset, tile_bytes, false});
   }
-  vc::MpiSharedPlan plan(engine, worker.shared->slot, worker.shared->payload, shared_messages);
+  vc::MpiSharedPlan plan(engine, worker.shared->slot(), worker.shared->payload(), shared_messages);
   auto batch = engine.prepare(messages);
   const int rounds = std::clamp((256 << 20) / bytes, 12, 4096);
   direct(peer, source, output, bytes, 4, tiles);

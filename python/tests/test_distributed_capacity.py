@@ -3,6 +3,7 @@
 """Real transport roots use one authority; imports and shutdown do not leak."""
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,3 +69,37 @@ def test_transport_capacity_authority_and_shutdown(tmp_path,case):
   from vecops.distributed._build import load
   load()
   mp.spawn(_capacity_worker,args=(2,str(tmp_path/'store'),case),nprocs=2,join=True)
+
+
+@pytest.mark.parametrize('local_cost,override,expected',[
+    (1.0, '', 'near'),
+    (2.0, '', 'far'),
+    (1.0, 'far', 'far'),
+])
+def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,override,expected):
+  from vecops import distributed, memory
+
+  # The IDs are opaque and the far pool comes first in discovery order.
+  pools=[SimpleNamespace(id=name,address_space=name) for name in ('far','near')]
+  cpu=SimpleNamespace(id='process',capabilities=['host_load_store'])
+  bindings=[
+      SimpleNamespace(object='process',backend='linux_cpu',labels={'os_numa':'9'}),
+      SimpleNamespace(object='near',backend='linux_numa',labels={'os_numa':'9'}),
+      SimpleNamespace(object='far',backend='linux_numa',labels={'os_numa':'2'}),
+  ]
+  view=SimpleNamespace(graph=SimpleNamespace(pools=pools,agents=[cpu]),
+      allocatable_pools={'near','far'},executable_agents={'process'},epoch=1,execution_slots={})
+  capability=SimpleNamespace(shareable=True,remappable=True,partial_backing_map=True,page_bytes=4096)
+
+  def estimate_access(view, query, context):
+    return SimpleNamespace(quality=memory.native.CostQuality.incomplete,missing_facts=[],
+                           total_us=local_cost if query.memory.address_space=='near' else 1.0)
+
+  native=SimpleNamespace(describe_bindings=lambda:bindings,
+      mapping_capabilities=lambda *_:capability,
+      resolve_placement=lambda view,plan,*_:SimpleNamespace(address_space=plan.address_space,segments=[]),
+      costs=SimpleNamespace(estimate_access=estimate_access))
+  runtime=SimpleNamespace(native=native,view=lambda:view)
+  monkeypatch.setattr(memory,'current_runtime',lambda:runtime)
+  monkeypatch.setenv('VECOPS_COMM_POOL',override)
+  assert distributed._payload_runtime()==(runtime,expected,4096)

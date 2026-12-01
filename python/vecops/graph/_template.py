@@ -256,7 +256,7 @@ def export_capture(capture, owner, args):
     bindings[identity] = [match, metadata(source), metadata(tensor),
                          tensor.untyped_storage().data_ptr()-source.untyped_storage().data_ptr(),
                          tensor.untyped_storage()._cdata == source.untyped_storage()._cdata]
-  instructions, collectives = [], {}
+  instructions, collectives, publication_starts = [], {}, {}
   for ordinal,x in enumerate(tape.instructions):
     schema = x.function._schema
     arguments = x.arguments
@@ -264,6 +264,17 @@ def export_capture(capture, owner, args):
       from vecops.distributed._template import describe
       collectives[str(ordinal)] = describe(schema.name, arguments[0])
       arguments = (None,*arguments[1:])
+    elif schema.name in {'vecops_comm::start_publication','vecops_comm::wait_publication'}:
+      from vecops.distributed._template import describe
+      handle=arguments[-1]
+      recipe=describe('vecops_comm::run',handle)
+      recipe['operation']=schema.name
+      if schema.name=='vecops_comm::start_publication':
+        publication_starts[handle]=str(ordinal)
+      else:
+        recipe['publication_start']=publication_starts.pop(handle)
+      collectives[str(ordinal)]=recipe
+      arguments=(*arguments[:-1],None)
     elif not _tracked_operator(x.function):
       raise TemplateUnsupported(f'operator implementation/owner is not tracked: {schema.name}')
     instructions.append([x.event_id, schema.name, schema.overload_name, str(schema),
@@ -403,7 +414,7 @@ def export_output_layout(values, owner, args):
   return dict(spec=treespec_dumps(spec),leaves=result)
 
 
-def _restore_output_layout(layout, available, mode):
+def _restore_output_layout(layout, available, mode, prototype_storage=None):
   from torch._subclasses.fake_tensor import is_fake
   from torch.utils._pytree import tree_unflatten
 
@@ -421,10 +432,14 @@ def _restore_output_layout(layout, available, mode):
       if slot not in roots:
         if row['source'] is not None:
           source = available[row['source']]
-          fake = source if is_fake(source) else mode.from_tensor(source)
-          roots[slot] = fake.untyped_storage()
+          bound = source if mode is None or is_fake(source) else mode.from_tensor(source)
+          roots[slot] = bound.untyped_storage()
           if roots[slot].nbytes() != capacity:
             raise ValueError('metadata output source capacity changed')
+        elif prototype_storage is not None:
+          if torch.device(device).type != 'cpu':
+            raise TemplateUnsupported('address-only template outputs require CPU storage')
+          roots[slot] = prototype_storage(capacity)
         else:
           # Most fresh slots have precisely the output view's extent. One
           # factory can create both the storage and its first view.
@@ -463,8 +478,9 @@ def _metadata_restorer(owner):
 
 
 def restore_metadata_capture(capture, payload, owner, args, *, output_layout=None,
-                             bind_sources=False, return_outputs=True, _state_inventory=None):
-  """Restore an address-free tape under strict FakeTensorMode, without replay.
+                             bind_sources=False, return_outputs=True, _state_inventory=None,
+                             prototype_storage=None):
+  """Restore an address-free tape without replay.
 
   Only shared StorageImpl views are currently supported. Exotic overlapping
   buffers and communication operators conservatively request a live capture.
@@ -472,8 +488,12 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
   """
   from torch._guards import detect_fake_mode
   from torch._subclasses.fake_tensor import is_fake
+  from ._metadata import is_template_prototype
   mode = detect_fake_mode()
-  if mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
+  if prototype_storage is not None:
+    if mode is not None or not bind_sources:
+      raise ValueError('address-only template restore requires direct state bindings')
+  elif mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
     raise ValueError('metadata template requires strict metadata_mode()')
   if payload['version'] != 1:
     raise ValueError('unsupported metadata template version')
@@ -521,6 +541,7 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
     if not shared or delta:
       raise TemplateUnsupported('metadata template requires a shared storage view')
     source_is_fake = is_fake(source)
+    source_is_symbolic = source_is_fake or is_template_prototype(source)
     bound = source if source_is_fake or bind_sources else mode.from_tensor(source)
     shape, stride, dtype, device, offset, capacity, requires_grad = target_meta
     geometry = source_meta if bound is source else metadata(bound)
@@ -539,7 +560,7 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
       else:
         bound = view()
     storage_id = bound.untyped_storage()._cdata
-    if not source_is_fake:
+    if not source_is_symbolic:
       capture._metadata_sources[storage_id] = source
     elif identity not in input_ids:
       raise TemplateUnsupported('metadata template needs an explicit input view binding')
@@ -572,7 +593,8 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
       _instruction_rows(payload['instructions'])):
     recipe = collectives.get(str(ordinal))
     if recipe is not None:
-      if name not in {'vecops_comm::run','vecops_comm::consume'} or recipe.get('operation') != name:
+      if name not in {'vecops_comm::run','vecops_comm::consume',
+                      'vecops_comm::start_publication','vecops_comm::wait_publication'} or recipe.get('operation') != name:
         raise ValueError('metadata collective relocation schema changed')
     key = (name, overload, schema, recipe is not None)
     if (function := resolved.get(key)) is None:
@@ -597,7 +619,8 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
   if output_layout is not None:
     # A lowered output slot can have more capacity than its logical Fake
     # intermediate. The steady tape consumes that actual initializer geometry.
-    return _restore_output_layout(output_layout, ChainMap(inputs, state_sources), mode)
+    return _restore_output_layout(output_layout, ChainMap(inputs, state_sources), mode,
+                                  prototype_storage)
   # Only metadata storage is constructed; initializer outputs carry explicit
   # slots and remain input-dependent computations at the first real replay.
   roots = {graph.tensors[k].storage_id:v.untyped_storage() for k,v in tensors.items()}
@@ -608,8 +631,13 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
       return tensors[value.id]
     info = graph.tensors[value.id];m=info.metadata
     if info.storage_id not in roots:
-      roots[info.storage_id]=torch.empty(graph.storages[info.storage_id].bytes,
-          dtype=torch.uint8,device=m.device).untyped_storage()
+      size = graph.storages[info.storage_id].bytes
+      if prototype_storage is not None:
+        if torch.device(m.device).type != 'cpu':
+          raise TemplateUnsupported('address-only template outputs require CPU storage')
+        roots[info.storage_id] = prototype_storage(size)
+      else:
+        roots[info.storage_id]=torch.empty(size,dtype=torch.uint8,device=m.device).untyped_storage()
     return torch.empty(0,dtype=getattr(torch,m.dtype.removeprefix('torch.')),device=m.device).set_(
         roots[info.storage_id],m.storage_offset,m.shape,m.strides)
   from torch.utils._pytree import tree_unflatten

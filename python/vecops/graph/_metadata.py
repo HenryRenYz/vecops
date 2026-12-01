@@ -28,6 +28,22 @@ def metadata_mode():
   return mode
 
 
+def template_prototype_storage(size):
+  """Reserve a CPU storage address for template geometry, without touching pages."""
+  if size:
+    import mmap
+    buffer = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    storage = torch.frombuffer(buffer, dtype=torch.uint8).untyped_storage()
+  else:
+    storage = torch.empty(0, dtype=torch.uint8, device='cpu').untyped_storage()
+  storage._vecops_template_prototype = True
+  return storage
+
+
+def is_template_prototype(tensor):
+  return getattr(tensor.untyped_storage(), '_vecops_template_prototype', False)
+
+
 def capture_metadata(capture, function, args, kwargs):
   from torch._guards import detect_fake_mode
   from .torch import record_torch, register_inputs, register_module_state, mark_graph_outputs

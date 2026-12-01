@@ -24,8 +24,10 @@ namespace vecops::memory::bridge {
  * must originate from a trusted loaded extension and remain process-local.
  */
 inline constexpr char capsule_name[] = "vecops.memory.MemoryRuntimeBridge.v1";
-inline constexpr std::uint32_t interface_revision = 2;
+inline constexpr char backing_capsule_name[] = "vecops.memory.SharedBackingBridge.v1";
+inline constexpr std::uint32_t interface_revision = 3;
 inline constexpr std::uint64_t type_tag = 0x5645434f50534d52ULL;
+inline constexpr std::uint64_t backing_type_tag = 0x5645434f50424143ULL;
 #if defined(_LIBCPP_VERSION)
 #  define VECOPS_MEMORY_BRIDGE_STRINGIFY_INNER(x) #x
 #  define VECOPS_MEMORY_BRIDGE_STRINGIFY(x) VECOPS_MEMORY_BRIDGE_STRINGIFY_INNER(x)
@@ -48,46 +50,49 @@ struct Descriptor {
   std::uint64_t runtime_type;
   const char* standard_library_abi;
   void* context;
-  void* (*get_runtime)(void*) noexcept;
+  void* (*get_object)(void*) noexcept;
   void (*retain)(void*) noexcept;
   void (*release)(void*) noexcept;
 };
 static_assert(std::is_standard_layout_v<Descriptor>);
 
-inline void validate(const Descriptor& value) {
+inline void validate(const Descriptor& value, std::uint64_t expected_type = type_tag) {
   if (value.struct_size != sizeof(Descriptor) || value.bridge_version != 1 ||
-      value.runtime_interface_revision != interface_revision || value.runtime_type != type_tag)
-    throw std::invalid_argument("incompatible MemoryRuntime bridge type/version");
+      value.runtime_interface_revision != interface_revision || value.runtime_type != expected_type)
+    throw std::invalid_argument(expected_type == type_tag ? "incompatible MemoryRuntime bridge type/version"
+                                                          : "incompatible SharedBacking bridge type/version");
   if (value.pointer_bytes != sizeof(void*) || !value.standard_library_abi ||
       std::strcmp(value.standard_library_abi, cxx_abi))
     throw std::invalid_argument("incompatible MemoryRuntime C++ standard-library ABI");
-  if (!value.context || !value.get_runtime || !value.retain || !value.release)
-    throw std::invalid_argument("incomplete MemoryRuntime bridge owner callbacks");
+  if (!value.context || !value.get_object || !value.retain || !value.release)
+    throw std::invalid_argument("incomplete memory bridge owner callbacks");
 }
 
-inline std::shared_ptr<model::MemoryRuntime> acquire(const Descriptor& value) {
-  validate(value);
+namespace details {
+template <typename Object>
+std::shared_ptr<Object> acquire(const Descriptor& value, std::uint64_t expected_type) {
+  validate(value, expected_type);
   value.retain(value.context);
-  auto* runtime = static_cast<model::MemoryRuntime*>(value.get_runtime(value.context));
-  if (!runtime) {
+  auto* object = static_cast<Object*>(value.get_object(value.context));
+  if (!object) {
     value.release(value.context);
-    throw std::invalid_argument("empty MemoryRuntime bridge owner");
+    throw std::invalid_argument("empty memory bridge owner");
   }
   // shared_ptr invokes this deleter if allocating its local control block fails.
-  return {runtime, [context = value.context, release = value.release](model::MemoryRuntime*) {
+  return {object, [context = value.context, release = value.release](Object*) {
             release(context);
           }};
 }
 
-namespace details {
+template <typename Object>
 struct Owner {
   std::atomic<std::uint64_t> references{1};
-  std::shared_ptr<model::MemoryRuntime> runtime;
+  std::shared_ptr<Object> object;
   Descriptor descriptor;
-  explicit Owner(std::shared_ptr<model::MemoryRuntime> value)
-    : runtime(std::move(value)),
-      descriptor{sizeof(Descriptor), 1, interface_revision, sizeof(void*), type_tag, cxx_abi, this,
-                 [](void* p) noexcept -> void* { return static_cast<Owner*>(p)->runtime.get(); },
+  Owner(std::shared_ptr<Object> value, std::uint64_t object_type)
+    : object(std::move(value)),
+      descriptor{sizeof(Descriptor), 1, interface_revision, sizeof(void*), object_type, cxx_abi, this,
+                 [](void* p) noexcept -> void* { return static_cast<Owner*>(p)->object.get(); },
                  [](void* p) noexcept { static_cast<Owner*>(p)->references.fetch_add(1, std::memory_order_relaxed); },
                  [](void* p) noexcept {
                    auto* owner = static_cast<Owner*>(p);
@@ -97,6 +102,12 @@ struct Owner {
   }
 };
 } // namespace details
+inline std::shared_ptr<model::MemoryRuntime> acquire(const Descriptor& value) {
+  return details::acquire<model::MemoryRuntime>(value, type_tag);
+}
+inline std::shared_ptr<model::SharedBacking> acquire_backing(const Descriptor& value) {
+  return details::acquire<model::SharedBacking>(value, backing_type_tag);
+}
 struct ReleaseDescriptor {
   void operator()(Descriptor* value) const noexcept {
     if (value)
@@ -107,7 +118,13 @@ using Export = std::unique_ptr<Descriptor, ReleaseDescriptor>;
 inline Export export_runtime(std::shared_ptr<model::MemoryRuntime> runtime) {
   if (!runtime)
     throw std::invalid_argument("cannot export an empty MemoryRuntime");
-  auto* owner = new details::Owner(std::move(runtime));
+  auto* owner = new details::Owner(std::move(runtime), type_tag);
+  return Export(&owner->descriptor);
+}
+inline Export export_backing(std::shared_ptr<model::SharedBacking> backing) {
+  if (!backing)
+    throw std::invalid_argument("cannot export an empty SharedBacking");
+  auto* owner = new details::Owner(std::move(backing), backing_type_tag);
   return Export(&owner->descriptor);
 }
 } // namespace vecops::memory::bridge

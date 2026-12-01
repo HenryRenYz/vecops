@@ -64,8 +64,8 @@ prefix and run the same representative graph with
 `VECOPS_SHARED_PAGE_CALIBRATE` set to `copy`, `source`, or `destination`.
 Use a separate output directory for each route and verify numerical results.
 Timing starts on the resident team before the producer and ends after the
-consumer. The shared path also includes acquisition, publication and
-retirement. The traces record per-rank elapsed microseconds and exclude
+consumer and the graph's last-reader fence. The shared path also includes
+publication. The traces record per-rank elapsed microseconds and exclude
 compilation and host argument binding. Set
 `VECOPS_SHARED_PAGE_CALIBRATE_CASES` to a comma-separated list of case keys
 to limit the comparison.
@@ -76,9 +76,48 @@ DIR --source DIR --destination DIR --output PROFILE`. Set
 production. The compiler matches the rank geometry, memory placement, team,
 copy route and executed kernel binaries. It selects a shared route when
 every measured batch clears the configured minimum gain. It uses the copy
-plan for missing evidence or unavailable shared backing. Disjoint windows
-in the same graph reuse shared backing when their layouts and routes match.
-The ordinary resource program is retained alongside the shared mappings.
+plan when evidence is missing. The same resource program places the
+exchange's physical owner and ordinary tensors. It may reuse compatible
+ranges across disjoint lifetimes after the last-reader fence. Its imported
+logical alias needs no local allocation.
+
+## Communication progress
+
+`ProgressExecutor` owns nonblocking advancement for one rank. Its typed
+transport sources hold their descriptors and completion state. A source
+agrees to return after a bounded submission wave and an available completion
+probe. The executor rotates starting order so concurrently active sources can
+advance without splitting every driver's preferred wave into single messages.
+
+With one dedicated CPU the same worker submits SDMA requests and advances
+nonblocking MPI requests on the selected provider. The worker spins throughout
+replay when a lowered graph can launch asynchronous communication or contains
+an operator with unknown effects. Eager execution and graphs with only compute
+and known synchronous SHM operations use a short spin followed by a park when
+idle. A synchronous operation that submits a device copy wakes the worker and
+waits for its completion.
+For graph AllToAll, the cold planner exchanges an ordered launch manifest once
+per participant group. It admits a fixed-count request only when every rank
+reported matching contiguous, equal-split operands of the same dtype and
+byte count. The finalized byte count travels with the replay node. Variable
+splits, packed operands, and eager callers use the variable-count transport.
+An idle spin checks the notification epoch. Queue publication signals that
+epoch after publishing the request. The worker visits the sources again when
+the epoch changes, or while a source reports pending work that needs further
+visits. This avoids polling empty transport queues between requests.
+With zero dedicated CPUs the initializing thread submits a first wave and
+advances work between captured kernels and while waiting for the required
+completion. If an embedding runs a resident team entirely on other threads,
+the caller advances work when the team returns. Logical team IDs do not
+determine communication ownership. Pure compute and SHM launches without an
+asynchronous provider carry no transport owner.
+
+Graph launches and waits keep operand lifetimes visible to the memory
+planner. Successful wait releases the provider's retained operand leases.
+Before a different MPI runtime can own the CPU, close communication
+admission and drain all issued requests at a common boundary. Establish
+exclusive ownership of the MPI library when the provider only supports
+`MPI_THREAD_SERIALIZED`.
 
 ## KernelDef binding
 

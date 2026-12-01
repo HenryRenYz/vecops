@@ -8,9 +8,8 @@ from ._publication import _context, _exchange
 def readonly_domain_page_bytes(preferred_pool, *, group=None, eligible=True):
     """Common page quantum if one configured domain can serve all readers."""
     _, planner, runtime = _context(group)
-    with planner.publication_lock:
-        ordinal = planner.publication_ordinal
-        planner.publication_ordinal += 1
+    with planner.lock:
+        ordinal = planner.next_ordinal()
         view = runtime.view()
 
         def local():

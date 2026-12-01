@@ -51,13 +51,14 @@ def _worker(rank, rendezvous, capacity, mode):
                         work.wait()
                 return
             messages = [(7, 0), (9, 113), (7, 11), (7, 7)]
-            if mode == "graph":
+            if mode.startswith("graph"):
                 from vecops.distributed import compile_recv, compile_recv_into, compile_send
 
-                shape = (32, 3)
-                edges = [(0, 1, 7, 384, torch.float32), (1, 0, 7, 384, torch.float32)]
+                shape = (33, 3) if mode.startswith("graph_calibrated") else (32, 3)
+                dtype = torch.int32 if mode.endswith("int32") else torch.float32
+                x, y = torch.ones(shape, dtype=dtype), torch.ones(shape, dtype=dtype)
+                edges = [(rank_id, 1 - rank_id, 7, x.nbytes, dtype) for rank_id in range(2)]
                 distributed.prepare_point_to_point_edges(edges, graph_payloads=True)
-                x, y = torch.ones(shape), torch.ones(shape)
 
                 def produce(slot, a, b):
                     torch.add(a, b, out=slot)
@@ -93,7 +94,7 @@ def _worker(rank, rendezvous, capacity, mode):
                     wait()
                 for value, result in zip((10, 20, 30), saved):
                     assert torch.equal(result, torch.full_like(x, 2 * (value + peer + 1)))
-                output = torch.empty((2, *shape))[1]
+                output = torch.empty((2, *shape), dtype=dtype)[1]
                 post_copy, recv_copy = compile_recv_into(peer, 7, output)
                 post_copy()
                 send(x.fill_(40 + rank), y)
@@ -104,6 +105,13 @@ def _worker(rank, rendezvous, capacity, mode):
                 stats = distributed.statistics()
                 assert stats["p2p_graph_sends"] == stats["p2p_graph_receives"] == 4
                 assert stats["p2p_dynamic_allocations"] == 0
+                if mode == "graph_calibrated_fp32":
+                    values = torch.arange(x.numel(), dtype=dtype).reshape(shape)
+                    post_copy()
+                    send(values + rank, values * -0.5)
+                    recv_copy(output)
+                    wait()
+                    assert torch.equal(output, values * 0.5 + peer)
                 return
             paired = mode == "paired"
             prepared = mode == "prepared"
@@ -161,11 +169,18 @@ def _worker(rank, rendezvous, capacity, mode):
             assert sum(group.committed_bytes for group in runtime.snapshot().groups) == 0
 
 
-@pytest.mark.parametrize("mode", ["dynamic", "prepared", "paired", "graph", "mismatch", "abandon_dynamic", "abandon_prepared"])
-def test_tagged_point_to_point(tmp_path, mode):
+@pytest.mark.parametrize("mode", ["dynamic", "prepared", "paired", "graph", "graph_calibrated_fp32",
+                                  "graph_calibrated_int32", "graph_calibrated_limit",
+                                  "mismatch", "abandon_dynamic", "abandon_prepared"])
+def test_tagged_point_to_point(tmp_path, mode, monkeypatch):
     import torch.multiprocessing as mp
     from vecops.distributed import load_communication
 
+    if mode.startswith("graph_calibrated"):
+        policy = tmp_path / "communication.toml"
+        limit = 384 if mode == "graph_calibrated_limit" else 4096
+        policy.write_text(f"[communication.p2p_add]\nmax_bytes = {limit}\nchunk_bytes = 128\n")
+        monkeypatch.setenv("VECOPS_COMM_CONFIG", str(policy))
     load_communication()
     mp.spawn(_worker, args=(str(tmp_path / "store"), str(tmp_path / "capacity"), mode),
              nprocs=2, join=True)

@@ -254,17 +254,26 @@ def load_profile(path, expected):
 def _profile_routes(data):
   routes={}
   for record in data.get('cases',[]):
+    key=record['key']
     modes=record['selected']
-    if not isinstance(record['key'],str) or any(type(v) is not int or v not in (0,1) for v in modes):
+    if not isinstance(key,str):
       raise ValueError('invalid calibrated communication route')
-    if record['key'].startswith('consumer/'):
+    if key.startswith('sum/'):
+      size=key.removeprefix('sum/')
+      if (not 1<=len(size)<=19 or not size.isascii() or not size.isdecimal()
+          or size.startswith('0') or not 0<int(size)<=2**63-1 or int(size)%4
+          or type(modes) is not int or not 0<modes<=2**32-1):
+        raise ValueError('invalid calibrated FP32 SUM byte count or publication task limit')
+    elif not isinstance(modes,(list,tuple)) or any(type(v) is not int or v not in (0,1) for v in modes):
+      raise ValueError('invalid calibrated communication route')
+    if key.startswith('consumer/'):
       from ._routing import consumer_profile_key
       if (record.get('measurement')!='borrowed-consumer' or
-          consumer_profile_key(record.get('consumer_contract',[]))!=record['key']):
+          consumer_profile_key(record.get('consumer_contract',[]))!=key):
         raise ValueError('consumer calibration contract does not match its key')
-    if record['key'] in routes:
+    if key in routes:
       raise ValueError('duplicate calibrated communication case')
-    routes[record['key']]=modes
+    routes[key]=modes
   return routes
 
 

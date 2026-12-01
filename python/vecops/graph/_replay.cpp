@@ -24,6 +24,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -347,6 +348,12 @@ class ScanBindingTable {
   std::unordered_map<size_t, const c10::TensorImpl*> inputs_;
 };
 
+struct ProgressPoint {
+  void* context = nullptr;
+  void (*poll)(void*) = nullptr;
+  void operator()() const { if (poll) poll(context); }
+};
+
 // Consecutive out-style kernels have no interpreter-produced intermediate
 // values. Bind them once and let one physical team advance the entire island.
 class PlanSequenceBinding {
@@ -372,9 +379,18 @@ class PlanSequenceBinding {
   }
   using Markers = std::pair<std::shared_ptr<Timing>, std::shared_ptr<Timing>>;
   explicit PlanSequenceBinding(std::vector<std::shared_ptr<PlanBinding>> plans,
-                               std::vector<Markers> markers, std::vector<std::string> operators)
-      : plans_(std::move(plans)), markers_(std::move(markers)), operators_(std::move(operators)) {
-    for (const auto& plan : plans_) { arguments_ += plan->arguments(); workers_ = std::max(workers_, plan->abi().workers); }
+                               std::vector<Markers> markers, std::vector<std::string> operators,
+                               ProgressPoint progress)
+      : operators_(std::move(operators)), plans_(std::move(plans)),
+        markers_(std::move(markers)), progress_(progress) {
+    bool joined = false;
+    for (const auto& plan : plans_) {
+      arguments_ += plan->arguments();
+      const auto& abi = plan->abi();
+      workers_ = std::max(workers_, abi.workers);
+      run_lanes_.push_back(joined && abi.run_lane_after_team_join ? abi.run_lane_after_team_join : abi.run_lane);
+      joined = abi.ends_with_team_join;
+    }
   }
   void call(torch::jit::Stack& stack) {
     RECORD_FUNCTION("vecops::native_island", c10::ArrayRef<c10::IValue>());
@@ -390,16 +406,26 @@ class PlanSequenceBinding {
         ++entered;
       }
       const auto* pool = plans_.front()->abi().thread_pool;
+      struct TeamRun {
+        PlanSequenceBinding& sequence;
+        std::thread::id progress_thread;
+        bool caller_participated = false;
+      } team_run{*this, progress_.poll ? std::this_thread::get_id() : std::thread::id{}};
       RECORD_FUNCTION("vecops::resident_team", c10::ArrayRef<c10::IValue>());
-      TORCH_CHECK(pool->team_executor->run(pool->context, workers_, this,
+      TORCH_CHECK(pool->team_executor->run(pool->context, workers_, &team_run,
           [](void* opaque, const VecopsTeamContextV1* team) {
-            auto& self = *static_cast<PlanSequenceBinding*>(opaque);
+            auto& invocation = *static_cast<TeamRun*>(opaque);
+            auto& self = invocation.sequence;
+            // Dense worker IDs are logical. Only the replay caller may drive
+            // a caller-owned transport, regardless of its role in the team.
+            const bool poll_here = self.progress_.poll && std::this_thread::get_id() == invocation.progress_thread;
+            if (poll_here) invocation.caller_participated = true;
             auto run = [&](size_t index) {
               char message[1024]{};
               VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
               const auto& abi = self.plans_[index]->abi();
               if (self.lane_samples_.empty()) {
-                TORCH_CHECK(abi.run_lane(abi.context, team, &error) == VECOPS_STATUS_OK,
+                TORCH_CHECK(self.run_lanes_[index](abi.context, team, &error) == VECOPS_STATUS_OK,
                             "native sequence worker failed: ", message);
                 return;
               }
@@ -412,12 +438,17 @@ class PlanSequenceBinding {
               instrumented.context = &barrier;
               if (team->barrier) instrumented.barrier = ProfileBarrier::wait;
               sample.start = monotonic_ns();
-              auto status = abi.run_lane(abi.context, &instrumented, &error);
+              auto status = self.run_lanes_[index](abi.context, &instrumented, &error);
               sample.elapsed = monotonic_ns() - sample.start;
               TORCH_CHECK(status == VECOPS_STATUS_OK, "native sequence worker failed: ", message);
             };
             if (self.markers_.empty()) {
-              for (size_t i = 0; i < self.plans_.size(); ++i) run(i);
+              if (poll_here) {
+                for (size_t i = 0; i < self.plans_.size(); ++i) {
+                  run(i);
+                  self.progress_();
+                }
+              } else for (size_t i = 0; i < self.plans_.size(); ++i) run(i);
               return;
             }
             auto sync = [&] {
@@ -434,6 +465,7 @@ class PlanSequenceBinding {
                 sync();
               }
               run(i);
+              if (poll_here) self.progress_();
               if (end) {
                 sync();
                 if (team->worker_id == 0)
@@ -441,6 +473,7 @@ class PlanSequenceBinding {
               }
             }
           }, &error) == VECOPS_STATUS_OK, "native sequence execution failed: ", message);
+      if (!team_run.caller_participated) progress_();
     } catch (...) {
       while (entered) { const auto& abi = plans_[--entered]->abi(); abi.leave(abi.context, 0); }
       throw;
@@ -471,7 +504,9 @@ class PlanSequenceBinding {
   std::vector<LaneSample> lane_samples_;
   std::vector<std::string> operators_;
   std::vector<std::shared_ptr<PlanBinding>> plans_;
+  std::vector<decltype(VecopsPreparedKernelV1::run_lane)> run_lanes_;
   std::vector<Markers> markers_;
+  ProgressPoint progress_;
   size_t arguments_ = 0;
   uint32_t workers_ = 1;
 };
@@ -623,7 +658,11 @@ void materialize_resident_scan_bindings(const std::shared_ptr<torch::jit::Graph>
 
 class Executor : public torch::CustomClassHolder {
  public:
-  Executor(std::string ir, std::vector<at::Tensor> examples) {
+  Executor(std::string ir, std::vector<at::Tensor> examples,
+           int64_t progress_context, int64_t progress_poll) {
+    TORCH_CHECK(bool(progress_context) == bool(progress_poll), "incomplete graph progress hook");
+    const ProgressPoint progress{reinterpret_cast<void*>(progress_context),
+                                 reinterpret_cast<void(*)(void*)>(progress_poll)};
     graph_ = std::make_shared<torch::jit::Graph>();
     torch::jit::parseIR(ir, graph_.get());
     TORCH_CHECK(graph_->inputs().size() == examples.size(), "graph input count mismatch");
@@ -811,7 +850,7 @@ class Executor : public torch::CustomClassHolder {
         torch::jit::registerOperator(torch::jit::Operator(
             bound.name(), bound.overload_name(), bound.arguments(), bound.returns(),
             [kernel = std::move(kernel), handle = std::move(handle), signature, precision_code,
-             plans = std::move(plans), profile_name, arity, scan_plan](torch::jit::Stack& stack) {
+             plans = std::move(plans), profile_name, arity, scan_plan, progress](torch::jit::Stack& stack) {
               size_t row = 0;
               if (scan_plan) { row = stack.back().toInt(); stack.pop_back(); }
               RECORD_FUNCTION(profile_name, c10::ArrayRef<c10::IValue>(stack).slice(stack.size() - arity));
@@ -827,6 +866,7 @@ class Executor : public torch::CustomClassHolder {
                 } else {
                   stack.resize(stack.size() - arity);
                 }
+                progress();
               } catch (c10::Error& error) {
                 error.add_context("vecops replay operator: " + signature);
                 throw;
@@ -929,7 +969,7 @@ class Executor : public torch::CustomClassHolder {
         }
         if (!plans.empty()) native_island_sizes_.push_back(plans.size());
         if (plans.size() >= 2) {
-          target.sequence = std::make_shared<PlanSequenceBinding>(std::move(plans), markers, operators);
+          target.sequence = std::make_shared<PlanSequenceBinding>(std::move(plans), markers, operators, progress);
           sequences_.push_back(target.sequence);
         } else if (!plans.empty()) target.single = plans.front();
       }
@@ -939,13 +979,16 @@ class Executor : public torch::CustomClassHolder {
       }
       c10::FunctionSchema schema(name, "", arguments, {});
       torch::jit::registerOperator(torch::jit::Operator(name, "", schema.arguments(), schema.returns(),
-          [rows = std::move(rows), varying](torch::jit::Stack& stack) {
+          [rows = std::move(rows), varying, progress](torch::jit::Stack& stack) {
             size_t row = 0;
             if (varying) { row = stack.back().toInt(); stack.pop_back(); }
             const auto& target = rows.at(row);
             stack.resize(stack.size() - target.unused_arguments);
             if (target.sequence) target.sequence->call(stack);
-            else if (target.single) target.single->call(stack);
+            else if (target.single) {
+              target.single->call(stack);
+              progress();
+            }
           }, c10::AliasAnalysisKind::CONSERVATIVE));
       bindings_.schemas.push_back(std::move(schema));
       auto* replacement = graph_->create(c10::Symbol::fromQualString(name), inputs, 0);
@@ -1119,7 +1162,7 @@ VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
     else end();
   });
   m.class_<Executor>("Executor")
-      .def(torch::init<std::string, std::vector<at::Tensor>>())
+      .def(torch::init<std::string, std::vector<at::Tensor>, int64_t, int64_t>())
       .def("run", &Executor::run)
       .def("run_profiled", &Executor::run_profiled)
       .def("native_islands", &Executor::native_islands)

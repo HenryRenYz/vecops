@@ -8,6 +8,37 @@ import pytest
 from vecops.distributed.compiler import CommunicationCompiler, balanced_targets
 
 
+@pytest.mark.parametrize('intervening, enabled', [
+  ((), True),
+  (('test_async::launch',), True),
+  (('test_async::launch', 'test_async::wait'), False),
+  (('vecops_comm::mpi_start', 'vecops_comm::mpi_ready'), False),
+  (('vecops_comm::run',), False),
+  (('_c10d_functional::wait_tensor',), False),
+])
+def test_split_publication_preserves_peer_wait_order(intervening, enabled, monkeypatch):
+  from types import SimpleNamespace
+  from vecops.distributed import _graph_contracts
+  from vecops.distributed._resident import deferred_publications
+
+  monkeypatch.setattr(_graph_contracts, '_tensor_transfers', {})
+  _graph_contracts.register_tensor_transfer('test_async::launch', 'test_async::wait')
+  ticket = SimpleNamespace(id='ticket')
+  requested = []
+  lease = SimpleNamespace(collective_workspace_provider=True, capacity_provider_id='local-group',
+                          publication_ticket=ticket,
+                          native=SimpleNamespace(enable_deferred=lambda: requested.append(True)))
+  names = ('vecops_comm::start_publication', 'aten::mm', *intervening, 'vecops_comm::wait_publication')
+  instructions = [SimpleNamespace(function=SimpleNamespace(_schema=SimpleNamespace(name=name),
+                                                            is_view=False), result=None)
+                  for name in names]
+  instructions[0].result = ticket
+  end = len(instructions) - 1
+
+  assert deferred_publications(instructions, {end: (lease,)}) == {end: (0, enabled)}
+  assert requested == ([True] if enabled else [])
+
+
 def test_public_capacity_probe_defers_growth_and_closes_ready_plan():
   from vecops.graph import provision_communication_capacity
 

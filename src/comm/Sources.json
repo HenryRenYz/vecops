@@ -1,0 +1,39 @@
+{
+  "core": [
+    "src/comm/Communication.cpp",
+    "src/comm/collective/AllGather.cpp",
+    "src/comm/collective/AllToAll.cpp",
+    "src/comm/collective/Plan.cpp",
+    "src/comm/collective/Workspace.cpp",
+    "src/comm/shm/Mapping.cpp",
+    "src/comm/shm/PageExchange.cpp",
+    "src/comm/shm/PointToPoint.cpp",
+    "src/comm/CopyDispatch.cpp"
+  ],
+  "private_headers": [
+    "src/comm/MpiRelay.h",
+    "src/comm/collective/CopyBatch.h",
+    "src/comm/collective/CopyEngine.h",
+    "src/comm/collective/Plan.h",
+    "src/comm/collective/Reduction.h",
+    "src/comm/collective/Schedules.h",
+    "src/comm/collective/SdmaProgress.h",
+    "src/comm/shm/Control.h",
+    "src/comm/shm/Group.h",
+    "src/comm/shm/Mapping.h",
+    "src/comm/shm/PointToPointState.h",
+    "src/comm/shm/Wire.h",
+    "python/vecops/distributed/torch/Prepared.h",
+    "python/vecops/distributed/torch/Work.h"
+  ],
+  "torch": [
+    "python/vecops/distributed/_torch.cpp",
+    "python/vecops/distributed/torch/Backend.cpp",
+    "python/vecops/distributed/torch/Prepared.cpp",
+    "python/vecops/distributed/torch/Resident.cpp",
+    "python/vecops/distributed/_mpi_replay.cpp",
+    "src/comm/MpiSharedSlot.cpp"
+  ],
+  "copy": ["src/comm/Copy.cpp"],
+  "mpi": ["src/comm/MpiProgress.cpp", "python/vecops/distributed/torch/MpiBackend.cpp"]
+}

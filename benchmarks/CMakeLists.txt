@@ -3,6 +3,11 @@ include("${CMAKE_CURRENT_LIST_DIR}/../cmake/VecopsMultiarchTargets.cmake")
 
 add_executable(VecopsResidentBarrierBench sync/ResidentBarrier.cpp)
 target_link_libraries(VecopsResidentBarrierBench PRIVATE vecops::vecops ${CMAKE_DL_LIBS})
+if(TARGET vecops::comm AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(VecopsPackedAllToAllBench comm/PackedAllToAll.cpp)
+    target_link_libraries(VecopsPackedAllToAllBench PRIVATE vecops::comm vecops::vecops)
+    configure_file(comm/Af3TransportReplay.py Af3TransportReplay.py COPYONLY)
+endif()
 
 option(VECOPS_ENABLE_MATMUL_ORIENTATION_BENCHMARK
        "Build the focused compile-time matmul orientation benchmark" OFF)

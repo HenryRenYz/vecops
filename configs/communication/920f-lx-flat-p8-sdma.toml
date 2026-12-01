@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 # Measured on 920f-lx HBM Flat, socket 0, 8 ranks, 36 workers per rank.
-# Assign VECOPS_COMM_SDMA_CPU to a separate, same-engine CPU on each rank.
+# Assign VECOPS_COMM_CPU to a separate, same-engine CPU on each rank.
 schema = "communication-policy/0.1"
 
 [communication]

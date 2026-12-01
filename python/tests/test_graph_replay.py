@@ -16,6 +16,68 @@ def _compile(function, *args, **kwargs):
   return capture, capture.compile_torch(), expected
 
 
+def test_executor_polls_between_boxed_cpu_kernels():
+  import ctypes
+  from vecops.graph._replay import _load_executor
+
+  tensor = torch.ones(4, dtype=torch.float32)
+  observed = []
+  payload = (ctypes.c_float * tensor.numel()).from_address(tensor.data_ptr())
+  callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+  @callback
+  def poll(context):
+    state = (ctypes.c_float * tensor.numel()).from_address(context)
+    observed.append(tuple(state))
+
+  executor = _load_executor()("""
+graph(%input : Tensor):
+  %one : int = prim::Constant[value=1]()
+  %two : int = prim::Constant[value=2]()
+  %sum : Tensor = aten::add_(%input, %one, %one)
+  %product : Tensor = aten::mul_(%sum, %two)
+  %output : (Tensor) = prim::TupleConstruct(%product)
+  return (%output)
+""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value)
+  output, = executor.run([tensor])
+  assert observed == [(2.0,) * 4, (4.0,) * 4]
+  assert torch.equal(output, torch.full_like(tensor, 4))
+
+
+def test_executor_reads_hit_without_lock_and_rechecks_after_lock(tmp_path, monkeypatch):
+  from contextlib import contextmanager
+  from pathlib import Path
+  from types import SimpleNamespace
+  from vecops import _cache_lock
+  from vecops.graph import _replay
+
+  monkeypatch.setenv('VECOPS_GRAPH_REPLAY_CACHE', str(tmp_path))
+  monkeypatch.setenv('VECOPS_GRAPH_REPLAY_CXX', '/mock/compiler')
+  monkeypatch.setattr(_replay.shutil, 'which', lambda _: '/mock/compiler')
+  monkeypatch.setattr(_replay.subprocess, 'check_output', lambda *_, **__: 'compiler version')
+  monkeypatch.setattr(_replay.subprocess, 'run', lambda *_, **__: pytest.fail('peer already built the executor'))
+  monkeypatch.setattr(_replay, '_executor_class', None)
+  monkeypatch.setattr(_replay, '_executor_namespace', None)
+  executor = object()
+  monkeypatch.setattr(torch, 'classes', type('Classes', (), {
+      '__getattr__': lambda self, name: SimpleNamespace(Executor=executor)})())
+  loaded = []
+  monkeypatch.setattr(torch.ops, 'load_library', lambda path: loaded.append(Path(path).read_bytes()))
+
+  @contextmanager
+  def peer_publish(lock):
+    assert lock.name == 'build.lock'
+    (lock.parent / 'executor.so').write_bytes(b'complete executor')
+    yield
+
+  monkeypatch.setattr(_cache_lock, 'file_lock', peer_publish)
+  assert _replay._load_executor() is executor
+  monkeypatch.setattr(_replay, '_executor_class', None)
+  monkeypatch.setattr(_cache_lock, 'file_lock', lambda *_: pytest.fail('published executor needs no lock'))
+  assert _replay._load_executor() is executor
+  assert loaded == [b'complete executor', b'complete executor']
+
+
 @pytest.mark.parametrize('protocol', ['exchange', 'mpi'])
 def test_prepare_rejects_an_unretired_communication_lease(protocol):
   from types import SimpleNamespace
