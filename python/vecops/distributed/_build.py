@@ -50,6 +50,18 @@ def _resolve_memory_library(sdk, native_extension, override=None):
 @functools.cache
 def load():
   import torch
+  from vecops._installed_torch import installed_extension
+
+  if installed := installed_extension('_vecops_comm.so', torch):
+    library, config = installed
+    if wrapper := os.environ.get('VECOPS_COMM_MPI_CXX'):
+      requested = shutil.which(wrapper)
+      built = config['mpi_wrapper']
+      if not requested or not built or Path(requested).resolve() != Path(built).resolve():
+        raise RuntimeError('The installed VecOps communication extension does not match '
+                           'VECOPS_COMM_MPI_CXX. Rebuild it with the selected MPI toolchain.')
+    return _load_library(library, hashlib.sha256(library.read_bytes()).hexdigest())
+
   from torch.utils.cpp_extension import include_paths, library_paths
   from vecops._compiler import _sdk, default_cache_dir
   from vecops import _C

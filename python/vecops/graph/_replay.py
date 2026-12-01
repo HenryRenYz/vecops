@@ -33,11 +33,21 @@ def _load_executor():
     if _executor_class is not None:
       return _executor_class
     import torch
-    from torch.utils.cpp_extension import include_paths, library_paths
-    from vecops._cache_lock import file_lock
-    from vecops._compiler import default_cache_dir, _sdk, require_native_build_api
+    from vecops._compiler import require_native_build_api
+    from vecops._installed_torch import installed_extension
 
     require_native_build_api()
+    if installed := installed_extension('executor.so', torch):
+      library, config = installed
+      namespace = config['executor_namespace']
+      torch.ops.load_library(str(library))
+      _executor_class = getattr(getattr(torch.classes, namespace), 'Executor')
+      _executor_namespace = namespace
+      return _executor_class
+
+    from torch.utils.cpp_extension import include_paths, library_paths
+    from vecops._cache_lock import file_lock
+    from vecops._compiler import default_cache_dir, _sdk
     sdk_root, _ = _sdk()
     abi_headers = {name:(sdk_root / 'include/vecops/runtime' / name).read_bytes()
                    for name in ('KernelPlanAbi.h', 'CallAbi.h')}

@@ -41,6 +41,10 @@ option(VECOPS_ENABLE_OPENMP
        "Use OpenMP for vecops CPU parallel execution" ON)
 option(VECOPS_BUILD_COMPILER "Build the C++ kernel compiler" ON)
 option(VECOPS_BUILD_PYTHON "Build the optional Python extension" OFF)
+option(VECOPS_BUILD_TORCH_RUNTIME "Install native runtime extensions for the selected Python's Torch" OFF)
+if(VECOPS_BUILD_TORCH_RUNTIME AND NOT VECOPS_BUILD_PYTHON)
+    message(FATAL_ERROR "VECOPS_BUILD_TORCH_RUNTIME requires VECOPS_BUILD_PYTHON")
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_VECOPS_COMM_DEFAULT ON)
 else()
@@ -117,6 +121,9 @@ if(VECOPS_BUILD_PYTHON)
     find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
     find_package(pybind11 CONFIG REQUIRED)
     add_subdirectory(python/bindings)
+    if(VECOPS_BUILD_TORCH_RUNTIME)
+        include(cmake/VecopsTorchRuntime.cmake)
+    endif()
 
     configure_file(
         cmake/VecopsPythonSdkTargets.cmake.in

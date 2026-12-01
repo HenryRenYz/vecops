@@ -129,6 +129,21 @@ exports vecops' transitive runtime dependencies, including OpenMP when enabled;
 JIT modules that link the static archive therefore do not need to rediscover
 or spell those dependencies themselves.
 
+For a deployment with a fixed PyTorch installation, configure VecOps with
+`-DVECOPS_BUILD_PYTHON=ON -DVECOPS_BUILD_TORCH_RUNTIME=ON` and set
+`Python_EXECUTABLE` to that environment's interpreter. The Python install
+component contains the native graph executor and, when communication is
+enabled, the Torch communication adapter under `vecops/_sdk/torch`. These
+extensions are loaded on first use and checked against the active Torch
+version, git revision, and C++ string ABI. The MPI variant uses the MPI
+toolchain selected for the SDK by CMake. Runtime topology and CPU ISA
+dispatch still use the existing communication policy.
+
+Installations without this option continue to build the optional Torch
+extensions on demand. Set compiler flags on the SDK build when using the
+installed extensions. The extension-specific JIT compiler settings apply
+to the on-demand build.
+
 ## Expression-based language frontend
 
 `vecops.language` (`import vecops.language as T`) is the Python
