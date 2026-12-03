@@ -25,6 +25,10 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   size_t paired_message_offset() const { return 2 * control_stride; }
   int rank, size;
   Options options;
+  static constexpr size_t native_relay_phases = 4;
+  size_t relay_phases() const noexcept {
+    return std::max(native_relay_phases,options.replica_levels.size());
+  }
   Exchange exchange;
   const VecopsThreadPoolV1* executor;
   std::vector<Mapping> peers;
@@ -32,6 +36,7 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   detail::AllToAllPlanner all_to_all;
   std::unique_ptr<PayloadStore> payload;
   std::vector<std::weak_ptr<ExchangeBuffer>> exchanges;
+  std::vector<std::weak_ptr<LocalTransferSchedule>> local_transfers;
   bool closed=false;
   std::mutex mutex;
   shm::PointToPointState p2p;

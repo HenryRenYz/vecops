@@ -38,7 +38,7 @@ graph(%input : Tensor):
   %product : Tensor = aten::mul_(%sum, %two)
   %output : (Tensor) = prim::TupleConstruct(%product)
   return (%output)
-""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value)
+""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value, 0, 0, [])
   output, = executor.run([tensor])
   assert observed == [(2.0,) * 4, (4.0,) * 4]
   assert torch.equal(output, torch.full_like(tensor, 4))
@@ -78,36 +78,42 @@ def test_executor_reads_hit_without_lock_and_rechecks_after_lock(tmp_path, monke
   assert loaded == [b'complete executor', b'complete executor']
 
 
-@pytest.mark.parametrize('protocol', ['exchange', 'mpi'])
-def test_prepare_rejects_an_unretired_communication_lease(protocol):
+@pytest.mark.parametrize('protocol', ['exchange', 'publication'])
+def test_prepare_rejects_an_unretired_communication_lease(protocol, monkeypatch):
   from types import SimpleNamespace
+  from vecops.distributed import _graph_contracts
   from vecops.graph._replay import _Instruction, _Ref
   from vecops.graph.ir import Event, ExecutionGraph, StorageValue, TensorMetadata, TensorValue
 
   capture = graph.GraphCapture('unretired-lease')
   execution = ExecutionGraph(capture.name, [], {}, {})
-  for index, name in enumerate(('slot', 'source', 'output')):
-    storage = 'shared' if protocol == 'mpi' else name
-    execution.storages.setdefault(storage, StorageValue(storage, 24, external=True))
+  for index, name in enumerate(('ticket', 'source', 'output')):
+    execution.storages[name] = StorageValue(name, 24, external=True)
     metadata = TensorMetadata((2,), (1,), 'torch.float32', 'cpu',
                               element_size=4, storage_offset=2*index, logical_bytes=8)
-    execution.tensors[name] = TensorValue(name, metadata, storage)
+    execution.tensors[name] = TensorValue(name, metadata, name)
   execution.events.append(Event('begin', 0, 'operator', protocol))
 
   def operation():
     raise AssertionError('metadata preparation cannot execute a collective')
 
-  if protocol == 'mpi':
-    operation._schema = torch._C.parse_schema('vecops_comm::mpi_start(Tensor slot) -> ()')
-    arguments = (_Ref('slot'), _Ref('source'), _Ref('output'), (8, 8, 16, 8), 5000)
-    error = 'MPI replay must retire'
+  result = None
+  if protocol == 'publication':
+    monkeypatch.setattr(_graph_contracts, '_tensor_transfers', {})
+    _graph_contracts.register_tensor_transfer('vecops_comm::start_publication',
+        'vecops_comm::wait_publication', match_binding=True)
+    operation._schema = torch._C.parse_schema(
+        'vecops_comm::start_publication(Tensor[] outputs, Tensor[] inputs, int binding) -> Tensor')
+    arguments = ((_Ref('output'),), (_Ref('source'),), 13)
+    result = _Ref('ticket')
+    error = 'asynchronous transfer must be waited before graph exit'
   else:
     operation._schema = torch._C.parse_schema('vecops_comm::exchange(Tensor slot) -> ()')
     arguments = (13, 0, 0, (_Ref('source'), _Ref('output')))
     error = 'page exchange lease must be retired'
   capture._torch_execution_graph = execution
   capture._torch_replay_tape = SimpleNamespace(
-      instructions=[_Instruction('begin', operation, arguments, None, 'highest')],
+      instructions=[_Instruction('begin', operation, arguments, result, 'highest')],
       input_refs=[], output_leaves=[])
   with pytest.raises(ValueError, match=error):
     capture.prepare_torch()

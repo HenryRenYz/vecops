@@ -29,6 +29,7 @@ struct Layout {
   std::vector<int64_t> sizes, strides; // nonnegative element strides
   size_t element_bytes = 1;
 };
+struct TransferPlan;
 struct Specification {
   Operation operation = Operation::Barrier;
   int root = 0;
@@ -40,6 +41,10 @@ struct Specification {
   // For materialized AllGather, optionally deliver only to these ranks.
   // All ranks publish their local input. Nonreceivers declare zero outputs.
   std::vector<int> gather_receivers;
+  // Optional native lowering of the common transfer DAG. Its intermediate
+  // producers are placed in immutable SHM replicas. The native team retains
+  // the existing snapshot, fused reader, and retirement protocol.
+  std::shared_ptr<const TransferPlan> gather_route;
   // For FP32 SUM, request owner shards and cap the local input publication
   // tasks. Zero selects the replicated reduction. A sharded plan needs a
   // nonempty inter-NUMA-aligned shard for each member.
@@ -106,6 +111,16 @@ struct Statistics {
   uint64_t sdma_batches = 0, sdma_bytes = 0, sdma_fallbacks = 0;
   // Subset completed by a wait node after a separate graph submission.
   uint64_t sdma_deferred_batches = 0, sdma_deferred_bytes = 0;
+  // Range copies run on the compute caller's team. These counters exclude
+  // ownership publication and other metadata-only owner visits.
+  uint64_t range_cpu_waves = 0, range_cpu_jobs = 0, range_cpu_dispatches = 0;
+  uint64_t profile_range_cpu_ns = 0, profile_range_requested_lanes = 0, profile_range_nested = 0;
+  uint64_t profile_range_dispatch_ns = 0, profile_range_payload_envelope_ns = 0;
+  uint64_t profile_range_dispatch_gap_ns = 0, profile_range_worker_copy_ns = 0;
+  std::vector<int> compute_worker_tids;
+  uint64_t profile_sdma_size = 0, profile_sdma_affinity = 0, profile_sdma_alignment = 0;
+  uint64_t profile_sdma_residency = 0, profile_sdma_cpu_choice = 0, profile_sdma_no_channel = 0;
+  uint64_t profile_sdma_busy = 0, profile_sdma_submitted = 0, profile_sdma_probe_ns = 0;
   uint64_t sends = 0, receives = 0, p2p_send_bytes = 0, p2p_receive_bytes = 0;
   uint64_t p2p_staging_slots = 0, p2p_dynamic_allocations = 0;
   uint64_t p2p_prepared_edges = 0, p2p_prepared_sends = 0, p2p_prepared_receives = 0;
@@ -154,6 +169,10 @@ struct PageExchangeLayout {
   bool interleaved_producer = false;
   bool interleaved_consumer = false;
 };
+struct LocalTransfer;
+class LocalTransferSchedule;
+struct RankLocalTransfers;
+
 class Communicator : public std::enable_shared_from_this<Communicator> {
 public:
   /** All participants must call exchange in the same bootstrap order. */
@@ -214,6 +233,8 @@ public:
       PageExchangeKind kind = PageExchangeKind::AllToAll, PageExchangeLayout layout = {},
       SharedWorkspaceRange workspace = {});
   Statistics statistics() const;
+  /** Account for a completed staged collective run by an embedding. */
+  void record_collective_copies(uint64_t bytes);
   /** Collectively provision rank-local staging for bounded tagged sends.
    * Peers may reserve different bounds. Pass zero slots on ranks that only
    * receive. A successful call fixes the send contract until the next cold
@@ -247,6 +268,11 @@ public:
    */
   std::function<void()> send(int peer, int tag, const void* data, size_t bytes, uint64_t type);
   std::function<void()> recv(int peer, int tag, void* data, size_t bytes, uint64_t type);
+  /** Bind reusable storage and receipts for independent local transfer
+   * ranges. The descriptors are collective and expressed in local ranks. */
+  std::shared_ptr<LocalTransferSchedule> prepare_local_transfers(
+      const std::vector<LocalTransfer>& transfers);
+  RankLocalTransfers prepare_rank_local_transfers(const std::vector<LocalTransfer>& incident);
   /** Freeze capacity and plan registration after explicit model preparation.
    * Existing prepared plans remain reusable with new buffer addresses. */
   void seal();
@@ -271,6 +297,9 @@ private:
   friend class Plan;
   friend class ExchangeBuffer;
   friend class CollectiveWorkspace;
+  friend class LocalTransferSchedule;
+  std::shared_ptr<LocalTransferSchedule> prepare_local_transfers_locked(
+      const std::vector<LocalTransfer>& transfers,bool agreed);
 };
 class CollectiveWorkspace {
 public:

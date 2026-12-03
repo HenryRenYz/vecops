@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """Cold collective-to-kernel-plan adapter; graph replay contains no Python."""
 from dataclasses import dataclass
-import os
 from types import SimpleNamespace
 
 
@@ -99,6 +98,51 @@ class _ExchangeLease:
     pass
 
 
+@dataclass
+class _TransferAction:
+  native: object
+  argument_paths: tuple[str, ...]
+  graph_action_name: str
+  code: object
+  workspace_owner: object = None
+
+  @property
+  def buffer_requirements(self):
+    size = self.native.workspace_bytes
+    if not size:
+      return ()
+    return (dict(name='transfer', bytes=size, replicas=1, replica_stride=size,
+                 alignment=self.native.workspace_alignment, domain='global', retained=True),)
+
+  @property
+  def abi_address(self):
+    return self.native.abi_address
+
+  @property
+  def graph_action_metadata(self):
+    return self.native.receipt
+
+  def activate_buffers(self, bindings, owner):
+    if not self.native.workspace_bytes:
+      if bindings:
+        raise ValueError('collective action has no graph workspace')
+      return
+    if set(bindings) != {'transfer'}:
+      raise ValueError('collective graph workspace is missing')
+    entry = bindings['transfer']
+    self.native.bind_workspace(entry['address'], entry['bytes'])
+    self.workspace_owner = owner
+
+  def suspend_buffers(self):
+    if self.workspace_owner is not None:
+      self.native.bind_workspace(0, 0)
+      self.workspace_owner = None
+
+  def bind_graph_action_aliases(self, relations):
+    if self.graph_action_name == 'comm.submit':
+      self.native.check_aliases(relations)
+
+
 def validate_exchange_leases(execution, phases, boundary_tensors):
   """Verify phase order and storage permissions before preparing native plans."""
   if not phases:
@@ -143,11 +187,51 @@ def validate_exchange_leases(execution, phases, boundary_tensors):
 def install(module):
   from vecops import _schema_bridge
   from ._graph_contracts import register_tensor_transfer
+  from ._reduction_resident import prepare as prepare_reduction
   register_tensor_transfer('vecops_comm::start_publication', 'vecops_comm::wait_publication', match_binding=True)
 
-  def prepare(function, arguments, describe, *, describe_only=False):
-    if os.environ.get('VECOPS_GRAPH_RESIDENT_COMM', '1') == '0':
+  def prepare_publication_pair(start, wait, describe, *, describe_only=False):
+    out, inputs, identity = start
+    _, wait_out, wait_inputs, wait_id = wait
+    if identity != wait_id or tuple(out) != tuple(wait_out) or tuple(inputs) != tuple(wait_inputs):
+      raise ValueError('graph transfer submit and await operands differ')
+    if any(output in inputs for output in out):
       return None
+    workers = module.graph_publication_workers(identity)
+    if not workers:
+      return None
+    import torch
+    from vecops._dtype import normalize_dtype
+    from vecops.graph._output_transfer import prepare_byte_copy_lane
+
+    def meta(ref):
+      tensor = describe(ref)
+      if str(tensor.device) != 'cpu':
+        raise ValueError('resident communication requires captured CPU metadata')
+      return torch.empty_strided(
+          tensor.shape, tensor.strides, device='meta',
+          dtype=getattr(torch, tensor.dtype.removeprefix('torch.')))
+
+    out_meta, in_meta = [meta(ref) for ref in out], [meta(ref) for ref in inputs]
+    if any(value.is_complex() for value in out_meta + in_meta):
+      return None
+    types = [int(normalize_dtype(str(t.dtype).removeprefix('torch.'))) for t in out_meta + in_meta]
+    address, code = prepare_byte_copy_lane(workers)
+    actions = module.resident_publication_actions(identity, out_meta, in_meta, types, address)
+    if actions is None:
+      return None
+    result = []
+    for index, name in enumerate(('comm.submit', 'comm.await')):
+      paths = tuple(f'{i}:{j}' for i, refs in enumerate((out, inputs), index)
+                    for j in range(len(refs)))
+      result.append((_TransferAction(actions[index], paths, name, code),
+                     [2] * len(out) + [1] * len(inputs), [0] * len(types), []))
+    return tuple(result)
+
+  _schema_bridge.register_replay_action_pair(
+      'vecops_comm::start_publication', 'vecops_comm::wait_publication', prepare_publication_pair)
+
+  def prepare(function, arguments, describe, *, describe_only=False):
     import torch
     from vecops._dtype import normalize_dtype
     def meta(ref):
@@ -158,6 +242,11 @@ def install(module):
                                  dtype=getattr(torch, m.dtype.removeprefix('torch.')))
 
     name = function._schema.name
+    if name == 'vecops_comm::run':
+      identity, outputs, inputs = arguments
+      reduction = prepare_reduction(module, identity, outputs, inputs, describe)
+      if reduction is not None:
+        return reduction
     if name == 'vecops_comm::exchange':
       identity, phase, slot, storage = arguments
       native = module.resident_exchange(identity, phase, slot, [meta(ref) for ref in storage])
@@ -201,7 +290,7 @@ def install(module):
         f'{argument}:{i}' for argument, values in ((1, outputs), (2, inputs))
         for i in range(len(values)))
     from ._template import routing_for
-    planner, recorded_kind = routing_for(name, identity)
+    planner, recorded_kind = routing_for('vecops_comm::consume' if borrowed else name, identity)
     kind='borrowed-consumer' if borrowed else None
     if planner is not None and not borrowed:
       kind=recorded_kind

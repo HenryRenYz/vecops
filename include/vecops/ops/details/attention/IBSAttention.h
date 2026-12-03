@@ -11,6 +11,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "vecops/ops/ByteTransfer.h"
 #include "vecops/ops/details/attention/SparseFlashAttention.h"
 
 namespace vecops::ops {
@@ -382,8 +383,8 @@ private:
           const nint_t active_queries =
             attention_details::load_activity_segment<Score>(uqm, q_begin, q_rows, query_active.data());
           if (active_queries == 0 || active_key_count == 0) {
-            std::fill_n(index_data + qi * selected, selected, int32_t{-1});
-            std::fill_n(weight_data + qi * selected, selected, Score{});
+            ops::fill_bytes(index_data + qi * selected, 0xff, selected * sizeof(*index_data));
+            ops::fill_bytes(weight_data + qi * selected, 0, selected * sizeof(*weight_data));
             continue;
           }
           if constexpr (Config::causal_mode == AttentionCausalMode::none && tensor::is_nullopt_v<decltype(ukm)> &&

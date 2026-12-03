@@ -67,6 +67,10 @@ public:
   void pause_after_drain();
   void resume();
 
+  /** Balanced notifications for a native graph invocation. */
+  void enter_replay() noexcept;
+  void leave_replay() noexcept;
+
   class ReplayScope {
   public:
     explicit ReplayScope(ProgressExecutor&) noexcept;

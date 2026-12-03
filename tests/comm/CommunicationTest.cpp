@@ -5,18 +5,23 @@
 #include "vecops/comm/details/AllToAll.h"
 #include "vecops/comm/details/ReplicaRouting.h"
 #include "vecops/comm/Copy.h"
+#include "vecops/comm/LocalTransfer.h"
+#include "vecops/comm/TransferPlan.h"
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/details/SharedCapacityAuthority.h"
 #include "comm/collective/CopyEngine.h"
+#include "comm/shm/Wire.h"
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -261,6 +266,7 @@ void deferred_device_cancel(int cpu) {
 }
 void worker(int rank,Bootstrap* store,const std::string& directory) {
   size_t phase=0;
+  std::array<std::string,ranks>* transfer_names=nullptr;
   Exchange exchange=[&](const std::string& value) {
     check(phase<phases);
     auto& record=store->values[rank][phase];
@@ -277,6 +283,15 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       }
       const auto& completed=store->values[peer][phase];
       values.emplace_back(completed.value,completed.bytes);
+    }
+    if (transfer_names && value.size()==sizeof(shm::PayloadWire)) {
+      for (int peer=0;peer<ranks;++peer) {
+        check(values[peer].size()==sizeof(shm::PayloadWire));
+        shm::PayloadWire wire;
+        std::memcpy(&wire,values[peer].data(),sizeof(wire));
+        (*transfer_names)[peer]=shm::wire_text(wire.name,sizeof(wire.name));
+      }
+      transfer_names=nullptr;
     }
     ++phase;return values;
   };
@@ -469,6 +484,165 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   // space is sparse until a registered route actually requires its segment.
   const auto initial_charge=charged();exchange("initial-source-roots-observed");
   check(initial_charge==ranks*options.initial_capacity);
+  {
+    const std::vector<LocalTransfer> declarations{{0,1,4,24},{0,2,4,24},{0,1,13,51},{1,2,11,73}};
+    std::vector<LocalTransfer> incident;
+    for (auto row:declarations) if (row.source==rank || row.destination==rank) incident.push_back(row);
+    std::reverse(incident.begin(),incident.end());
+    auto mismatched=incident;
+    if (rank==1) ++mismatched.at(1).bytes;
+    try {
+      comm->prepare_rank_local_transfers(mismatched);
+      check(false);
+    } catch (const std::invalid_argument&) {}
+    auto bound=comm->prepare_rank_local_transfers(incident);
+    check(bound.slots.size()==incident.size());
+    const auto unposted=bound.schedule->begin();
+    check(bound.schedule->cancel_unpublished(unposted));
+    const auto generation=bound.schedule->begin();
+    check(generation==unposted);
+    LocalTransferSchedule::CopyWave wave;
+    std::array<std::array<uint8_t,73>,4> inputs{},outputs{};
+    for (size_t i=0; i<incident.size(); ++i) {
+      const auto& row=incident[i];
+      const auto slot=bound.slots[i];
+      inputs[slot].fill(static_cast<uint8_t>(row.publication));
+      if (row.source==rank)
+        check(bound.schedule->publish(slot,generation,inputs[slot].data(),&wave)==LocalTransferSchedule::Step::compute);
+    }
+    bound.schedule->copy(wave);
+    bound.schedule->commit(wave);
+    exchange("negotiated-publications");
+    if (rank!=2)check(!bound.schedule->cancel_unpublished(generation));
+    for (size_t i=0; i<incident.size(); ++i) {
+      const auto& row=incident[i];
+      if (row.destination==rank)
+        check(bound.schedule->receive(bound.slots[i],generation,outputs[bound.slots[i]].data(),
+              LocalTransferMethod::cpu_copy,&wave)==LocalTransferSchedule::Step::compute);
+    }
+    bound.schedule->copy(wave);
+    bound.schedule->commit(wave);
+    for (size_t i=0; i<incident.size(); ++i) if (incident[i].destination==rank) {
+      const auto first=outputs[bound.slots[i]].begin();
+      check(std::all_of(first,first+incident[i].bytes,[&](uint8_t byte){return byte==incident[i].publication;}));
+    }
+    exchange("negotiated-acknowledgements");
+    const auto next=bound.schedule->begin();
+    check(next==generation+1);
+    check(bound.schedule->retire(generation));
+    check(bound.schedule->cancel_unpublished(next));
+    bound.schedule->close();
+    exchange("negotiated-regions-closed");
+  }
+  {
+    using Step=LocalTransferSchedule::Step;
+    std::array<std::string,ranks> names;
+    transfer_names=&names;
+    auto schedule=comm->prepare_local_transfers({{0,1,0,96},{0,2,0,96},{1,2,0,96}});
+    exchange("fixed-transfer-roots-withdrawn");
+    check(!transfer_names && !names[0].empty() && !names[1].empty() && names[2].empty());
+    for (int source_rank:{0,1}) {
+      const auto fd=shm_open(names[source_rank].c_str(),O_RDONLY|O_CLOEXEC,0);
+      const bool inaccessible=fd<0 && errno==ENOENT;
+      if (fd>=0) ::close(fd);
+      check(inaccessible);
+    }
+    const auto generation=schedule->begin();
+    std::array<uint8_t,96> source, first{}, second{};
+    source.fill(static_cast<uint8_t>(rank+31));
+    LocalTransferSchedule::CopyWave copies;
+    const auto before=comm->statistics();
+    copy_lanes.clear();
+    if(rank==0) {
+      check(!schedule->materialize(0,generation,first.data(),copies));
+      check(copies.size()==0 && first.front()==0);
+      check(schedule->publish(0,generation,source.data(),nullptr)==Step::pending);
+      check(schedule->publish(0,generation,source.data(),&copies)==Step::compute);
+      check(schedule->publish(1,generation,source.data(),&copies)==Step::compute);
+    } else if(rank==1) {
+      check(schedule->publish(2,generation,source.data(),&copies)==Step::compute);
+    }
+    exchange("range-copy-waves-pending");
+    if(rank==2)check(!schedule->borrow(1,generation) && !schedule->borrow(2,generation));
+    exchange("range-copy-waves-unpublished");
+    schedule->copy(copies);
+    exchange("range-copy-waves-copied");
+    if(rank==2)check(!schedule->borrow(1,generation) && !schedule->borrow(2,generation));
+    exchange("range-copy-waves-inspected-before-publish");
+    schedule->commit(copies);
+    exchange("range-copy-waves-published");
+    if(rank==0) {
+      check(schedule->materialize(0,generation,first.data(),copies));
+      schedule->copy(copies);
+      schedule->commit(copies);
+      check(!schedule->retire(generation));
+    }
+    if(rank==1)check(schedule->receive(0,generation,first.data(),LocalTransferMethod::cpu_copy,&copies)==Step::compute);
+    if(rank==2) {
+      check(schedule->receive(1,generation,first.data(),LocalTransferMethod::cpu_copy,nullptr)==Step::pending);
+      check(schedule->receive(1,generation,first.data(),LocalTransferMethod::cpu_copy,&copies)==Step::compute);
+      check(schedule->receive(2,generation,second.data(),LocalTransferMethod::cpu_copy,&copies)==Step::compute);
+      check(copy_lanes.empty());
+    }
+    exchange("range-copy-waves-receives-pending");
+    schedule->copy(copies);
+    exchange("range-copy-waves-copied-before-ack");
+    if(rank==0)check(!schedule->retire(generation));
+    exchange("range-copy-waves-inspected-before-ack");
+    schedule->commit(copies);
+    exchange("range-copy-waves-received");
+    check(schedule->retire(generation));
+    schedule->close();
+    const auto after=comm->statistics();
+    check(after.range_cpu_jobs-before.range_cpu_jobs==2);
+    check(copy_lanes==(rank==2 ? std::vector<uint32_t>{4} : std::vector<uint32_t>{3,3}));
+    check(std::all_of(first.begin(),first.end(),[](auto byte){return byte==31;}));
+    if(rank==2)check(std::all_of(second.begin(),second.end(),[](auto byte){return byte==32;}));
+  }
+  {
+    const std::vector<LocalTransfer> transfers{{0,1,0,page},{0,2,0,page},{1,0,0,page},{2,0,0,page}};
+    const std::vector<size_t> slots{0,1,2,3};
+    auto schedule=comm->prepare_local_transfers(transfers);
+    auto& runtime=*options.memory_runtime;
+    const auto view=take(runtime.view(take(runtime.current_scope())));
+    const mm::BackingRequest request{"graph-producer",runtime.participant(),options.payload_pool,
+        page,page,mm::BackingMode::shareable_remappable,{}};
+    auto source=take(runtime.allocate(view,request));
+    auto foreign=take(runtime.allocate(view,request));
+    auto* address=static_cast<unsigned char*>(take(source.data()));
+    SharedWorkspaceRange range{take(source.export_backing()),0};
+    check(schedule->accepts_producer_pool(slots,options.payload_pool));
+    try {
+      schedule->bind_producers(slots,range,rank==0 ? take(foreign.data()) : address,page);
+      check(false);
+    } catch (const std::runtime_error& error) {
+      check(std::string(error.what()).find("does not name its writable shared backing")!=std::string::npos);
+    }
+    auto bindings=schedule->bind_producers(slots,range,address,page);
+    for (int round=0;round<3;++round) {
+      const auto generation=schedule->begin(bindings);
+      std::fill_n(address,page,static_cast<unsigned char>(round*ranks+rank));
+      for (size_t i=0;i<slots.size();++i)
+        if (transfers[i].destination==rank) check(!schedule->borrow(i,generation));
+      exchange("unpublished-direct-producers");
+      LocalTransferSchedule::CopyWave wave;
+      for (size_t i=0;i<slots.size();++i)
+        if (transfers[i].source==rank)
+          check(schedule->publish(i,generation,address,&wave)==LocalTransferSchedule::Step::ready);
+      check(wave.size()==0);
+      exchange("published-direct-producers");
+      check(!schedule->retire(generation));
+      exchange("direct-producer-retirement-requires-readers");
+      for (size_t i=0;i<slots.size();++i) if (transfers[i].destination==rank) {
+        const auto* data=static_cast<const unsigned char*>(schedule->borrow(i,generation));
+        check(data && std::all_of(data,data+page,[&](auto byte){return byte==round*ranks+transfers[i].source;}));
+        schedule->acknowledge(i,generation);
+      }
+      exchange("direct-producer-readers-retired");
+      check(schedule->retire(generation));
+    }
+    schedule->close();
+  }
   for (int64_t bytes : {96, 97}) {
     Specification broadcast;
     broadcast.operation=Operation::Broadcast;

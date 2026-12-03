@@ -94,7 +94,7 @@ struct ProgressExecutor::State {
 
   void notify() noexcept {
     epoch().fetch_add(1, std::memory_order_release);
-    epoch().notify_one();
+    if (options.cpu >= 0) epoch().notify_one();
   }
 
   ProgressResult visit_sources() noexcept {
@@ -157,6 +157,7 @@ struct ProgressExecutor::State {
   std::size_t first = 0;
   bool paused = false;
   bool caller_pending = false;
+  std::uint64_t caller_epoch = 0;
   std::jthread worker;
 };
 
@@ -206,15 +207,22 @@ void ProgressExecutor::notify() noexcept { state_->notify(); }
 
 ProgressResult ProgressExecutor::progress_once() {
   if (!on_owner()) throw std::logic_error("only the communication owner may drive progress");
+  if (dedicated()) return state_->visit_sources();
+  if (state_->paused) return {};
+  // A notification arriving during this visit may announce work after its
+  // source was sampled. Acknowledge only the epoch captured before visiting.
+  const auto observed = state_->epoch().load(std::memory_order_acquire);
   const auto result = state_->visit_sources();
-  if (!dedicated()) state_->caller_pending = result.pending;
+  state_->caller_pending = result.pending;
+  state_->caller_epoch = observed;
   return result;
 }
 
 void ProgressExecutor::poll_between_kernels() {
   if (!on_owner() || dedicated())
     throw std::logic_error("kernel-boundary progress requires the caller-driven owner");
-  if (state_->caller_pending) progress_once();
+  if (state_->caller_pending || state_->epoch().load(std::memory_order_acquire) != state_->caller_epoch)
+    progress_once();
 }
 
 void ProgressExecutor::pause_after_drain() {
@@ -226,13 +234,20 @@ void ProgressExecutor::pause_after_drain() {
 
 void ProgressExecutor::resume() { on_owner_thread([&] { state_->paused = false; }); }
 
+void ProgressExecutor::enter_replay() noexcept {
+  if (dedicated() && state_->replay().fetch_add(1, std::memory_order_relaxed) == 0) notify();
+}
+
+void ProgressExecutor::leave_replay() noexcept {
+  if (dedicated()) state_->replay().fetch_sub(1, std::memory_order_relaxed);
+}
+
 ProgressExecutor::ReplayScope::ReplayScope(ProgressExecutor& executor) noexcept : executor_(executor) {
-  if (executor_.dedicated() && executor_.state_->replay().fetch_add(1, std::memory_order_relaxed) == 0)
-    executor_.notify();
+  executor_.enter_replay();
 }
 
 ProgressExecutor::ReplayScope::~ReplayScope() {
-  if (executor_.dedicated()) executor_.state_->replay().fetch_sub(1, std::memory_order_relaxed);
+  executor_.leave_replay();
 }
 
 } // namespace vecops::comm

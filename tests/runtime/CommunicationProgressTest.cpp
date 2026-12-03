@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <exception>
+#include <latch>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -103,6 +104,67 @@ struct MockDma final : vecops::memory::model::details::SdmaCopy {
     return final;
   }
 };
+
+void caller_notification_after_drain() {
+  ProgressExecutor executor({-1, 3, 0});
+  struct Arrival final : ProgressSource {
+    explicit Arrival(ProgressExecutor& owner): owner(owner) {}
+    ProgressExecutor& owner;
+    std::latch sampled{1}, published{1};
+    std::atomic<bool> queued{false};
+    bool interrupt=false, wrong_thread=false;
+    unsigned visits=0, completed=0;
+
+    ProgressResult advance(std::size_t) noexcept override {
+      wrong_thread |= !owner.on_owner();
+      ++visits;
+      const auto work=queued.exchange(false,std::memory_order_acq_rel);
+      if (interrupt) {
+        interrupt=false;
+        sampled.count_down();
+        published.wait();
+      }
+      completed+=work;
+      return {.progressed=work,.pending=false};
+    }
+  } source(executor);
+  executor.attach(source);
+  require(!executor.progress_once().pending,"empty transport did not drain");
+  source.queued.store(true,std::memory_order_release);
+  executor.notify();
+  executor.poll_between_kernels();
+  require(source.completed==1,"kernel boundary ignored a notification after drain");
+  const auto idle=source.visits;
+  executor.poll_between_kernels();
+  require(source.visits==idle,"drained caller visited transports without a notification");
+
+  source.interrupt=true;
+  bool rejected=false;
+  std::jthread producer([&] {
+    source.sampled.wait();
+    source.queued.store(true,std::memory_order_release);
+    executor.notify();
+    try {executor.poll_between_kernels();}
+    catch (const std::logic_error&) {rejected=true;}
+    source.published.count_down();
+  });
+  require(!executor.progress_once().pending,"a late notification changed the sampled request result");
+  producer.join();
+  require(rejected,"kernel-boundary transport poll ran on a nonowner");
+  executor.poll_between_kernels();
+  require(source.completed==2,"a notification during progress was incorrectly acknowledged");
+  require(!source.wrong_thread,"a calling-thread progress source ran on a different owner");
+
+  executor.pause_after_drain();
+  source.queued.store(true,std::memory_order_release);
+  executor.notify();
+  executor.poll_between_kernels();
+  require(source.completed==2,"paused progress consumed another transfer");
+  executor.resume();
+  executor.poll_between_kernels();
+  require(source.completed==3,"a poll while paused discarded a notification");
+  executor.detach(source);
+}
 
 void sdma_batches() {
   using vecops::comm::collective::DmaRegion;
@@ -311,6 +373,7 @@ void dedicated() {
 
 int main() {
   caller_driven();
+  caller_notification_after_drain();
   sdma_batches();
   sdma_geometry();
   sdma_queued(-1);

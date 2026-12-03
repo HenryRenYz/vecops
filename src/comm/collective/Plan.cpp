@@ -55,6 +55,9 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
        std::any_of(spec.copy_levels.begin(),spec.copy_levels.end(),[](int v){return v!=0 && v!=1;}))
       throw std::invalid_argument("invalid plan replica modes");
   }
+  if(spec.gather_route && (op!=Operation::AllGather || !spec.copy_levels.empty() ||
+                          !spec.gather_receivers.empty()))
+    throw std::invalid_argument("native transfer DAG requires an unrestricted AllGather");
   if(!spec.gather_receivers.empty()) {
     const auto& readers=spec.gather_receivers;
     if(op!=Operation::AllGather || readers.front()<0 || readers.back()>=state_->size ||
@@ -121,6 +124,7 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
         for(int group:state_->options.replica_levels[level])route=(route^static_cast<uint64_t>(group))*1099511628211ULL;
       }
       route=(route^static_cast<uint64_t>(p.relay))*1099511628211ULL;
+      if (p.spec.gather_route) route=(route^p.native_route_signature)*1099511628211ULL;
       for(int receiver:p.spec.gather_receivers)
         route=(route^static_cast<uint64_t>(receiver+1))*1099511628211ULL;
       d->route=route;
@@ -203,6 +207,7 @@ bool Plan::qualifies_deferred_publication() const {
       for(size_t level=0;level<p.relay_targets.size();++level)
         if(p.copy_levels[level] && p.relay_targets[level][source]>=0)
           publisher=p.relay_targets[level][source];
+      if(p.spec.gather_route) publisher=p.native_readers[source].publisher;
       if(eligible(p.outputs[source],publisher))return true;
     }
   }
@@ -407,7 +412,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
             prepare_copy();
           });
           copy();
-          control([&] {c.rendezvous(1+c.options.replica_levels.size());});
+          control([&] {c.rendezvous(1+c.relay_phases());});
         }
       } else if(op!=Operation::Barrier)copy(0,run_phase==RunPhase::publish && split_after_send);
       if constexpr(run_phase==RunPhase::publish) {
@@ -439,11 +444,12 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         std::iota(p.origins.begin(),p.origins.end(),0);std::fill(p.replicas.begin(),p.replicas.end(),0);
         mark(Phase::ReadyChecked);
       }
-      if(p.relay)for(size_t level=0;level<c.options.replica_levels.size();++level) {
-        if(!p.copy_levels[level])continue;
+      const auto relay_stages=p.spec.gather_route ? p.native_relay_copies.size() : p.relay_targets.size();
+      if(p.relay)for(size_t level=0;level<relay_stages;++level) {
+        if(!p.spec.gather_route && !p.copy_levels[level])continue;
         control([&] {
-          const auto& groups=c.options.replica_levels[level];
-          p.build_relay_jobs(level,groups,rank,address);
+          if (p.spec.gather_route) p.build_native_relay_jobs(level,address);
+          else p.build_relay_jobs(level,c.options.replica_levels[level],rank,address);
           prepare_copy();
         });
         copy();
@@ -475,7 +481,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         const auto end=shards?shards->boundary(rank+1):p.outputs[0].bytes;
         auto* output=static_cast<char*>(outputs[0]);
         FloatSum reduction{reinterpret_cast<float*>(begin?output+begin:output),&p.borrowed,
-                           (end-begin)/sizeof(float),c.control_stride,begin/sizeof(float),
+                           (end-begin)/sizeof(float),c.control_stride,*c.transfers.backend,begin/sizeof(float),
                            shards?reinterpret_cast<float*>(address(rank,rank+1)):nullptr};
         const auto max_lanes=team?std::min(team->worker_count,c.options.threads):c.options.threads;
         const auto run_local=[&](void* job,auto work,size_t tasks) {
@@ -496,7 +502,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         if(shards) {
           run_local(&reduction,FloatSum::work<true>,1+(end-begin-1)/chunk);
           control([&] {
-            c.rendezvous(1+c.options.replica_levels.size());
+            c.rendezvous(1+c.relay_phases());
             for(int peer=0;peer<size;++peer)p.borrowed[peer]=address(peer,peer+1);
             c.stats.copy_bytes+=shards->bytes;
           });

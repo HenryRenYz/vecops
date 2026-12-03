@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -107,6 +110,52 @@ def test_dynamic_observations_have_one_bound_artifact_identity():
   other = vecops._C.bind_kernel_call(definition, _metadata_call(19, 8))
   assert first["specialization_key"] == second["specialization_key"]
   assert first["specialization_key"] != other["specialization_key"]
+
+
+def test_raw_lane_builds_once_in_shared_cache_across_interpreters(tmp_path):
+  worker = """
+import sys
+import time
+from pathlib import Path
+from vecops.graph._output_transfer import prepare_byte_copy_lane
+
+start = Path(sys.argv[1])
+start.with_suffix('.' + sys.argv[2]).touch()
+while not start.exists():
+    time.sleep(0.01)
+_, (artifact, _) = prepare_byte_copy_lane(int(sys.argv[3]))
+print('ARTIFACT', artifact.artifact_path)
+"""
+  start = tmp_path / "start"
+  cache = tmp_path / "cache"
+  environment = dict(os.environ, VECOPS_CACHE_DIR=str(cache), OMP_NUM_THREADS="1")
+  widths = (2, 2, 3)
+  children = [subprocess.Popen([sys.executable, "-c", worker, str(start), str(rank), str(width)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               env=environment) for rank, width in enumerate(widths)]
+  try:
+    deadline = time.monotonic() + 60
+    while not all(start.with_suffix(f".{rank}").exists() for rank in range(len(children))):
+      if time.monotonic() >= deadline or any(child.poll() is not None for child in children):
+        pytest.fail("raw byte lane contenders did not reach their shared start")
+      time.sleep(0.01)
+    start.touch()
+    output = []
+    for child in children:
+      stdout, _ = child.communicate(timeout=180)
+      assert child.returncode == 0, stdout
+      output.append(stdout)
+  finally:
+    for child in children:
+      if child.poll() is None:
+        child.kill()
+      child.communicate()
+  paths = [next(row.split(" ", 1)[1] for row in text.splitlines() if row.startswith("ARTIFACT "))
+           for text in output]
+  builds = [text.count("kernels: build 1 module(s)...") for text in output]
+  assert paths[0] == paths[1] != paths[2]
+  assert builds[0] + builds[1] == 1 and builds[2] == 1, output
+  assert len(list((cache / "artifacts" / ".compile-locks").glob("*.lock"))) == 2
 
 
 def test_native_batch_compiles_dynamic_aliases_only_once(tmp_path):

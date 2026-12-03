@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/comm/LocalTransfer.h"
 #include "shm/Group.h"
 #include "vecops/memory/LinuxDiscovery.h"
 
@@ -175,7 +176,7 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
   }
   if(!__atomic_is_lock_free(sizeof(uint64_t),&s->peers[rank].header.epochs().arrived))
     throw std::runtime_error("vecops comm requires lock-free shared uint64 atomics");
-  s->collective.barrier.bind(s->barrier_plan,s->peers,rank,2+s->options.replica_levels.size());
+  s->collective.barrier.bind(s->barrier_plan,s->peers,rank,2+s->relay_phases());
   // All peers own an fd before names are unlinked. No named SHM remains after bootstrap.
   exchange("mapped");
   s->reserve(std::max<size_t>(1,s->options.initial_capacity));
@@ -273,6 +274,11 @@ bool Communicator::preparation_consensus(bool local_success) {
   }catch(...){abort();throw;}
 }
 Statistics Communicator::statistics() const {std::lock_guard lock(state_->mutex);return state_->stats;}
+void Communicator::record_collective_copies(uint64_t bytes) {
+  std::lock_guard lock(state_->mutex);
+  ++state_->stats.calls;
+  state_->stats.copy_bytes+=bytes;
+}
 
 void Communicator::seal(){std::lock_guard lock(state_->mutex);state_->sealed=true;}
 void Communicator::abort() noexcept {if(state_ && !state_->peers.empty())store(&state_->peers[state_->rank].header.termination().aborted,1);}
@@ -287,6 +293,7 @@ void Communicator::close() {
   if(c.p2p.messages_pending)throw std::runtime_error("cannot close with incomplete point-to-point work");
   // The embedding drains its submission queue before this cold operation.
   for(auto& weak:c.exchanges)if(auto exchange=weak.lock())exchange->close();
+  for(auto& weak:c.local_transfers)if(auto transfer=weak.lock())transfer->close();
   for(auto& [key,message]:c.p2p.paired_messages) {
     message.read_window.reset();
     message.window.reset();

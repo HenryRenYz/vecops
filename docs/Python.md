@@ -3546,31 +3546,24 @@ spins during replay and parks after a short idle spin in eager execution.
 `statistics()` exposes the selected device, completed SDMA batches and bytes,
 and recoverable fallback count.
 
-To use the optional MPI adapter, set `VECOPS_COMM_MPI_CXX` to the installed
-provider's MPI C++ wrapper before the communication bridge is loaded. Under an
-MPI launcher, call `vecops.distributed.mpi.initialize()` on each rank. A
-dedicated worker requires `MPI_THREAD_SERIALIZED` and a caller-driven owner
-requires `MPI_THREAD_FUNNELED`. The session owns MPI initialization and
-must finalize on the initializing thread after its process groups are
-destroyed. Graph packing and unpacking use ordinary tensor operations and
-their temporary tensors follow the graph memory plan.
+Build the MPI adapter with an MPI C++ wrapper available, or set
+`VECOPS_COMM_MPI_CXX` to the provider's installed MPI C++ wrapper before
+loading the communication bridge. Under the MPI launcher, call
+`vecops.distributed.initialize_mpi()` on every rank. It initializes
+`vecops` for single-host and multi-host jobs. The launcher supplies a
+job identifier and, for multi-host jobs, `VECOPS_COMM_RANK_HOSTS` pointing to
+one Linux boot identity per world rank. Host-local facts rendezvous through
+FileStore. Representatives exchange facts with other hosts using MPI.
+A dedicated worker requires `MPI_THREAD_SERIALIZED`. A caller-driven owner
+uses `MPI_THREAD_FUNNELED`. Destroy all groups before finalizing the session on
+its initialization thread.
 
-For applications that use the hybrid AllToAll overlay, a positive
-`mpi_hybrid_min_bytes` enables the calibrated threshold per peer for equal
-splits. Remote peers use the MPI plan. Certified host-local groups use the
-existing Vecops topology and shared-memory plan. The local and remote phases
-may execute concurrently. Set `mpi_hybrid_shm_workers` to a calibrated
-positive cap on the host-local communication team. The cap is bounded by the
-rank's existing thread budget and preserves the underlying compute provider's
-capacity. It applies only to the hybrid host-local groups.
-All MPI ranks agree on the collective routing settings before creating those
-groups. Leave the threshold unset until it has been calibrated for the
-relevant workload and provider.
-
-`mpi_compute_reduce_min_bytes` can select copy transport plus compute-team
-FP32 SUM when calibrated for a provider that reduces on its MPI caller.
-The temporary receive tensor follows the graph memory plan. The summation
-order may differ from the provider's direct AllReduce.
+Plans carry logical rank, bounds, ownership, and dependencies. Same-host
+edges lower to native shared copies and optional SDMA, or to borrowed views
+when the consumer accepts their lifetime. Cross-host edges lower to
+nonblocking MPI point-to-point. Each rank uses the same owner for both MPI
+and SDMA. `backend().route_receipt(handle)` describes a prepared route's rank
+edges, estimated cost, and selected receiver depth without running communication.
 
 The optional adapter links `libvecops_memory.a`. By default it first checks the
 selected SDK's `lib`, then `_sdk/lib` beside the active `vecops._C` extension.
@@ -3606,9 +3599,9 @@ sync_rounds = 7
 # calibration = "routes.json"
 ```
 
-`CommunicationCompiler` exchanges public rank-agent grants, payload pool IDs,
-actual launch worker counts and resource connections at group initialization.
-It derives nested partitions from shared directed fabric cuts. Arbitrary pool,
+Group initialization exchanges public rank-agent grants, payload pool IDs,
+actual launch worker counts and resource connections. `CommunicationCompiler`
+derives local partitions for explicit tuning from shared directed fabric cuts. Arbitrary pool,
 agent and resource names work; no hierarchy labels or memory kinds are parsed.
 Unequal group sizes and unequal directed rates are supported. A resource local
 to one branch can be nontransitive across the initial full group: defer that
@@ -3637,29 +3630,23 @@ retire the lease after its last reader. Both helpers are eager resident-team
 calls. Graph replay can adopt stable page aliases when its preparation proves
 the interval and ownership required by the shared-page protocol.
 
-For a known materialized AllGather layout, cold graph preparation obtains final
-placement from its materialized `PreparedProgram`, or observes fixed external
-CPU pages through `Runtime.observe_external`. Dynamic invocation inputs remain
-unknown; metadata examples and framework budget declarations are not placement
-proof. Costs include source publication, replica reads and writes, and actual
-final output writes. Each enabled copy stage assigns remote sources in rank
-order to the destination member with least accumulated bytes, then synchronizes.
-The native lowering uses these same partitions and assignments.
+The native range planner selects AllGather fanout using the group topology
+and modeled resource contention. A cold native-barrier sample or configured
+`stage_us` supplies local relay stage overhead. Alternatives need comparable
+cost evidence to displace the direct candidate. For a prepared operation,
+`backend(group).route_receipt(handle)` reports the selected edges, transfer
+dependencies and available cost estimate. Explicit tuning and shared
+publication can use the observed placement of a `PreparedProgram` or fixed
+external CPU pages. Capture prepares the plan once, and hot replay runs the
+native commands.
 
-Bandwidth loads are evaluated by the public memory cost model. A bounded cold
-native-barrier sample supplies stage overhead (max across ranks, then median),
-or `stage_us` supplies an explicit microsecond value. An unknown publisher input
-read may be cancelled when it is exactly common to all routes; total cost still
-reports `quality="incomplete"`, while `comparison_complete` can be true. Unknown
-candidate-specific writes or routes force flat selection. `statistics()["routing"]`
-contains derived partitions, overhead samples, missing facts, candidates and
-selected modes. Capture performs the search once; hot native replay has no
-Python planning, residency queries or capacity-file transactions.
-
-`algorithm="flat"` disables automatic replication. `Hints(copy_levels=(0,1))`
-provides an explicit route for the generated coarse-to-fine partitions. The
-relay threshold remains independent; to measure small copy candidates use
-`relay_threshold_bytes=0` in both tuning and deployment policy.
+`algorithm="flat"` keeps the direct route whenever it is reachable.
+`Hints(copy_levels=(0,1))` provides an explicit route for the generated
+coarse-to-fine partitions. The automatic planner compares fanout when the
+direct route's incoming or outgoing bytes at any one topology-domain boundary
+reach `relay_threshold_bytes`. Independent shards can contribute to the same
+boundary. Set `relay_threshold_bytes=0` in tuning and deployment policy to
+compare small transfers as well.
 
 Empirical calibration may replace the reference cost comparison.
 
@@ -3818,13 +3805,10 @@ receive tensor. Send submission snapshots the input and receive wait
 materializes the output. Graph replay and borrowed receive views require
 additional lifetime support.
 
-An optional `[communication.p2p_add]` table with positive `max_bytes` and
-`chunk_bytes` calibrates the recognized FP32 graph producer
-`torch.add(left, right, out=slot)`. For prepared payloads up to the limit, the
-existing compute pool writes disjoint ranges directly into the shared slot.
-The chunk determines the number of participating lanes, bounded by the pool's
-capacity. Publication follows completion of all lanes. Other producers and
-unconfigured edges use the regular Torch operation.
+A prepared P2P producer runs as a graph compute operation between slot acquire
+and send publication. The consumer runs after receive readiness and retires the
+slot after its last read. Contiguous export uses the same recorded byte grid
+as other prepared graph transfers.
 
 Standard c10d operations include CPU strided AllGather/AllToAll, contiguous
 single-tensor variants, broadcast, barrier, ragged gather through
@@ -3898,13 +3882,21 @@ barrier. No nested pool submission or Python/c10d dispatch is needed inside the
 island. This removes launch/join overhead, not collective dependencies or reader
 lifetime constraints. All participating readers finish before publishing `done`.
 
+Mixed-host resident collectives lower their route into paired submit and await
+actions. Physical byte-range proofs and graph-owned staging fix each action's
+buffer contract at preparation. Compute lanes run the explicit pack, copy and
+unpack grids. The rank's progress owner advances the active MPI request
+descriptors and releases source and receive receipts to the graph caller. If
+configured without a dedicated worker, the caller advances the same transport
+state between graph stages. A dedicated worker admits only payloads for which
+the MPI provider guarantees copy-free handoff. The stock MPI adapter cannot
+certify that property for nonempty payloads.
+
 A borrowed consumer joins this team only when it exposes a compatible recorded
 prepared kernel. Its internal grids execute on the existing lanes, with an
 owned pointer table that is valid only until all readers join. Opaque consumers,
 complex-wire collectives and nonresident providers retain the ordinary native
-operation. ATen work still ends a resident island. Set
-`VECOPS_GRAPH_RESIDENT_COMM=0` **before graph preparation** to compare the opaque
-path; changing this variable does not rewrite an already prepared graph.
+operation. ATen work still ends a resident island.
 Profilers expose `vecops_comm::resident_run`, `resident_consume` and
 `resident_consumer_kernel` scopes on the protocol lane. These overlap the parent
 native island and must not be added to it as independent wall time.

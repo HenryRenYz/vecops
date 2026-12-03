@@ -661,6 +661,22 @@ TEST(LinuxRuntime, CpuCommandsUseInvocationLocalExternalBindings) {
   context.external.front().symbol = "different";
   EXPECT_FALSE(f.runtime->submit(f.view, {{copy}}, *b, context));
 }
+TEST(LinuxRuntime, HostFillUsesValidatedByteRange) {
+  Fixture f;
+  auto b = f.bind(f.recipe());
+  auto* target = static_cast<unsigned char*>(take(b->slot("slot")));
+  std::fill_n(target, f.q, 0xa8);
+  InvocationContext context{{"host-fill", b->generation()}, {}, {}};
+  const MemoryCommand fill{"fill", MemoryOpcode::fill, {},
+      ByteRangeRef{MemoryRefKind::slot, "slot", 3, f.q - 8}, 0xed, "copy", {}, "main", {}, {}};
+  auto submission = take(f.runtime->submit(f.view, {{fill}}, *b, context));
+  ASSERT_FALSE(submission.submission_error);
+  ASSERT_EQ(take(f.runtime->events().wait(submission.finished)).state, EventState::succeeded);
+  EXPECT_TRUE(std::all_of(target, target + 3, [](auto value) { return value == 0xa8; }));
+  EXPECT_TRUE(std::all_of(target + 3, target + f.q - 5, [](auto value) { return value == 0xed; }));
+  EXPECT_TRUE(std::all_of(target + f.q - 5, target + f.q, [](auto value) { return value == 0xa8; }));
+  take(f.runtime->events().release({&submission.finished, 1}));
+}
 TEST(LinuxRuntime, BackendCertifiedExternalAliasBlocksOverlappingCopy) {
   Fixture f;
   auto b = f.bind(f.recipe());

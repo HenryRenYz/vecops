@@ -3,37 +3,24 @@
 #pragma once
 
 #include "vecops/comm/Copy.h"
+#include "vecops/ops/OrderedSum.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] collective {
 
-// All peers partition the same contiguous wire payload. The last owner
-// retains any tail that does not fill a cross-domain isolation block.
-struct ReductionShards {
-  size_t bytes;
-  size_t alignment;
-  size_t ranks;
-
-  bool partitions() const noexcept { return ranks>1 && bytes/alignment>=ranks; }
-
-  size_t boundary(size_t part) const noexcept {
-    if(part==ranks)return bytes;
-    const auto units=bytes/alignment;
-    return ((units/ranks)*part+(units%ranks)*part/ranks)*alignment;
-  }
-};
+using ops::ReductionShards;
 
 struct FloatSum {
   float* destination;
   const std::vector<const void*>* sources;
   size_t count;
   size_t alignment;
+  const detail::CopyBackend& copy;
 
   size_t source_offset = 0;
   float* result_shard = nullptr;
@@ -48,22 +35,18 @@ struct FloatSum {
       const auto address=reinterpret_cast<uintptr_t>(base)+offset;
       return (offset-std::min(offset,address&(sum.alignment-1)))/sizeof(float);
     };
-    const auto end=boundary(lane+1);
-    // Keep the output tile hot while adding rank inputs in the same order.
-    constexpr size_t tile_elements=2048;
-    for(auto first=boundary(lane);first<end;) {
-      const auto size=std::min(tile_elements,end-first);
-      auto* out=sum.destination+first;
-      std::fill_n(out,size,0.0f);
-      for(const void* source:*sum.sources) {
-        const auto* in=static_cast<const float*>(source)+first;
-        if constexpr(PublishShard)in+=sum.source_offset;
-        for(size_t i=0;i<size;++i)out[i]+=in[i];
-      }
-      if constexpr(PublishShard)
-        std::memcpy(sum.result_shard+first,out,size*sizeof(float));
-      first+=size;
-    }
+    const auto first=boundary(lane), end=boundary(lane+1);
+    if (first==end) return;
+    auto* out=sum.destination+first;
+    ops::ordered_sum_float32(out,end-first,sum.sources->size(),[&](size_t rank) {
+      const auto* in=static_cast<const float*>((*sum.sources)[rank])+first;
+      if constexpr(PublishShard)in+=sum.source_offset;
+      return in;
+    },[&](size_t,float* destination,size_t bytes) {
+      sum.copy.fill(destination,0,bytes);
+    },[&](size_t offset,const float* source,size_t bytes) {
+      if constexpr(PublishShard)sum.copy.bytes(sum.result_shard+first+offset,source,bytes);
+    });
   }
 };
 

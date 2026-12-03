@@ -57,6 +57,8 @@ def _context(group):
     from ._routing import for_backend
 
     native = backend(group)
+    if not native.is_local:
+        raise ValueError('read-only backing mappings require a host-local group')
     routes = for_backend(native)
     if routes is None:
         raise RuntimeError('publication requires an initialized vecops group')
@@ -405,12 +407,61 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
         return views
 
 
+def _broadcast_private_copies(native, tensors, src, group):
+    """Replicate independent storage using the ordinary planned broadcast."""
+    import torch
+    import torch.distributed as dist
+
+    from vecops.distributed import broadcast_metadata
+
+    if type(src) is not int or not 0 <= src < dist.get_world_size(group):
+        raise ValueError('publication root is outside its process group')
+    rank = dist.get_rank(group)
+    source = rank == src
+    description = None
+    try:
+        if source:
+            tensors = tuple(tensors)
+            _, metadata, _, _ = _pack(tensors)
+            description = {'tensors': [(shape, dtype) for shape, dtype, _, _ in metadata]}
+        elif tensors is not None:
+            raise ValueError('only the publication root may supply tensor values')
+    except (TypeError, ValueError) as error:
+        local_error = error
+    else:
+        local_error = None
+    if not native.preparation_consensus(local_error is None):
+        raise ValueError('invalid private publication operands') from local_error
+    description = broadcast_metadata(description, src=src, group=group)
+    global_src = dist.get_global_rank(group, src) if group is not None else src
+
+    try:
+        result = [tensor.detach().resolve_conj().resolve_neg().clone() for tensor in tensors] if source else [
+            torch.empty(shape, dtype=getattr(torch, dtype), device='cpu')
+            for shape, dtype in description['tensors']]
+    except (MemoryError, RuntimeError) as error:
+        local_error = error
+    else:
+        local_error = None
+    if not native.preparation_consensus(local_error is None):
+        raise RuntimeError('could not allocate private publication tensors') from local_error
+    for local in result:
+        storage = local.reshape(-1).view(torch.uint8)
+        for chunk in storage.split(64 << 20):
+            if chunk.numel():
+                dist.broadcast(chunk, src=global_src, group=group)
+    return tuple(result)
+
+
 def publish_readonly_tensors(tensors, *, src=0, group=None, preferred_pool=None, stripe_bytes=2 << 20,
-                             optimize_placement=False, across_domains=False, placements=None):
+                             optimize_placement=False, across_domains=False, placements=None,
+                             private_copy=False):
     """Publish CPU tensor values once per authorized receiver domain.
 
     The group-relative root supplies contiguous tensors. Peers pass None.
-    Results own immutable read-only mappings. Private mutable uses must copy.
+    Host-local results own immutable read-only mappings. With private_copy=True, results
+    instead own independent mutable CPU storage. Mixed-host private copies
+    are materialized by the common broadcast planner.
     Default even stripes fall back to adaptive placement within the same
     authorized pools if the fixed layout exceeds the planning budget.
     optimize_placement compares layouts against the readers' access costs upfront.
@@ -418,9 +469,18 @@ def publish_readonly_tensors(tensors, *, src=0, group=None, preferred_pool=None,
     An optional output list receives (ordered (pool, byte count) spans, reader ranks) per tensor.
     The next publication reaps retired roots; callers may also reap on demand.
     """
-    return _publish(tensors, src=src, group=group, preferred_pool=preferred_pool,
-                    stripe_bytes=stripe_bytes, optimize_placement=optimize_placement, across_domains=across_domains,
-                    placements=placements)
+    if private_copy:
+        from vecops.distributed import backend
+
+        if placements is not None:
+            raise ValueError('private publication does not expose shared placements')
+        native = backend(group)
+        if not native.is_local:
+            return _broadcast_private_copies(native, tensors, src, group)
+    views = _publish(tensors, src=src, group=group, preferred_pool=preferred_pool,
+                     stripe_bytes=stripe_bytes, optimize_placement=optimize_placement,
+                     across_domains=across_domains, placements=placements)
+    return tuple(view.clone() for view in views) if private_copy else views
 
 
 def publish_readonly(tensor, *, src=0, group=None, preferred_pool=None, stripe_bytes=2 << 20,

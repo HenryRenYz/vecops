@@ -114,7 +114,8 @@ def select(schema, arguments, result, metadata):
     a = arguments[0]
     if metadata(a).dtype in floating:
       return (5 if name == 'aten::relu' else 6), a, a, 0.
-  if name in {'aten::add', 'aten::sub', 'aten::mul', 'aten::div'} and overload in {'Tensor', 'Scalar'}:
+  binary = overload in {'Tensor', 'Scalar'} or (name == 'aten::add' and overload == 'out')
+  if name in {'aten::add', 'aten::sub', 'aten::mul', 'aten::div'} and binary:
     a, b = arguments[:2]
     if not hasattr(a, 'id') or not (operand(a) or
                                   (name == 'aten::mul' and broadcast_bool(a))):

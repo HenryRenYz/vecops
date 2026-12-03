@@ -38,14 +38,6 @@ def current_session():
   return _session.get()
 
 
-def _mpi_preparation_consensus(local_ok):
-  """Keep all MPI ranks in the same cold capacity-admission phase."""
-  import torch.distributed as dist
-  accepted = torch.tensor(int(local_ok), dtype=torch.int32, device='cpu')
-  dist.all_reduce(accepted, op=dist.ReduceOp.MIN)
-  return bool(accepted.item())
-
-
 def _rebind_resident_views(records, sources, relocated):
   """Rebase outstanding capture aliases onto the relocated state storages."""
   from torch._subclasses.fake_tensor import is_fake
@@ -904,8 +896,6 @@ class PreparedSession:
       from vecops.distributed import backend as communication_backend
       default_transport=communication_backend()
       consensus=default_transport.preparation_consensus
-    elif backend_name in {'mpi', 'vecops_mpi'}:
-      consensus = _mpi_preparation_consensus
     # Own metadata leases before either admission can fail. Cleanup must not
     # depend on collection of a traceback retaining preparation locals.
     self.native_metadata_plans=eager
@@ -1085,8 +1075,6 @@ class PreparedSession:
       for index,lease in enumerate(eager):
         if id(lease) not in scoped_ids:
           planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
-      from vecops.distributed._graph_contracts import prepare_replay_communication
-      prepare_replay_communication(record['plan'] for record in records)
       for record in records:
         capture=record['capture']
         capture._executor_recipe_enabled=bool(

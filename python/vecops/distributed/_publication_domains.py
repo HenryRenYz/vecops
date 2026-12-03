@@ -7,6 +7,9 @@ from ._publication import _context, _exchange
 
 def readonly_domain_page_bytes(preferred_pool, *, group=None, eligible=True):
     """Common page quantum if one configured domain can serve all readers."""
+    from vecops.distributed import backend
+    if not backend(group).is_local:
+        return None
     _, planner, runtime = _context(group)
     with planner.lock:
         ordinal = planner.next_ordinal()

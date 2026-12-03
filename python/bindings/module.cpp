@@ -746,7 +746,7 @@ public:
     return last;
   }
 
-  [[nodiscard]] Status prepare(const PyKernelCall& call) const {
+  [[nodiscard]] vecops::runtime::Result<std::shared_ptr<Executable>> resolve(const PyKernelCall& call) const {
     Status last(StatusCode::NotApplicable, "no registered recipe accepted the specialization");
     for (std::size_t index = 0; index < state_->operator_instances.size(); ++index) {
       auto values = state_->default_values[index];
@@ -754,13 +754,18 @@ public:
         values.insert_or_assign(name, value);
       auto result = state_->operator_instances[index]->resolve(KernelCall(call.call().arguments(), std::move(values)));
       if (result)
-        return Status::success();
+        return std::move(result).value();
       if (result.status().code() != StatusCode::InvalidArgument &&
           result.status().code() != StatusCode::NotApplicable && result.status().code() != StatusCode::NotFound)
         return result.status();
       last = result.status();
     }
     return last;
+  }
+
+  [[nodiscard]] Status prepare(const PyKernelCall& call) const {
+    const auto result = resolve(call);
+    return result ? Status::success() : result.status();
   }
   [[nodiscard]] std::uint64_t handle() const {
     return handle_;
@@ -2072,6 +2077,7 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
       py::arg("library_path"))
     .def_property_readonly("operator_name", &Executable::operator_name)
     .def_property_readonly("specialization_key", &Executable::specialization_key)
+    .def_property_readonly("artifact_path", [](const Executable& self) { return self.module()->path(); })
     .def(
       "can_invoke",
       [](const Executable& self, const PyArgumentMetadata& arguments) {
@@ -2254,6 +2260,17 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
          py::arg("validate_inputs") = std::function<bool()>{},
          py::arg("translation_units") = std::vector<std::filesystem::path>{})
     .def_property_readonly("_handle", &PyOperator::handle)
+    .def(
+      "_resolve_artifact",
+      [](const PyOperator& self, const PyKernelCall& call) {
+        auto result = [&] {
+          py::gil_scoped_release release;
+          return self.resolve(call);
+        }();
+        if (!result) throw_status(result.status());
+        return std::move(result).value();
+      },
+      py::arg("call"))
     .def(
       "invoke",
       [](const PyOperator& self, const PyKernelCall& call) {

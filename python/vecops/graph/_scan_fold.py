@@ -37,9 +37,13 @@ def regions(execution, instructions):
   return tuple(result)
 
 
+_ROW_ATTRIBUTES = {"vecops_plan_address", "vecops_effect_id",
+                   "vecops_effect_after", "vecops_action_token", "vecops_recipe_sites"}
+
+
 def _signature(node):
   attrs = tuple((name, getattr(node, node.kindOf(name))(name))
-                for name in node.attributeNames() if name != "vecops_plan_address")
+                for name in node.attributeNames() if name not in _ROW_ATTRIBUTES)
   return (node.kind(), node.schema(), tuple(str(v.type()) for v in node.outputs()), attrs)
 
 
@@ -277,7 +281,26 @@ def fold(graph, markers, cuts, invocation_inputs):
         if original.hasAttribute("vecops_plan_address"):
           addresses = [row[index].i("vecops_plan_address") if index < len(row) else 0
                        for row in rows]
-          if any(addr != addresses[0] for addr in addresses[1:]):
+          if original.hasAttribute("vecops_effect_id"):
+            # Effect identities are per captured invocation, even when
+            # multiple iterations share one native plan storage address.
+            actual = [row[index] if index < len(row) else None for row in rows]
+            ids = [node.i("vecops_effect_id") if node is not None else -1 for node in actual]
+            after = [node.s("vecops_effect_after") if node is not None
+                     and node.hasAttribute("vecops_effect_after") else "-" for node in actual]
+            clone.s_("vecops_scan_effect_ids", ",".join(map(str, ids)))
+            clone.s_("vecops_scan_effect_after", ";".join(after))
+            if original.hasAttribute("vecops_action_token"):
+              tokens = [node.i("vecops_action_token") if node is not None else -1
+                        for node in actual]
+              clone.s_("vecops_scan_action_tokens", ",".join(map(str, tokens)))
+          if original.hasAttribute("vecops_recipe_sites"):
+            sites = [row[index].s("vecops_recipe_sites") if index < len(row) else "-1"
+                     for row in rows]
+            clone.s_("vecops_recipe_sites", ",".join(sites))
+          if (original.hasAttribute("vecops_effect_id")
+              or original.hasAttribute("vecops_recipe_sites")
+              or any(addr != addresses[0] for addr in addresses[1:])):
             clone.s_("vecops_scan_plan_addresses", ",".join(map(str, addresses)))
         new.update(((index, i), value) for i, value in enumerate(clone.outputs()))
       block.registerOutput(stay)

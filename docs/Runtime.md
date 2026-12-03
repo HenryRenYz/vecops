@@ -96,11 +96,43 @@ an operator with unknown effects. Eager execution and graphs with only compute
 and known synchronous SHM operations use a short spin followed by a park when
 idle. A synchronous operation that submits a device copy wakes the worker and
 waits for its completion.
-For graph AllToAll, the cold planner exchanges an ordered launch manifest once
-per participant group. It admits a fixed-count request only when every rank
-reported matching contiguous, equal-split operands of the same dtype and
-byte count. The finalized byte count travels with the replay node. Variable
-splits, packed operands, and eager callers use the variable-count transport.
+
+The `vecops` process group applies the same cold range planner to eager
+collectives and graph bindings. A shard names an input extent and its final
+readers. Across host, socket, die, and NUMA boundaries the planner can choose
+one ingress per subdomain and relay from its written output slice, or deliver
+directly to the readers. Each relay depends on the action that made its input
+slice available. Source and destination host identity determines whether an
+edge uses the local communicator or remote MPI. Same-host edges never enter
+the MPI request stream.
+
+The rank progress owner admits newly ready MPI edges, publishes shared-backed
+receives and retires completed DMA without waiting for collective completion.
+It uses bounded, nonblocking transport admission. Packing, placement queries
+and compute-team copies run on the caller's compute team. A direct shared
+ingress keeps its backing until both the ingress output and the local readers
+have finished with it.
+
+The planner estimates dependency-aware makespan using the MemoryRuntime
+resource model. NICs are scoped by discovered PCI and NUMA attachment. Every
+MPI flow consumes endpoint TX and RX budgets, including common host and
+eligible-device-set envelopes. Unknown port assignment cannot imply exact
+striping. A costed route references the group's bound payload pools and is a
+reference when final buffer placement is unknown.
+
+Local actions also carry the binding's allowed mechanisms. A direct view is
+available only to a final consumer with a read-only lease and a known access
+count. Explicit materialization and device copy require the matching operand
+placements and provider capability. The planner compares only complete
+costs and keeps the native execution choice when those facts are missing.
+
+Mixed allreduce forms host-local partials in bounded chunks. Each chunk
+selects its owner using actual host membership and exchanges partials through
+the range planner. Host-only broadcasts disseminate results. The next local
+chunk can start before waiting for the prior chunk's remote partials. The
+cross-host floating-point reduction combines host partials in fixed host
+order, which may produce different roundoff from a rank-sequential sum.
+
 An idle spin checks the notification epoch. Queue publication signals that
 epoch after publishing the request. The worker visits the sources again when
 the epoch changes, or while a source reports pending work that needs further
@@ -554,6 +586,31 @@ allocation, full-output/canary verification and producer gaps are outside the
 copy clocks. Compare wake policies in separate processes. The active blocks
 contain no ATen/OpenMP work. This is a local scheduling/transport diagnostic,
 not a measurement of cross-domain bandwidth or a substitute for model timing.
+
+## Byte-preserving CPU transfers
+
+CPU transfer kernels use `vecops/ops/ByteTransfer.h` for contiguous byte
+ranges, including tails and unaligned addresses. The caller proves physical
+disjointness even across separate virtual mappings. Same-mapping moves choose
+a safe direction for overlap. Linux memory command submission binds validated
+ranges to the selected CPU copy or byte-fill kernel before execution. Device
+queues use their original asynchronous completion path.
+
+Prepared graph cache transfers use a recorded byte grid with dynamic row count,
+row width and per-operand row stride. A contiguous buffer is one row. The
+destination rows must be disjoint, and the existing memory binding proves
+physical independence from every live source. The grid reuses its compiled
+artifact across compatible extents and worker/vector contracts. A recorded
+communication action can also resolve the raw range callback from the same JIT
+artifact. Its prepared lease retains the DSO and supplies each participating
+worker with prevalidated disjoint spans and the live team context.
+
+Prepared P2P export consumes the received mapping through a recorded byte
+grid between the ready and retire controls. Its dtype-changing static aliases
+retain the input backing and use checked offsets in bytes, so transport can
+preserve complex and other opaque byte payloads without a numerical cast.
+Like other prepared graph inputs, the export binds an exact shape, stride,
+dtype and storage offset and can replay on new storage with that layout.
 
 ## Pointwise artifact reuse during graph preparation
 

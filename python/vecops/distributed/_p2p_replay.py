@@ -74,28 +74,11 @@ class _Endpoint:
       capture.capture_torch_metadata(body, *(mode.from_tensor(value) for value in inputs))
     bind_metadata(capture, inputs)
     native = load()
-    replay = capture.compile_torch(native_operators={
-        'vecops_comm::p2p': native, 'vecops_comm::p2p_copy': native})
+    replay = capture.compile_torch(native_pointwise=True,
+                                   native_operators={'vecops_comm::p2p': native})
 
     from ..graph._replay import _check_context
-    tape = capture._torch_replay_tape
-    instructions = tape.instructions
-    slot, *refs = tape.input_refs
-    operators = tuple(str(instruction.function) for instruction in instructions)
-    if (operators == ('vecops_comm.p2p.default', 'aten.add.out', 'vecops_comm.p2p.default')
-        and len(refs) == 2 and tuple(instructions[1].arguments) == (*refs, 1, slot)
-        and all(value.is_contiguous() and value.shape == self._slot.shape
-                and value.dtype == self._slot.dtype for value in args)):
-      def run(left, right):
-        _check_context()
-        native.p2p_send_add(self.id, self._slot, left, right)
-    elif (operators == ('vecops_comm.p2p.default', 'vecops_comm.p2p_copy.default', 'vecops_comm.p2p.default')
-          and tuple(instructions[1].arguments) == (*refs, slot)
-          and tuple(tape.output_leaves) == (None,)):
-      def run(output):
-        _check_context()
-        native.p2p_recv_copy(self.id, self._slot, output)
-    elif control_phase is None:
+    if control_phase is None:
       def run(*values):
         return replay.run_tensors((self._slot, *values))
     else:
@@ -158,10 +141,24 @@ def compile_recv(peer, tag, shape, dtype, consumer, inputs, *, group=None):
 
 
 def compile_recv_into(peer, tag, output, *, group=None):
-  """Return (post, wait) to export into a caller-owned contiguous output."""
+  """Return (post, wait) to export into a compatible caller-owned output.
+
+  Replay keeps the captured Tensor layout, including its storage offset, and
+  can rebind the output to another storage with that layout.
+  """
   import torch
+  from ..graph._output_transfer import _prepare_byte_rows
+
+  if (output.device.type != 'cpu' or output.layout != torch.strided or not output.is_contiguous()
+      or output.is_quantized or output.is_nested or output.is_conj() or output.is_neg()):
+    raise ValueError('point-to-point export requires a plain contiguous CPU output')
+  size = output.numel() * output.element_size()
+  operation = _prepare_byte_rows([((1, size), (size, 1), (size, 1))])
+
+  def bytes_view(tensor):
+    return tensor.reshape(-1).view(torch.uint8).reshape(1, size)
 
   def copy(slot, target):
-    torch.ops.vecops_comm.p2p_copy.default(target, slot)
+    operation(bytes_view(slot), bytes_view(target))
 
   return compile_recv(peer, tag, tuple(output.shape), output.dtype, copy, (output,), group=group)

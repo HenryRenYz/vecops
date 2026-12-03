@@ -9,6 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <span>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] collective {
@@ -93,12 +97,40 @@ struct Job {
   int peer = -1;
 };
 struct Batch {
+  struct WorkerTiming {
+    std::chrono::steady_clock::time_point first{},last{};
+    uint64_t payload_ns=0;
+    int tid=0;
+  };
   const std::vector<Job>* jobs;
   size_t count;
   const detail::CopyBackend* copy;
   size_t destination_alignment = 1;
+  std::span<WorkerTiming> worker_timing{};
   static void work(void* opaque, uint32_t lane, uint32_t lanes) noexcept {
+    run<false>(opaque,lane,lanes);
+  }
+  static void profiled_work(void* opaque,uint32_t lane,uint32_t lanes) noexcept {
+    run<true>(opaque,lane,lanes);
+  }
+private:
+  template<bool profiled>
+  static void run(void* opaque,uint32_t lane,uint32_t lanes) noexcept {
     const auto& batch=*static_cast<Batch*>(opaque);
+    const auto perform=[&](auto&& operation) {
+      if constexpr (profiled) {
+        auto& worker=batch.worker_timing[lane];
+        if (!worker.tid) worker.tid=static_cast<int>(syscall(SYS_gettid));
+        const auto start=std::chrono::steady_clock::now();
+        operation();
+        const auto end=std::chrono::steady_clock::now();
+        if (worker.first==std::chrono::steady_clock::time_point{}) worker.first=start;
+        worker.last=end;
+        worker.payload_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
+      } else {
+        operation();
+      }
+    };
     size_t begin=batch.count*lane/lanes, end=batch.count*(lane+1)/lanes, base=0;
     for (const auto& job:*batch.jobs) {
       size_t first=begin>base ? begin-base:0;
@@ -113,10 +145,10 @@ struct Batch {
             a-=std::min(a,(base+a)&mask);
             if(last<job.tasks)b-=std::min(b,(base+b)&mask);
           }
-          if(a<b)batch.copy->bytes(job.destination+a,job.source+a,b-a);
+          if(a<b)perform([&]{batch.copy->bytes(job.destination+a,job.source+a,b-a);});
         } else {
           size_t a=s.offsets.size()*first/job.tasks, b=s.offsets.size()*last/job.tasks;
-          batch.copy->strided(job.destination,job.source,s.offsets.data(),a,b,s.run,job.pack);
+          perform([&]{batch.copy->strided(job.destination,job.source,s.offsets.data(),a,b,s.run,job.pack);});
         }
       }
       base+=job.tasks;

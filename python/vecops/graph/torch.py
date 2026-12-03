@@ -21,7 +21,7 @@ from .ir import AccessKind, TensorKind, TensorMetadata
 # These operators may bind a static view when the captured result aliases an
 # operand. For example, reshape and flatten may instead copy the payload.
 STATIC_VIEW_OPS = frozenset({
-    'aten::view', 'aten::_unsafe_view', 'aten::reshape', 'aten::reshape_as',
+    'aten::view', 'aten::view_as', 'aten::_unsafe_view', 'aten::reshape', 'aten::reshape_as',
     'aten::select', 'aten::slice', 'aten::narrow', 'aten::unsqueeze', 'aten::squeeze',
     'aten::expand', 'aten::transpose', 'aten::permute', 'aten::detach',
     'aten::alias', 'aten::broadcast_to', 'aten::unflatten',

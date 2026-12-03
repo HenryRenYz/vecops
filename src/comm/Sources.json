@@ -8,10 +8,11 @@
     "src/comm/shm/Mapping.cpp",
     "src/comm/shm/PageExchange.cpp",
     "src/comm/shm/PointToPoint.cpp",
-    "src/comm/CopyDispatch.cpp"
+    "src/comm/shm/LocalTransfer.cpp",
+    "src/comm/CopyDispatch.cpp",
+    "src/comm/TransferPlan.cpp"
   ],
   "private_headers": [
-    "src/comm/MpiRelay.h",
     "src/comm/collective/CopyBatch.h",
     "src/comm/collective/CopyEngine.h",
     "src/comm/collective/Plan.h",
@@ -24,16 +25,22 @@
     "src/comm/shm/PointToPointState.h",
     "src/comm/shm/Wire.h",
     "python/vecops/distributed/torch/Prepared.h",
-    "python/vecops/distributed/torch/Work.h"
+    "python/vecops/distributed/torch/Work.h",
+    "python/vecops/distributed/torch/Transport.h",
+    "python/vecops/distributed/torch/DistributedPlan.h",
+    "python/vecops/distributed/torch/ReductionPlan.h",
+    "python/vecops/distributed/torch/TransferTopology.h"
   ],
   "torch": [
     "python/vecops/distributed/_torch.cpp",
     "python/vecops/distributed/torch/Backend.cpp",
     "python/vecops/distributed/torch/Prepared.cpp",
-    "python/vecops/distributed/torch/Resident.cpp",
-    "python/vecops/distributed/_mpi_replay.cpp",
-    "src/comm/MpiSharedSlot.cpp"
+    "python/vecops/distributed/torch/DistributedPlan.cpp",
+    "python/vecops/distributed/torch/ReductionPlan.cpp",
+    "python/vecops/distributed/torch/ReductionResident.cpp",
+    "python/vecops/distributed/torch/Resident.cpp"
   ],
   "copy": ["src/comm/Copy.cpp"],
-  "mpi": ["src/comm/MpiProgress.cpp", "python/vecops/distributed/torch/MpiBackend.cpp"]
+  "mpi_core": ["src/comm/MpiProgress.cpp"],
+  "mpi_torch": ["python/vecops/distributed/torch/MpiTransport.cpp"]
 }

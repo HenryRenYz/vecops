@@ -99,7 +99,7 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
     std::size_t agents, pools, resources, access, domains;
   };
   for (const auto& expected :
-       {Expected{"920f-lx", 20, 32, 28, 384, 4}, Expected{"a800", 2, 3, 8, 2, 0}, Expected{"h800", 8, 9, 42, 8, 0}}) {
+       {Expected{"920f-lx", 20, 32, 42, 512, 4}, Expected{"a800", 2, 3, 8, 2, 0}, Expected{"h800", 8, 9, 42, 8, 0}}) {
     SCOPED_TRACE(expected.name);
     auto expanded = expand_hardware_template(read_config(expected.name), {{"node", 1}});
     ASSERT_TRUE(expanded) << std::get<Error>(expanded.state).message;
@@ -119,7 +119,6 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
       ASSERT_NE(method(g, "cpu_copy"), nullptr);
       EXPECT_EQ(method(g, "cpu_copy")->routes.size(), 1024u);
       EXPECT_EQ(method(g, "sdma_0")->routes.size(), 1024u);
-      EXPECT_TRUE(method(g, "network")->routes.empty());
       EXPECT_EQ(bound.value().pools[0].capacity_bytes, 8 * GiB); // DDR discovered; HBM explicit 4 GiB.
       for (const auto& p : bound.value().pools) {
         if (p.id.ends_with("hbm[0]")) {
@@ -172,15 +171,19 @@ TEST(HardwareTemplate, MultipleRootsUsePerRootSelectorsAndExplicitNetworkResourc
   const auto& g = expanded.value().graph;
   EXPECT_EQ(g.agents.size(), 40u);
   EXPECT_EQ(g.pools.size(), 64u);
-  const auto* net = method(g, "network");
-  ASSERT_NE(net, nullptr);
-  EXPECT_EQ(net->routes.size(), 2048u);
-  for (const auto& r : net->routes) {
-    EXPECT_NE(r.source.substr(0, 7), r.target.substr(0, 7));
-    ASSERT_EQ(r.demands.size(), 4u);
-    EXPECT_TRUE(r.demands[2].resource.ends_with("/network_tx"));
-    EXPECT_TRUE(r.demands[3].resource.ends_with("/network_rx"));
-  }
+  for (int node = 0; node < 2; ++node)
+    for (int socket = 0; socket < 2; ++socket)
+      for (int die = 0; die < 2; ++die)
+        for (int port = 0; port < 2; ++port) {
+          const auto prefix = "node[" + std::to_string(node) + "]/socket[" +
+              std::to_string(socket) + "]/die[" + std::to_string(die) +
+              "]/roce_port[" + std::to_string(port) + "]/";
+          for (const auto* direction : {"roce_tx", "roce_rx"}) {
+            const auto* resource = find_resource(g, prefix + direction);
+            ASSERT_NE(resource, nullptr);
+            EXPECT_DOUBLE_EQ(*resource->bandwidth, 25e9 / GiB);
+          }
+        }
   const auto* sdma = method(g, "sdma_0");
   ASSERT_NE(sdma, nullptr);
   EXPECT_EQ(sdma->routes.size(), 2048u);

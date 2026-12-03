@@ -3,7 +3,6 @@
 """The process's rank-wide communication owner, shared by transport groups."""
 import os
 import threading
-from functools import partial
 
 
 _lock = threading.Lock()
@@ -35,13 +34,5 @@ def progress_context(cpu):
     return _context
 
 
-def replay_runner(run):
-  context = _context
-  if context is None or not context.dedicated:
-    return run
-  return partial(context.run_replay, run)
-
-
-def replay_progress():
-  context = _context
-  return context, (0, 0) if context is None else context.cooperative_hook()
+def replay_owner():
+  return _context

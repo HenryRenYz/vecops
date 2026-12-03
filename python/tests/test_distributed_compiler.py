@@ -13,6 +13,7 @@ def _worker(rank,size,store):
   import torch
   import torch.distributed as dist
   import vecops.distributed as vd
+  from vecops.distributed import _transfer_topology
   from vecops import memory
   from vecops.graph import GraphCapture
   from vecops.planner import GraphMemoryCompiler
@@ -42,6 +43,9 @@ def _worker(rank,size,store):
     pool_available_bytes={p.id:64<<20 for p in pools})
   runtime=memory.Runtime(m.make_linux_runtime(discovery,value('LinuxRuntimeOptions',participant=f'rank-{rank}',
     capacity_directory=os.environ['VECOPS_MEMORY_CAPACITY_DIRECTORY'])))
+  def physical_facts(comm_cpu, resources):
+    return {'location':(rank//2,0,rank%2),'ports':[],'scoped_ports':False}
+  _transfer_topology.local_transfer_facts=physical_facts
   with memory.use_runtime(runtime):
     vd.register_backend()
     dist.init_process_group('vecops',init_method='file://'+store,rank=rank,world_size=size,
@@ -57,22 +61,49 @@ def _worker(rank,size,store):
       with metadata_mode():capture.capture_torch_metadata(function,source)
       plan=capture.prepare_torch(borrow_outputs=True,native_operators=vd.native_operators())
       view=runtime.view()
-      requirements=plan.memory_requirements(allowed_pools=(f'bank-{rank}',),consumers=(f'agent-{rank}',))
-      program=GraphMemoryCompiler(runtime,view,runtime.snapshot(view)).compile(requirements)
-      prepared=program.prepare(runtime.native,view).materialize(external={r.id:source for r in requirements if not r.allocated})
-      plan.bind_metadata((source,))
-      executable=plan.compile(runtime=runtime,memory_program=prepared)
+      from vecops.distributed._workspace import CollectiveWorkspaces
+      from vecops.graph._replay import provision_communication_capacity
+      from vecops.planner.compiler import ProgramCall
+      def prepare(capture_plan):
+        requirements=capture_plan.memory_requirements(
+            allowed_pools=(f'bank-{rank}',),consumers=(f'agent-{rank}',))
+        programs={'test':requirements}
+        calls=[ProgramCall('test','test',bindings={item.id:item.id for item in requirements})]
+        consensus=vd.backend().preparation_consensus
+        workspace=CollectiveWorkspaces((('test',capture_plan),),programs,calls,consensus)
+        def configure(program):
+          capture_plan.configure_communication_placements(
+              program,memory_call='test',runtime=runtime.native,view=view)
+        def provision(_program,*,allow_growth):
+          changed=provision_communication_capacity(
+              (capture_plan,),allow_growth=allow_growth,planned=workspace.ids)
+          if not changed:capture_plan.finalize_communication_contract()
+          return changed
+        prepared=GraphMemoryCompiler(runtime,view,runtime.snapshot(view)).prepare_model(
+            programs,calls,serialized=True,configure_resources=configure,
+            probe_resources=lambda p:provision(p,allow_growth=False),
+            finalize_resources=lambda p:provision(p,allow_growth=True),
+            resource_requirements=workspace.requirements,preparation_consensus=consensus)
+        workspace.materialize(prepared,external={r.id:source for r in requirements if not r.allocated})
+        capture_plan.bind_metadata((source,))
+        executable=capture_plan.compile(runtime=runtime,memory_program=prepared,memory_call='test')
+        return prepared, executable, requirements
+      prepared,executable,requirements=prepare(plan)
       routing=vd.statistics()['routing']
       assert routing['partitions']==[[0,0,1,1]]
       assert routing['synchronization']['source']=='cold-native-barrier'
       assert len(routing['synchronization']['max_rank_samples'])==3
       selected=routing['plans'][-1]
-      assert selected['modes']==[1] and selected['selected']['comparison_complete']
-      assert selected['selected']['quality']=='incomplete'  # publisher source remains a cancelled common term
+      assert selected['source']=='native-transfer-plan'
+      assert selected['modes'] is None
       root=next(r for r in requirements if r.allocated)
       output=prepared.tensor(root.id,(size,source.numel()),torch.float32)
       outputs=list(output.unbind())
-      flat=vd.backend().prepare('all_gather',outputs,[source],[],[],0)
+      planned=vd.backend().prepare('all_gather',outputs,[source],[],[],0)
+      receipt=vd.backend().route_receipt(planned)
+      assert receipt['native'] and receipt['estimated_us'] is not None
+      assert any(edge['dependency'] is not None for edge in receipt['edges'])
+      flat=vd.backend().prepare_routed('all_gather',outputs,[source],[0])
       barrier=vd.backend().prepare('barrier',[],[],[],[],0)
       def flat_call():torch.ops.vecops_comm.run.default(flat,outputs,[source])
       def auto_call():return executable(source)
@@ -107,13 +138,9 @@ def _worker(rank,size,store):
       assert inventory[0].source.shape==tuple(source.shape)
       assert inventory[0].group is dist.distributed_c10d._get_default_group()
       borrowed_plan=borrowed_capture.prepare_torch(borrow_outputs=True,native_operators=vd.native_operators())
-      borrowed_req=borrowed_plan.memory_requirements(allowed_pools=(f'bank-{rank}',),consumers=(f'agent-{rank}',))
-      borrowed_program=GraphMemoryCompiler(runtime,view,runtime.snapshot(view)).compile(borrowed_req)
-      borrowed_prepared=borrowed_program.prepare(runtime.native,view).materialize(external={r.id:source for r in borrowed_req if not r.allocated})
-      borrowed_plan.bind_metadata((source,))
-      borrowed_replay=borrowed_plan.compile(runtime=runtime,memory_program=borrowed_prepared)
+      borrowed_prepared,borrowed_replay,_=prepare(borrowed_plan)
       consumer_record=vd.statistics()['routing']['plans'][-1]
-      assert consumer_record['source']=='empirical-consumer',consumer_record
+      assert consumer_record['source']=='empirical-consumer',vd.statistics()['routing']['plans']
       assert consumer_record['profile_key']==case['key']
       assert consumer_record['modes']==case['selected']
       vd.seal()

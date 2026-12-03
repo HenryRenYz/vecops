@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "details/RuntimeInternal.h"
-#include <cstring>
+#include "details/HostByteTransfer.h"
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -1257,9 +1257,14 @@ public:
                                                                "device completion deadline; accesses not stopped"})};
                     std::this_thread::yield();
                   }
-                } else std::memcpy(pointer(*cmd.target), pointer(*cmd.source), cmd.target->size_bytes);
-              } else if (cmd.opcode == MemoryOpcode::fill)
-                std::memset(pointer(*cmd.target), static_cast<int>(cmd.fill_byte), cmd.target->size_bytes);
+                } else {
+                  const auto kernel = bind_host_copy(pointer(*cmd.target), pointer(*cmd.source), cmd.target->size_bytes);
+                  kernel.execute();
+                }
+              } else if (cmd.opcode == MemoryOpcode::fill) {
+                const auto kernel = bind_host_fill(pointer(*cmd.target), cmd.fill_byte, cmd.target->size_bytes);
+                kernel.execute();
+              }
               done.insert(cmd.id);
             }
         std::lock_guard lock(state->mutex);

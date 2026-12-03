@@ -50,13 +50,18 @@ def operator_key(operator):
   if declaration is None:
     return None
   try:
-    definition = _definition_key(declaration.kernel_def)
+    identity = _artifact_declaration(declaration)
   except ValueError:
     return None
   compiler = declaration.compiler
-  return digest(('prepare-operator-v1', platform.node(), str(declaration.source), json.dumps(definition),
-      declaration._build_identity, declaration._source_identity, declaration._recipe_id,
+  return digest(('prepare-operator-v1', platform.node(), *identity,
       str(compiler.cache_dir), str(compiler.cache_mode)))
+
+
+def _artifact_declaration(declaration):
+  definition = _definition_key(declaration.kernel_def)
+  return (str(declaration.source), json.dumps(definition),
+          declaration._build_identity, declaration._source_identity, declaration._recipe_id)
 
 
 def _encode_argument(value):
@@ -67,6 +72,12 @@ def _encode_argument(value):
   if isinstance(value, _C.Scalar):
     return ('scalar', int(value.dtype), value.value)
   raise ValueError('preparation exchange only accepts storage-free arguments')
+
+
+def _artifact_request_key(declaration, call):
+  """Key for raw resolution, whose native execution context is always null."""
+  specialization = _C.bind_kernel_call(declaration.kernel_def._native(), call)['specialization_key']
+  return digest(('native-artifact-request-v1', _artifact_declaration(declaration), specialization))
 
 
 def _decode_argument(value, signature):

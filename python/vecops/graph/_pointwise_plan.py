@@ -35,11 +35,20 @@ def tape_policy(parallelism, vector_token, borrow_outputs):
           os.environ.get("VECOPS_GRAPH_INTEGER_SCALARS", "1"))
 
 
+def _explicit_output(schema, arguments):
+  if schema.name == "aten::add" and schema.overload_name == "out" and len(arguments) == 4:
+    return arguments[3]
+  return None
+
+
 def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
   from ._replay import _Ref
 
   def metadata(ref):
     return execution.tensors[ref.id].metadata
+
+  def storage(ref):
+    return execution.tensors[ref.id].storage_id
 
   escaping = ({tensor.storage_id for tensor in execution.tensors.values() if tensor.escapes}
               if not borrow_outputs else set())
@@ -49,10 +58,11 @@ def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
     if not isinstance(output, _Ref):
       continue
     schema = instruction.function._schema
-    if schema.name not in _INPLACE and execution.tensors[output.id].storage_id in escaping:
+    explicit = _explicit_output(schema, instruction.arguments)
+    if schema.name not in _INPLACE and explicit is None and storage(output) in escaping:
       continue
     selected = select_kernel(schema, instruction.arguments, output, metadata,
-                             parallelism, vector_token, kernels=kernels)
+                             parallelism, vector_token, kernels=kernels, storage=storage)
     if selected is not None:
       compiled, left, right, target, alpha, inplace = selected
       pointwise[ordinal] = (compiled, left, right, target, alpha)
@@ -61,9 +71,11 @@ def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
   return pointwise, aliases
 
 
-def select_kernel(schema, arguments, result, metadata, parallelism, vector_token, *, kernels=None):
+def select_kernel(schema, arguments, result, metadata, parallelism, vector_token, *,
+                  kernels=None, storage=None):
   """Select the existing source kernel without allocating or binding storage."""
-  inplace = schema.name in _INPLACE
+  explicit = _explicit_output(schema, arguments)
+  inplace = schema.name in _INPLACE or explicit is not None
   reduction = (
     _reduction.select(schema, arguments, result, metadata)
     if os.environ.get("VECOPS_GRAPH_SHORT_REDUCTION", "1") != "0"
@@ -84,8 +96,17 @@ def select_kernel(schema, arguments, result, metadata, parallelism, vector_token
   if selected is None:
     return None
   code, a, b, alpha = selected
-  output = arguments[0] if inplace else result
+  output = explicit if explicit is not None else arguments[0] if inplace else result
   am, bm, om = metadata(a), metadata(b), metadata(output)
+  if explicit is not None:
+    # An out overload can resize its operand or compute in a different dtype
+    # before converting to the destination. Bind only an independent fixed
+    # destination with the same arithmetic dtype as both inputs.
+    if (explicit.id != result.id or storage is None
+        or storage(output) in {storage(a), storage(b)}
+        or (am.dtype, am.shape) != (om.dtype, om.shape)
+        or (bm.dtype, bm.shape) != (om.dtype, om.shape)):
+      return None
   if any(m.device != "cpu" or (m.shape and m.shape[-1] != 1 and m.strides[-1] != 1) for m in (am, bm, om)):
     return None
   if not (

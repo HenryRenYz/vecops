@@ -6,6 +6,7 @@ schema = "communication-policy/0.1"
 [communication]
 algorithm = "auto"
 initial_capacity_bytes = 1048576 # 1 MiB per source
+# Compare automatic fanout when a directed topology domain reaches this many bytes.
 relay_threshold_bytes = 1048576
 chunk_bytes = 262144 # 256 KiB
 copy_schedule = "auto"

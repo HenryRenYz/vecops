@@ -24,6 +24,7 @@ struct CopyBackend {
   void (*strided)(void*, const void*, const std::size_t*, std::size_t,
                   std::size_t, std::size_t, bool) noexcept;
   void (*rows)(void*, std::uint32_t, std::uint32_t) noexcept;
+  void (*fill)(void*, std::uint8_t, std::size_t) noexcept;
 };
 const CopyBackend& copy_backend() noexcept;
 }

@@ -54,23 +54,22 @@ def pin(args):
 def transport(args, resources):
     import torch.distributed as dist
 
-    if args.backend == 'shm':
-        from vecops.distributed import register_backend
+    from vecops import memory
+    from vecops.distributed import initialize_mpi, register_backend
+
+    resources.enter_context(memory.use_runtime(memory.default_runtime()))
+    if args.frontend == 'af3':
+        from alphafold3.torch import dist as af3_dist
+
+        af3_dist.init(backend='vecops', mpi_launch=args.nodes > 1)
+        resources.callback(af3_dist.shutdown)
+        return
+    if args.nodes > 1:
+        resources.callback(initialize_mpi().finalize)
+    else:
         register_backend()
         dist.init_process_group('vecops', init_method=args.init_method,
                                 rank=rank_value('RANK', default=-1), world_size=rank_value('WORLD_SIZE', default=-1))
-    elif args.backend == 'af3':
-        from alphafold3.torch import dist as af3_dist
-        from vecops import memory
-        resources.enter_context(memory.use_runtime(memory.default_runtime()))
-        if args.store_address:
-            os.environ['VECOPS_COMM_MASTER_ADDR'] = args.store_address
-        af3_dist.init(backend='mpi')
-        resources.callback(af3_dist.shutdown)
-        return
-    else:
-        from vecops.distributed.mpi import initialize
-        resources.callback(initialize(address=args.store_address).finalize)
     resources.callback(dist.destroy_process_group)
 
 
@@ -87,7 +86,7 @@ def world_placement(args, rank, world):
     return next((peer for peer, peer_host in enumerate(hosts) if peer_host != hosts[0]), world - 1)
 
 
-def operands(case, rank, world, *, partner, shm):
+def operands(case, rank, world, *, partner):
     import torch
     if 'gather_dim' in case and (case['op'] != 'gather' or 'directed' in case['modes']):
         raise ValueError(f"{case['id']} has an axis outside ordinary AllGather")
@@ -126,11 +125,7 @@ def operands(case, rank, world, *, partner, shm):
             if type(dim) is not int or not -len(shape) <= dim < len(shape) or case.get('row_bytes'):
                 raise ValueError(f"{case['id']} has incompatible gather geometry")
             dim %= len(shape)
-            if shm:
-                target = torch.empty((*shape[:dim], world * shape[dim], *shape[dim+1:]), dtype=dtype)
-            else:
-                packed = torch.empty((world * shape[dim], *shape[:dim], *shape[dim+1:]), dtype=dtype)
-                target = packed.movedim(0, dim)
+            target = torch.empty((*shape[:dim], world * shape[dim], *shape[dim+1:]), dtype=dtype)
             output = tuple(target.split(shape[dim], dim))
         elif case.get('row_bytes'):
             # Preserve the Grid consumer's strided output views.
@@ -152,24 +147,27 @@ def operands(case, rank, world, *, partner, shm):
 
 
 class Replay:
-    def __init__(self, case, *, shm, graph, graph_p2p, partner, overlap_ns, graph_matmul, af3=False):
+    def __init__(self, case, *, graph, graph_p2p, partner, overlap_ns, graph_matmul, frontend):
         import torch
         import torch.distributed as dist
+        from vecops import distributed
+
         self.torch, self.dist = torch, dist
         self.op = case['op']
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
-        self.partner = partner
-        self.overlap_ns = overlap_ns
-        self.group = None
-        self.af3 = af3
-        if af3:
-            from alphafold3.torch import dist as af3_dist
-            self.af3_dist = af3_dist
-            self.group = getattr(af3_dist, 'data_group', lambda: None)()
-            shm = self.group is not None
-        self.shm = shm
+        self.partner, self.overlap_ns = partner, overlap_ns
+        self.adapter = distributed
+        self.group = dist.distributed_c10d._get_default_group()
+        if frontend == 'af3':
+            from alphafold3.torch import graph_collectives
+
+            self.launch = graph_collectives.launch
+            native_operators = graph_collectives.native_operators
+        else:
+            self.launch = distributed.launch
+            native_operators = distributed.native_operators
         self.source, self.target, self.outputs, self.expected = operands(
-            case, self.rank, self.world, partner=partner, shm=shm)
+            case, self.rank, self.world, partner=partner)
         self.gather_dim = case.get('gather_dim')
         self.gather_copyout = bool(case.get('row_bytes'))
         self.gather_marker = None
@@ -182,96 +180,55 @@ class Replay:
         self.graph = None
         self.graph_p2p = False
         self.p2p_submit = self.p2p_wait = None
-        self.plan = None
         self.compute = ()
-        if graph and graph_matmul and self.op in {'gather', 'a2a'} and not self.directed:
-            left = torch.ones((graph_matmul, graph_matmul))
-            self.compute = (left, torch.ones_like(left), torch.empty_like(left))
-        if self.op == 'p2p' and self.world == 1:
-            return
-        if shm:
-            from vecops import distributed
-            self.adapter = distributed
-            if self.op == 'p2p':
+        self.splits = [1] * self.world if 'explicit-splits' in case['modes'] else []
+        if self.op == 'p2p':
+            if self.world > 1:
+                edges = [(0, self.partner, 0, case['bytes'], self.source[0].dtype)]
+                can_prepare = distributed.backend(self.group).can_prepare_point_to_point_edges(edges)
                 self.graph_p2p = graph_p2p and 'graph' in case['modes']
-                distributed.prepare_point_to_point_edges(
-                    [(0, self.partner, 0, case['bytes'], self.source[0].dtype)],
-                    group=self.group, graph_payloads=self.graph_p2p)
+                if self.graph_p2p and not can_prepare:
+                    raise ValueError('graph-bound P2P edge is outside the prepared buffer capability')
+                if can_prepare:
+                    distributed.prepare_point_to_point_edges(edges, group=self.group,
+                                                             graph_payloads=self.graph_p2p)
                 if self.graph_p2p:
                     self.prepare_graph_edge()
-                return
-            if self.directed:
-                return
-            kind = {'gather':'all_gather', 'a2a':'all_to_all_single', 'broadcast':'broadcast',
-                    'barrier':'barrier', 'sum':'sum'}[self.op]
-            source = self.source
-            out = self.outputs if self.op == 'gather' else self.target
-            if self.op == 'broadcast':
-                out = source
-            if self.op == 'sum':
-                source = out
-            self.plan = distributed.backend(self.group).prepare(kind, out, source, [], [], 0)
-            self.outputs_arg, self.inputs_arg = list(out), list(source)
-            if graph and self.op in {'gather', 'a2a'}:
-                from vecops.graph import GraphCapture
-                def function(inp, out, *compute):
-                    if self.op == 'gather':
-                        if self.gather_dim is not None:
-                            arguments = list(out.split(inp.size(self.gather_dim), self.gather_dim))
-                        else:
-                            dim = 1 if self.gather_copyout else 0
-                            arguments = list(out.unbind(dim))
-                    else:
-                        arguments = [out]
-                    work = distributed.launch(kind, arguments, [inp], group=self.group, async_op=True)
-                    if compute:
-                        torch.mm(compute[0], compute[1], out=compute[2])
-                    work.wait()
-                    return out
-                capture = GraphCapture('AF3-comm/' + case['id'])
-                capture.capture_torch(function, self.source[0], self.target[0], *self.compute)
-                self.graph = capture.compile_torch(
-                    native_operators=distributed.native_operators(self.group), borrow_outputs=True)
-        elif af3 and graph and self.op in {'gather', 'a2a'} and not self.directed:
-            from alphafold3.torch import graph_collectives
+            return
+        if self.directed:
+            return
+        self.kind = {'gather':'all_gather', 'a2a':'all_to_all_single', 'broadcast':'broadcast',
+                     'barrier':'barrier', 'sum':'sum'}[self.op]
+        if (frontend == 'af3' and self.op == 'gather'
+                and self.gather_dim is None and not self.gather_copyout):
+            self.kind = 'all_gather_into_tensor'
+        if graph and self.op in {'gather', 'a2a'}:
             from vecops.graph import GraphCapture
-            planned_mpi_pack = str(dist.get_backend()).lower() == 'vecops_mpi'
+
+            if graph_matmul:
+                left = torch.ones((graph_matmul, graph_matmul))
+                self.compute = (left, torch.ones_like(left), torch.empty_like(left))
 
             def function(inp, out, *compute):
-                if self.op == 'gather':
-                    if self.gather_dim is not None:
-                        # AF3 packs the gather dimension first for MPI and
-                        # exposes the received values as a permuted view.
-                        inp = inp.movedim(self.gather_dim, 0)
-                        if not planned_mpi_pack:
-                            inp = inp.contiguous()
-                        joined = out.movedim(self.gather_dim, 0)
-                    elif self.gather_copyout:
-                        joined = torch.empty((self.world, *inp.shape), dtype=inp.dtype)
-                    else:
-                        joined = out
-                    work = graph_collectives.launch('all_gather_into_tensor', [joined], [inp], async_op=True)
-                else:
-                    work = graph_collectives.launch('all_to_all_single', [out], [inp], async_op=True)
+                work = self.launch(self.kind, self.output_views(inp, out), [inp], output=out,
+                                   group=self.group, input_splits=self.splits,
+                                   output_splits=self.splits, async_op=True)
                 if compute:
                     torch.mm(compute[0], compute[1], out=compute[2])
                 work.wait()
-                if self.op == 'gather' and self.gather_copyout:
-                    for destination, source in zip(out.unbind(1), joined.unbind(0), strict=True):
-                        destination.copy_(source)
                 return out
 
-            capture = GraphCapture('AF3-network/' + case['id'])
+            capture = GraphCapture('AF3-comm/' + case['id'])
             capture.capture_torch(function, self.source[0], self.target[0], *self.compute)
-            self.graph = capture.compile_torch(native_operators=graph_collectives.native_operators(),
+            self.graph = capture.compile_torch(native_operators=native_operators(self.group),
                                                 borrow_outputs=True)
-        elif self.op == 'gather' and not self.directed:
-            if self.gather_dim is not None:
-                self.joined = self.target[0].movedim(self.gather_dim, 0)
-            elif self.gather_copyout:
-                self.joined = torch.empty((self.world, *self.source[0].shape), dtype=self.source[0].dtype)
-            else:
-                self.joined = self.target[0]
+
+    def output_views(self, inp, out):
+        if self.kind != 'all_gather':
+            return [out]
+        if self.gather_dim is not None:
+            return list(out.split(inp.size(self.gather_dim), self.gather_dim))
+        return list(out.unbind(1 if self.gather_copyout else 0))
 
     def prepare_graph_edge(self):
         error = None
@@ -306,7 +263,6 @@ class Replay:
             self.target[0].copy_(self.source[0])
 
     def issue(self):
-        dist = self.dist
         if self.op == 'p2p':
             if self.graph_p2p:
                 if self.p2p_submit is not None:
@@ -315,45 +271,26 @@ class Replay:
             elif self.world == 1:
                 self.target[0].copy_(self.source[0])
             elif self.rank == 0:
-                return (self.adapter.send(self.source[0], self.partner, group=self.group, async_op=True) if self.shm
-                        else dist.isend(self.source[0], self.partner))
+                return self.adapter.send(self.source[0], self.partner, group=self.group, async_op=True)
             elif self.rank == self.partner:
-                return (self.adapter.recv(self.target[0], 0, group=self.group, async_op=True) if self.shm
-                        else dist.irecv(self.target[0], 0))
+                return self.adapter.recv(self.target[0], 0, group=self.group, async_op=True)
             return None
         if self.directed:
-            source, = self.source
-            if self.shm:
-                counts = [self.count if peer < self.senders else 0 for peer in range(self.world)]
-                return self.adapter.all_gatherv_to(
-                    self.target[0], source, counts, (0,), group=self.group, async_op=True)
-            if self.rank == 0:
-                self.outputs[0].copy_(source)
-                return WaitMany(dist.irecv(self.outputs[peer], peer)
-                                for peer in range(1, self.senders))
-            if self.rank < self.senders:
-                return dist.isend(source, 0)
-            return None
+            counts = [self.count if peer < self.senders else 0 for peer in range(self.world)]
+            return self.adapter.all_gatherv_to(
+                self.target[0], self.source[0], counts, (0,), group=self.group, async_op=True)
         if self.graph is not None:
             self.graph.run_tensors((*self.source, *self.target, *self.compute))
             return None
-        if self.shm:
-            self.torch.ops.vecops_comm.run.default(self.plan, self.outputs_arg, self.inputs_arg)
-            return None
-        if self.op == 'gather':
-            source = self.source[0]
-            if self.gather_dim is not None:
-                source = source.movedim(self.gather_dim, 0).contiguous()
-            return dist.all_gather_into_tensor(self.joined, source, async_op=True)
-        if self.op == 'a2a':
-            if self.af3:
-                return self.af3_dist.all_to_all_single(self.target[0], self.source[0], async_op=True)
-            return dist.all_to_all_single(self.target[0], self.source[0], async_op=True)
-        if self.op == 'sum':
-            return dist.all_reduce(self.target[0], async_op=True)
+        if self.op == 'barrier':
+            return self.dist.barrier(group=self.group, async_op=True)
         if self.op == 'broadcast':
-            return dist.broadcast(self.source[0], 0, async_op=True)
-        return dist.barrier(async_op=True)
+            return self.dist.broadcast(self.source[0], 0, group=self.group, async_op=True)
+        inp, = self.target if self.op == 'sum' else self.source
+        out, = self.target
+        return self.launch(self.kind, self.output_views(inp, out), [inp], output=out,
+                           group=self.group, input_splits=self.splits,
+                           output_splits=self.splits, async_op=True)
 
     def payload_codes(self, tensor):
         # Exact rank markers also fit the 16-bit representation of BF16 elements.
@@ -374,9 +311,6 @@ class Replay:
         if request is not None:
             request.wait()
         visible = time.perf_counter_ns()
-        if self.op == 'gather' and self.gather_copyout and not self.shm and not self.directed and self.graph is None:
-            for destination, source in zip(self.outputs, self.joined.unbind(0), strict=True):
-                destination.copy_(source)
         return (
             start, issued - start, waiting - issued, visible - waiting,
             time.perf_counter_ns() - visible, time.perf_counter_ns() - start,
@@ -449,22 +383,13 @@ class Replay:
         return 2
 
     def copy_counters(self):
-        group = self.group
-        if not self.shm:
-            if not self.af3:
-                return {}
-            from alphafold3.torch import dist as af3_dist
-            overlay = getattr(af3_dist, 'mpi_overlay', lambda: None)()
-            if overlay is None or overlay.local_group is None:
-                return {}
-            group = overlay.local_group
-        from vecops.distributed import backend
-        counters = backend(group).statistics()
-        return {key: counters[key] for key in ('calls', 'copy_bytes', 'sdma_batches', 'sdma_bytes', 'sdma_fallbacks',
-                                                 'sdma_deferred_batches', 'sdma_deferred_bytes',
-                                                 'sdma_device', 'p2p_send_bytes', 'p2p_receive_bytes',
-                                                 'p2p_graph_sends', 'p2p_graph_receives')
-                if key in counters}
+        counters = self.adapter.backend(self.group).statistics()
+        copy_fields = {'calls', 'copy_bytes', 'sdma_batches', 'sdma_bytes', 'sdma_fallbacks',
+                       'sdma_deferred_batches', 'sdma_deferred_bytes', 'sdma_device',
+                       'p2p_send_bytes', 'p2p_receive_bytes', 'p2p_graph_sends',
+                       'p2p_graph_receives', 'progress_owner_tid'}
+        return {key: value for key, value in counters.items()
+                if key in copy_fields or key.startswith(('range_cpu_', 'profile_'))}
 
     def close(self):
         if self.graph is not None:
@@ -472,33 +397,23 @@ class Replay:
         self.p2p_submit = self.p2p_wait = None
 
 
-class WaitMany:
-    def __init__(self, requests):
-        self.requests = tuple(requests)
-
-    def wait(self):
-        for request in self.requests:
-            request.wait()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--case', action='append', default=[])
-    parser.add_argument('--backend', choices=['shm', 'vecops-mpi', 'af3'], required=True)
+    parser.add_argument('--frontend', choices=['native', 'af3'], default='native')
     parser.add_argument('--compute', type=int, required=True)
     parser.add_argument('--thread-pool', choices=['native', 'torch'], default='native')
     parser.add_argument('--comm-workers', type=int, choices=[0, 1], default=0)
     parser.add_argument('--comm-cpu', type=int, help='communication CPU within this rank grant')
     parser.add_argument('--cpu-sets', help='JSON list of explicit grants indexed by local rank')
     parser.add_argument('--init-method', default='env://')
-    parser.add_argument('--store-address')
     parser.add_argument('--nodes', type=int, default=1)
     parser.add_argument('--rank-hosts', type=Path, help='launcher JSON list of short hostnames in world-rank order')
     parser.add_argument('--rounds', type=int, default=40)
     parser.add_argument('--warmup', type=int, default=8)
-    parser.add_argument('--graph', action='store_true', help='capture the SHM AllGather and AllToAll operators')
+    parser.add_argument('--graph', action='store_true', help='capture the VecOps AllGather and AllToAll operators')
     parser.add_argument('--graph-p2p', action='store_true',
                         help='replay graph-bound SHM edges with a producer and export consumer')
     parser.add_argument('--overlap-us', type=int, default=0, help='independent caller compute window in microseconds')
@@ -506,10 +421,8 @@ def main():
                         help='independent NxN FP32 matmul between graph submission and wait')
     parser.add_argument('--copy-counters', action='store_true', help='record completed SHM copy counters')
     args = parser.parse_args()
-    if args.graph_matmul < 0 or (args.graph_matmul and (not args.graph or args.backend not in {'af3', 'shm'})):
-        parser.error('--graph-matmul requires --graph with the af3 or shm backend')
-    if args.graph_p2p and (args.nodes != 1 or args.backend not in {'af3', 'shm'}):
-        parser.error('--graph-p2p requires single-node SHM')
+    if args.graph_matmul < 0 or (args.graph_matmul and not args.graph):
+        parser.error('--graph-matmul requires --graph')
     compute, comm = pin(args)
     import torch
     import torch.distributed as dist
@@ -525,18 +438,18 @@ def main():
         transport(args, resources)
         import vecops
         origins = {'vecops': str(Path(vecops.__file__).resolve())}
-        if args.backend == 'af3':
+        if args.frontend == 'af3':
             from alphafold3.torch import dist as af3_dist
             origins['af3'] = str(Path(af3_dist.__file__).resolve())
         world_backend = str(dist.get_backend())
         rank, world = dist.get_rank(), dist.get_world_size()
-        if args.graph_p2p and (world < 2 or (args.backend == 'af3' and af3_dist.data_group() is None)):
-            raise ValueError('graph-bound point-to-point replay requires a local shared-memory group with a peer')
+        if args.graph_p2p and world < 2:
+            raise ValueError('graph-bound point-to-point replay requires a peer')
         partner = world_placement(args, rank, world)
         for case in cases:
-            run = Replay(case, shm=args.backend == 'shm', graph=args.graph, graph_p2p=args.graph_p2p, partner=partner,
+            run = Replay(case, graph=args.graph, graph_p2p=args.graph_p2p, partner=partner,
                          overlap_ns=args.overlap_us * 1000, graph_matmul=args.graph_matmul,
-                         af3=args.backend == 'af3')
+                         frontend=args.frontend)
             try:
                 if rank == 0:
                     print(case['id'], flush=True)
@@ -546,10 +459,7 @@ def main():
                         run.step()
                     rounds = []
                     before = run.copy_counters() if args.copy_counters else {}
-                    local_entry = args.nodes == 1 and run.shm
-                    # Both single-node versions align on the payload communicator
-                    # before timing the operation.
-                    entry_group = run.group if local_entry else None
+                    entry_group = run.group
                     for _ in range(args.rounds):
                         run.prepare_input()
                         dist.barrier(group=entry_group)
@@ -563,19 +473,22 @@ def main():
                                            'communicator':str(dist.get_backend(run.group)),
                                            'graph_p2p':run.graph_p2p,
                                            'graph_publications':publications,
-                                           'entry_alignment':'local_shm' if local_entry else 'world'}
+                                           'entry_alignment':'world'}
                     if case['op'] == 'sum':
                         records[case['id']]['input_reset'] = 'before_entry_barrier'
                     if before:
                         after = run.copy_counters()
-                        after_device = after.get('sdma_device')
-                        if after_device is not None:
-                            records[case['id']]['sdma_device'] = after_device
+                        identifiers = {'sdma_device', 'progress_owner_tid'}
+                        for key in identifiers:
+                            if key in after:
+                                records[case['id']][key] = after[key]
                         counters = {
-                            key: after[key] - value for key, value in before.items() if key != 'sdma_device'}
-                        if local_entry:
+                            key: after[key] - value for key, value in before.items() if key not in identifiers}
+                        if 'calls' in counters:
                             counters['calls'] -= len(rounds)
                         records[case['id']]['copy_counters'] = counters
+                        if 'progress_owner_tid' in after:
+                            records[case['id']]['copy_counters_phase_scope'] = 'case_and_entry_barriers'
                     # Keep all freshness work beyond the sample and counter windows.
                     dist.barrier()
                     records[case['id']]['validated_replays'] = run.validate_replay_inputs()
@@ -584,7 +497,7 @@ def main():
             finally:
                 run.close()
     result = dict(rank=rank, world=world, host=os.uname().nodename, compute=compute, comm=comm,
-                  backend=args.backend, thread_pool=args.thread_pool, overlap_us=args.overlap_us,
+                  frontend=args.frontend, backend=world_backend, thread_pool=args.thread_pool, overlap_us=args.overlap_us,
                   graph=args.graph, graph_p2p=args.graph_p2p, graph_matmul=args.graph_matmul,
                   origins=origins, world_backend=world_backend,
                   p2p_peer=partner, records=records,

@@ -118,8 +118,9 @@ public:
     return std::shared_ptr<Batch>(new Batch(this));
   }
 
-  /** Enqueue without waiting for channel capacity. lifetime owns the descriptor
-   * views and backing ranges until finish, including exceptional graph exits.
+  /** Enqueue without waiting for channel capacity or visiting attached sources.
+   * The caller-driven executor advances at its next progress point. lifetime
+   * owns the descriptor views and backing ranges until finish.
    * An unsafe result retains lifetime until the process stops.
    */
   [[nodiscard]] bool try_submit(const std::shared_ptr<Batch>& batch, std::span<const DmaRegion> regions,
@@ -129,11 +130,11 @@ public:
               (!region.source_offsets.empty() && !region.destination_offsets.empty() &&
                region.source_offsets.size() != region.destination_offsets.size());
         })) return false;
-    return enqueue(batch, regions, deadline, std::move(lifetime));
+    return enqueue(batch, regions, deadline, std::move(lifetime), false);
   }
 
   void start(std::span<const DmaRegion> regions, Clock::time_point deadline) noexcept {
-    if (!enqueue(synchronous_, regions, deadline, {})) std::terminate();
+    if (!enqueue(synchronous_, regions, deadline, {}, true)) std::terminate();
   }
 
   DmaResult finish() noexcept { return finish(*synchronous_); }
@@ -209,7 +210,8 @@ private:
   std::atomic<std::size_t>& tail() noexcept { return control_.get<1>(); }
 
   bool enqueue(const std::shared_ptr<Batch>& batch, std::span<const DmaRegion> regions,
-               Clock::time_point deadline, std::shared_ptr<void> lifetime) noexcept {
+               Clock::time_point deadline, std::shared_ptr<void> lifetime,
+               bool synchronous) noexcept {
     if (!batch || batch->channel_ != this || regions.empty() ||
         batch->status().load(std::memory_order_acquire) != Status::idle)
       return false;
@@ -221,8 +223,8 @@ private:
     batch->status().store(Status::pending, std::memory_order_relaxed);
     queue_[index % max_queued] = batch;
     tail().store(index + 1, std::memory_order_release);
-    if (executor_ && executor_->dedicated()) executor_->notify();
-    else drive();
+    if (executor_) executor_->notify();
+    if (!executor_ || (synchronous && !executor_->dedicated())) drive();
     return true;
   }
 

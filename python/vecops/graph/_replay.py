@@ -493,6 +493,304 @@ def _native_owners(functions, explicit):
   return owners
 
 
+def _resolve_action_effects(records, action_ordinals, phases, execution, placement, boxed,
+                            *, graph_name=None, instructions=()):
+  """Resolve inter-effect dependencies and requested intra-effect alias receipts."""
+  from ._physical import range_relation,ranges_overlap
+
+  def bound_ranges(arguments):
+    locations = []
+    for index,(ref,flag) in enumerate(arguments):
+      if not flag or ref is None:
+        continue
+      if not isinstance(ref,_Ref) or flag not in (1,2,3):
+        raise ValueError('unsupported resident graph action operand effect')
+      tensor = execution.tensors[ref.id]
+      metadata = tensor.metadata
+      if 0 in metadata.shape:
+        continue
+      span = (1+sum((size-1)*stride for size,stride in
+                    zip(metadata.shape,metadata.strides,strict=True)))*metadata.element_size
+      origin = metadata.storage_offset*metadata.element_size
+      logical = tensor.storage_id,origin,origin+span
+      locations.append((index,logical,placement(ref,span),flag))
+    return locations
+
+  ranges, waits, alias_bindings = {}, {}, []
+  for ordinal,_,lease,arguments in records:
+    locations=bound_ranges(arguments)
+    ranges[ordinal] = locations
+    waits[ordinal] = set(getattr(lease,'graph_action_after',()))
+    if bind_aliases:=getattr(lease,'bind_graph_action_aliases',None):
+      aliases=[]
+      for index,(left,a,x,m) in enumerate(locations):
+        for right,b,y,n in locations[index+1:]:
+          if not (m|n)&2:
+            continue
+          relation=range_relation(x,y)
+          if relation=='unknown' and ranges_overlap((a,),(b,)):
+            # A logical overlap proves a hazard, but distinct offsets may
+            # still be repeated mappings of the same external backing.
+            relation='exact' if a==b else 'overlap'
+          aliases.append((left,right,relation))
+      alias_bindings.append((bind_aliases,tuple(aliases)))
+  boxed_ranges={ordinal:bound_ranges(arguments) for ordinal,arguments in boxed.items()
+                if ordinal not in ranges}
+  if action_ordinals-ranges.keys():
+    raise ValueError('resident action is not an out-style executable effect')
+
+  def conflicts(left,right):
+    return any((m|n)&2 and (ranges_overlap((a,),(b,)) or x is None or y is None or
+               ranges_overlap(x,y))
+               for _,a,x,m in left for _,b,y,n in right)
+
+  def overlap_message(submit,await_,effect,locations):
+    arguments={ordinal:operands for ordinal,_,_,operands in records}
+    access_names=('unused','read','write','read-write')
+
+    def site(ordinal):
+      name=_qualified(instructions[ordinal].function) if instructions else 'unrecorded'
+      return f'{ordinal}:{name}'
+
+    def operand(ordinal,row):
+      index,logical,physical,access=row
+      ref=arguments.get(ordinal,boxed.get(ordinal,()))[index][0]
+      metadata=execution.tensors[ref.id].metadata
+      return (f'ref={ref.id} logical={logical!r} access={access_names[access]} '
+              f'shape={metadata.shape!r} strides={metadata.strides!r} physical={physical!r}')
+
+    for incoming in ranges[submit]:
+      _,a,x,m=incoming
+      for other in locations:
+        _,b,y,n=other
+        if not (m|n)&2:
+          continue
+        if ranges_overlap((a,),(b,)):
+          reason='logical-overlap'
+        elif x is None or y is None:
+          reason='unproved-physical-range'
+        elif ranges_overlap(x,y):
+          reason='physical-overlap'
+        else:
+          continue
+        return (f'resident graph uses a submitted communication range before its await '
+                f'(graph={graph_name!r}, submit={site(submit)}, await={site(await_)}, effect={site(effect)}, '
+                f'reason={reason}, submitted=[{operand(submit,incoming)}], interfering=[{operand(effect,other)}])')
+    raise AssertionError('missing conflicting resident effect range')
+
+  for action in action_ordinals:
+    for other in ranges:
+      if action!=other and conflicts(ranges[action],ranges[other]):
+        waits[max(action,other)].add(min(action,other))
+  for ordinal,(phase,token) in phases.items():
+    if phase=='await':
+      # Submit retains the source and destination until the matching await.
+      # Instructions between them may use only disjoint ranges (or read
+      # the immutable source if both access contracts are reads).
+      for intervening in range(token+1,ordinal):
+        locations=ranges.get(intervening,boxed_ranges.get(intervening,()))
+        if conflicts(ranges[token],locations):
+          raise ValueError(overlap_message(token,ordinal,intervening,locations))
+      waits[ordinal].add(token)
+
+  for ordinal,predecessors in waits.items():
+    if any(dependency not in ranges or dependency>=ordinal for dependency in predecessors):
+      raise ValueError('resident graph effect has an unknown or late predecessor')
+  return {key:sorted(dependencies) for key,dependencies in waits.items()},alias_bindings
+
+
+def _boxed_action_accesses(tape, captured, phases, rewrites, aliases, replacements, prepared):
+  """Classify payload accesses and bind no-copy views while a token is live."""
+  import torch
+  view_ops = {torch.ops.aten.view.default, torch.ops.aten.view_as.default,
+              torch.ops.aten._unsafe_view.default}
+  reshape_views = {torch.ops.aten.reshape.default:torch.ops.aten.view.default,
+                   torch.ops.aten.reshape_as.default:torch.ops.aten.view_as.default}
+  contiguous = torch.ops.aten.contiguous.default
+  contiguous_format = contiguous._schema.arguments[1].default_value
+
+  @cache
+  def producers():
+    return {instruction.event_id:ordinal for ordinal,instruction in enumerate(tape.instructions)}
+
+  def no_copy_view(ordinal,instruction):
+    if prepared.get(ordinal) is not None or ordinal in rewrites:
+      return None
+    function=instruction.function
+    if function in view_ops:
+      return function
+    if function not in reshape_views:
+      return None
+    source, output = instruction.arguments[0], instruction.result
+    if not isinstance(source,_Ref) or not isinstance(output,_Ref) or source.id in replacements:
+      return None
+    a,b = captured.tensors[source.id],captured.tensors[output.id]
+    if a.storage_id!=b.storage_id:
+      return None
+    definition = producers().get(a.producer_event)
+    if (definition is None or definition>=ordinal or definition in rewrites
+        or prepared.get(definition) is not None):
+      return None
+    producer = tape.instructions[definition]
+    # A boxed contiguous-format result has a replay-time stride guarantee
+    # even though its backing address does not yet exist. A captured alias
+    # alone would not prove this for an arbitrary boxed producer.
+    if (producer.function is contiguous and producer.result==source
+        and producer.arguments[0]!=source and producer.arguments[1]==contiguous_format):
+      return reshape_views[function]
+    return None
+
+  def refs(argument):
+    if isinstance(argument,_Ref):
+      yield argument
+    elif isinstance(argument,(tuple,list)):
+      for item in argument:
+        yield from refs(item)
+    elif isinstance(argument,dict):
+      for item in argument.values():
+        yield from refs(item)
+
+  active={ordinal for end,(phase,start) in phases.items() if phase=='await'
+          for ordinal in range(start+1,end)}-aliases
+  result, views = {}, {}
+  for ordinal in sorted(active):
+    instruction=tape.instructions[ordinal]
+    schema=instruction.function._schema
+    if schema.name in {'aten::empty','aten::empty_like','aten::empty_strided'}:
+      continue  # Shape/stride metadata only.
+    if view:=no_copy_view(ordinal,instruction):
+      views[ordinal]=view
+      continue
+    arguments=rewrites.get(ordinal,instruction.arguments)
+    result[ordinal]=[(ref,3 if argument.alias_info and argument.alias_info.is_write else 1)
+                     for item,argument in zip(arguments,schema.arguments)
+                     for ref in refs(item)]
+  return result,views
+
+
+def _bind_action_effects(records, action_ordinals, phases, waits):
+  for ordinal,node,lease,_ in records:
+    node.i_('vecops_effect_id',ordinal)
+    if waits[ordinal]:
+      node.s_('vecops_effect_after',','.join(map(str,waits[ordinal])))
+    if ordinal in action_ordinals:
+      phase,token = phases.get(ordinal,(getattr(lease,'graph_action_phase','control'),
+                                        getattr(lease,'graph_action_token',None)))
+      node.s_('vecops_action_name',lease.graph_action_name)
+      node.s_('vecops_action_phase',phase)
+      if token is not None:
+        node.i_('vecops_action_token',token)
+
+
+def _action_recipe_receipt(records, waits):
+  return [[ordinal,[[ref.id if isinstance(ref,_Ref) else None,flag] for ref,flag in arguments],
+           waits[ordinal]] for ordinal,_,_,arguments in records]
+
+
+def _validate_action_recipe(packet, prepared, action_ordinals, phases, execution, placement, boxed):
+  try:
+    receipt=packet['effects']
+    records=[(ordinal,None,prepared[ordinal][0],
+              [(None if identity is None else _Ref(identity),flag) for identity,flag in arguments])
+             for ordinal,arguments,_ in receipt]
+    if any(len(arguments)!=len(prepared[ordinal][1])
+           or list(flag for _,flag in arguments)!=list(prepared[ordinal][1])
+           for ordinal,_,_,arguments in records):
+      return None
+    waits,aliases=_resolve_action_effects(records,action_ordinals,phases,execution,placement,boxed)
+    return aliases if receipt==_action_recipe_receipt(records,waits) else None
+  except (AttributeError,KeyError,TypeError,ValueError):
+    return None
+
+
+def _program_action_spans(prepared,key,start_address,size,canonical_address,descriptor):
+  from ._physical import host_action_ranges
+
+  binding=prepared.program.bindings.get(key)
+  if prepared.binding is None or binding is None or binding.slot is None or binding.external is not None:
+    return None
+  offset=start_address-canonical_address
+  if offset<0 or offset+size>binding.size_bytes:
+    return None
+  if memory:=descriptor(prepared).get(binding.slot):
+    return host_action_ranges(memory,binding.view_offset_bytes+offset,size)
+  return None
+
+
+def _prepare_action_pairs(tape, execution):
+  from vecops import _schema_bridge
+  pairs = _schema_bridge._replay_action_pairs
+  if not pairs:
+    return {}, {}
+  pending, prepared, phases = {}, {}, {}
+  selected_tickets = {}
+  def describe(ref):
+    if not isinstance(ref,_Ref):
+      raise ValueError('graph action requires a captured tensor argument')
+    return execution.tensors[ref.id].metadata
+  for ordinal,instruction in enumerate(tape.instructions):
+    registration = pairs.get(instruction.function._schema.name)
+    if registration is None:
+      continue
+    name,awaiting,provider = registration
+    if not awaiting:
+      if not isinstance(instruction.result,_Ref):
+        raise ValueError('graph action submit must publish one Tensor ticket')
+      pending[instruction.result.id] = (name,ordinal,instruction.arguments)
+      continue
+    ticket = instruction.arguments[0]
+    if not isinstance(ticket,_Ref) or ticket.id not in pending:
+      raise ValueError('graph action await has no submitted capture ticket')
+    actual,begin,arguments = pending.pop(ticket.id)
+    if name != actual:
+      raise ValueError('graph action await and submit belong to different protocols')
+    pair = provider(arguments,instruction.arguments,describe,describe_only=True)
+    if pair is None:
+      continue
+    submit,await_ = pair
+    for stage in (submit,await_):
+      if stage is None or not getattr(stage[0],'graph_action_name',None) or stage[3]:
+        raise ValueError('resident action pair requires two named out-style native leases')
+    prepared[begin],prepared[ordinal] = submit,await_
+    phases[begin] = ('submit',begin)
+    phases[ordinal] = ('await',begin)
+    selected_tickets[ticket.id] = ordinal
+  if pending:
+    raise ValueError('graph action submit has no paired await')
+
+  def check_ticket_uses(item, permitted=None):
+    if isinstance(item,_Ref):
+      if item.id in selected_tickets and item.id!=permitted:
+        raise ValueError('resident publication ticket escaped its paired await')
+    elif isinstance(item,(tuple,list)):
+      for element in item:
+        check_ticket_uses(element)
+    elif isinstance(item,dict):
+      for element in item.values():
+        check_ticket_uses(element)
+
+  if selected_tickets:
+    for ordinal,instruction in enumerate(tape.instructions):
+      for index,item in enumerate(instruction.arguments):
+        permitted = (item.id if index==0 and isinstance(item,_Ref)
+                     and selected_tickets.get(item.id)==ordinal else None)
+        check_ticket_uses(item,permitted)
+    check_ticket_uses(tape.output_leaves)
+  return prepared,phases
+
+
+def _replay_operands(arguments, paths):
+  if paths is None:
+    return arguments
+  operands = []
+  for path in paths:
+    operand = arguments
+    for component in path.split(':'):
+      operand = operand[int(component)]
+    operands.append(operand)
+  return operands
+
+
 class TorchGraphPlan:
   """Optimized graph policy and metadata-only kernel leases, without addresses.
 
@@ -508,10 +806,11 @@ class TorchGraphPlan:
     from vecops import _C, _schema_bridge
     self.capture,self.execution,self.options=capture,execution,dict(options)
     self._compiled=False
-    self._collective_routes=None
     self._communication_finalized=False
     self._communication_capacity_closed=False
     self.shared_sites=()
+    self.mixed_producer_candidates=None
+    self.mixed_producers=()
     self.shared_measurements={}
     self.shared_rewrites={}
     self._shared_sites_configured=False
@@ -524,6 +823,8 @@ class TorchGraphPlan:
     self.factory_ids = frozenset(factory_ids)
     self.pointwise_vector_token=pointwise_vector_token
     tape=capture._torch_replay_tape
+    pair_plans,self.graph_action_phases=_prepare_action_pairs(tape,execution)
+    self.prepared_cache.update(pair_plans)
     events={event.id:event.index for event in execution.events}
     self._owned_storages={execution.tensors[x].storage_id for x in scratch_ids}
     all_requirements = None
@@ -650,6 +951,8 @@ class TorchGraphPlan:
       raise RuntimeError('communication placement must be finalized before graph compilation')
     self._communication_finalized=False
     self._communication_capacity_closed=False
+    if memory_call is not None:
+      self._agree_mixed_producers(True)
     runtime = getattr(runtime,'native',runtime) if runtime is not None else prepared.runtime
     view = view or prepared.view
     bindings = (prepared.program.call_bindings[memory_call] if memory_call is not None else {})
@@ -674,14 +977,24 @@ class TorchGraphPlan:
       lease.configure_tensor_placements(endpoints)
     if memory_call is not None and not self._shared_sites_configured:
       from vecops.distributed._shared_lowering import enabled
-      if enabled():
+      if enabled() or self.graph_action_phases:
         self._select_shared_storage(prepared,memory_call,bindings,runtime,view)
       self._shared_sites_configured=True
     return referenced
 
+  def _agree_mixed_producers(self, allow_owned):
+    if self.mixed_producer_candidates is not None:
+      return
+    self.mixed_producer_candidates=()
+    if self.graph_action_phases:
+      from vecops.distributed._shared_lowering import discover_mixed_producers
+      eligible={req.id for req in self._tensor_requirements
+                if allow_owned and req.boundary=='internal' and not req.retained}
+      self.mixed_producer_candidates=discover_mixed_producers(self,eligible)
+
   def _select_shared_storage(self, prepared, call, bindings, runtime, view):
     from collections import Counter
-    from vecops.distributed._shared_lowering import prepare
+    from vecops.distributed._shared_lowering import enabled, prepare, prepare_mixed_producers
     from vecops.memory import native
     tape=self.capture._torch_replay_tape
     counts=Counter(key for row in prepared.program.call_bindings.values() for key in row.values())
@@ -709,7 +1022,8 @@ class TorchGraphPlan:
         result.append([item['name'],[(s.pool,s.size_bytes) for s in endpoint.segments]])
       return result
 
-    self.shared_sites,self.shared_measurements=prepare(self,placement,workspaces,eligible)
+    if enabled():
+      self.shared_sites,self.shared_measurements=prepare(self,placement,workspaces,eligible)
     events={event.id:event.index for event in self.execution.events}
     for site in self.shared_sites:
       rows=[original[storage] for storage in site.storages]
@@ -724,6 +1038,15 @@ class TorchGraphPlan:
             backing=native.BackingMode.shareable_remappable,
             read_bytes=sum(row.read_bytes for row in rows), write_bytes=sum(row.write_bytes for row in rows))
             if storage==site.owner else None)
+    shared={storage for site in self.shared_sites for storage in site.storages}
+    self.mixed_producers=prepare_mixed_producers(self,placement,eligible-shared)
+    for site in self.mixed_producers:
+      req=original[site.storage]
+      end=max(events[tape.instructions[site.await_].event_id]+1,*(b for _,b in req.lifetimes))
+      self.shared_rewrites[call,site.storage]=replace(req,
+          alignment=max(req.alignment,site.page),lifetimes=((min(a for a,_ in req.lifetimes),end),),
+          allowed_pools=(site.pool,),independent_mapping=True,
+          backing=native.BackingMode.shareable_remappable)
 
   def framework_budget_recipe(self,pool,*,participant):
     """Describe pending capacity only; this does not place framework allocations."""
@@ -856,9 +1179,11 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     _lowered = _compile_torch_impl(capture, native_operators=native_operators,
         borrow_readonly_state=borrow_readonly_state,native_pointwise=native_pointwise,
         borrow_outputs=borrow_outputs,native_donation=native_donation,_describe_only=True)
-  if not _describe_only and _lowered._collective_routes is None:
-    from vecops.distributed._graph_contracts import prepare_replay_communication
-    prepare_replay_communication((_lowered,))
+  if not _describe_only:
+    # All ranks vote before any optional local compiler or alias consensus.
+    # Supplied bindings can participate after their model-level configuration
+    # has agreed placement; an unconfigured program already owns its backing.
+    _lowered._agree_mixed_producers(memory_program is None)
   owns_memory_program = not _describe_only and memory_program is None and bool(
       _lowered.managed_requirements or _lowered.communication_providers())
   if owns_memory_program:
@@ -1005,6 +1330,9 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     if _lowered.shared_sites:
       from vecops.distributed._shared_lowering import bind as bind_shared_storage
       shared_aliases, shared_regions = bind_shared_storage(_lowered,memory_program,memory_bindings)
+    if _lowered.mixed_producers:
+      from vecops.distributed._shared_lowering import bind_mixed_producers
+      bind_mixed_producers(_lowered,memory_program,memory_bindings)
     planned, plan_owners, unplanned = _plan_views(capture, memory_program, runtime, view, factory_ids, memory_bindings,
         _lowered.execution, _lowered.scratch_ids | shared_aliases.keys())
     planned.update(shared_aliases)
@@ -1244,10 +1572,13 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
       identity = donated_identity(item.id)
       result = values.get(identity)
       if result is None:
-        root, shape, strides, offset = dynamic_views[identity]
-        node = graph.create(_executor_namespace + '::static_view',
-            [values[root], integer_list(graph, shape), integer_list(graph, strides),
-             graph.insertConstant(offset)], 1)
+        root, shape, strides, offset, *bitcast_dtype = dynamic_views[identity]
+        arguments = [values[root], integer_list(graph, shape), integer_list(graph, strides),
+                     graph.insertConstant(offset)]
+        if bitcast_dtype:
+          arguments.append(graph.insertConstant(getattr(torch, bitcast_dtype[0].removeprefix('torch.'))))
+        name = '::static_bitcast' if bitcast_dtype else '::static_view'
+        node = graph.create(_executor_namespace + name, arguments, 1)
         graph.appendNode(node)
         result = values[identity] = node.output()
         result.setType(torch._C.TensorType.get())
@@ -1288,6 +1619,7 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
   # at submission, before all grids, and follow rebound input storage addresses.
   alias_nodes = set()
   view_steps = []
+  bound_alias_positions = {}
   dynamic_inputs = set(input_ids)
   from .torch import STATIC_VIEW_OPS
   anchors = {}
@@ -1325,43 +1657,52 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
       identity = ref.id
       tensor = execution.tensors[identity]
       low, high = tensor_spans[identity]
-      root = next((candidate for candidate in anchors.get(tensor.storage_id, ())
-          if tensor.metadata.dtype == execution.tensors[candidate].metadata.dtype
-          and tensor_spans[candidate][0] <= low
-          and high <= tensor_spans[candidate][1]), None)
+      candidates = (candidate for candidate in anchors.get(tensor.storage_id, ())
+                    if tensor_spans[candidate][0] <= low and high <= tensor_spans[candidate][1])
+      root = min(candidates, key=lambda candidate: tensor.metadata.dtype != execution.tensors[candidate].metadata.dtype,
+                 default=None)
       if root is None:
         break  # E.g. flatten of a noncontiguous Tensor really allocates.
       meta = tensor.metadata
       # Relocation can compact old arena offsets. Preserve actual relative
       # byte addresses, and validate every result before replacing a list op.
+      anchor = execution.tensors[root].metadata
       delta = tensor_spans[identity][0] - tensor_spans[root][0]
-      if delta % meta.element_size:
+      bitcast = meta.dtype != anchor.dtype
+      first = anchor.storage_offset * anchor.element_size + delta
+      if first % meta.element_size:
         break
-      offset = delta // meta.element_size
+      view_spec = ((root, meta.shape, meta.strides, delta, meta.dtype) if bitcast else
+                   (root, meta.shape, meta.strides, delta // meta.element_size))
+      alias = None
       if root not in dynamic_inputs:
         base = bound_tensors[root]
-        first = base.storage_offset() + offset
+        first = base.storage_offset() * base.element_size() + delta
         extent = 0 if any(x == 0 for x in meta.shape) else 1 + sum(
             (size - 1) * stride for size, stride in zip(meta.shape, meta.strides))
-        if first < 0 or (first + extent) * meta.element_size > base.untyped_storage().nbytes():
+        if first < 0 or first % meta.element_size or first + extent * meta.element_size > base.untyped_storage().nbytes():
           break
-      views.append((identity, root, meta, offset))
+        if bitcast:
+          # Retype an empty alias of the backing. Its metadata changes without
+          # reading or writing bytes. Checked byte offsets define the result.
+          base = base.as_strided((0,), (1,), 0).view(getattr(torch, meta.dtype.removeprefix('torch.')))
+        alias = base.as_strided(meta.shape, meta.strides, first // meta.element_size)
+      views.append((identity, view_spec, alias))
     if len(views) != len(outputs):
       continue
-    for identity, root, meta, offset in views:
-      if root in dynamic_inputs:
-        view_steps.append((identity, (root, meta.shape, meta.strides, offset)))
+    for identity, view_spec, alias in views:
+      if alias is None:
+        view_steps.append((identity, view_spec))
       else:
-        base = bound_tensors[root]
-        alias = base.as_strided(meta.shape, meta.strides, base.storage_offset() + offset)
         view_steps.append((identity, None))
+        bound_alias_positions[identity] = len(examples)
         bound.append(alias)
         examples.append(alias)
     alias_nodes.add(ordinal)
 
-  # Emit dynamic input views on first use. Native replay still hoists the
-  # emitted views into the prologue. Views without a consumer need no IR.
-  dynamic_views = {}
+  # Binding and recipe validation use the same view definitions. Only emit a
+  # dynamic view in IR on first use, even if its range is already certified.
+  dynamic_views = {identity:spec for identity,spec in view_steps if spec is not None}
 
   def integer_list(graph, items):
     if items:
@@ -1393,8 +1734,6 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     for identity, dynamic in view_steps:
       if dynamic is None:
         add_input(identity, 'alias_' + identity)
-      else:
-        dynamic_views[identity] = dynamic
     return graph, values
 
   graph = values = None
@@ -1466,6 +1805,10 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
   recipe = recipe_contract = recipe_handles = None
   recipe_plans, recipe_order, recipe_names = {}, [], {}
   deferred = _lowered.deferred_publications
+  action_phases = _lowered.graph_action_phases
+  action_ordinals = {ordinal for ordinal, prepared in prepared_cache.items()
+                     if prepared is not None and getattr(prepared[0],'graph_action_name',None)}
+  recorded_effects = []
   publication_nodes = {}
   for end, (begin, enabled) in deferred.items():
     lease = prepared_cache[end][0]
@@ -1479,13 +1822,109 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
   scan_cuts = {cut for _, cuts in scan_regions for cut in cuts}
   scan_markers = {}
   scan_report = []
+  action_placement = None
+  action_fixed_inputs = set()
+  boxed_action_accesses, boxed_views = (
+      _boxed_action_accesses(tape,capture._torch_execution_graph,action_phases,native_rewrites,
+                             alias_nodes,replacements,prepared_cache)
+      if action_phases else ({},{}))
+  if action_ordinals:
+    private_storage = getattr(torch.ops,_executor_namespace).private_cpu_storage
+    programs = tuple(owner for owner in plan_owners if hasattr(owner,'recipe'))
+    programs += tuple(owner.prepared for owner in (scratch_owner,output_owner) if owner is not None)
+    programs = tuple({id(prepared):prepared for prepared in programs}.values())
+    shared_storages = {execution.tensors[identity].storage_id for identity in shared_aliases}
+
+    @cache
+    def canonical_address(prepared,key):
+      return prepared.tensor(key,(1,),torch.uint8).data_ptr()
+
+    from ._physical import host_action_ranges
+    from vecops.memory import native as mm
+
+    @cache
+    def descriptors(prepared):
+      context=mm.InvocationContext()
+      stamp=mm.InvocationStamp()
+      stamp.id='resident-action-alias-proof'
+      stamp.binding_generation=prepared.binding.generation
+      context.stamp=stamp
+      try:
+        env=prepared.runtime.resolve_operands(prepared.view,prepared.binding,context)
+      except (RuntimeError,ValueError):
+        return {}
+      return {memory.symbol:memory for memory in env.memories}
+
+    @cache
+    def external_descriptor(storage):
+      from vecops import memory
+      native=getattr(runtime,'native',runtime)
+      if native is None:
+        native=(memory.current_runtime() or memory.default_runtime()).native
+      resource_view=view if view is not None else native.view(native.current_scope())
+      address=mm.VirtualAddress()
+      address.address_space='host'
+      address.value=storage.data_ptr()
+      external=mm.ExternalMemoryView('resident-action-alias-proof',address,storage.nbytes(),storage,
+                                     read_only=True)
+      try:
+        return native.import_memory(resource_view,external).describe('resident-action-alias-proof')
+      except (RuntimeError,ValueError):
+        return None
+
+    @cache
+    def proof(identity,span):
+      position = input_positions.get(identity, bound_alias_positions.get(identity))
+      if position is not None:
+        example = examples[position]
+        address = example.data_ptr()
+      elif identity in dynamic_views:
+        root,_,_,offset,*bitcast_dtype = dynamic_views[identity]
+        position = input_positions[root]
+        example = examples[position]
+        relative_bytes = offset if bitcast_dtype else offset * example.element_size()
+        address = example.data_ptr() + relative_bytes
+      else:
+        return None,None
+      storage = execution.tensors[identity].storage_id
+      if storage in shared_storages:
+        # A derived mapping may acquire a backing from another rank during replay.
+        return None,None
+      if private_storage(example):
+        return (('private_cpu',address,address+span),),None
+      key = memory_bindings.get(storage,storage)
+      for prepared in programs:
+        binding = prepared.program.bindings.get(key)
+        if binding is None or binding.slot is None or binding.external is not None:
+          continue
+        certified = _program_action_spans(prepared,key,address,span,
+                                          canonical_address(prepared,key),descriptors)
+        if certified is not None:
+          # Virtual layout alone cannot certify a different StorageImpl for
+          # the same invocation slot. The existing guard fast-path compares
+          # the binding identity without another page walk.
+          return certified,position
+      storage=example.untyped_storage()
+      if descriptor:=external_descriptor(storage):
+        certified=host_action_ranges(descriptor,address-storage.data_ptr(),span)
+        if certified is not None:
+          return certified,position
+      return None,None
+
+    def action_placement(ref,span):
+      locations,fixed = proof(donated_identity(ref.id),span)
+      if fixed is not None:
+        action_fixed_inputs.add(fixed)
+      return locations
+
+  recipe_columns = bool(scan_regions or action_ordinals)
   # The application supplied guarded logical outputs. Shared lowering creates
   # its own physical bindings and effect nodes, so it needs its own recipe.
   if (getattr(capture,'_executor_recipe_enabled',False)
       and hasattr(tape,'resource_output_prototypes') and not shared_decisions
-      and not shared_measurements and not tape.arena_leases and not scan_regions and not deferred):
+      and not shared_measurements and not tape.arena_leases and not deferred):
     from . import _executor_recipe as recipe
-    recipe_handles = recipe.collective_operands(tape.instructions)
+    recipe_handles = recipe.collective_operands(tape.instructions, action_phases)
     if recipe_handles is not None:
       from ._template import encode
       recipe_plans = {ordinal:p for ordinal,p in prepared_cache.items() if p is not None}
@@ -1499,11 +1938,20 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
                 sorted((key,value.id) for key,value in replacements.items()),
                 sorted((key,encode(value)) for key,value in native_rewrites.items()),
                 sorted(selected), sorted((key,encode(value)) for key,value in pointwise_inplace.items()),
-                sorted(_lowered._collective_routes.items()))
+                scan_regions, sorted(action_phases.items()))
+      if boxed_views:
+        guards += (sorted((ordinal,_qualified(function)) for ordinal,function in boxed_views.items()),)
       recipe_contract = hashlib.sha256(repr(guards).encode()).hexdigest()
+  packet = getattr(capture,'_executor_recipe',None)
   cached_ir = None if recipe_contract is None else recipe.restore(
-      getattr(capture,'_executor_recipe',None),recipe_contract,recipe_plans,recipe_handles,
-      len(tape.instructions))
+      packet,recipe_contract,recipe_plans,recipe_handles,len(tape.instructions))
+  alias_bindings=[]
+  if cached_ir is not None and action_ordinals:
+    alias_bindings=_validate_action_recipe(packet,recipe_plans,action_ordinals,action_phases,
+                                          execution,action_placement,boxed_action_accesses)
+    if alias_bindings is None:
+      cached_ir=None
+      action_fixed_inputs.clear()
   capture._executor_recipe_hit = cached_ir is not None
 
   if cached_ir is None:
@@ -1514,9 +1962,8 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
         scan_markers[ordinal] = graph.insertConstant(None).node()
       if ordinal in native_rewrites:
         instruction = replace(instruction, arguments=native_rewrites[ordinal])
-      if ordinal in _lowered._collective_routes:
-        instruction = replace(instruction, arguments=(*instruction.arguments[:-1],
-                                                     _lowered._collective_routes[ordinal]))
+      if ordinal in boxed_views and boxed_views[ordinal] is not instruction.function:
+        instruction = replace(instruction,function=boxed_views[ordinal])
       boxed_publication = False
       if ordinal in publication_nodes:
         handle, lease = publication_nodes[ordinal]
@@ -1580,6 +2027,33 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
       result_ids = list(refs(instruction.result))
       if schema.name in {'aten::empty', 'aten::empty_like', 'aten::empty_strided'} and result_ids and all(identity in planned or identity in replacements for identity in result_ids):
         continue
+      if ordinal in action_phases:
+        # The capture ticket is validated above. At replay its only use is the
+        # action dependency; keeping a Tensor SSA result would split resident scans.
+        lease,flags,dtypes,outputs = prepared_cache[ordinal]
+        paths = getattr(lease,'argument_paths',None)
+        operands = _replay_operands(instruction.arguments,paths)
+        if len(operands)!=len(flags) or any(not isinstance(ref,_Ref) for ref in operands):
+          raise ValueError('resident publication requires explicit Tensor bindings')
+        arguments = [value(ref,torch._C.TensorType.get()) for ref in operands]
+        node = graph.create('prim::VecopsAction',arguments,0)
+        graph.appendNode(node)
+        node.s_('vecops_action_operator',schema.name)
+        node.s_('vecops_action_overload',schema.overload_name)
+        node.i_('vecops_plan_address',lease.abi_address)
+        node.s_('vecops_plan_flags',','.join(map(str,flags)))
+        node.s_('vecops_plan_dtypes',','.join(map(str,dtypes)))
+        node.s_('vecops_plan_outputs','')
+        owners.append(lease)
+        if type(lease) is _C.PreparedKernelLease or hasattr(lease,'buffer_requirements'):
+          native_workspace_leases.append((ordinal,instruction.event_id,lease))
+        recorded_effects.append((ordinal,node,lease,tuple(zip(operands,flags))))
+        prepared_nodes+=1
+        if recipe_contract is not None:
+          if recipe_columns:
+            node.s_('vecops_recipe_sites',str(ordinal))
+          recipe_order.append(ordinal)
+        continue
       arguments = []
       for argument, item in zip(schema.arguments, instruction.arguments):
         expected = argument.type
@@ -1631,8 +2105,13 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
         node.s_('vecops_plan_outputs', ','.join(map(str, outputs)))
         if (paths := getattr(lease, 'argument_paths', None)) is not None:
           node.s_('vecops_plan_argument_paths', ','.join(paths))
+        if action_ordinals and not outputs and not schema.returns:
+          binding_args = _replay_operands(instruction.arguments,paths)
+          recorded_effects.append((ordinal,node,lease,tuple(zip(binding_args,flags))))
         prepared_nodes += 1
         if recipe_contract is not None:
+          if recipe_columns:
+            node.s_('vecops_recipe_sites',str(ordinal))
           recipe_order.append(ordinal)
       if len(schema.returns) == 1:
         assign(instruction.result, node.output())
@@ -1647,6 +2126,7 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     outputs = [value(x) for x in tape.output_leaves if isinstance(x, _Ref)]
   else:
     ir, static_noops = cached_ir
+    scan_report = packet.get('scans',[])
     prepared_nodes = len(recipe_plans)
     for ordinal,(lease,_,_,_) in recipe_plans.items():
       owners.append(lease)
@@ -1729,6 +2209,13 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     from ._metadata import output_prototypes
     scan_output_prototypes = output_prototypes(execution, tape, values, graph, examples)
   if cached_ir is None:
+    action_receipt = None
+    if action_ordinals:
+      waits,alias_bindings=_resolve_action_effects(recorded_effects,action_ordinals,action_phases,
+                                                  execution,action_placement,boxed_action_accesses,
+                                                  graph_name=capture.name,instructions=tape.instructions)
+      _bind_action_effects(recorded_effects,action_ordinals,action_phases,waits)
+      action_receipt=_action_recipe_receipt(recorded_effects,waits)
     node = graph.create('prim::TupleConstruct', outputs, 1);graph.appendNode(node)
     node.output().setType(torch._C.TupleType([x.type() for x in outputs]));graph.registerOutput(node.output())
     for name, cuts in scan_regions:
@@ -1742,21 +2229,26 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
     ir = re.sub(r'^( +) = ', r'\1', str(graph), flags=re.MULTILINE)
     if recipe_contract is not None:
       capture._executor_recipe = recipe.export(ir,recipe_contract,recipe_plans,recipe_order,
-          recipe_names,recipe_handles,static_noops)
+          recipe_names,recipe_handles,static_noops,columns=recipe_columns,scans=scan_report,
+          effects=action_receipt)
   if any(name in ir for name in ('prim::PythonOp', 'prim::CallFunction', 'prim::CallMethod')):
     raise ValueError('lowered graph contains an indirect or Python call')
-  from vecops.distributed._progress import replay_progress
-  communication_owner, progress_hook = replay_progress()
-  spin_for_progress = False
+  from vecops.distributed._progress import replay_owner
+  communication_owner = replay_owner()
+  progress_hooks = (0, 0, 0, 0)
   if communication_owner is not None:
     owners.append(communication_owner)
+    spin = False
     if communication_owner.dedicated:
       from vecops.distributed._graph_contracts import requires_progress_spin
       lowered_graph = graph if cached_ir is None else torch._C.parse_ir(ir)
-      spin_for_progress = requires_progress_spin(lowered_graph, _executor_namespace)
-  executor = executor_class(ir, examples, *progress_hook)
+      spin = requires_progress_spin(lowered_graph, _executor_namespace)
+    progress_hooks = communication_owner.replay_hooks(spin)
+  for bind_aliases,relations in alias_bindings:
+    bind_aliases(relations)
+  executor = executor_class(ir, examples, *progress_hooks, sorted(action_fixed_inputs))
   result = TorchReplay(executor, tape, bound, owners, ir, execution,
-                       len(planned), memory_program, unplanned, spin_for_progress)
+                       len(planned), memory_program, unplanned)
   if shared_measurements:
     timing_path = f"{os.environ['VECOPS_SHARED_PAGE_AUDIT']}.samples.{os.getpid()}.jsonl"
     result._run = _shared_timing_runner(result._run, executor, shared_measurements, timing_path, capture.name)
@@ -1773,6 +2265,18 @@ def _compile_torch_impl(capture, *, memory_program=None, runtime=None, view=None
   result.native_memory_program = native_program_owner
   result.prepared_graph_plan = _lowered
   result.framework_requirements = _lowered.framework_requirements
+  if action_ordinals:
+    try:
+      result.allocator_policy['native_graph_actions'] = executor.native_graph_actions()
+      metadata = []
+      for ordinal in sorted(action_ordinals):
+        lease=prepared_cache[ordinal][0]
+        if (edges:=getattr(lease,'graph_action_metadata',None)) is not None:
+          metadata.append(dict(ordinal=ordinal,action=lease.graph_action_name,edges=edges))
+      if metadata:
+        result.allocator_policy['native_action_metadata'] = metadata
+    except AttributeError as error:
+      raise RuntimeError('installed VecOps replay executor lacks the resident action ABI') from error
   result._protected_storages = {execution.tensors[x].storage_id for x in opaque_tensors}
   result.allocator_policy.update(
       recorded_cpp_plan_nodes=prepared_nodes,
@@ -1916,18 +2420,19 @@ class TorchReplay:
   Resource-program tensor storages pin their actual physical binding, so
   escaping views remain valid after the executable or program is closed.
   """
-  def __init__(self, executor, tape, bound, owners, ir, execution, planned_count, plan, unplanned,
-               spin_for_progress):
+  def __init__(self, executor, tape, bound, owners, ir, execution, planned_count, plan, unplanned):
     self._executor = executor
     self._input_spec = tape.input_spec
     self._input_refs = tape.input_refs
     self._tensor_only_inputs = all(isinstance(x, _Ref) for x in self._input_refs)
     self._output_leaves = tape.output_leaves
     self._output_spec = tape.output_spec
+    self._tensor_only_outputs = all(isinstance(x, _Ref) for x in tape.output_leaves)
     self._bound = tuple(bound)
     # Cold, non-owning evidence for alias-closure checks when linking outputs
     # into another executable. Distinct StorageImpls may overlap physically.
     import torch
+    self._tensor_types = (torch.Tensor, torch.nn.Parameter)
     def span(value):
       if not isinstance(value, torch.Tensor):
         return None
@@ -1946,10 +2451,6 @@ class TorchReplay:
     self._lock = threading.Lock()
     self._run = executor.run
     self._run_profiled = executor.run_profiled
-    if spin_for_progress:
-      from vecops.distributed._progress import replay_runner
-      self._run = replay_runner(self._run)
-      self._run_profiled = replay_runner(self._run_profiled)
 
   def close(self):
     """Stop this executable and release bindings owned by a standalone graph."""
@@ -1983,6 +2484,24 @@ class TorchReplay:
     return prepare(self, values, consumer, input_offset=input_offset,
                    target_program=target_program,target_bindings=target_bindings)
 
+  def native_graph_actions(self):
+    """Return compiled action phase/edge identities and native step/grid counts."""
+    if not self._lock.acquire(blocking=False):
+      raise RuntimeError('cannot read resident actions during graph replay')
+    try:
+      if self._executor is None:
+        raise RuntimeError('graph replay is closed')
+      return self._executor.native_graph_actions()
+    finally:
+      self._lock.release()
+
+  def _restore_outputs(self, leaves):
+    if self._tensor_only_outputs:
+      return self._output_spec.unflatten(leaves)
+    values = iter(leaves)
+    outputs = [next(values) if isinstance(x, _Ref) else x for x in self._output_leaves]
+    return self._output_spec.unflatten(outputs)
+
   def run_tensors(self, tensors, *, profile_native_island=None):
     """Replay already flattened, all-Tensor inputs in capture leaf order.
 
@@ -1997,8 +2516,6 @@ class TorchReplay:
     clock, elapsed ns, team barrier ns, team barrier count). Profiling measures
     existing barriers and adds no new synchronization.
     """
-    import torch
-    from torch.utils._pytree import tree_unflatten
     _check_context()
     if not self._lock.acquire(blocking=False):
       raise RuntimeError('graph replay is not reentrant or concurrently callable')
@@ -2010,23 +2527,22 @@ class TorchReplay:
       tensors = tuple(tensors)
       if len(tensors) != len(self._input_refs):
         raise ValueError('graph replay flat input count changed')
-      if any(type(x) not in (torch.Tensor, torch.nn.Parameter) for x in tensors):
-        raise TypeError('graph replay rejects Tensor subclasses, FakeTensors and tensor modes')
+      tensor_types = self._tensor_types
+      for tensor in tensors:
+        if type(tensor) not in tensor_types:
+          raise TypeError('graph replay rejects Tensor subclasses, FakeTensors and tensor modes')
       arguments = [*tensors, *self._bound]
       if profile_native_island is None:
         leaves = self._run(arguments)
       else:
         leaves, timing = self._run_profiled(arguments, profile_native_island)
-      result = iter(leaves)
-      outputs = [next(result) if isinstance(x, _Ref) else x for x in self._output_leaves]
-      value = tree_unflatten(outputs, self._output_spec)
+      value = self._restore_outputs(leaves)
       return value if profile_native_island is None else (value, timing)
     finally:
       self._lock.release()
 
   def __call__(self, *args, **kwargs):
-    import torch
-    from torch.utils._pytree import tree_flatten, tree_unflatten
+    from torch.utils._pytree import tree_flatten
     _check_context()
     if not self._lock.acquire(blocking=False):
       raise RuntimeError('graph replay is not reentrant or concurrently callable')
@@ -2042,9 +2558,7 @@ class TorchReplay:
           _check_tensor(actual);tensors.append(actual)
         elif type(actual) is not type(expected) or actual != expected:
           raise ValueError('graph replay static non-Tensor input changed')
-      result = iter(self._run(tensors + list(self._bound)))
-      outputs = [next(result) if isinstance(x, _Ref) else x for x in self._output_leaves]
-      return tree_unflatten(outputs, self._output_spec)
+      return self._restore_outputs(self._run(tensors + list(self._bound)))
     finally:
       self._lock.release()
 

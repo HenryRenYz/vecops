@@ -114,6 +114,6 @@ int32_t run(void*,uint32_t requested,void* context,VecopsTeamBodyFn body,VecopsE
 }
 const VecopsTeamExecutorV1 executor{sizeof(VecopsTeamExecutorV1),1,run};
 VecopsThreadPoolV1 provider{sizeof(VecopsThreadPoolV1),VECOPS_THREAD_POOL_ABI_MAJOR,VECOPS_THREAD_POOL_ABI_MINOR,
- UINT64_C(0x746f726368746561),nullptr,maximum,nested,tasks,nullptr,nullptr,0,&executor};
+ UINT64_C(0x746f726368746561),nullptr,maximum,nested,tasks,nullptr,nullptr,VECOPS_THREAD_POOL_RESIDENT_CALLER,&executor};
 }
 extern "C" VECOPS_RUNTIME_EXPORT const VecopsThreadPoolV1* vecops_torch_resident_pool_v1(){return &provider;}

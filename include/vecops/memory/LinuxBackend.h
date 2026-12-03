@@ -37,6 +37,10 @@ public:
   static bool private_movable_supported();
   Result<std::shared_ptr<SharedBacking>> allocate(const BackingRequest&, std::shared_ptr<void> lifetime = {}) const;
   Result<std::shared_ptr<SharedBacking>> import_backing(const LinuxBackingHandle&) const;
+  /** Withdraw a named root allocated by this process once every intended
+   * importer has opened it. Existing backing objects and mappings remain
+   * usable. Subsequent exports from the owner and its slices fail. */
+  static Result<void> withdraw_export(const SharedBacking&);
   /** A slice retains its parent and this optional per-slice lifetime ticket.
    * Mappings/descendant slices therefore keep arena reuse tickets and the root
    * physical-capacity charge alive until their final local reference ends.

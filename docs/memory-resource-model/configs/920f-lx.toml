@@ -19,6 +19,7 @@ hbm_mode = "flat"
 node = { count = "runtime" }
 socket = { per = "node", count = 2 }
 die = { per = "socket", count = 2 }
+roce_port = { per = "die", count = 2 }
 
 [agents]
 cpu = { per = "die", count = 4, bind = "cpu-group" }
@@ -36,8 +37,10 @@ hbm = { per = "cpu", read = 291.11, write = 347.89, sharing = "read_write" }
 ddr = { per = "die", read = 149.92, write = 141.37, sharing = "read_write" }
 die_link = { between = "die", within = "socket", bandwidth = [148.84, 144.42] }
 socket_link = { between = "socket", within = "node", bandwidth = [32.08, 36.26] }
-network_tx = { per = "node", bandwidth = 22.51 }
-network_rx = { per = "node", bandwidth = 22.51 }
+# Physical line rate, 200 Gb/s in each direction per port. MPI remains an
+# opaque transport; the communication planner binds these budgets at launch.
+roce_tx = { per = "roce_port", bandwidth = 23.283064365386963 }
+roce_rx = { per = "roce_port", bandwidth = 23.283064365386963 }
 
 [paths]
 hbm_local = { agent = "cpu", pool = "hbm", within = "node", use_fabric = true, where = "local", bandwidth = { read = 286.68, write = 303.55 } }
@@ -57,4 +60,3 @@ sdma_0 = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "dma[0]", controller
 sdma_1 = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "dma[1]", controller = "cpu[8]", registration_bits = 32, within = "node" }
 sdma_2 = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "dma[2]", controller = "cpu[8]", registration_bits = 32, within = "node" }
 sdma_3 = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "dma[3]", controller = "cpu[8]", registration_bits = 32, within = "node" }
-network = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "request.agent", where = "different(node)", use = ["source.network_tx", "target.network_rx"] }

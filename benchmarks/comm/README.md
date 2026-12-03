@@ -79,27 +79,21 @@ native team on the same CPU set.
 ### AF3 transport catalog
 
 `Af3TransportReplay.py` reads the frozen
-`vecops-parallel-test/communication/workloads/af3.json` catalog. Its SHM
+`vecops-parallel-test/communication/workloads/af3.json` catalog. Its VecOps
 operations reuse the specified dtype, per-peer size, joined shape and Grid
 output strides. Use `--graph` for AllGather and AllToAll replay.
-For cases with a `gather_dim`, SHM writes into views along the logical
-axis. MPI packs that axis first and exposes the received bytes as a view.
-Under an MPI launcher, `--backend af3` selects the installed AF3 graph and
-transport adapter. `--backend vecops-mpi` exercises the Vecops MPI adapter
-directly.
-For materialized MPI broadcasts, compare runs with and without
-`communication.mpi_broadcast_relay` in the policy. The table selects calibrated
-per-host rank counts through `layouts`, with `bands` specifying the inclusive
-`min_bytes` and segment `chunk_bytes` for each range. The relay rotates the
-forwarding rank according to the discovered group membership. It uses up to
-`window` in-flight segments on a private MPI matching context and the existing
-rank progress executor. Messages below all calibrated bands use `MPI_Ibcast`.
+For cases with a `gather_dim`, the planner receives the final views along the
+logical axis. Set `--frontend af3` to exercise AF3 graph integration.
+The default native frontend runs the same backend directly.
 Configure each run's private capacity directory and record the exact
 package, workload manifest and affinity. `--compute` and `--comm-workers`
 must match the allocation. Use `--comm-cpu` to preserve a launcher-selected
 communication core and `--thread-pool` to select the compute team provider.
 Multi-node launchers supply `--rank-hosts` with one short hostname per world
 rank so the point-to-point test selects a peer on a different node.
+The MPI startup also requires `VECOPS_COMM_RANK_HOSTS` with one verified
+Linux boot ID per world rank. Set a unique `VECOPS_COMM_JOB_ID` when the
+launcher does not export its own PMI or PMIx namespace.
 
 Use `--graph-p2p` on one node to exercise graph-bound SHM edges for catalog
 cases marked `graph`. It writes an add producer directly into the shared slot

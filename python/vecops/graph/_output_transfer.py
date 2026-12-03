@@ -10,24 +10,95 @@ across other graphs. Transfers are explicit native vec grids, never SDMA/libc.
 from functools import lru_cache
 import threading
 import os
+from ._physical import physical_ranges as _physical_ranges, ranges_overlap as _intersects
 
 
 @lru_cache(None)
 def _copy_kernel(parallelism, vector_token):
+  # Caller certifies physical independence of source and target rows.
   # JIT specialization observes this context when the factory is constructed.
   # A fresh graph owner may use a different team or ARM vector length.
   from vecops import language as T
   @T.jit(out_idx=[1])
   def factory():
-    N = T.dynamic(lower=0)
+    Rows, Width = T.dynamic(lower=0), T.dynamic(lower=0)
+    SourceStride, TargetStride = T.dynamic(lower=0), T.dynamic(lower=0)
     TransferWorkers = T.Const(parallelism)
-    @T.template(source='_CacheTransfer.cpp',recipe_id='prepared-cache-transfer-v1')
-    def kernel(source:T.Tensor((N,),(1,),T.uint8),target:T.Tensor((N,),(1,),T.uint8)):
+    @T.template(source='_CacheTransfer.cpp',recipe_id='prepared-byte-transfer-v2')
+    def kernel(source:T.Tensor((Rows,Width),(SourceStride,1),T.uint8),
+               target:T.Tensor((Rows,Width),(TargetStride,1),T.uint8)):
       TransferWorkers
     return kernel
   compiled = factory()
   compiled.explicit_torch_function()
   return compiled
+
+
+
+def prepare_byte_copy_lane(parallelism, vector_token=None):
+  """Resolve the raw-range entry of the same compiled byte-row artifact.
+
+  The returned owner must outlive every use of the native callback. Callers
+  supply certified host ranges and a live VecOps worker team context.
+  """
+  if vector_token is None:
+    from vecops._arm_vector_state import get_vector_state
+    vector_token = get_vector_state().env_token
+  return _prepare_byte_copy_lane(parallelism, vector_token)
+
+
+@lru_cache(None)
+def _prepare_byte_copy_lane(parallelism, vector_token):
+  from vecops import TensorAccess, TensorMeta
+
+  compiled = _copy_kernel(parallelism, vector_token)
+  source = TensorMeta((1, 1), dtype='uint8')
+  target = TensorMeta((1, 1), dtype='uint8', access=TensorAccess.output)
+  return _raw_lane(compiled, (source, target), 'vecops_graph_byte_copy_lane_v1')
+
+
+def _raw_lane(compiled, operands, symbol):
+  import ctypes
+  from vecops import _C
+
+  declaration = compiled.operator
+  call = _C.KernelCall([operand._native() for operand in operands], compiled._core.specialization_values)
+  compiler = declaration.compiler
+  if compiler.cache_mode == _C.ArtifactCacheMode.read_write:
+    from vecops._cache_lock import file_lock
+    from vecops._prepare_exchange import _artifact_request_key
+
+    # The native resolver already memoizes local threads and atomically
+    # publishes artifacts. Serialize cold compilers for this exact request
+    # across processes, including ranks on the same shared cache mount.
+    locks = compiler.cache_dir / '.compile-locks'
+    locks.mkdir(parents=True, exist_ok=True)
+    key = _artifact_request_key(declaration, call)
+    with file_lock(locks / (key + '.lock')):
+      artifact = declaration.native._resolve_artifact(call)
+  else:
+    artifact = declaration.native._resolve_artifact(call)
+  library = ctypes.CDLL(os.fspath(artifact.artifact_path))
+  address = ctypes.cast(getattr(library, symbol), ctypes.c_void_p).value
+  return address, (artifact, library)
+
+
+
+def _prepare_byte_rows(layouts):
+  """Prepare one byte-row executable for the supplied input/output metadata."""
+  import torch
+  import vecops
+  from vecops._arm_vector_state import get_vector_state
+
+  parallelism = int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads()))
+  compiled = _copy_kernel(parallelism, get_vector_state().env_token)
+  with vecops.collect_compile_requests() as collector:
+    for (shape, source_stride, target_stride) in layouts:
+      source = vecops.TensorMeta(shape, strides=source_stride, dtype='uint8')
+      target = vecops.TensorMeta(shape, strides=target_stride, dtype='uint8', access=vecops.TensorAccess.output)
+      compiled(source, target)
+  vecops.compile_batch(collector.requests, execution_parallelism=parallelism)
+  return compiled.explicit_torch_function()
 
 
 def _owned(producer):
@@ -53,33 +124,6 @@ def fixed_values(producer,values):
                 and storage.nbytes()<=buffer.numel()),None)
     result.append(value if match is not None else None)
   return tuple(result)
-
-
-def _physical_ranges(descriptor, offset, size, *, required_access=None):
-  """Clip complete backend-certified spans; VA inequality is not independence."""
-  stop=offset+size
-  cursor=offset
-  result=[]
-  for span in descriptor.spans:
-    begin=max(offset,span.offset_bytes)
-    end=min(stop,span.offset_bytes+span.size_bytes)
-    if begin>=end:
-      continue
-    if begin!=cursor or not span.physical_identity:
-      raise ValueError('output transfer requires complete physical independence receipts')
-    if required_access is not None and required_access not in span.access:
-      raise ValueError('output transfer destination requires a writable physical binding')
-    physical=span.physical_offset_bytes+begin-span.offset_bytes
-    result.append((span.physical_identity,physical,physical+end-begin))
-    cursor=end
-  if cursor!=stop:
-    raise ValueError('output transfer requires complete physical independence receipts')
-  return tuple(result)
-
-
-def _intersects(left,right):
-  return any(a==b and low<end and begin<high
-      for a,low,high in left for b,begin,end in right)
 
 
 def _check_targets(target_program,groups,targets,consumer,input_offset,*,values,producer):
@@ -218,8 +262,8 @@ def prepare(producer,values,consumer,*,input_offset,target_program,target_bindin
     if (any(index not in allowed and overlap(span) for index,span in enumerate(consumer._input_storage_spans))
         or any(map(overlap,consumer._bound_storage_spans))):
       raise ValueError('cache destination would break a physical alias with another operand')
-    source=torch.empty(0,dtype=torch.uint8, device='cpu').set_(entry['storage'],0,(size,),(1,))
-    target=target_program.tensor(entry['key'],(size,),torch.uint8)
+    source=torch.empty(0,dtype=torch.uint8, device='cpu').set_(entry['storage'],0,(1,size),(size,1))
+    target=target_program.tensor(entry['key'],(1,size),torch.uint8)
     sources.append(source);targets.append(target)
     for index in entry['indices']:
       old=values[index]
@@ -229,16 +273,8 @@ def prepare(producer,values,consumer,*,input_offset,target_program,target_bindin
     rows.append(dict(indices=entry['indices'],bytes=size,target_buffer=entry['key']))
   _check_targets(target_program,list(groups.values()),targets,consumer,input_offset,
       values=values,producer=producer)
-  import vecops
-  from vecops._arm_vector_state import get_vector_state
-  parallelism=int(os.environ.get('VECOPS_NUM_THREADS',torch.get_num_threads()))
-  compiled=_copy_kernel(parallelism,get_vector_state().env_token)
-  with vecops.collect_compile_requests() as collector:
-    for source,target in zip(sources,targets):
-      meta=vecops.TensorMeta(tuple(source.shape),strides=(1,),dtype='uint8')
-      compiled(meta,meta)
-  vecops.compile_batch(collector.requests,execution_parallelism=parallelism)
-  operation=compiled.explicit_torch_function()
+  operation = _prepare_byte_rows((tuple(source.shape), source.stride(), target.stride())
+                                 for source, target in zip(sources, targets))
   def copy(sources,targets):
     for source,target in zip(sources,targets):
       operation(source,target)

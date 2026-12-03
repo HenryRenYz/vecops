@@ -19,7 +19,7 @@ set(VECOPS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_vecops_comm_manifest "${VECOPS_SOURCE_DIR}/src/comm/Sources.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vecops_comm_manifest}")
 file(READ "${_vecops_comm_manifest}" _vecops_comm_sources)
-foreach(_kind IN ITEMS core private_headers torch copy mpi)
+foreach(_kind IN ITEMS core private_headers torch copy mpi_core mpi_torch)
     string(JSON _count LENGTH "${_vecops_comm_sources}" ${_kind})
     math(EXPR _last "${_count} - 1")
     foreach(_index RANGE ${_last})
@@ -110,6 +110,9 @@ include(FetchContent)
 
 if(VECOPS_ENABLE_OPENMP)
     find_package(OpenMP REQUIRED COMPONENTS CXX)
+endif()
+if(VECOPS_BUILD_MPI AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(MPI QUIET COMPONENTS CXX)
 endif()
 
 # ------------------------------- Source Config --------------------------------
@@ -273,21 +276,6 @@ install(
     NAMESPACE vecops::
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops"
 )
-set(VECOPS_MPI_AVAILABLE OFF)
-if(TARGET vecops_mpi)
-    set(VECOPS_MPI_AVAILABLE ON)
-    # Load the MPI export separately so core-only consumers have no MPI dependency.
-    install(TARGETS vecops_mpi
-        EXPORT VecopsMpiTargets
-        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-    install(EXPORT VecopsMpiTargets
-        FILE VecopsMpiTargets.cmake
-        NAMESPACE vecops::
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops")
-    export(EXPORT VecopsMpiTargets
-        FILE "${CMAKE_CURRENT_BINARY_DIR}/VecopsMpiTargets.cmake"
-        NAMESPACE vecops::)
-endif()
 install(
     FILES
         cmake/VecopsKernelTargets.cmake

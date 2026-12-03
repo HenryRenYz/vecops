@@ -64,29 +64,48 @@ def current_build_session():
   return _current.get()
 
 
+def _configured_compiler_ranges():
+  variable = ("VECOPS_PRECOMPILE_CPU_LIST" if os.environ.get("VECOPS_PRECOMPILE_CPU_LIST") else
+              "VECOPS_BUILD_CPU_LIST")
+  configured = os.environ.get(variable)
+  if not configured:
+    return ()
+  ranges = []
+  for part in configured.split(","):
+    ends = part.strip().split("-")
+    if len(ends) not in (1, 2) or any(not end.isascii() or not end.isdigit() for end in ends):
+      raise ValueError(f"invalid {variable}")
+    first, last = int(ends[0]), int(ends[-1])
+    if last < first:
+      raise ValueError(f"invalid {variable}")
+    ranges.append((first, last))
+
+  merged = []
+  for first, last in sorted(ranges):
+    if merged and first <= merged[-1][1] + 1:
+      previous_first, previous_last = merged[-1]
+      merged[-1] = (previous_first, max(last, previous_last))
+    else:
+      merged.append((first, last))
+  return merged
+
+
 def build_parallelism(explicit=None):
-  """Resolve build jobs from explicit policy, independently of worker pinning."""
+  """Bound compiler jobs by the configured pool, which can exceed caller affinity."""
   session = current_build_session()
   if explicit is None and session is not None:
     return session.parallelism
+  ranges = _configured_compiler_ranges()
+  width = sum(last - first + 1 for first, last in ranges)
   if explicit is None:
-    cpus = os.environ.get("VECOPS_BUILD_CPU_LIST")
-    if cpus:
-      available = set()
-      for part in cpus.split(","):
-        ends = part.strip().split("-")
-        first, last = int(ends[0]), int(ends[-1])
-        if first < 0 or last < first:
-          raise ValueError("invalid VECOPS_BUILD_CPU_LIST")
-        available.update(range(first, last + 1))
-      explicit = min(8, len(available))
-    else:
-      explicit = min(8, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
+    available = width or (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
+    explicit = min(8, available)
   if isinstance(explicit, bool) or not isinstance(explicit, int) or explicit < 1:
     raise ValueError("build parallelism must be a positive integer")
-  if session is not None and explicit > session.parallelism:
+  jobs = min(explicit, width) if ranges else explicit
+  if session is not None and jobs > session.parallelism:
     raise ValueError("build parallelism exceeds the active session budget")
-  return explicit
+  return jobs
 
 
 def snapshot_value(kind, key, compute, *, leaf=False):
@@ -234,17 +253,10 @@ class BuildSession:
             "thread": threading.current_thread().name, "leaves": rows})
 
   def hash_cpus(self):
-    configured = os.environ.get("VECOPS_PRECOMPILE_CPU_LIST") or os.environ.get("VECOPS_BUILD_CPU_LIST")
-    if not configured:
-      return os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
-    cpus = set()
-    for part in configured.split(','):
-      ends = part.strip().split('-')
-      first, last = int(ends[0]), int(ends[-1])
-      if first < 0 or last < first:
-        raise ValueError("invalid VECOPS_BUILD_CPU_LIST")
-      cpus.update(range(first, last + 1))
-    return cpus
+    ranges = _configured_compiler_ranges()
+    if ranges:
+      return {cpu for first, last in ranges for cpu in range(first, last + 1)}
+    return os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
 
   def launcher_command(self):
     return compiler_launcher_command()

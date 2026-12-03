@@ -41,6 +41,13 @@ struct [[gnu::visibility("hidden")]] Plan::State {
   bool team_rows=false;
   std::vector<int> copy_levels;
   std::vector<std::vector<int>> relay_targets;
+  struct NativeCopy {int shard, publisher; bool replica;};
+  struct NativeRead {int publisher = -1; bool replica = false;};
+  std::vector<std::vector<NativeCopy>> native_relay_copies;
+  std::vector<NativeRead> native_readers;
+  uint64_t native_route_signature = 0;
+  void lower_gather_route();
+  template<class Address> void build_native_relay_jobs(size_t level,const Address& address);
   std::vector<size_t> relay_needed;
   explicit State(std::shared_ptr<Communicator> comm, Specification value);
   void prepare_gather_rows();

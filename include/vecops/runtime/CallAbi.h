@@ -316,6 +316,10 @@ typedef struct VecopsThreadPoolV1 {
   const VecopsTeamExecutorV1* team_executor;
 } VecopsThreadPoolV1;
 
+/** A resident run invokes its team on the actual calling OS thread as well
+ * as any hired workers. The caller need not have a particular worker_id. */
+#define VECOPS_THREAD_POOL_RESIDENT_CALLER UINT64_C(1)
+
 #define VECOPS_THREAD_POOL_ABI_MAJOR 1
 #define VECOPS_THREAD_POOL_ABI_MINOR 1
 

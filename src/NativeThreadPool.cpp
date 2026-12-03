@@ -278,7 +278,7 @@ public:
                                    parallel_for,
                                    nullptr,
                                    nullptr,
-                                   0,
+                                   VECOPS_THREAD_POOL_RESIDENT_CALLER,
                                    &team_executor_};
   }
   NativeThreadPool(const NativeThreadPool&) = delete;
@@ -676,7 +676,7 @@ extern "C" VECOPS_RUNTIME_EXPORT const VecopsThreadPoolV1* vecops_cpu_thread_poo
                                            cpu_tasks,
                                            nullptr,
                                            nullptr,
-                                           0,
+                                           VECOPS_THREAD_POOL_RESIDENT_CALLER,
                                            &team};
   return &provider;
 }

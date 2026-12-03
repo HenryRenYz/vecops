@@ -66,6 +66,9 @@ def _refs(value):
   elif isinstance(value, (list, tuple)):
     for item in value:
       yield from _refs(item)
+  elif isinstance(value, dict):
+    for item in value.values():
+      yield from _refs(item)
 
 
 @dataclass(frozen=True)
@@ -321,8 +324,144 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
 
 
 def enabled():
-  return os.environ.get('VECOPS_GRAPH_RESIDENT_COMM','1') != '0' and (
-      os.environ.get('VECOPS_SHARED_PAGE_PROFILE') or os.environ.get('VECOPS_SHARED_PAGE_AUDIT'))
+  return os.environ.get('VECOPS_SHARED_PAGE_PROFILE') or os.environ.get('VECOPS_SHARED_PAGE_AUDIT')
+
+
+@dataclass(frozen=True)
+class _MixedProducerCandidate:
+  submit: int
+  await_: int
+  source: object
+  storage: str
+  size: int
+  page: int
+
+
+@dataclass(frozen=True)
+class _MixedProducer:
+  submit: int
+  await_: int
+  storage: str
+  pool: str
+  page: int
+
+
+def discover_mixed_producers(plan, eligible):
+  """Agree on which sites may configure a graph-owned source allocation."""
+  from vecops.graph._pointwise import contiguous_layout
+  from vecops.graph._replay import _Ref, _replay_operands
+  from ._resident import _TransferAction
+
+  tape = plan.capture._torch_replay_tape
+  execution = plan.execution
+  candidates = []
+  uses = defaultdict(list)
+  for await_,(phase,submit) in sorted(plan.graph_action_phases.items()):
+    if phase != 'await':
+      continue
+    action = plan.prepared_cache[submit][0]
+    if not isinstance(action,_TransferAction) or (geometry := action.native.producer_geometry) is None:
+      continue
+    inputs = tape.instructions[submit].arguments[1]
+    if len(inputs)!=1 or not isinstance(inputs[0],_Ref):
+      candidates.append((submit,await_,action.native,None,None,*geometry))
+      continue
+    source = inputs[0]
+    storage = execution.tensors[source.id].storage_id
+    candidates.append((submit,await_,action.native,source,storage,*geometry))
+    if storage in eligible:
+      uses.setdefault(storage,[])
+  if not candidates:
+    return ()
+  if uses:
+    events = {event.id:event for event in execution.events}
+    for ordinal,instruction in enumerate(tape.instructions):
+      for use in events[instruction.event_id].uses:
+        storage = execution.tensors[use.tensor_id].storage_id
+        if storage in uses and use.access.value not in {'allocate','alias'}:
+          uses[storage].append((ordinal,use))
+
+  def complete(metadata, size):
+    return (metadata.device=='cpu' and metadata.layout=='torch.strided' and
+            not metadata.storage_offset and not metadata.requires_grad and
+            metadata.logical_bytes==size and contiguous_layout(metadata.shape,metadata.strides))
+
+  def candidate(submit,await_,source,storage,size,page):
+    if not size or not page or size%page or storage not in uses:
+      return None
+    row=execution.storages[storage]
+    if (row.external or row.persistent or row.bytes!=size or
+        any(execution.tensors[ref].escapes or ref in plan.replacements for ref in row.tensors) or
+        not complete(execution.tensors[source.id].metadata,size)):
+      return None
+    accesses=[(ordinal,use) for ordinal,use in uses[storage] if ordinal not in (submit,await_)]
+    writers=[(ordinal,use) for ordinal,use in accesses if use.access.writes]
+    if len(writers)!=1:
+      return None
+    first,writer=writers[0]
+    if (first>=submit or any(ordinal<first for ordinal,_ in accesses) or
+        not complete(execution.tensors[writer.tensor_id].metadata,size)):
+      return None
+    prepared=plan.prepared_cache.get(first)
+    if prepared is None:
+      return None
+    lease,flags,_,outputs=prepared
+    if outputs or getattr(lease,'graph_action_name',None):
+      return None
+    original=tape.instructions[first]
+    args=plan.native_rewrites.get(first,original.arguments)
+    if first in plan.pointwise:
+      compiled,a,b,output,alpha=plan.pointwise[first]
+      _,specs=compiled.explicit_torch_binding()
+      args=(a,b,output,alpha,*specs)
+    elif original.function._schema.returns:
+      return None
+    operands=_replay_operands(args,getattr(lease,'argument_paths',None))
+    # Ordinary source kernels advertise native operand flags for a prefix.
+    # Concrete specialization constants follow it in the dispatcher schema.
+    if len(operands)<len(flags) or any(_refs(operands[len(flags):])):
+      return None
+    relevant=[(ref.id,flag) for ref,flag in zip(operands,flags)
+              if isinstance(ref,_Ref) and execution.tensors[ref.id].storage_id==storage]
+    if relevant!=[(writer.tensor_id,2)]:
+      return None
+    return _MixedProducerCandidate(submit,await_,source,storage,size,page)
+
+  selected = []
+  for submit,await_,native,source,storage,size,page in candidates:
+    proposed = candidate(submit,await_,source,storage,size,page)
+    if native.producer_consensus(proposed is not None):
+      selected.append(proposed)
+  return tuple(selected)
+
+
+def prepare_mixed_producers(plan, placement, eligible):
+  selected, used = [], set()
+  for site in plan.mixed_producer_candidates:
+    endpoint = placement(site.source) if site.storage in eligible-used else None
+    pool = (next(iter(endpoint)) if endpoint and len(endpoint)==1
+            and sum(endpoint.values())==site.size else None)
+    native=plan.prepared_cache[site.submit][0].native
+    if native.accepts_producer_pool(pool or ''):
+      selected.append(_MixedProducer(site.submit,site.await_,site.storage,pool,site.page))
+      used.add(site.storage)
+  return tuple(selected)
+
+
+def bind_mixed_producers(plan, program, bindings):
+  import torch
+
+  for site in plan.mixed_producers:
+    native=plan.prepared_cache[site.submit][0].native
+    key=bindings.get(site.storage,site.storage)
+    try:
+      backing,offset=program.export_shared_range(key)
+      address=program.tensor(key,(1,),torch.uint8).data_ptr()
+    except (RuntimeError,ValueError,KeyError):
+      # Join native setup even on local failure, so no peer waits for an
+      # export which this rank cannot provide.
+      backing,offset,address=None,0,0
+    native.bind_producer(backing,offset,address)
 
 
 @dataclass(frozen=True)

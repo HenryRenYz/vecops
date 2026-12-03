@@ -50,7 +50,7 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   from vecops._arm_vector_state import get_vector_state
 
   from . import _int_scalar
-  from ._pointwise_plan import select_kernel
+  from ._pointwise_plan import _explicit_output, select_kernel
 
   parallelism = int(os.environ.get("VECOPS_NUM_THREADS", torch.get_num_threads()))
   vector_token = get_vector_state().env_token
@@ -95,6 +95,9 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   def metadata(value):
     return value.metadata
 
+  def storage(value):
+    return value.tensor.untyped_storage()._cdata
+
   def tensor_meta(value):
     m = metadata(value)
     return TensorMeta(m.shape or (1,), strides=m.strides or (1,), dtype=m.dtype.removeprefix("torch."))
@@ -102,9 +105,11 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   with _compiler_bookkeeping():
     for schema, arguments, output in candidates:
       inplace = schema.name in {"aten::add_", "aten::sub_", "aten::mul_", "aten::div_", "aten::copy_", "aten::fill_"}
-      if not inplace and not borrow_outputs and output.tensor.untyped_storage()._cdata in escapes:
+      if not (inplace or _explicit_output(schema, arguments) is not None
+              or borrow_outputs) and storage(output) in escapes:
         continue
-      selected = select_kernel(schema, arguments, output, metadata, parallelism, vector_token)
+      selected = select_kernel(schema, arguments, output, metadata, parallelism, vector_token,
+                               storage=storage)
       if selected is not None:
         compiled, a, b, target, alpha, _ = selected
         compiled(tensor_meta(a), tensor_meta(b), tensor_meta(target), alpha)

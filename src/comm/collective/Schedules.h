@@ -38,10 +38,23 @@ void Plan::State::build_relay_jobs(size_t level,const std::vector<int>& groups,i
 }
 
 template<class Address>
+void Plan::State::build_native_relay_jobs(size_t level,const Address& address) {
+  jobs.clear();
+  const int rank=owner->rank();
+  for (const auto& copy:native_relay_copies[level]) {
+    const auto slot=static_cast<size_t>(copy.shard)+1;
+    jobs.push_back({&relay_shapes[copy.shard],address(copy.publisher,copy.replica ? slot : 0),
+                    address(rank,slot),true,0,copy.publisher});
+  }
+}
+
+template<class Address>
 void Plan::State::build_gather_outputs(void* const* destinations,bool borrow_outputs,const Address& address) {
   for(size_t source=0;source<outputs.size();++source) {
-    const int publisher=replicas[source]?origins[source]:static_cast<int>(source);
-    const char* base=address(publisher,replicas[source]?source+1:0);
+    const auto reader=spec.gather_route ? native_readers[source] : NativeRead{
+        replicas[source] ? origins[source] : static_cast<int>(source), replicas[source]!=0};
+    const int publisher=reader.publisher;
+    const char* base=address(publisher,reader.replica ? source+1 : 0);
     borrowed[source]=base;
     if(!borrow_outputs)
       jobs.push_back({&outputs[source],base,static_cast<char*>(destinations[source]),false,0,publisher});

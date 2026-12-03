@@ -83,7 +83,8 @@ def load():
     if len(options) < 2:
       raise RuntimeError('MPI wrapper did not report its compiler and options')
     mpi_flags = options[1:]
-  native_sources = (*sources['core'], *sources['torch'], *(sources['mpi'] if mpi_wrapper else ()))
+  mpi_sources = (*sources['mpi_core'], *sources['mpi_torch']) if mpi_wrapper else ()
+  native_sources = (*sources['core'], *sources['torch'], *mpi_sources)
   copy_source, = sources['copy']
   source_files = tuple((name, (source_root/name).read_bytes())
                        for name in (*native_sources, *sources['private_headers'], copy_source))
@@ -146,7 +147,7 @@ def load():
           str(directory/'libvecops_memory.a'), str(directory/'libvecops.a'),
           '-ltorch_python', '-ltorch_cpu', '-ltorch', '-lc10', '-lrt', '-ldl', *link_flags, *copies,
           *mpi_flags]
-      tasks = {name: common + defines + (mpi_flags if name in sources['mpi'] else []) +
+      tasks = {name: common + defines + (mpi_flags if name in mpi_sources else []) +
                     ['-c', str(directory/name), '-o', output]
                for name, output in zip(native_sources, objects)}
       for (variant, flags), output in zip(variants, copies):

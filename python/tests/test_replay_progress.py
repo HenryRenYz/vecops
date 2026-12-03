@@ -9,7 +9,6 @@ import pytest
     ('executor::static_view', False),
     ('vecops_comm::run', False),
     ('vecops_comm::start_publication', True),
-    ('vecops_comm::mpi_start', True),
     ('external::enqueue', True),
 ])
 def test_replay_progress_in_nested_block(operator, spin):
@@ -35,11 +34,9 @@ def test_compute_replay_leaves_dedicated_worker_idle(monkeypatch):
   class Progress:
     dedicated = True
 
-    def cooperative_hook(self):
-      return (0, 0)
-
-    def run_replay(self, *args):
-      pytest.fail('a compute-only replay started the communication spin scope')
+    def replay_hooks(self, spin):
+      assert spin is False
+      return (0, 0, 0, 0)
 
   monkeypatch.setattr(_progress, '_context', Progress())
   x = torch.arange(12, dtype=torch.float32)
@@ -54,3 +51,38 @@ def test_compute_replay_leaves_dedicated_worker_idle(monkeypatch):
       assert torch.equal(replay.run_tensors((x,)), x + 1)
     finally:
       replay.close()
+
+def test_native_replay_scope_balanced_on_success_and_error():
+  import ctypes
+  import threading
+  import torch
+  from vecops.graph._replay import _load_executor
+
+  tensor = torch.ones(4)
+  observed = []
+  callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+  @callback
+  def enter(context):
+    observed.append(('enter', threading.get_native_id(), context))
+
+  @callback
+  def leave(context):
+    observed.append(('leave', threading.get_native_id(), context))
+
+  context = ctypes.c_int()
+  address = ctypes.addressof(context)
+  pointer = lambda f: ctypes.cast(f, ctypes.c_void_p).value
+  executor = _load_executor()("""graph(%x : Tensor):
+    %output : (Tensor) = prim::TupleConstruct(%x)
+    return (%output)""", [tensor], address, 0, pointer(enter), pointer(leave), [])
+  expected = [(phase, threading.get_native_id(), address) for phase in ('enter', 'leave')]
+  output, = executor.run([tensor])
+  assert torch.equal(output, tensor)
+  assert observed == expected
+  with pytest.raises(RuntimeError, match='native island index'):
+    executor.run_profiled([tensor], 0)
+  assert observed == expected * 2
+  with pytest.raises(RuntimeError, match='input count'):
+    executor.run([])
+  assert observed == expected * 2

@@ -4,11 +4,7 @@
 
 #include <algorithm>
 #include <functional>
-#include <ATen/MemoryOverlap.h>
-#include <ATen/ops/add.h>
-#include "vecops/comm/Copy.h"
 #include "vecops/memory/RuntimeBridge.h"
-#include "vecops/platform/Isolation.h"
 
 namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] torch_bridge {
@@ -61,8 +57,64 @@ static std::shared_ptr<PreparedPointToPoint> point_to_point_endpoint(int64_t id,
   return endpoint;
 }
 static void advance_point_to_point(const PreparedPointToPoint& endpoint, PointToPointPhase phase) {
-  endpoint.communicator->point_to_point_phase(
-      endpoint.peer, endpoint.tag, endpoint.sending, endpoint.binding, phase);
+  if (!endpoint.remote) {
+    endpoint.communicator->point_to_point_phase(
+        endpoint.peer, endpoint.tag, endpoint.sending, endpoint.binding, phase);
+    return;
+  }
+  auto& state=*endpoint.remote;
+  auto context=state.owner.lock();
+  TORCH_CHECK(context && !context->closed.load(std::memory_order_acquire) && context->remote &&
+              state.generation==context->point_to_point_generation.load(std::memory_order_acquire),
+              "MPI point-to-point graph binding is stale or stopped");
+  using Lease = RemotePointToPoint::Lease;
+  std::lock_guard lock(state.mutex);
+  const auto require=[&](Lease lease,bool sending) {
+    TORCH_CHECK(state.lease==lease && endpoint.sending==sending,
+                "MPI point-to-point graph state is out of order");
+  };
+  const auto start=[&](bool sending) {
+    auto storage=std::make_shared<at::Tensor>(state.buffer);
+    auto* data=storage->mutable_data_ptr();
+    const RemoteTransfer message{endpoint.peer,endpoint.tag,storage->nbytes(),
+        sending ? data : nullptr,sending ? nullptr : data,PayloadBacking::compute_staging};
+    state.deadline=std::chrono::steady_clock::now()+context->timeout;
+    state.work=context->remote->start(std::span(&message,1),std::move(storage),true);
+  };
+  const auto wait=[&] {
+    if (!state.work->wait_until(state.deadline)) context->remote->abort();
+    state.work.reset();
+  };
+  switch (phase) {
+    case PointToPointPhase::acquire:
+      require(Lease::idle,true);
+      state.lease=Lease::writing;
+      break;
+    case PointToPointPhase::send:
+      require(Lease::writing,true);
+      start(true);
+      state.lease=Lease::sending;
+      break;
+    case PointToPointPhase::send_wait:
+      require(Lease::sending,true);
+      wait();
+      state.lease=Lease::idle;
+      break;
+    case PointToPointPhase::recv:
+      require(Lease::idle,false);
+      start(false);
+      state.lease=Lease::receiving;
+      break;
+    case PointToPointPhase::recv_ready:
+      require(Lease::receiving,false);
+      wait();
+      state.lease=Lease::reading;
+      break;
+    case PointToPointPhase::recv_retire:
+      require(Lease::reading,false);
+      state.lease=Lease::idle;
+      break;
+  }
 }
 void p2p_phase(int64_t id,int64_t phase,const at::Tensor& slot) {
   TORCH_CHECK(phase>=0 && phase<=static_cast<int64_t>(PointToPointPhase::recv_retire),
@@ -70,91 +122,14 @@ void p2p_phase(int64_t id,int64_t phase,const at::Tensor& slot) {
   advance_point_to_point(*point_to_point_endpoint(id,slot), static_cast<PointToPointPhase>(phase));
 }
 void meta_p2p_phase(int64_t,int64_t,const at::Tensor&) {}
-void check_p2p_tensor(const at::Tensor& tensor) {
-  constexpr c10::DispatchKeySet allowed({c10::DispatchKey::CPU, c10::DispatchKey::ADInplaceOrView,
-                                        c10::DispatchKey::AutogradCPU, c10::DispatchKey::AutocastCPU});
-  const auto keys=tensor.key_set();
-  TORCH_CHECK(tensor.defined() && (keys & allowed)==keys && tensor.device().is_cpu() &&
-              tensor.layout()==at::kStrided && !tensor.is_quantized() && !tensor.is_nested() &&
-              !tensor.is_conj() && !tensor.is_neg(),
-              "point-to-point graph requires a plain dense-strided CPU tensor");
-}
-void p2p_copy(const at::Tensor& output,const at::Tensor& slot) {
-  check_p2p_tensor(output);
-  TORCH_CHECK(output.is_contiguous() && slot.is_contiguous() &&
-              output.sizes().equals(slot.sizes()) && output.scalar_type()==slot.scalar_type(),
-              "point-to-point export requires an identical contiguous output layout");
-  vc::detail::copy_backend().bytes(output.mutable_data_ptr(),slot.const_data_ptr(),slot.nbytes());
-}
-void meta_p2p_copy(const at::Tensor&,const at::Tensor&) {}
-
-struct SharedSlotAdd {
-  float* output;
-  const float* left;
-  const float* right;
-  size_t elements;
-  size_t alignment;
-
-  static void run(void* context, uint32_t lane, uint32_t lanes) noexcept {
-    const auto& job = *static_cast<const SharedSlotAdd*>(context);
-    const auto boundary = [&](uint32_t part) {
-      if (part == lanes) return job.elements;
-      const size_t index = job.elements / lanes * part + job.elements % lanes * part / lanes;
-      return index / job.alignment * job.alignment;
-    };
-    const auto first = boundary(lane);
-    const auto last = boundary(lane + 1);
-    std::transform(job.left + first, job.left + last, job.right + first, job.output + first,
-                   std::plus<float>{});
-  }
-};
-
-static void add_to_shared_slot(const PreparedPointToPoint& endpoint, at::Tensor& slot,
-                               const at::Tensor& left, const at::Tensor& right) {
-  SharedSlotAdd job{slot.mutable_data_ptr<float>(), left.const_data_ptr<float>(),
-                    right.const_data_ptr<float>(), static_cast<size_t>(slot.numel()),
-                    platform::isolation().inter_numa / sizeof(float)};
-  if (endpoint.add_lanes == 1) {
-    SharedSlotAdd::run(&job, 0, 1);
-    return;
-  }
-  const auto* pool = endpoint.producer_pool;
-  char message[256]{};
-  VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
-  TORCH_CHECK(pool->parallel_for(pool->context, endpoint.add_lanes, &job, SharedSlotAdd::run, &error)
-              == VECOPS_STATUS_OK, "point-to-point producer failed: ", message);
-}
-
-void p2p_send_add(int64_t id,at::Tensor slot,const at::Tensor& left,const at::Tensor& right) {
-  check_p2p_tensor(left);
-  check_p2p_tensor(right);
-  const auto matches=[&](const at::Tensor& value) {
-    return value.is_contiguous() &&
-        value.sizes().equals(slot.sizes()) && value.scalar_type()==slot.scalar_type();
-  };
-  TORCH_CHECK(matches(left) && matches(right),"point-to-point producer layout changed");
-  at::assert_no_overlap(slot,left);
-  at::assert_no_overlap(slot,right);
-  c10::InferenceMode inference;
-  const auto endpoint = point_to_point_endpoint(id, slot);
-  advance_point_to_point(*endpoint, PointToPointPhase::acquire);
-  if (endpoint->add_lanes) add_to_shared_slot(*endpoint, slot, left, right);
-  else at::add_out(slot,left,right);
-  advance_point_to_point(*endpoint, PointToPointPhase::send);
-}
-void p2p_recv_copy(int64_t id,const at::Tensor& slot,const at::Tensor& output) {
-  check_p2p_tensor(output);
-  at::assert_no_overlap(slot,output);
-  using Phase=vc::Communicator::PointToPointPhase;
-  p2p_phase(id,static_cast<int64_t>(Phase::recv_ready),slot);
-  p2p_copy(output,slot);
-  p2p_phase(id,static_cast<int64_t>(Phase::recv_retire),slot);
-}
 void run(int64_t id,at::TensorList outputs,at::TensorList inputs) {
   std::shared_ptr<Prepared> p;
   {std::lock_guard lock(registry_mutex);auto it=registry.find(id);if(it!=registry.end())p=it->second.lock();}
   TORCH_CHECK(p,"expired prepared communication owner");
-  drain_queue(p->queue);
+  auto queue=p->queue.lock();
+  TORCH_CHECK(queue,"expired prepared communication queue");
+  check_prepared_owner(*p,*queue);
+  queue->drain();
   try{p->execute(outputs,inputs);}catch(...){abort_queue(p->queue);throw;}
 }
 void meta_run(int64_t,at::TensorList,at::TensorList) {}
@@ -164,6 +139,9 @@ void consume(int64_t id,at::Tensor output,at::Tensor input) {
   std::shared_ptr<PreparedConsumer> p;
   {std::lock_guard lock(registry_mutex);auto it=consumers.find(id);if(it!=consumers.end())p=it->second.lock();}
   TORCH_CHECK(p,"expired borrowed consumer owner");
+  auto queue=p->publication->queue.lock();
+  TORCH_CHECK(queue,"expired borrowed communication queue");
+  check_prepared_owner(*p->publication,*queue);
   try{p->execute(output,input);}catch(...){abort_queue(p->publication->queue);throw;}
 }
 void meta_consume(int64_t,at::Tensor,at::Tensor) {}

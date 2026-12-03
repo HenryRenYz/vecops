@@ -215,6 +215,8 @@ struct Descriptor {
   int fd = -1;
   std::string unlink_name;
   pid_t creator_pid = ::getpid();
+  std::mutex publication_mutex;
+  bool withdrawn = false;
   std::shared_ptr<void> lifetime;
   ~Descriptor() {
     if (fd >= 0)
@@ -242,6 +244,9 @@ public:
   Result<std::any> export_handle() const override {
     if (!allocation.shareable || export_name.empty())
       return {Error{"not_shareable", "backing has no export name"}};
+    const std::lock_guard lock(descriptor->publication_mutex);
+    if (descriptor->withdrawn)
+      return {Error{"not_shareable", "backing export was withdrawn"}};
     return {std::any{LinuxBackingHandle{export_name, identity, allocation, file_offset}}};
   }
 };
@@ -519,6 +524,41 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::import_backing(const Linu
     return out;
 #else
     (void)handle;
+    throw std::invalid_argument("Linux page store unavailable on this platform");
+#endif
+  });
+}
+Result<void> LinuxPageStore::withdraw_export(const SharedBacking& backing) {
+  return checked([&] {
+#if defined(__linux__)
+    const auto* b = dynamic_cast<const Backing*>(&backing);
+    require(b && b->descriptor && !b->parent && !b->export_name.empty(),
+            "only the created Linux root can withdraw its export");
+    auto& descriptor = *b->descriptor;
+    require(descriptor.creator_pid == ::getpid(), "only the creator can withdraw its backing");
+    const std::lock_guard lock(descriptor.publication_mutex);
+    if (descriptor.withdrawn) return;
+    require(!descriptor.unlink_name.empty(), "backing export belongs to a different descriptor");
+
+    // Compare the named inode with the retained descriptor before removing it.
+    // An absent or replaced entry has already detached this root; discard its
+    // cleanup name too, so the destructor cannot remove a replacement.
+    Descriptor named;
+    named.fd = ::shm_open(descriptor.unlink_name.c_str(), O_RDONLY | O_CLOEXEC, 0);
+    if (named.fd < 0) {
+      os_require(errno == ENOENT, "open owned backing for withdrawal");
+    } else {
+      struct stat owned {}, opened {};
+      os_require(::fstat(descriptor.fd, &owned) == 0 && ::fstat(named.fd, &opened) == 0,
+                 "stat owned backing for withdrawal");
+      if (owned.st_dev == opened.st_dev && owned.st_ino == opened.st_ino)
+        os_require(::shm_unlink(descriptor.unlink_name.c_str()) == 0 || errno == ENOENT,
+                   "withdraw owned backing export");
+    }
+    descriptor.unlink_name.clear();
+    descriptor.withdrawn = true;
+#else
+    (void)backing;
     throw std::invalid_argument("Linux page store unavailable on this platform");
 #endif
   });

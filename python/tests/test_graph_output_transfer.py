@@ -417,3 +417,77 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
   finally:
     _C.cpu_thread_limit(previous_budget)
     torch.set_num_threads(previous_threads)
+
+
+
+def test_recorded_byte_kernel_reuses_artifact_for_dynamic_rows_and_strides():
+  from vecops._arm_vector_state import get_vector_state
+  from vecops.graph._output_transfer import _copy_kernel
+
+  compiled = _copy_kernel(2, get_vector_state().env_token)
+  copy = compiled.explicit_torch_function()
+  artifacts = None
+  for rows, width, padding in ((3, 371, 14), (5, 131071, 17), (1, 294912, 0), (0, 4, 1), (4, 0, 1)):
+    src = torch.randint(256, (rows, width + padding), dtype=torch.uint8)
+    out = torch.full((rows, width + padding + 1), 87, dtype=torch.uint8)
+    copy(src[:, :width], out[:, :width])
+    assert torch.equal(out[:, :width], src[:, :width])
+    assert torch.all(out[:, width:] == 87)
+    active = compiled.debug.artifacts()
+    assert active
+    if artifacts is None:
+      artifacts = active
+    else:
+      assert active == artifacts
+
+  source = torch.empty((2, 8), dtype=torch.uint8)
+  target = torch.as_strided(torch.empty(15, dtype=torch.uint8), (2, 8), (7, 1))
+  with pytest.raises(RuntimeError, match='target rows overlap'):
+    copy(source, target)
+
+
+def test_raw_graph_copy_lane_shares_compiled_artifact_and_validates_before_write():
+  import ctypes as c
+  from pathlib import Path
+  from vecops.graph._output_transfer import prepare_byte_copy_lane
+
+  class Range(c.Structure):
+    _fields_ = [('destination', c.c_void_p), ('source', c.c_void_p), ('bytes', c.c_size_t)]
+
+  class Team(c.Structure):
+    _fields_ = [('size', c.c_uint32), ('worker_id', c.c_uint32), ('worker_count', c.c_uint32),
+                ('context', c.c_void_p), ('barrier', c.c_void_p)]
+
+  address, (artifact, library) = prepare_byte_copy_lane(2)
+  assert c.cast(library.vecops_graph_byte_copy_lane_v1, c.c_void_p).value == address
+  assert Path(artifact.artifact_path).is_file()
+  invoke = c.CFUNCTYPE(c.c_int32, c.POINTER(Range), c.c_size_t, c.POINTER(Team), c.c_void_p)(address)
+  team = Team(c.sizeof(Team), 0, 2, None, None)
+  source = (c.c_uint8 * 131)(*range(131))
+  target = (c.c_uint8 * 133)(*[0x97] * 133)
+  ranges = (Range * 2)(Range(c.addressof(target) + 1, c.addressof(source), 131), Range(None, None, 1))
+  assert invoke(ranges, 2, c.byref(team), None) == 1
+  assert set(target) == {0x97}
+  ranges[1].bytes = 0
+  assert invoke(ranges, 2, c.byref(team), None) == 0
+  assert list(target[1:-1]) == list(source)
+  assert target[0] == target[-1] == 0x97
+
+
+
+def test_static_bitcast_follows_storage_and_nonzero_byte_offset():
+  from vecops.graph import GraphCapture
+
+  def bitcast(tensor):
+    return tensor.reshape(-1).view(torch.uint8).reshape(1, 24)
+
+  with torch.inference_mode():
+    original = torch.tensor([[1 + 4j, 2 + 5j, 3 + 6j], [7 + 10j, 8 + 11j, 9 + 12j]])[1]
+    capture = GraphCapture('readonly-byte-alias')
+    capture.capture_torch(bitcast, original)
+    replay = capture.compile_torch(borrow_outputs=True)
+    replacement = torch.tensor([[1 + 2j, 3 + 4j, 5 + 6j], [0 + 1j, 2 + 3j, 4 + 5j]])[1]
+    actual = replay.run_tensors((replacement,))
+    assert actual.data_ptr() == replacement.data_ptr()
+    assert actual.storage_offset() == replacement.storage_offset() * replacement.element_size()
+    assert torch.equal(bitcast(replacement), actual)

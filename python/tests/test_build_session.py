@@ -23,6 +23,29 @@ def test_build_cpu_list_survives_main_thread_pinning(monkeypatch):
       build_parallelism(32)
 
 
+@pytest.mark.parametrize(("precompile", "expected"), [(None, 36), ("8-11,10-11", 4)])
+def test_requested_build_budget_is_capped_by_configuration(monkeypatch, precompile, expected):
+  monkeypatch.setenv("VECOPS_BUILD_CPU_LIST", "0-35")
+  monkeypatch.delenv("VECOPS_PRECOMPILE_CPU_LIST", raising=False)
+  if precompile is not None:
+    monkeypatch.setenv("VECOPS_PRECOMPILE_CPU_LIST", precompile)
+  monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+  assert build_parallelism() == min(8, expected)
+  assert build_parallelism(2) == 2
+  assert build_parallelism(128) == expected
+  with BuildSession(parallelism=128, reuse_sdk=False, concurrent=False) as session:
+    assert session.parallelism == build_parallelism() == build_parallelism(128) == expected
+    assert len(session.hash_cpus()) == expected
+
+
+def test_explicit_build_budget_without_cpu_pool_keeps_requested_ceiling(monkeypatch):
+  monkeypatch.delenv("VECOPS_BUILD_CPU_LIST", raising=False)
+  monkeypatch.delenv("VECOPS_PRECOMPILE_CPU_LIST", raising=False)
+  monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
+  assert build_parallelism() == 1
+  assert build_parallelism(128) == 128
+
+
 @pytest.mark.parametrize("change", ["mmap", "shadow", "replace"])
 def test_session_revalidates_bytes_and_inventory_before_build(tmp_path, change):
   source = tmp_path / "a.h"
@@ -156,27 +179,47 @@ def test_native_batch_rejects_mid_build_edit_before_publication(tmp_path, monkey
   assert not list(compiler.cache_dir.rglob("*.so"))
 
 
-def test_ready_frontiers_share_cross_process_budget(tmp_path):
+@pytest.mark.parametrize("using_explicit_pool", [False, True])
+def test_ready_frontiers_share_cross_process_budget(tmp_path, monkeypatch, using_explicit_pool):
   import json
   import subprocess
   import sys
   from concurrent.futures import ThreadPoolExecutor
 
-  with BuildSession(parallelism=2, report_path=tmp_path / 'session.json') as session:
+  monkeypatch.delenv('VECOPS_BUILD_CPU_LIST', raising=False)
+  monkeypatch.delenv('VECOPS_PRECOMPILE_CPU_LIST', raising=False)
+  cpus = None
+  if using_explicit_pool:
+    cpus = sorted(os.sched_getaffinity(0))[:2] if hasattr(os, 'sched_getaffinity') else []
+    if len(cpus) < 2:
+      pytest.skip('two CPUs in the test process grant are required')
+    monkeypatch.setenv('VECOPS_PRECOMPILE_CPU_LIST', ','.join(map(str, cpus)))
+
+  with BuildSession(parallelism=128 if cpus else 2, report_path=tmp_path / 'session.json') as session:
+    assert session.parallelism == 2
+    environment = {**os.environ, **session.compiler_environment()}
+
     def run_command():
-      subprocess.run(session.launcher_command() + [sys.executable, '-c',
-          'import time; time.sleep(0.08)'], check=True)
+      subprocess.run(session.launcher_command() + [sys.executable, '-S', '-c',
+          'import time; time.sleep(0.1)'], env=environment, check=True)
+
     with ThreadPoolExecutor(max_workers=7) as pool:
       list(pool.map(lambda _: run_command(), range(7)))
   report = json.loads((tmp_path / 'session.json').read_text())
-  events = sorted([(c['started_ns'], 1) for c in report['compiler_commands']] +
-                  [(c['ended_ns'], -1) for c in report['compiler_commands']])
+  commands = report['compiler_commands']
+  events = sorted([(c['started_ns'], 1) for c in commands] +
+                  [(c['ended_ns'], -1) for c in commands])
   active = peak = 0
   for _, delta in events:
     active += delta
     peak = max(peak, active)
   assert peak == 2
-  assert len(report['compiler_commands']) == 7
+  assert len(commands) == 7
+  if cpus is not None:
+    assert set(command['assigned_cpu'] for command in commands) == set(cpus)
+    for cpu in cpus:
+      intervals = sorted((c['started_ns'], c['ended_ns']) for c in commands if c['assigned_cpu'] == cpu)
+      assert all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:]))
 
 
 def _standalone_launcher(tmp_path, *, jobs=2, active=True):

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Cold graph-placement handshake; repeated native replay never enters Python."""
-from dataclasses import asdict
 import json
 import hashlib
 from pathlib import Path
@@ -103,8 +102,7 @@ class RoutePlanner:
     key=json.dumps(rows,sort_keys=True)
     if key not in self._cache:
       if max((row['bytes'] for row in rows),default=0)<self.policy.get('relay_threshold_bytes',1<<20):
-        result={'source':'policy-threshold','quality':'reference',
-                'modes':[0]*len(self.compiler.topology.partitions)}
+        result={'source':'native-transfer-plan','quality':'reference','modes':None}
       elif kind=='borrowed-consumer' and (profile_key:=consumer_profile_key(rows)) in self.consumer_routes:
         result={'source':'empirical-consumer','quality':'measured',
                 'modes':list(self.consumer_routes[profile_key]),'profile_key':profile_key,
@@ -112,31 +110,17 @@ class RoutePlanner:
       elif kind=='borrowed-consumer':
         # Its fused consumer may have private writes/compute overlapping loads.
         # A plain AllGather-copy estimate cannot certify those differences.
-        result={'source':'flat','quality':'incomplete',
+        result={'source':'native-transfer-plan','quality':'incomplete',
                 'missing_facts':['fused consumer access/compute schedule is not described'],
-                'modes':[0]*len(self.compiler.topology.partitions)}
+                'modes':None}
       else:
-        sizes=[row['bytes'] for row in rows]
-        source=[row['inputs'][0] if len(row['inputs'])==1 else None for row in rows]
-        destinations=[]
-        for row in rows:
-          endpoints=row['outputs']
-          if kind=='all_gather' and len(endpoints)==self.size:
-            destinations.append(endpoints)
-          elif len(endpoints)==1 and endpoints[0] is not None and len(endpoints[0])==1:
-            destinations.append([endpoints[0]]*self.size)
-          else:
-            destinations.append([None]*self.size)
-        best,candidates=self.compiler.select(sizes,input_pools=source,output_pools=destinations,
-            minimum_gain=self.policy.get('minimum_gain',.05))
-        result={'source':'resource-model','selected':asdict(best),
-                'candidates':[asdict(candidate) for candidate in candidates],
-                'modes':list(best.modes),'synchronization':self.synchronization}
+        result={'source':'native-transfer-plan','quality':'reference','modes':None}
       self._cache[key]=result
     result=self._cache[key]
-    current=list(native.route_modes) or [0]*len(result['modes'])
-    if current!=result['modes']:
-      native.configure_route(result['modes'])
+    if result['modes'] is not None:
+      current=list(native.route_modes) or [0]*len(result['modes'])
+      if current!=result['modes']:
+        native.configure_route(result['modes'])
     self.records.append(result)
     return result
 

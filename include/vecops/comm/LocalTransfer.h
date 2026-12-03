@@ -1,0 +1,120 @@
+// SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace vecops::comm {
+
+class Communicator;
+struct SharedWorkspaceRange;
+enum class LocalTransferMethod;
+
+/** A publication range and one reader of it. Equal publication IDs for the
+ * same source describe the same snapshot and share its source backing.
+ * All ranks in the host-local communicator bind the same ordered descriptors. */
+struct LocalTransfer {
+  int source;
+  int destination;
+  std::size_t publication;
+  std::size_t bytes;
+};
+
+/** Host-local, per-range ready and last-reader receipts for a prepared plan.
+ * The compute caller copies or queues the DMA. A communication owner can
+ * advance DMA while other transports and dependencies continue to progress. */
+class LocalTransferSchedule {
+public:
+  enum class Step { pending, ready, compute };
+  struct CopyRange { void* destination; const void* source; std::size_t bytes; };
+
+  class CopyWave {
+  public:
+    void reserve(std::size_t ranges) { commands_.reserve(ranges); }
+    std::size_t size() const noexcept { return commands_.size(); }
+    void discard() noexcept { commands_.clear(); }
+    CopyRange range(std::size_t index) const noexcept {
+      const auto& item=commands_[index];
+      return {item.destination,item.source,item.bytes};
+    }
+  private:
+    friend class LocalTransferSchedule;
+    struct Command {
+      void* destination;
+      const void* source;
+      std::size_t bytes;
+      uint64_t* receipt;
+      uint64_t generation;
+    };
+    std::vector<Command> commands_;
+  };
+
+  class ProducerBindings {
+  public:
+    ~ProducerBindings();
+  private:
+    friend class LocalTransferSchedule;
+    struct State;
+    explicit ProducerBindings(std::unique_ptr<State>);
+    std::unique_ptr<State> state_;
+  };
+
+  ~LocalTransferSchedule();
+  /** Map one graph-owned complete producer range per source. The supplied
+   * slots are the same ordered static subset on every rank on this host.
+   * Peer mappings are read-only. Their owner may write a new invocation only
+   * after all local and transport readers of its prior invocation retired. */
+  std::shared_ptr<const ProducerBindings> bind_producers(
+      const std::vector<std::size_t>& slots,const SharedWorkspaceRange& local,
+      void* producer,std::size_t bytes);
+  /** Check a proposed producer pool against the allocation and mapping
+   * grants of participants in the same host-local route. */
+  bool accepts_producer_pool(const std::vector<std::size_t>& slots,const std::string& pool) const;
+  /** Serialize generation/receipt bookkeeping when several prepared
+   * invocations use this schedule. Never hold across payload execution. */
+  std::unique_lock<std::mutex> lock_generation();
+  uint64_t begin(std::shared_ptr<const ProducerBindings> producers = {});
+  /** A transport may write directly into this publication's backing when
+   * the prior generation's local readers are retired. Call publish only
+   * after that transport has finished writing. */
+  void* receive_target(std::size_t edge, uint64_t generation, bool hold = true);
+  /** A null wave permits only nonblocking owner transitions. A compute step
+   * becomes ready after the caller executes its wave. */
+  Step publish(std::size_t edge, uint64_t generation, const void* source, CopyWave*);
+  /** Queue a copy from a visible shared publication into its ingress output.
+   * The generation holds the source until this copy and all peer readers retire.
+   * Return false while the publication is still pending. */
+  bool materialize(std::size_t edge, uint64_t generation, void* destination, CopyWave&);
+  Step receive(std::size_t edge, uint64_t generation, void* destination,
+               LocalTransferMethod method, CopyWave*);
+  /** Run the reserved CPU copies on the compute team in one dispatch. The
+   * wave retains its receipts until the caller rejoins the readiness lock.
+   * Only one reserved wave per schedule may be executing. */
+  void copy(const CopyWave&);
+  /** Publish readiness and acknowledgments after the successful copy. */
+  void commit(CopyWave&) noexcept;
+  /** A read-only consumer may borrow the published address until acknowledge. */
+  const void* borrow(std::size_t edge, uint64_t generation) const;
+  void acknowledge(std::size_t edge, uint64_t generation);
+  bool retire(uint64_t generation);
+  bool cancel_unpublished(uint64_t generation);
+  void close();
+private:
+  struct State;
+  std::unique_ptr<State> state_;
+  explicit LocalTransferSchedule(std::unique_ptr<State>);
+  friend class Communicator;
+};
+
+/** Slot numbers in the same order as the caller's incident descriptors. */
+struct RankLocalTransfers {
+  std::shared_ptr<LocalTransferSchedule> schedule;
+  std::vector<std::size_t> slots;
+};
+
+} // namespace vecops::comm

@@ -36,11 +36,10 @@ class Policy:
     comm = data.get('communication', {})
     if not isinstance(comm, dict):
       raise ValueError('communication must be a TOML table')
-    supported = {'algorithm', 'initial_capacity_bytes', 'relay_threshold_bytes', 'chunk_bytes', 'small_copy', 'p2p_add',
+    supported = {'algorithm', 'initial_capacity_bytes', 'relay_threshold_bytes', 'chunk_bytes', 'small_copy',
                  'timeout_ms', 'calibration', 'copy_schedule', 'early_snapshot', 'minimum_gain',
                  'stage_us', 'sync_warmup', 'sync_rounds', 'sdma_min_bytes', 'sdma_min_strided_run_bytes',
-                 'sdma_cross_engine_only', 'sdma_numa_nodes', 'mpi_hybrid_min_bytes', 'mpi_hybrid_shm_workers',
-                 'mpi_compute_reduce_min_bytes', 'mpi_broadcast_relay',
+                 'sdma_cross_engine_only', 'sdma_numa_nodes',
                  'all_to_all'}
     if unknown := set(comm) - supported:
       raise ValueError(f'unsupported communication policy fields: {sorted(unknown)}')
@@ -58,22 +57,14 @@ class Policy:
     for key in ('initial_capacity_bytes', 'chunk_bytes', 'timeout_ms'):
       if key in comm and (type(comm[key]) is not int or comm[key] <= 0):
         raise ValueError(f'{key} must be a positive integer')
-    for key in ('small_copy', 'p2p_add'):
-      if key in comm:
-        band = comm[key]
-        if (not isinstance(band, dict) or set(band) != {'max_bytes', 'chunk_bytes'} or
-            any(type(value) is not int or value <= 0 for value in band.values())):
-          raise ValueError(f'{key} requires positive integer max_bytes and chunk_bytes')
-    for key in ('relay_threshold_bytes', 'sync_warmup', 'sdma_min_bytes', 'sdma_min_strided_run_bytes',
-                'mpi_hybrid_min_bytes', 'mpi_compute_reduce_min_bytes'):
+    if 'small_copy' in comm:
+      band = comm['small_copy']
+      if (not isinstance(band, dict) or set(band) != {'max_bytes', 'chunk_bytes'} or
+          any(type(value) is not int or value <= 0 for value in band.values())):
+        raise ValueError('small_copy requires positive integer max_bytes and chunk_bytes')
+    for key in ('relay_threshold_bytes', 'sync_warmup', 'sdma_min_bytes', 'sdma_min_strided_run_bytes'):
       if key in comm and (type(comm[key]) is not int or comm[key] < 0):
         raise ValueError(f'{key} must be a nonnegative integer')
-    if 'mpi_hybrid_shm_workers' in comm:
-      workers = comm['mpi_hybrid_shm_workers']
-      if type(workers) is not int or not 1 <= workers <= 0xffffffff:
-        raise ValueError('mpi_hybrid_shm_workers must be a positive 32-bit integer')
-      if not comm.get('mpi_hybrid_min_bytes'):
-        raise ValueError('mpi_hybrid_shm_workers requires a positive mpi_hybrid_min_bytes')
     if type(comm.get('sync_rounds', 7)) is not int or not 3 <= comm.get('sync_rounds', 7) <= 31:
       raise ValueError('sync_rounds must be an integer in [3,31]')
     if comm.get('sync_warmup', 3) > 31:
@@ -86,28 +77,6 @@ class Policy:
       raise ValueError('minimum_gain must be in [0,1)')
     if 'calibration' in comm and (not isinstance(comm['calibration'], str) or not comm['calibration']):
       raise ValueError('calibration must name a profile file')
-    if 'mpi_broadcast_relay' in comm:
-      route = comm['mpi_broadcast_relay']
-      if (not isinstance(route, dict) or set(route) != {'window', 'bands', 'layouts'} or
-          type(route['window']) is not int or not 1 <= route['window'] <= 64):
-        raise ValueError('MPI broadcast relay requires bands and a window in [1,64]')
-      layouts = route['layouts']
-      if (not isinstance(layouts, list) or not layouts or
-          any(not isinstance(layout, list) or len(layout) < 2 or
-              any(type(count) is not int or count <= 0 for count in layout)
-              for layout in layouts)):
-        raise ValueError('MPI broadcast relay requires calibrated per-host rank layouts')
-      bands = route['bands']
-      if not isinstance(bands, list) or not bands:
-        raise ValueError('MPI broadcast relay requires at least one band')
-      previous = 0
-      for band in bands:
-        if (not isinstance(band, dict) or set(band) != {'min_bytes', 'chunk_bytes'} or
-            any(type(v) is not int for v in band.values()) or
-            not previous < band['min_bytes'] <= (1 << 63) - 1 or
-            not 1 <= band['chunk_bytes'] <= (1 << 31) - 1):
-          raise ValueError('MPI broadcast relay requires increasing thresholds and valid chunk bytes')
-        previous = band['min_bytes']
     if 'all_to_all' in comm:
       tuning = comm['all_to_all']
       numeric = {'partition', 'min_remote_peers', 'min_lane_pressure', 'push_min_bytes',
@@ -155,7 +124,6 @@ class Options:
   threads: int = 0
   timeout_ms: int | None = None
   comm_cpu: int | None = None
-  _team_thread_limit: int = 0
 
   @classmethod
   def from_file(cls, path, **kwargs):

@@ -8,9 +8,9 @@
 #define VECOPS_RECORDABLE_KERNEL 1
 #include "vecops/Kernel.h"
 #include "vecops/execution/KernelPlan.h"
+#include "vecops/ops/ByteTransfer.h"
 #include "vecops/vec/Vec.h"
 #include <algorithm>
-#include <cstring>
 #include <cmath>
 #include <type_traits>
 
@@ -84,13 +84,13 @@ void __kernel__(execution::KernelBuilder& builder, auto a, auto b, auto output, 
             auto* destination = output.data() + destination_offset + first;
             const auto* source = a.data() + ao + first;
             if (destination != source)
-              std::memcpy(destination, source, (last - first) * sizeof(typename decltype(output)::ElementType));
+              ops::copy_bytes(destination, source, (last - first) * sizeof(typename decltype(output)::ElementType));
             return;
           }
           if (a.size(decltype(a)::Ndim - 1) == 1) {
             const auto* source = a.data() + ao;
             for (nint_t column = first; column < last; ++column)
-              std::memcpy(output.data() + destination_offset + column, source,
+              ops::copy_bytes(output.data() + destination_offset + column, source,
                           sizeof(typename decltype(output)::ElementType));
             return;
           }

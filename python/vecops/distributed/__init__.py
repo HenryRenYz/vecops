@@ -10,7 +10,7 @@ library is required. Transport progress is cooperative and ordered at wait().
 from contextlib import contextmanager
 
 from .config import Hints, Options, Policy
-from ._mpi_replay import MpiReplay
+from ._mpi_session import initialize_mpi
 from ._p2p_replay import compile_recv, compile_recv_into, compile_send
 
 
@@ -97,12 +97,14 @@ def _create(dist_options, pg_options=None):
   pool_threads = options.threads or int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads()))
   if pool_threads < 1:
     raise ValueError('vecops communication threads must be positive')
-  threads = min(pool_threads, options._team_thread_limit or pool_threads)
+  threads=pool_threads
   policy = platform.communication
   from .tuning import context, load_profile, runtime_signature
   from .compiler import rank_facts, CommunicationCompiler
   from ._shared_lowering import profile_manifest
   from ._progress import communication_cpu, progress_context
+  from ._mpi_session import collect_group_members
+  from ._transfer_topology import local_transfer_facts, transfer_model_inputs
   comm_cpu = communication_cpu(options.comm_cpu)
   try:
     shared_profile, shared_digest = profile_manifest()
@@ -121,21 +123,27 @@ def _create(dist_options, pg_options=None):
            'shared_page_measure':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE'),
            'shared_page_measure_kinds':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_KINDS'),
            'shared_page_filter':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_CASES')}
-  store.set(f'vecops/identity/{rank}', json.dumps(local))
-  members = [json.loads(store.get(f'vecops/identity/{r}').decode()) for r in range(size)]
-  if len({x['host'] for x in members}) != 1:
-    raise RuntimeError('vecops shared-memory backend requires one host; network transport is not enabled')
-  if size>1 and (any(x['capacity_authority'] is None for x in members)
-                 or len({x['capacity_authority'] for x in members})!=1):
-    raise ValueError('multi-process communication requires one shared MemoryRuntime capacity authority; '
-                     'configure the same job-local capacity_directory before init_process_group')
+  local['transfer'] = local_transfer_facts(comm_cpu, local['resources'])
+  members, local_exchange, remote = collect_group_members(dist_options, local)
+  if any(not member['host'] for member in members):
+    raise ValueError('VecOps host identity is required for every participant')
+  local_indices = [i for i, member in enumerate(members) if member['host'] == local['host']]
+  local_members = [members[i] for i in local_indices]
+  host_count = len({member['host'] for member in members})
+  if len(local_members)>1 and (any(x['capacity_authority'] is None for x in local_members)
+                 or len({x['capacity_authority'] for x in local_members})!=1):
+    raise ValueError('host-local ranks require one shared MemoryRuntime capacity authority; '
+                     'configure a job-local capacity_directory for those ranks')
+  locations, resources, paths = transfer_model_inputs(members)
+  if host_count > 1 and remote is None:
+    raise RuntimeError('a cross-host VecOps group requires its MPI session')
   if len({x['platform'] for x in members}) != 1:
     raise ValueError('vecops platform configurations differ across ranks')
   if len({x['binary'] for x in members}) != 1:
     raise ValueError('vecops communication binaries differ across ranks')
   if len({x['calibration'] for x in members}) != 1:
     raise ValueError('communication calibration enablement differs across ranks')
-  if len({x['payload_page'] for x in members}) != 1:
+  if len({x['payload_page'] for x in local_members}) != 1:
     raise ValueError('communication participants require a common runtime page quantum')
   if any(x['shared_page_error'] for x in members):
     raise ValueError('invalid shared-page profile: '+str([x['shared_page_error'] for x in members]))
@@ -147,9 +155,9 @@ def _create(dist_options, pg_options=None):
   if local['shared_page_measure'] is not None and (
       not local['shared_page_audit'] or local['shared_page_measure'] not in {'copy','source','destination'}):
     raise ValueError('shared-page calibration requires an audit path and copy, source or destination')
-  compiler=CommunicationCompiler([member['resources'] for member in members],
+  compiler=CommunicationCompiler([member['resources'] for member in local_members],
       stage_us=policy.get('stage_us'))
-  groups=list(range(size))
+  groups=list(range(len(local_members)))
   timeout = options.timeout_ms
   if timeout is None:
     timeout = int(policy.get('timeout_ms', dist_options.timeout.total_seconds()*1000))
@@ -171,10 +179,10 @@ def _create(dist_options, pg_options=None):
   sdma_configured = sdma_min_bytes != 0 and any(
       binding.backend == 'linux_sdma' and binding.object in runtime.view().executable_agents
       for binding in runtime.native.describe_bindings())
-  progress = progress_context(comm_cpu) if sdma_configured else None
-  chunk_overrides = {key: (band['max_bytes'], band['chunk_bytes'])
-                     for key in ('small_copy', 'p2p_add') if (band := policy.get(key)) is not None}
-  backend = extension.Backend(store, rank, size, timeout, threads,
+  progress = progress_context(comm_cpu) if sdma_configured or remote else None
+  band = policy.get('small_copy')
+  small_copy = None if band is None else (band['max_bytes'], band['chunk_bytes'])
+  backend = extension.Backend(local_exchange, rank, size, timeout, threads,
       pool_address, runtime.native.export_bridge(), payload_pool, groups,
       int(policy.get('initial_capacity_bytes', 1 << 20)),
       int(policy.get('relay_threshold_bytes', 1 << 20)),
@@ -185,22 +193,29 @@ def _create(dist_options, pg_options=None):
       sdma_min_bytes, policy.get('sdma_min_strided_run_bytes'),
       progress, policy.get('sdma_cross_engine_only', True),
       policy.get('sdma_numa_nodes', []), policy.get('all_to_all'),
-      **chunk_overrides)
+      locations=locations, resources=resources, paths=paths,
+      remote_transport=remote, minimum_gain=policy.get('minimum_gain', .05),
+      minimum_domain_traffic_bytes=(1 << 64)-1 if policy.get('algorithm') == 'flat' else
+          policy.get('relay_threshold_bytes', 1 << 20),
+      small_copy=small_copy)
   backend.payload_page=payload_page
-  from ._routing import install, for_backend
-  install(backend,compiler,store,rank,size,policy,authority=local["capacity_authority"],page=payload_page)
-  shared_planner=for_backend(backend)
-  shared_planner.shared_profile=shared_profile
-  shared_planner.shared_audit=local['shared_page_audit']
-  shared_planner.shared_measure=local['shared_page_measure']
-  shared_planner.shared_cases=tuple(filter(None,(local['shared_page_filter'] or '').split(',')))
-  shared_planner.shared_kinds=frozenset(filter(None,(local['shared_page_measure_kinds'] or '').split(',')))
+  if host_count == 1:
+    from ._routing import install, for_backend
+    install(backend,compiler,local_exchange,rank,size,policy,authority=local["capacity_authority"],page=payload_page)
+    backend.set_native_stage_cost(compiler.stage_us)
+    shared_planner=for_backend(backend)
+    shared_planner.shared_profile=shared_profile
+    shared_planner.shared_audit=local['shared_page_audit']
+    shared_planner.shared_measure=local['shared_page_measure']
+    shared_planner.shared_cases=tuple(filter(None,(local['shared_page_filter'] or '').split(',')))
+    shared_planner.shared_kinds=frozenset(filter(None,(local['shared_page_measure_kinds'] or '').split(',')))
   signature = context(platform, members, threads, extension.build_id)
   backend.tuning_context = json.dumps(signature, sort_keys=True)
   # Performance portability must not weaken this full live authority context.
   from .tuning import bind_profile_context, profile_context
-  bind_profile_context(backend,signature,runtime)
-  if profile := policy.get('calibration'):
+  if host_count == 1:
+    bind_profile_context(backend,signature,runtime)
+  if host_count == 1 and (profile := policy.get('calibration')):
     path = Path(profile).expanduser()
     if not path.is_absolute():
       path = Path(platform.path).parent/path
@@ -265,8 +280,9 @@ def prepare_point_to_point(max_payload_bytes, slots, *, group=None):
 def prepare_point_to_point_edges(edges, *, group=None, graph_payloads=False):
   """Pair ordered (source, destination, tag, byte count, dtype) descriptors.
 
-  Endpoints are group-relative. Preparation maps bounded snapshots on the two
-  endpoints. A prepared edge can be re-used after both requests complete.
+  Endpoints are group-relative. Ranks on each host prepare their local list
+  collectively. Preparation maps bounded snapshots on the two endpoints.
+  A prepared edge can be re-used after both requests complete.
   Enable graph payloads to bind producer and read-only consumer graphs.
   """
   backend(group).prepare_point_to_point_edges(list(edges), graph_payloads)
@@ -340,7 +356,7 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
       tape.native_operators.update(native_operators(group))
   ticket = None
   if (async_op and capture is not None and tape is not None
-      and kind in {'all_to_all', 'all_to_all_single', 'all_gather', 'all_gather_into_tensor', 'all_gatherv'}):
+      and kind in {'all_to_all', 'all_to_all_single', 'all_gather', 'all_gather_into_tensor', 'all_gatherv', 'scatter'}):
     from ._build import load
     if load().qualifies_deferred(handle):
       ticket = torch.ops.vecops_comm.start_publication.default(list(outputs), list(inputs), handle)
@@ -389,9 +405,24 @@ def broadcast_metadata(value, *, src=0, group=None):
   from ._routing import for_backend
 
   planner = for_backend(backend(group))
-  if planner is None:
-    raise RuntimeError('metadata broadcast requires a live communicator')
-  return planner.metadata.broadcast(value, src)
+  if planner is not None:
+    return planner.metadata.broadcast(value, src)
+  import json
+  import torch
+  import torch.distributed as dist
+  if type(src) is not int or not 0 <= src < dist.get_world_size(group):
+    raise ValueError('metadata source is outside the communicator')
+  root = src if group is None else dist.get_global_rank(group, src)
+  if dist.get_rank(group) == src:
+    encoded = bytearray(json.dumps(value).encode())
+    size = torch.tensor([len(encoded)], dtype=torch.int64)
+  else:
+    encoded = None
+    size = torch.empty(1, dtype=torch.int64)
+  dist.broadcast(size, src=root, group=group)
+  payload = torch.frombuffer(encoded, dtype=torch.uint8) if encoded is not None else torch.empty(size.item(), dtype=torch.uint8)
+  dist.broadcast(payload, src=root, group=group)
+  return json.loads(bytes(payload.numpy()))
 
 
 class Group:
@@ -482,7 +513,7 @@ def group(process_group=None):
   return Group(process_group)
 
 
-__all__ = ['Hints', 'MpiReplay', 'Options', 'Policy', 'all_gatherv_into_tensor', 'all_gatherv_to', 'backend',
+__all__ = ['Hints', 'initialize_mpi', 'Options', 'Policy', 'all_gatherv_into_tensor', 'all_gatherv_to', 'backend',
            'broadcast_metadata', 'group',
            'prepare_point_to_point', 'prepare_point_to_point_edges', 'compile_send', 'compile_recv', 'compile_recv_into',
            'send', 'recv',

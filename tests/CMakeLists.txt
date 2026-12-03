@@ -55,11 +55,11 @@ target_include_directories(VecopsCommunicationProgressTest PRIVATE "${VECOPS_SOU
 target_link_libraries(VecopsCommunicationProgressTest PRIVATE vecops::vecops)
 add_test(NAME VecopsCommunicationProgressTest COMMAND VecopsCommunicationProgressTest)
 set_tests_properties(VecopsCommunicationProgressTest PROPERTIES TIMEOUT 15)
-if(TARGET vecops::mpi)
+if(TARGET vecops_comm_mpi)
     find_package(MPI REQUIRED COMPONENTS CXX)
     add_executable(VecopsMpiExecutorTest comm/MpiExecutorTest.cpp)
     target_include_directories(VecopsMpiExecutorTest PRIVATE "${VECOPS_SOURCE_DIR}/src")
-    target_link_libraries(VecopsMpiExecutorTest PRIVATE vecops::mpi MPI::MPI_CXX)
+    target_link_libraries(VecopsMpiExecutorTest PRIVATE vecops_comm_mpi vecops::vecops MPI::MPI_CXX)
 endif()
 
 vecops_add_test(NAME TensorTest FILES tensor/TensorTest.cpp FOLDER tensor/tensor)
@@ -392,4 +392,10 @@ if(TARGET vecops::comm)
     set_target_properties(VecopsCommunicationTest PROPERTIES
         CXX_EXTENSIONS OFF FOLDER communication)
     add_test(NAME VecopsCommunicationTest COMMAND VecopsCommunicationTest)
+
+    add_executable(VecopsTransferPlanTest comm/TransferPlanTest.cpp)
+    target_link_libraries(VecopsTransferPlanTest PRIVATE vecops::comm)
+    set_target_properties(VecopsTransferPlanTest PROPERTIES
+        CXX_EXTENSIONS OFF FOLDER communication)
+    add_test(NAME VecopsTransferPlanTest COMMAND VecopsTransferPlanTest)
 endif()

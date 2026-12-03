@@ -58,6 +58,25 @@ typedef struct VecopsBufferOwnerV1 {
   void (*release)(void*);
 } VecopsBufferOwnerV1;
 
+/** A prepared control effect runs only on the thread that entered replay.
+ * PENDING permits another bounded poll; COMPLETE publishes the effect result.
+ * GRID publishes one prepared data grid. Every resident lane runs the
+ * associated run_lane exactly once before the caller steps again.
+ * A step owns control and raw-address bindings, never tensor payload work.
+ */
+typedef enum VecopsGraphActionStepV1 {
+  VECOPS_GRAPH_ACTION_PENDING = 0,
+  VECOPS_GRAPH_ACTION_COMPLETE = 1,
+  VECOPS_GRAPH_ACTION_GRID = 2,
+} VecopsGraphActionStepV1;
+#define VECOPS_GRAPH_ACTION_CAN_RUN_GRID 1u
+typedef struct VecopsPreparedGraphActionV1 {
+  uint32_t struct_size;
+  uint32_t abi_major;
+  int32_t (*step)(void* context, uint32_t* result, VecopsError* error);
+  uint32_t flags;
+} VecopsPreparedGraphActionV1;
+
 typedef struct VecopsPreparedKernelV1 {
   uint32_t struct_size;
   uint32_t abi_major;
@@ -97,6 +116,10 @@ typedef struct VecopsPreparedKernelV1 {
   uint32_t ends_with_team_join;
   int32_t (*run_lane_after_team_join)(void*, const VecopsTeamContextV1*, VecopsError*);
 
+  /** Optional caller-only resident graph effect. Bind/enter/leave stay shared
+   * with kernels, and bind may retain raw ranges through leave. A GRID
+   * effect keeps its published descriptors immutable until all lanes retire. */
+  const VecopsPreparedGraphActionV1* graph_action;
 } VecopsPreparedKernelV1;
 
 typedef struct VecopsKernelPlanDescriptorV1 {

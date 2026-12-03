@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Cold communication planning over opaque resource facts.
+"""Local topology discovery for empirical tuning and shared placement.
 
 The physical graph and rank grants come from MemoryRuntime.  Resource incidence,
-not hardware names, supplies possible nested rank partitions.  Cost schedules
-use the public memory model; they are offline projections of the participating
-ranks, never allocation or mapping permissions.  An incomplete, candidate-specific
-cost does not authorize replication.
+not hardware names, supplies possible nested rank partitions. Shared-placement
+costs use the public memory model and do not grant mapping permissions.
 """
 from __future__ import annotations
 
@@ -50,19 +48,6 @@ def rank_facts(runtime, pool, threads):
                     'access': _contract_value([edge for edge in view.graph.access if edge.agent in agents])}}
 
 
-def balanced_targets(partition, rank, sizes):
-  """Exactly the native executor's cold, byte-balanced ingress assignment."""
-  members = [r for r, group in enumerate(partition) if group == partition[rank]]
-  loads = dict.fromkeys(members, 0)
-  result = [-1] * len(partition)
-  for source, size in enumerate(sizes):
-    if partition[source] != partition[rank]:
-      selected = min(members, key=lambda member: (loads[member], member))
-      loads[selected] += size
-      result[source] = selected
-  return result
-
-
 def _canonical_partition(groups):
   labels = {}
   return tuple(labels.setdefault(group, len(labels)) for group in groups)
@@ -95,17 +80,6 @@ class RoutingTopology:
   partitions: tuple[tuple[int, ...], ...]
   quality: str
   missing_facts: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class RouteCandidate:
-  modes: tuple[int, ...]
-  service_us: float
-  stage_count: int
-  quality: str
-  comparison_complete: bool
-  missing_facts: tuple[str, ...] = ()
-  cancelled_common_terms: tuple[str, ...] = ()
 
 
 class CommunicationCompiler:
@@ -321,71 +295,3 @@ class CommunicationCompiler:
       raise ValueError('shared placement requires positive per-pool byte counts')
     count = sum(pool_bytes.values())
     return self._stage([(rank, pool_bytes, None, count) for rank in ranks], access_modes=('read',))
-
-  def estimate(self, sizes, modes, *, input_pools=None, output_pools=None):
-    size = len(self.members)
-    if len(sizes) != size or any(type(n) is not int or n < 0 or n >= 1 << 64 for n in sizes):
-      raise ValueError('one exact uint64 payload size per rank is required')
-    if tuple(modes) not in self.candidates():
-      raise ValueError('route does not belong to this resource topology')
-    if input_pools is None:
-      input_pools = [None] * size
-    if output_pools is None:
-      output_pools = [None] * size
-    if len(input_pools) != size or len(output_pools) != size:
-      raise ValueError('one observed input/output pool per rank is required')
-    pools = [member['payload_pool'] for member in self.members]
-    total, missing = self._stage([(rank, input_pools[rank], pools[rank], sizes[rank]) for rank in range(size)])
-    # Publisher inputs are a truly common, separate stage.  Missing source facts
-    # can be cancelled for candidate comparison; destination writes remain costed.
-    cancelled = tuple(f'publisher input read for rank {r}' for r in range(size) if input_pools[r] is None)
-    relevant = [item for item in missing if not item.startswith('unobserved read pool for rank ')]
-    origins = [list(range(size)) for _ in range(size)]
-    stages = 0
-    for partition, enabled in zip(self.topology.partitions, modes):
-      if not enabled:
-        continue
-      copies = []
-      for destination in range(size):
-        targets = balanced_targets(partition, destination, sizes)
-        for source in range(size):
-          if targets[source] >= 0:
-            origin, target = origins[destination][source], targets[source]
-            if destination == target and origin != target:
-              copies.append((destination, pools[origin], pools[target], sizes[source]))
-            origins[destination][source] = target
-      service, absent = self._stage(copies)
-      total += service
-      relevant.extend(absent)
-      stages += 1
-    def output(rank, source):
-      endpoint = output_pools[rank]
-      if isinstance(endpoint, (list, tuple)):
-        if len(endpoint) != size:
-          raise ValueError('output placement list needs one endpoint per source rank')
-        return endpoint[source]
-      return endpoint
-    service, absent = self._stage([(rank, pools[origins[rank][source]], output(rank, source), sizes[source])
-                                  for rank in range(size) for source in range(size)])
-    total += service
-    relevant.extend(absent)
-    if stages and self.stage_us is None:
-      relevant.append('unknown additional-stage synchronization cost')
-    elif stages:
-      total += stages * self.stage_us
-    relevant.extend(self.topology.missing_facts)
-    return RouteCandidate(tuple(modes), total, stages, 'incomplete' if relevant or cancelled else 'reference',
-                          not relevant,
-                          tuple(dict.fromkeys(relevant)), cancelled)
-
-  def select(self, sizes, *, input_pools=None, output_pools=None, minimum_gain=.05):
-    if not 0 <= minimum_gain < 1:
-      raise ValueError('minimum_gain must be in [0,1)')
-    candidates = tuple(self.estimate(sizes, modes, input_pools=input_pools, output_pools=output_pools)
-                       for modes in self.candidates())
-    baseline = candidates[0]
-    eligible = [candidate for candidate in candidates if candidate.comparison_complete]
-    best = min(eligible, key=lambda item: item.service_us, default=baseline)
-    if not baseline.comparison_complete or best.service_us >= baseline.service_us * (1-minimum_gain):
-      best = baseline
-    return best, candidates

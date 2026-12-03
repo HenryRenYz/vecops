@@ -67,6 +67,7 @@ _verified_gomp_handles: dict[str, tuple[Any, dict[str, int]]] = {}
 _workspace_observer_factory: Any = lambda: ctypes.c_void_p(None)
 _native_thread_pool: Any = None
 _replay_plan_providers: dict[str, Any] = {}
+_replay_action_pairs: dict[str, tuple[str, bool, Any]] = {}
 
 
 def register_replay_plan_provider(name, provider):
@@ -79,6 +80,21 @@ def register_replay_plan_provider(name, provider):
   if name in _replay_plan_providers and _replay_plan_providers[name] is not provider:
     raise ValueError('replay plan provider already registered: '+name)
   _replay_plan_providers[name] = provider
+
+
+def register_replay_action_pair(submit, await_, provider):
+  """Register a cold provider for a Tensor ticket submit/await pair.
+
+  Submit produces the capture ticket; await consumes it as its first argument.
+  The provider may return two prepared out-style plans sharing a native token.
+  Their runtime ABI does not allocate or dereference a ticket Tensor.
+  """
+  if submit == await_:
+    raise ValueError('graph action submit and await must have different operators')
+  pair = {submit:(submit,False,provider), await_:(submit,True,provider)}
+  if any(_replay_action_pairs.get(name,value) != value for name,value in pair.items()):
+    raise ValueError(f'conflicting graph action registration for {submit} and {await_}')
+  _replay_action_pairs.update(pair)
 
 
 def _workspace_observer_pointer() -> Any:

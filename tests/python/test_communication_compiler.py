@@ -5,14 +5,14 @@ from copy import deepcopy
 
 import pytest
 
-from vecops.distributed.compiler import CommunicationCompiler, balanced_targets
+from vecops.distributed.compiler import CommunicationCompiler
 
 
 @pytest.mark.parametrize('intervening, enabled', [
   ((), True),
   (('test_async::launch',), True),
   (('test_async::launch', 'test_async::wait'), False),
-  (('vecops_comm::mpi_start', 'vecops_comm::mpi_ready'), False),
+  (('vecops_comm::start_publication', 'vecops_comm::wait_publication'), False),
   (('vecops_comm::run',), False),
   (('_c10d_functional::wait_tensor',), False),
 ])
@@ -95,17 +95,10 @@ def facts():
           for rank in range(4)]
 
 
-def test_directed_resources_form_opaque_nested_partition_and_cost_real_writes():
-  compiler = CommunicationCompiler(facts(), stage_us=2)
+def test_directed_resources_form_opaque_nested_partition():
+  compiler = CommunicationCompiler(facts())
   assert compiler.topology.partitions == ((0, 0, 1, 1),)
-  best, candidates = compiler.select([1 << 20] * 4,
-    input_pools=[f'pool-{i}' for i in range(4)], output_pools=[f'pool-{i}' for i in range(4)])
-  assert best.modes == (1,)
-  assert best.service_us < candidates[0].service_us
-  assert best.stage_count == 1 and best.quality == 'reference'
-  # Replication reads each external source once per destination group, rather
-  # than once per final reader; it also writes the actual replica pool.
-  assert best.service_us > 2 * (1 << 20) / (1 << 30) * 1e6
+  assert compiler.candidates() == ((0,), (1,))
 
 
 def test_shared_read_cost_accounts_for_actual_readers_and_shared_services():
@@ -136,26 +129,13 @@ def test_renaming_and_vector_order_do_not_change_compiled_topology_or_cost():
   for member in renamed:
     for vector in member['graph'].values():
       vector.reverse()
-  left = CommunicationCompiler(original, stage_us=2)
-  right = CommunicationCompiler(renamed, stage_us=2)
+  left = CommunicationCompiler(original)
+  right = CommunicationCompiler(renamed)
   assert left.topology == right.topology
-  a = left.estimate([1000] * 4, (1,), output_pools=[f'pool-{i}' for i in range(4)])
-  b = right.estimate([1000] * 4, (1,), output_pools=[rename(f'pool-{i}') for i in range(4)])
-  assert a.service_us == pytest.approx(b.service_us)
-
-
-def test_unknown_consumer_writes_or_added_stage_cost_keeps_flat():
-  compiler = CommunicationCompiler(facts(), stage_us=2)
-  best, candidates = compiler.select([1 << 20] * 4)
-  assert best.modes == (0,)
-  assert all(case.quality == 'incomplete' for case in candidates)
-  assert any('unobserved write' in missing for missing in best.missing_facts)
-  assert best.cancelled_common_terms == tuple(f'publisher input read for rank {i}' for i in range(4))
-  compiler = CommunicationCompiler(facts())
-  pools = [f'pool-{i}' for i in range(4)]
-  best, candidates = compiler.select([1 << 20] * 4, output_pools=pools)
-  assert best.modes == (0,)
-  assert 'unknown additional-stage synchronization cost' in candidates[1].missing_facts
+  a, missing_a = left.estimate_shared_reads((1, 2), {'pool-0': 1000})
+  b, missing_b = right.estimate_shared_reads((1, 2), {rename('pool-0'): 1000})
+  assert not (missing_a or missing_b)
+  assert a == pytest.approx(b)
 
 
 def test_crossing_cuts_and_missing_rank_grants_do_not_invent_a_tree():
@@ -185,15 +165,9 @@ def test_partial_executor_assignment_and_unobserved_bandwidth_are_unknown():
   members = facts()
   for member in members:
     member['graph']['resources'][-1]['bandwidth'] = None
-  compiler = CommunicationCompiler(members, stage_us=2)
-  pools = [f'pool-{i}' for i in range(4)]
-  best, _ = compiler.select([10000] * 4, output_pools=pools)
-  assert best.modes == (0,) and best.quality == 'incomplete'
-
-
-def test_balanced_assignment_uses_real_bytes_and_noncontiguous_unequal_members():
-  assert balanced_targets([3, 8, 3, 3, 8], 0, [1, 20, 1, 1, 10]) == [-1, 0, -1, -1, 2]
-  assert balanced_targets([3, 8, 3, 3, 8], 1, [20, 1, 10, 5, 1]) == [1, -1, 4, 4, -1]
+  compiler = CommunicationCompiler(members)
+  _, missing = compiler.estimate_shared_reads((2, 3), {'pool-0': 10000})
+  assert any('bridge-reverse' in fact for fact in missing)
 
 
 def test_consumer_profile_exact_contract_does_not_accept_materialization_evidence():
@@ -229,11 +203,12 @@ def test_consumer_and_materialization_profiles_are_installed_separately(monkeypa
   from types import SimpleNamespace
   from vecops.distributed import _routing
   class Backend:
-    def configure_routes(self,routes):self.routes=routes
+    def configure_routes(self,routes,sums):self.routes,self.sums=routes,sums
   backend=Backend();planner=SimpleNamespace(consumer_routes={},_cache={'old':1})
   monkeypatch.setattr(_routing,'for_backend',lambda _:planner)
   _routing.install_profiles(backend,{'all_gather:layout':[1],'consumer/exact':[0]})
   assert backend.routes=={'all_gather:layout':[1]}
+  assert backend.sums=={}
   assert planner.consumer_routes=={'consumer/exact':[0]}
   assert planner._cache=={}
 
@@ -255,12 +230,9 @@ def test_laminar_fabric_preserves_intermediate_levels_and_unequal_branches():
         read_fabric=fabric,write_fabric=fabric,read_service=None,write_service=None,latency_ns=0.,
         bandwidth={'read':100.,'write':100.}))
   members=[dict(agents=[f'a{i}'],workers=1,payload_pool=f'p{i}',accessible_pools=[f'p{j}' for j in range(6)],graph=graph) for i in range(6)]
-  compiler=CommunicationCompiler(members,stage_us=1)
+  compiler=CommunicationCompiler(members)
   assert compiler.topology.partitions==partitions
-  assert len(compiler.candidates())==4
-  for modes in compiler.candidates():
-    estimate=compiler.estimate([100,200,300,400,500,600],modes,output_pools=[f'p{i}' for i in range(6)])
-    assert estimate.comparison_complete
+  assert compiler.candidates()==((0,0),(0,1),(1,0),(1,1))
 
 
 
@@ -278,15 +250,17 @@ def test_one_way_nontransitive_fabric_is_not_projected_into_a_hierarchy():
 
 def test_local_fabric_service_is_costed_without_becoming_a_rank_cut():
   members=facts()
+  before, missing_before=CommunicationCompiler(members).estimate_shared_reads((0,1),{'pool-0':1<<20})
   for member in members:
     graph=member['graph']
     graph['resources'].append(dict(id='front-service',rule='opaque',kind='bandwidth',sharing='shared',
                                   bandwidth=80.,read=None,write=None))
     for edge in graph['access']:edge['read_fabric'].append('front-service')
-  compiler=CommunicationCompiler(members,stage_us=1)
+  compiler=CommunicationCompiler(members)
   assert compiler.topology.partitions==((0,0,1,1),)
-  best,_=compiler.select([1<<20]*4,output_pools=[f'pool-{i}' for i in range(4)])
-  assert best.comparison_complete
+  elapsed, missing=compiler.estimate_shared_reads((0,1),{'pool-0':1<<20})
+  assert not (missing_before or missing)
+  assert elapsed > before
 
 
 def _fabric_members(paths):
@@ -345,8 +319,6 @@ def test_independent_branch_local_cuts_preserve_nested_order_and_membership(coar
     compiler=CommunicationCompiler(members,stage_us=1)
     assert compiler.topology.partitions==expected
     assert compiler.topology.quality=='reference'and len(compiler.candidates())==4
-    assert compiler.estimate([100+i for i in range(len(members))],(1,1),
-        output_pools=[f'p{i}'for i in range(len(members))]).comparison_complete
 
 
 def test_single_enclosing_domain_keeps_existing_eight_rank_partition():

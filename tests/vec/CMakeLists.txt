@@ -56,6 +56,9 @@ if(VECOPS_ARCH_FAMILY STREQUAL "ARM")
     endif()
 endif()
 
+vec_add_test(NAME VecByteTransferTest FILES vec/memory/ByteTransferTest.cpp
+    FOLDER vec/memory ARCH ${VEC_BASE_ARCH} LABELS vec)
+
 vec_add_test(NAME VecTagRepresentationTest FILES vec/core/TagRepresentationTest.cpp
     FOLDER vec/tag_representation ARCH ${VEC_BASE_ARCH} LABELS vec)
 vec_add_test(NAME VecOptionsTest FILES vec/core/OptionsTest.cpp

@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -19,11 +20,18 @@ namespace mm = memory::model;
 
 struct CopyEngine {
   size_t sdma_min_bytes=0;
-  std::unique_ptr<SdmaProgress> dma;
+  std::shared_ptr<SdmaProgress> dma;
   std::vector<DmaRegion> dma_regions;
   std::vector<int> dma_devices;
   const detail::CopyBackend* backend=&detail::copy_backend();
   bool dma_started=false;
+  static bool profile_phases() noexcept {
+    static const bool enabled=[] {
+      const auto* value=std::getenv("VECOPS_COMM_PROFILE_PHASES");
+      return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled;
+  }
   enum class DmaCompletion { immediate, deferred, cancelled };
   bool dma_placement(const void* address,size_t bytes,const Options& options,size_t page) const {
     if(options.sdma_numa_nodes.empty())return true;
@@ -125,20 +133,26 @@ struct CopyEngine {
   size_t prepare_batch(std::vector<Job>& jobs,const Options& options,Statistics& stats,size_t page) {
     size_t tasks=0;
     auto dma_rows_left=dma?dma->launch_window():0;
+    auto* profile=profile_phases() ? &stats : nullptr;
     if(dma)dma_regions.clear();
     for(auto& job:jobs) {
       const auto bytes=job.shape->bytes;
       job.tasks=0;
       if (!bytes) continue;
       stats.copy_bytes+=bytes;
-      if(dma_rows_left && try_dma(job,options,stats.sdma_device,page,dma_rows_left))continue;
+      if(dma_rows_left) {
+        if(try_dma(job,options,stats.sdma_device,page,dma_rows_left,profile))continue;
+      } else if(profile) {
+        if(dma) ++profile->profile_sdma_busy;
+        else ++profile->profile_sdma_no_channel;
+      }
       job.tasks=job.shape->cpu_tasks;
       tasks=add(tasks,job.tasks);
     }
     return tasks;
   }
   [[gnu::noinline]] bool try_dma(const Job& job,const Options& options,int device,
-                                size_t page,size_t& dma_rows_left) {
+                                size_t page,size_t& dma_rows_left,Statistics* profile) {
     const auto line_mask = platform::isolation().line_bytes - 1;
     const auto src=reinterpret_cast<uintptr_t>(job.source);
     const auto dst=reinterpret_cast<uintptr_t>(job.destination);
@@ -148,18 +162,38 @@ struct CopyEngine {
     const auto destination_extent=job.pack?bytes:shape.extent;
     // Aligned whole cache lines keep concurrently copied CPU/DMA spans
     // disjoint even at boundaries between adjacent jobs.
-    if(qualifies_dma_shape(shape,job.peer,options,device,dma_rows_left) && ((src|dst|run) & line_mask) == 0 &&
-        source_extent-1<=UINTPTR_MAX-src && destination_extent-1<=UINTPTR_MAX-dst &&
-        (src<dst ? dst-src>=source_extent : src-dst>=destination_extent) &&
-        dma_placement(job.source,source_extent,options,page) &&
-        dma_placement(job.destination,destination_extent,options,page)) {
-      const std::span<const size_t> strided = shape.offsets, packed;
-      dma_regions.push_back({job.destination,job.source,run,
-                             job.pack ? strided : packed, job.pack ? packed : strided});
-      dma_rows_left-=rows;
-      return true;
+    if(!qualifies_dma_shape(shape,job.peer,options,device,dma_rows_left)) {
+      if(profile) {
+        const auto minimum_run=options.sdma_min_strided_run_bytes.value_or(sdma_min_bytes);
+        if(bytes<sdma_min_bytes || run>UINT32_MAX || (rows>1 && (!minimum_run || run<minimum_run)))
+          ++profile->profile_sdma_size;
+        else if(!shape.dma_rows) ++profile->profile_sdma_alignment;
+        else if(rows>dma_rows_left) ++profile->profile_sdma_busy;
+        else ++profile->profile_sdma_affinity;
+      }
+      return false;
     }
-    return false;
+    if(((src|dst|run)&line_mask) || source_extent-1>UINTPTR_MAX-src || destination_extent-1>UINTPTR_MAX-dst ||
+        (src<dst ? dst-src<source_extent : src-dst<destination_extent)) {
+      if(profile) ++profile->profile_sdma_alignment;
+      return false;
+    }
+    const auto start=profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool placed=dma_placement(job.source,source_extent,options,page) &&
+        dma_placement(job.destination,destination_extent,options,page);
+    if(profile)
+      profile->profile_sdma_probe_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now()-start).count();
+    if(!placed) {
+      if(profile) ++profile->profile_sdma_residency;
+      return false;
+    }
+    const std::span<const size_t> strided = shape.offsets, packed;
+    dma_regions.push_back({job.destination,job.source,run,
+                           job.pack ? strided : packed, job.pack ? packed : strided});
+    dma_rows_left-=rows;
+    if(profile) ++profile->profile_sdma_submitted;
+    return true;
   }
   bool qualifies_dma_shape(const CopyShape& shape,int peer,const Options& options,int device,
                            size_t row_budget) const noexcept {

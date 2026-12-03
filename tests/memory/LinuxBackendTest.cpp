@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <fstream>
 #include <sstream>
@@ -257,6 +258,80 @@ TEST(LinuxPageStore, ExportImportCertifiesIdentityAndRetainsPagesAfterExporterRe
   auto* p = static_cast<unsigned char*>(take(mapped->data()));
   p[0] = 45;
   EXPECT_EQ(p[0], 45);
+}
+TEST(LinuxPageStore, WithdrawalRejectsImportedOwnersAndPreservesLiveMappings) {
+  auto os = store();
+  const auto q = quantum();
+  auto backing = take(os.allocate(request()));
+  auto owner_slice = take(os.slice(backing,q,q,"slice"));
+  auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
+  auto imported = take(os.import_backing(handle));
+  auto va = take(os.reserve(q,q));
+  auto alias = take(os.map(*va,imported,{q,0,q}));
+  auto* received = static_cast<unsigned char*>(take(alias->data()));
+  received[0] = 42;
+  EXPECT_FALSE(os.withdraw_export(*imported));
+  EXPECT_FALSE(os.withdraw_export(*owner_slice));
+  EXPECT_TRUE(os.import_backing(handle));
+  ASSERT_TRUE(os.withdraw_export(*backing));
+  EXPECT_TRUE(os.withdraw_export(*backing));
+  EXPECT_FALSE(os.import_backing(handle));
+  EXPECT_FALSE(backing->export_handle());
+  EXPECT_FALSE(owner_slice->export_handle());
+  auto owner_va = take(os.reserve(q,q));
+  auto owner_alias = take(os.map(*owner_va,owner_slice,{0,0,q}));
+  EXPECT_EQ(*static_cast<unsigned char*>(take(owner_alias->data())),42);
+  EXPECT_EQ(received[0],42);
+}
+TEST(LinuxPageStore, WithdrawalLeavesReplacementInodeIntact) {
+  auto os = store();
+  auto backing = take(os.allocate(request()));
+  auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
+  ASSERT_EQ(::shm_unlink(handle.name.c_str()),0);
+  const auto replacement=::shm_open(handle.name.c_str(),O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+  ASSERT_GE(replacement,0);
+  EXPECT_TRUE(os.withdraw_export(*backing));
+  backing.reset();
+  const auto still_named=::shm_open(handle.name.c_str(),O_RDONLY|O_CLOEXEC,0);
+  EXPECT_GE(still_named,0);
+  if (still_named>=0) ::close(still_named);
+  EXPECT_EQ(::shm_unlink(handle.name.c_str()),0);
+  ::close(replacement);
+}
+TEST(LinuxPageStore, WithdrawnExportLeavesNoNameAfterAbruptExit) {
+  int names[2];
+  ASSERT_EQ(::pipe(names),0);
+  const auto child=::fork();
+  ASSERT_GE(child,0);
+  std::array<char,128> name{};
+  if (child==0) {
+    ::close(names[0]);
+    try {
+      auto os = store();
+      auto backing = take(os.allocate(request()));
+      auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
+      if (handle.name.size()>=name.size() || !os.withdraw_export(*backing)) ::_exit(8);
+      std::copy(handle.name.begin(),handle.name.end(),name.begin());
+      if (::write(names[1],name.data(),name.size())!=static_cast<ssize_t>(name.size())) ::_exit(9);
+      ::_exit(0); // Bypass teardown with the backing and its owned fd live.
+    } catch (...) { ::_exit(10); }
+  }
+  ::close(names[1]);
+  const auto bytes=::read(names[0],name.data(),name.size());
+  ::close(names[0]);
+  int status=0;
+  ASSERT_EQ(::waitpid(child,&status,0),child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status),0);
+  ASSERT_EQ(bytes,static_cast<ssize_t>(name.size()));
+  const auto fd=::shm_open(name.data(),O_RDONLY|O_CLOEXEC,0);
+  EXPECT_EQ(fd,-1);
+  if (fd>=0) {
+    ::close(fd);
+    ::shm_unlink(name.data());
+  } else {
+    EXPECT_EQ(errno,ENOENT);
+  }
 }
 TEST(LinuxPageStore, SeparateProcessImportsWholeBackingAndMapsItsOwnOffsets) {
   auto os = store();

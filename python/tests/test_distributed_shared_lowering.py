@@ -120,12 +120,11 @@ def _worker(rank, directory):
         for route in ('copy','source'):
           planner.shared_measure = route
           progress = Mock(dedicated=True)
-          progress.cooperative_hook.return_value = (0, 0)
-          progress.run_replay.side_effect = lambda run, *args: run(*args)
+          progress.replay_hooks.return_value = (0, 0, 0, 0)
           with patch.object(_progress, '_context', progress):
             measured = compile_graph()
             assert torch.equal(measured(),expected)
-          progress.run_replay.assert_called_once()
+          progress.replay_hooks.assert_called_once_with(True)
           samples = [json.loads(line) for line in
               Path(f'{directory}/audit.samples.{os.getpid()}.jsonl').read_text().splitlines()]
           assert samples[-1]['route'] == route

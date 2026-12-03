@@ -7,7 +7,7 @@
 #include <ATen/ops/empty.h>
 #include <torch/csrc/utils/pybind.h>
 
-#include "vecops/comm/Communication.h"
+#include "DistributedPlan.h"
 
 #include <atomic>
 #include <mutex>
@@ -25,10 +25,17 @@ std::vector<vc::SharedWorkspaceRange> import_workspace(const std::vector<std::pa
 vc::Layout layout(const at::Tensor&);
 struct Ref {size_t argument,offset;};
 struct Queue;
+struct EagerReduction;
+std::shared_ptr<EagerReduction> prepare_eager_reduction(const struct Prepared&,const std::string&,uint32_t workers);
+bool reduction_owner_payload_qualified(const EagerReduction&) noexcept;
+void run_eager_reduction(EagerReduction&,void* output,const void* input,int reserved_tag);
 void drain_queue(const std::weak_ptr<Queue>&);
 void abort_queue(const std::weak_ptr<Queue>&) noexcept;
 struct Prepared {
   std::shared_ptr<vc::Plan> plan;
+  std::shared_ptr<DistributedPlan> distributed;
+  std::shared_ptr<EagerReduction> reduction;
+  std::weak_ptr<DistributedContext> context;
   vc::Specification specification;
   std::vector<Ref> in_refs,out_refs;
   std::vector<const void*> in_pointers;
@@ -38,11 +45,16 @@ struct Prepared {
   std::mutex mutex;
   std::weak_ptr<Queue> queue;
   int64_t id=0;
-  void execute(at::TensorList outputs,at::TensorList inputs) {
+  void execute(at::TensorList outputs,at::TensorList inputs,int reserved_tag=-1) {
     std::unique_lock lock(mutex,std::try_to_lock);
     TORCH_CHECK(lock.owns_lock(),"concurrent use of one prepared communication instance");
     bind_tensors(outputs,inputs);
-    plan->execute(out_pointers.data(),in_pointers.data());
+    if (specification.operation==vc::Operation::SumFloat32) {
+      if (reduction) run_eager_reduction(*reduction,out_pointers[0],in_pointers[0],reserved_tag);
+      return;
+    }
+    if (distributed) distributed->execute(out_pointers.data(),in_pointers.data());
+    else plan->execute(out_pointers.data(),in_pointers.data());
   }
   void bind_tensors(at::TensorList outputs,at::TensorList inputs) {
     TORCH_CHECK(inputs.size()==input_metadata.size() && outputs.size()==output_metadata.size(),"prepared communication arity changed");
@@ -66,14 +78,24 @@ struct Prepared {
   }
 };
 
+struct RemotePointToPoint {
+  enum class Lease { idle, writing, sending, receiving, reading };
+  std::weak_ptr<DistributedContext> owner;
+  at::Tensor buffer;
+  std::shared_ptr<RemoteRequest> work;
+  std::mutex mutex;
+  Lease lease=Lease::idle;
+  uint64_t generation;
+  std::chrono::steady_clock::time_point deadline;
+};
+
 struct PreparedPointToPoint {
   std::shared_ptr<vc::Communicator> communicator;
   vc::Communicator::PointToPointBinding binding;
   int64_t id;
   int peer,tag;
   bool sending;
-  const VecopsThreadPoolV1* producer_pool;
-  uint32_t add_lanes;
+  std::shared_ptr<RemotePointToPoint> remote;
 };
 
 // The pointer table never crosses the Python boundary. A synchronous native
@@ -123,7 +145,7 @@ struct PreparedConsumer {
     check(in,source_layout,source_type);check(out,destination_layout,destination_type);
     drain_queue(publication->queue);
     const void* input=in.const_data_ptr();
-    publication->plan->consume(&input,[&](const void* const* pointers,size_t count) {
+    const auto reader=[&](const void* const* pointers,size_t count) {
       static_assert(sizeof(void*)==sizeof(int64_t));
       auto* target=addresses.mutable_data_ptr<int64_t>();
       for(size_t peer=0;peer<count;++peer)
@@ -131,7 +153,9 @@ struct PreparedConsumer {
       stack.clear();stack.emplace_back(addresses);stack.emplace_back(out);
       for(auto v:specs)stack.emplace_back(v);
       operation.callBoxed(&stack);
-    });
+    };
+    if (publication->distributed) publication->distributed->consume(&input,reader);
+    else publication->plan->consume(&input,reader);
   }
 };
 
@@ -175,14 +199,10 @@ void close_exchange(int64_t id);
 void copy_exchange(int64_t id,bool push,uint32_t slot,at::Tensor tensor,uint64_t logical_site);
 void p2p_phase(int64_t id,int64_t phase,const at::Tensor& slot);
 void meta_p2p_phase(int64_t,int64_t,const at::Tensor&);
-void check_p2p_tensor(const at::Tensor& tensor);
-void p2p_copy(const at::Tensor& output,const at::Tensor& slot);
-void meta_p2p_copy(const at::Tensor&,const at::Tensor&);
-void p2p_send_add(int64_t id,at::Tensor slot,const at::Tensor& left,const at::Tensor& right);
-void p2p_recv_copy(int64_t id,const at::Tensor& slot,const at::Tensor& output);
 
 void register_backend(py::module_& module);
 void register_resident(py::module_& module);
+void register_reduction_resident(py::module_& module);
 
 } // namespace torch_bridge
 } // namespace vecops::comm
