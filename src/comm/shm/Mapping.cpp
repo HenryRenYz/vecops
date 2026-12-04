@@ -8,9 +8,11 @@ namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] shm {
 
 
-// Failure cannot certify remote quiescence. Keep the root receipts alive for
-// the process lifetime; authority crash inspection reports these conservatively.
+// Failure cannot certify remote quiescence. End publication while preserving
+// existing aliases and local backing until kernel-owned lifetime ends.
 void retain_unproven(std::vector<Root> roots,std::shared_ptr<mm::MemoryRuntime> runtime) {
+  for (const auto& root : roots)
+    if (root.backing) (void)root.backing->withdraw_export();
   struct Retained {std::vector<Root> roots;std::shared_ptr<mm::MemoryRuntime> runtime;};
   static auto* mutex=new std::mutex;
   static auto* records=new std::vector<Retained>;

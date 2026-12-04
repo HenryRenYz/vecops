@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CopyBatch.h"
+#include "Materialization.h"
 #include "SdmaProgress.h"
 #include "vecops/platform/Isolation.h"
 
@@ -23,6 +24,7 @@ struct CopyEngine {
   std::shared_ptr<SdmaProgress> dma;
   std::vector<DmaRegion> dma_regions;
   std::vector<int> dma_devices;
+  Materialization materialization;
   const detail::CopyBackend* backend=&detail::copy_backend();
   bool dma_started=false;
   static bool profile_phases() noexcept {
@@ -140,7 +142,9 @@ struct CopyEngine {
       job.tasks=0;
       if (!bytes) continue;
       stats.copy_bytes+=bytes;
-      if(dma_rows_left) {
+      if(job.method==LocalTransferMethod::cpu_copy) {
+        if(profile) ++profile->profile_sdma_cpu_choice;
+      } else if(dma_rows_left) {
         if(try_dma(job,options,stats.sdma_device,page,dma_rows_left,profile))continue;
       } else if(profile) {
         if(dma) ++profile->profile_sdma_busy;
@@ -188,6 +192,12 @@ struct CopyEngine {
       if(profile) ++profile->profile_sdma_residency;
       return false;
     }
+    if(rows==1 && job.method==LocalTransferMethod::native &&
+       materialization.choose(job.source_pool,job.destination,bytes,job.destination_pool)==
+           LocalTransferMethod::cpu_copy) {
+      if(profile)++profile->profile_sdma_cpu_choice;
+      return false;
+    }
     const std::span<const size_t> strided = shape.offsets, packed;
     dma_regions.push_back({job.destination,job.source,run,
                            job.pack ? strided : packed, job.pack ? packed : strided});
@@ -206,6 +216,7 @@ struct CopyEngine {
   }
   bool row_batch(std::vector<Job>& jobs,const std::vector<const void*>& sources,size_t rows,size_t stride,const Options& options,Statistics& stats,const VecopsThreadPoolV1* executor) {
     if(!options.row_owned_copy || !rows || jobs.size()<2)return false;
+    if(dma && std::ranges::any_of(jobs,[](const Job& job){return job.method==LocalTransferMethod::sdma;}))return false;
     const size_t run=jobs.front().shape->run;
     auto* first=jobs.front().destination;
     for(size_t peer=0;peer<jobs.size();++peer)

@@ -13,9 +13,8 @@ using namespace shm;
 
 Communicator::State::~State() {
     if(!closed && payload) {
-      for(auto& slot:p2p.message_slots)
-        if(slot.busy)eager.roots.push_back(std::move(slot.root));
-      for(auto& root:p2p.dynamic_message_roots)eager.roots.push_back(std::move(root));
+      if(p2p.eager_root.backing)eager.roots.push_back(std::move(p2p.eager_root));
+      for(auto& message:p2p.dynamic_message_roots)eager.roots.push_back(std::move(message.root));
       for(auto& [edge,message]:p2p.paired_messages)if(message.root.allocation)
         eager.roots.push_back(std::move(message.root));
       for(auto& [epoch,root]:eager.retired_roots){(void)epoch;eager.roots.push_back(std::move(root));}
@@ -100,6 +99,7 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
     if(s->transfers.dma) {
       s->stats.sdma_device=s->transfers.dma->device();
       s->transfers.dma_regions.reserve(max_ranks);
+      s->transfers.materialization.bind(*s->payload->runtime,s->payload->view,s->stats.sdma_device);
     }
   }
   const auto isolation = platform::isolation();
@@ -110,8 +110,9 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
       isolation.line_bytes < sizeof(Header::Publication))
     throw std::invalid_argument("invalid shared communication control geometry");
   s->barrier_plan=rank_barrier_plan(s->options,size,alignof(barriers::Epoch),s->control_stride);
-  auto geometry = "vecops-control/3:" + std::to_string(s->control_stride) + ":" +
-                  std::to_string(s->barrier_plan->lane_bytes());
+  auto geometry = "vecops-control/5:" + std::to_string(s->control_stride) + ":" +
+                  std::to_string(s->barrier_plan->lane_bytes()) + ":" +
+                  std::to_string(s->options.eager_point_to_point);
   for(const auto& level:s->options.replica_levels) {
     geometry += ";";
     for(auto group:level) geometry += std::to_string(group) + ",";
@@ -182,6 +183,11 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
   s->reserve(std::max<size_t>(1,s->options.initial_capacity));
   exchange("allocated");
   for(auto& peer:s->peers)peer.map_data(*s->payload,load(&peer.header.publication().capacity),size+1);
+  if(size>1 && s->options.eager_point_to_point) {
+    const auto control=s->paired_message_offset();
+    const auto small=std::max(s->payload->base_page,control+size_t{256})-control;
+    s->prepare_eager_messages(4,small,1,256 << 10);
+  }
   return std::shared_ptr<Communicator>(new Communicator(std::move(s)));
 }
 
@@ -258,17 +264,22 @@ bool Communicator::provision_registered_capacity(bool allow_growth) {
   }catch(...){abort();throw;}
 }
 bool Communicator::preparation_consensus(bool local_success) {
+  return preparation_consensus(local_success,0);
+}
+bool Communicator::preparation_consensus(bool local_success,uint64_t signature) {
   auto& c=*state_;
   std::lock_guard lock(c.mutex);
   const auto prefix="vecops-preparation/v1/"+std::to_string(++c.preparation_epoch)+"/";
+  const auto stage=prefix+std::to_string(signature)+"/";
   try {
     const bool stopped=c.closed || load(&c.peers[c.rank].header.termination().stopped) || load(&c.peers[c.rank].header.termination().aborted);
-    const auto values=c.exchange(prefix+(stopped?"error:communicator stopped":(local_success?"true":"false")));
+    const auto values=c.exchange(stopped ? prefix+"error:communicator stopped" : stage+(local_success?"true":"false"));
     if(values.size()!=static_cast<size_t>(c.size))throw std::runtime_error("invalid preparation consensus exchange");
     bool result=true;
     for(const auto& value:values) {
-      if(value==prefix+"false")result=false;
-      else if(value!=prefix+"true")throw std::runtime_error("vecops preparation consensus failure or order mismatch: "+value);
+      if (!value.starts_with(prefix) || (!value.ends_with("/true") && !value.ends_with("/false")))
+        throw std::runtime_error("vecops preparation consensus failure or order mismatch: "+value);
+      result &= value==stage+"true";
     }
     return result;
   }catch(...){abort();throw;}
@@ -289,7 +300,6 @@ void Communicator::close() {
   auto& c=*state_;
   std::lock_guard lock(c.mutex);
   if(c.closed)return;
-  if(c.collective.pending)throw std::runtime_error("cannot close with an incomplete collective publication");
   if(c.p2p.messages_pending)throw std::runtime_error("cannot close with incomplete point-to-point work");
   // The embedding drains its submission queue before this cold operation.
   for(auto& weak:c.exchanges)if(auto exchange=weak.lock())exchange->close();
@@ -298,11 +308,12 @@ void Communicator::close() {
     message.read_window.reset();
     message.window.reset();
   }
+  c.p2p.eager_sources.clear();
   for(auto& peer:c.peers){peer.window.reset();peer.data=nullptr;peer.mapped=0;}
   store(&c.peers[c.rank].header.termination().stopped,1);
   c.collective.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(c.options.timeout_ms);
   for(auto& peer:c.peers)wait_stopped(&peer.header.termination().stopped,c.collective.deadline);
-  c.eager.retired_roots.clear();c.eager.roots.clear();c.p2p.message_slots.clear();c.p2p.dynamic_message_roots.clear();
+  c.eager.retired_roots.clear();c.eager.roots.clear();c.p2p.eager_root={};c.p2p.dynamic_message_roots.clear();
   c.p2p.paired_messages.clear();c.closed=true;
 }
 

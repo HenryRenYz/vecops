@@ -89,6 +89,9 @@ struct TransferCostModel {
   // plans use per-edge readiness instead and leave this disabled.
   bool native_barriers = false;
   std::optional<double> native_stage_us;
+  // Per-rank authoritative staging pools, used when an operation can prove
+  // that both the publication and the alternative local copy use staging.
+  std::vector<std::string> staging_pools;
 };
 
 struct TransferPlan {

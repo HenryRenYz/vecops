@@ -15,6 +15,7 @@
   "private_headers": [
     "src/comm/collective/CopyBatch.h",
     "src/comm/collective/CopyEngine.h",
+    "src/comm/collective/Materialization.h",
     "src/comm/collective/Plan.h",
     "src/comm/collective/Reduction.h",
     "src/comm/collective/Schedules.h",

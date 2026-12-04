@@ -28,10 +28,6 @@ CollectiveWorkspace::State::~State() {
       retain_unproven(std::move(roots),owner->state_->payload->runtime);
   }
 CollectiveWorkspace::CollectiveWorkspace(std::unique_ptr<State> state):state_(std::move(state)) {}
-bool CollectiveWorkspace::deferred_publication(size_t site) const {
-  return state_->sites.at(site).deferred;
-}
-
 CollectiveWorkspace::~CollectiveWorkspace() {
   auto& s=*state_;
   if(!s.live || s.roots.empty())return;
@@ -51,8 +47,6 @@ void CollectiveWorkspace::close() {
   if(!s.live || s.roots.empty())return;
   {
     std::lock_guard stopped(s.owner->state_->mutex);
-    if(s.owner->state_->collective.pending)
-      throw std::runtime_error("cannot close graph workspace with an incomplete collective publication");
     s.unbind_local();
   }
   s.finish_unbinding();
@@ -128,13 +122,15 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
       site.logical_site=input.logical_site;
       site.descriptor=input.plan->state_->descriptor_id;
       site.push_waves=!input.plan->state_->all_to_all.push_waves.empty();
-      site.deferred=input.defer_publication;
       site.primary.resize(c.size);
       site.relays.resize(c.size);
+      if(c.transfers.materialization.uses_calibration()) {
+        site.primary_pools.resize(c.size);
+        site.relay_pools.resize(c.size);
+      }
       site.inbox_offsets.resize(c.size);
       append(site.logical_site);
       append(site.descriptor);
-      append(uint8_t(site.deferred));
       append(static_cast<size_t>(std::ranges::count_if(sizes,[](size_t bytes){return bytes!=0;})));
       for(size_t segment=0;segment<sizes.size();++segment) {
         const auto& range=input.ranges[segment];
@@ -171,11 +167,9 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
       for(auto& site:scope->sites) {
         uint64_t logical_site=0;
         size_t descriptor_id=0,segments=0;
-        uint8_t deferred=0;
-        read(message,logical_site);read(message,descriptor_id);read(message,deferred);read(message,segments);
-        if(logical_site!=site.logical_site || deferred>1 || !segments || segments>static_cast<size_t>(c.size+1))
+        read(message,logical_site);read(message,descriptor_id);read(message,segments);
+        if(logical_site!=site.logical_site || !segments || segments>static_cast<size_t>(c.size+1))
           throw std::invalid_argument("graph workspace site order differs across ranks");
-        site.deferred &= deferred!=0;
         const auto& own=*descriptor(c.peers[c.rank].header,site.descriptor);
         const auto& remote=*descriptor(c.peers[rank].header,descriptor_id);
         validate_descriptor(own,remote,c.rank,rank);
@@ -189,6 +183,14 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
           if(segment>static_cast<size_t>(c.size) || (j==0)!=(segment==0))
             throw std::invalid_argument("invalid graph workspace segment index");
           if(!segment)site.same_payload_pool &= wire_text(wire.pool,sizeof(wire.pool))==c.payload->pool;
+          if(!site.primary_pools.empty()) {
+            auto pool=wire_text(wire.pool,sizeof(wire.pool));
+            if(segment) {
+              auto& pools=site.relay_pools[rank];
+              if(pools.empty())pools.resize(c.size);
+              pools[segment-1]=std::move(pool);
+            } else site.primary_pools[rank]=std::move(pool);
+          }
           auto& relays=site.relays[rank];
           if(segment && relays.empty())relays.resize(c.size);
           auto& address=segment?relays[segment-1]:site.primary[rank];

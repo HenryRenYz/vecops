@@ -5,6 +5,7 @@
 #include "vecops/comm/Progress.h"
 #include "vecops/memory/details/LinuxSdmaCopy.h"
 #include "vecops/platform/Isolation.h"
+#include "vecops/runtime/detail/AtomicWait.h"
 #include "vecops/runtime/detail/ControlSlots.h"
 
 #include <algorithm>
@@ -47,6 +48,7 @@ class SdmaProgress final : public ProgressSource {
   using DmaSpan = memory::model::details::DmaSpan;
   using Driver = memory::model::details::SdmaCopy;
   enum class Status { idle, pending, completed, unavailable, unsafe };
+  using BatchStatus = runtime::detail::AtomicWaitEnum32<Status>;
 
 public:
   class Batch {
@@ -69,10 +71,10 @@ public:
       status().store(Status::idle, std::memory_order_relaxed);
     }
 
-    std::atomic<Status>& status() noexcept { return control_.get<0>(); }
+    BatchStatus& status() noexcept { return control_.get<0>(); }
 
     const SdmaProgress* channel_;
-    runtime::detail::ControlSlots<std::atomic<Status>> control_;
+    runtime::detail::ControlSlots<BatchStatus> control_;
     std::span<const DmaRegion> regions_;
     Clock::time_point deadline_;
     std::shared_ptr<void> lifetime_;

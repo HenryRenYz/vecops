@@ -100,9 +100,15 @@ public:
   void commit(CopyWave&) noexcept;
   /** A read-only consumer may borrow the published address until acknowledge. */
   const void* borrow(std::size_t edge, uint64_t generation) const;
-  void acknowledge(std::size_t edge, uint64_t generation);
+  /** Retire a reader; a graph materialization also records its copied bytes. */
+  void acknowledge(std::size_t edge, uint64_t generation, bool materialized = false);
   bool retire(uint64_t generation);
   bool cancel_unpublished(uint64_t generation);
+  /** Reject new work after a member aborts or stops. */
+  void check_running() const;
+  /** Join this generation's submitted device work after cancellation. The
+   * generation and its shared backing remain retained without reader ACKs. */
+  void stop_device_access(uint64_t generation) noexcept;
   void close();
 private:
   struct State;

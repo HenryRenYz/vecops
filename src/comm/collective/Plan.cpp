@@ -149,12 +149,12 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
 
 const Specification& Plan::specification()const noexcept{return state_->spec;}
 void Plan::execute(void* const* outputs,const void* const* inputs) {
-  execute_impl<RunPhase::synchronous>(outputs,inputs,nullptr);
+  execute_impl(outputs,inputs,nullptr);
 }
 void Plan::consume(const void* const* inputs,const Consumer& consumer) {
   if(state_->spec.operation!=Operation::AllGather || !consumer)
     throw std::invalid_argument("a borrowed consumer requires AllGather and a callback");
-  execute_impl<RunPhase::synchronous>(nullptr,inputs,&consumer);
+  execute_impl(nullptr,inputs,&consumer);
 }
 const VecopsThreadPoolV1* Plan::thread_pool()const noexcept{return state_->owner->state_->executor;}
 uint32_t Plan::workers()const noexcept{return state_->owner->state_->options.threads;}
@@ -170,98 +170,19 @@ void Plan::execute_on_team(void* const* outputs,const void* const* inputs,
   validate_team(team);
   if(consumer && (state_->spec.operation!=Operation::AllGather || !*consumer))
     throw std::invalid_argument("a team consumer requires AllGather and a callback");
-  execute_impl<RunPhase::synchronous>(outputs,inputs,nullptr,&team,consumer,logical_site,workspace,workspace_site);
+  execute_impl(outputs,inputs,nullptr,&team,consumer,logical_site,workspace,workspace_site);
 }
 
-std::unique_ptr<Plan::Deferred> Plan::prepare_deferred(std::shared_ptr<CollectiveWorkspace> workspace,
-    size_t workspace_site,uint64_t logical_site) {
-  const auto op=state_->spec.operation;
-  if(op!=Operation::AllToAll && op!=Operation::AllGather && op!=Operation::Broadcast)
-    throw std::invalid_argument("split publication requires a materialized copy collective");
-  if(!workspace || workspace->state_->owner!=state_->owner || !logical_site)
-    throw std::invalid_argument("split publication requires a matching graph workspace");
-  const auto& site=workspace->state_->sites.at(workspace_site);
-  if(site.descriptor!=state_->descriptor_id || site.logical_site!=logical_site)
-    throw std::invalid_argument("split publication requires the bound plan and logical site");
-  return std::unique_ptr<Deferred>(new Deferred(shared_from_this(),std::move(workspace),workspace_site,logical_site));
-}
-
-bool Plan::qualifies_deferred_publication() const {
-  const auto& p=*state_;
-  auto& group=*p.owner->state_;
-  const auto& copy=group.transfers;
-  std::lock_guard lock(group.mutex);
-  if(!copy.dma)return false;
-  const auto budget=copy.dma->launch_window();
-  auto eligible=[&](const CopyShape& shape,int peer) {
-    return copy.qualifies_dma_shape(shape,peer,group.options,group.stats.sdma_device,budget);
-  };
-  if(p.spec.operation==Operation::AllToAll) {
-    for(size_t peer=0;peer<p.inputs.size();++peer)
-      if(eligible(p.inputs[peer],peer))return true;
-  } else if(p.spec.operation==Operation::AllGather) {
-    // Small interleaved rows can use the resident, row-owned CPU kernel.
-    if(group.options.row_owned_copy && p.interleaved_rows && !p.packed_row_alignment)return false;
-    for(size_t source=0;source<p.outputs.size();++source) {
-      int publisher=static_cast<int>(source);
-      for(size_t level=0;level<p.relay_targets.size();++level)
-        if(p.copy_levels[level] && p.relay_targets[level][source]>=0)
-          publisher=p.relay_targets[level][source];
-      if(p.spec.gather_route) publisher=p.native_readers[source].publisher;
-      if(eligible(p.outputs[source],publisher))return true;
-    }
-  }
-  return false;
-}
-
-Plan::Deferred::Deferred(std::shared_ptr<Plan> plan,std::shared_ptr<CollectiveWorkspace> workspace,
-    size_t workspace_site,uint64_t logical_site)
-    :plan_(std::move(plan)),workspace_(std::move(workspace)),outputs_(plan_->state_->outputs.size()),
-     workspace_site_(workspace_site),logical_site_(logical_site) {}
-
-Plan::Deferred::~Deferred() { cancel(); }
-
-void Plan::Deferred::start_on_team(void* const* outputs,const void* const* inputs,
-    const VecopsTeamContextV1& team,const std::shared_ptr<const void>& payload_owner) {
-  validate_team(team);
-  if(!payload_owner)throw std::invalid_argument("split collective publication must retain its payload");
-  plan_->execute_impl<RunPhase::publish>(outputs,inputs,nullptr,&team,nullptr,logical_site_,
-      workspace_.get(),workspace_site_,this,&payload_owner);
-}
-
-void Plan::Deferred::wait_on_team(const VecopsTeamContextV1& team) {
-  validate_team(team);
-  plan_->execute_impl<RunPhase::complete>(outputs_.data(),nullptr,nullptr,&team,nullptr,logical_site_,
-      workspace_.get(),workspace_site_,this);
-}
-
-void Plan::Deferred::cancel() noexcept {
-  const auto& owner=plan_->state_->owner;
-  auto& c=*owner->state_;
-  std::unique_lock lock(c.mutex);
-  if(c.collective.pending!=this)return;
-  owner->abort();
-  c.transfers.cancel_dma(c.stats,c.peers[c.rank].header);
-  c.collective.pending=nullptr;
-  auto payload=std::move(payload_owner_);
-  lock.unlock();
-}
-
-template<Plan::RunPhase run_phase>
 void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Consumer* consumer,
     const VecopsTeamContextV1* team,const TeamConsumer* team_consumer,uint64_t logical_site,
-    const CollectiveWorkspace* workspace,size_t workspace_site,Deferred* deferred,
-    const std::shared_ptr<const void>* payload_owner) {
+    const CollectiveWorkspace* workspace,size_t workspace_site) {
   auto& p=*state_; auto& c=*p.owner->state_;
   const uint32_t lane=team?team->worker_id:0;
   const bool borrowed=consumer || team_consumer;
   if(borrowed && !p.spec.gather_receivers.empty())
     throw std::invalid_argument("directed gather requires materialized outputs");
   const auto op=p.spec.operation; const int rank=c.rank,size=c.size;
-  // AllToAll pushes from private inputs into peer inboxes. AllGather reads
-  // the already-published peer/replica pages into its final destination.
-  const bool split_after_send=op==Operation::AllToAll;
-  const bool can_copy_locally=run_phase==RunPhase::synchronous && split_after_send && size==1;
+  const bool can_copy_locally=op==Operation::AllToAll && size==1;
   const auto* graph=workspace?workspace->state_.get():nullptr;
   const auto* site=graph?&graph->sites.at(workspace_site):nullptr;
   const auto generation=graph?graph->generation:0;
@@ -270,6 +191,12 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
     if(site)return segment?site->relays[peer][segment-1]:site->primary[peer];
     return c.peers[peer].data+(segment?segment*load(&c.peers[peer].header.publication().capacity):0);
   };
+  const auto pool=[&](int peer,size_t segment)->std::string_view {
+    if(!c.transfers.materialization.uses_calibration())return {};
+    if(site)return segment?site->relay_pools[peer][segment-1]:site->primary_pools[peer];
+    const auto& wire=payloads(c.peers[peer].header)[segment];
+    return {wire.pool,strnlen(wire.pool,sizeof(wire.pool))};
+  };
   const bool early_snapshot=c.options.early_snapshot && op==Operation::AllGather;
   // Record the protocol lane's boundaries inside the existing dependencies.
   // Keep diagnostic I/O outside the communicator lock and all team barriers.
@@ -277,7 +204,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
     const char* value = std::getenv("VECOPS_COMM_PROFILE_PHASES");
     return value && std::strcmp(value, "1") == 0;
   }();
-  const bool record_phases = run_phase==RunPhase::synchronous && phase_profile && lane == 0 && op != Operation::Barrier;
+  const bool record_phases = phase_profile && lane == 0 && op != Operation::Barrier;
   enum class Phase {
     Enter, Arrived, ArrivalsChecked, Ready, ReadyChecked, RelaysDone,
     ReceivePrepared, Done, Count
@@ -303,7 +230,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
   // lanes wait on the local generation, never all polling remote cache lines.
   auto control=[&](auto&& work){if(lane==0)work();sync();};
   auto prepare_copy=[&]{if(team)p.team_tasks=c.transfers.prepare_batch(p.jobs,c.options,c.stats,c.payload->base_page);};
-  auto copy=[&](unsigned copy_lanes=0,bool defer_dma=false) {
+  auto copy=[&](unsigned copy_lanes=0) {
     if(!team){c.transfers.batch(p.jobs,copy_lanes,c.options,c.stats,c.payload->base_page,c.executor,c.collective.deadline,own);return;}
     const uint32_t lanes=std::min<size_t>({copy_lanes?copy_lanes:c.options.threads,team->worker_count,p.team_tasks});
     if(lane==0)c.transfers.start_dma(c.collective.deadline);
@@ -313,7 +240,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
       Batch b{&p.jobs,p.team_tasks,c.transfers.backend,site?c.control_stride:1};
       Batch::work(&b,lane,lanes);
     }
-    if(lane==0 && !defer_dma)c.transfers.finish_dma(c.stats,own);
+    if(lane==0)c.transfers.finish_dma(c.stats,own);
     sync();
   };
   // AllGather's source snapshot touches only its own private publication
@@ -347,86 +274,66 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         c.peers[peer].map_data(*c.payload,load(&h.publication().capacity),size+1);
       }
   };
-  std::shared_ptr<const void> retired_payload;
   try {
-    if constexpr(run_phase!=RunPhase::complete) {
-      control([&] {
-        lock.lock();
-        if(c.collective.pending)throw std::runtime_error("previous collective publication has not completed");
-        if (record_phases) copy_start = c.stats.copy_bytes;
-        if(c.closed || load(&own.termination().stopped))throw std::runtime_error("vecops communicator is closed");
-        if(load(&own.termination().aborted)) throw std::runtime_error("vecops communicator is aborted");
-        if(site && (graph->owner.get()!=p.owner.get() || site->descriptor!=p.descriptor_id ||
-                    site->logical_site!=logical_site || load(graph->stops[rank].word)))
-          throw std::runtime_error("invalid or closed graph collective workspace");
-        if constexpr(run_phase==RunPhase::publish) {
-          std::copy_n(outputs,deferred->outputs_.size(),deferred->outputs_.begin());
-          deferred->payload_owner_=*payload_owner;
-          c.collective.pending=deferred;
-        }
-        c.collective.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(c.options.timeout_ms);
-        p.team_epoch=++c.collective.epoch;
-        if (record_phases) profile_epoch = p.team_epoch;
-        // A graph only reuses a staged span within its communicator domain.
-        // Every previous local reader joins before this rank arrives, and
-        // every writer waits for all arrivals. An early snapshot can write
-        // before the arrivals are checked, so it keeps the completion fence.
-        if((!site && !graph_barrier) || c.options.early_snapshot) {
-          for(auto& peer:c.peers)c.wait(&peer.header.epochs().done,p.team_epoch-1);
-          if(!site && !graph_barrier) {
-            std::erase_if(c.eager.retired_roots,[&](const auto& retired){return retired.first<p.team_epoch;});
-            c.reserve(p.required,p.relay_needed);
-          }
-        }
-        own.publication().descriptor=p.descriptor_id;own.publication().logical_site=logical_site;
-        own.publication().workspace_generation=generation;
-        own.publication().workspace_site=workspace_site;
-        if(site)p.use_push_waves=site->push_waves;
-        else if(graph_barrier)p.use_push_waves=false;
-        store(&own.epochs().arrived,p.team_epoch);
-        mark(Phase::Arrived);
-        if(!early_snapshot) {
-          for(int peer=0;peer<size;++peer) {
-            c.wait(&c.peers[peer].header.epochs().arrived,p.team_epoch);
-            if(site || graph_barrier)check_site(peer);
-          }
-          if(!site && !graph_barrier)validate_and_map();
-        }
-        mark(Phase::ArrivalsChecked);
-        p.jobs.clear();
-        if(op==Operation::AllToAll) {
-          if(can_copy_locally)
-            p.direct_local_all_to_all=!c.transfers.dma && !p.use_push_waves &&
-                p.build_local_all_to_all(inputs[0],outputs[0]);
-          if(!can_copy_locally || !p.direct_local_all_to_all)
-            p.build_push_jobs(inputs,site?site->inbox_offsets:p.remote_inbox_offsets,address);
-        } else if(op!=Operation::Barrier && (op!=Operation::Broadcast || rank==p.spec.root))
-          p.jobs.push_back({&p.inputs[0],static_cast<const char*>(inputs[0]),address(rank),true,0});
-        if(!p.use_push_waves)prepare_copy();
-      });
-      if(p.use_push_waves) {
-        for(const auto& peers:p.all_to_all.push_waves) {
-          control([&] {
-            p.jobs.clear();
-            for(auto peer:peers)p.jobs.push_back(p.push_jobs[peer]);
-            prepare_copy();
-          });
-          copy();
-          control([&] {c.rendezvous(1+c.relay_phases());});
-        }
-      } else if(op!=Operation::Barrier)copy(0,run_phase==RunPhase::publish && split_after_send);
-      if constexpr(run_phase==RunPhase::publish) {
-        if(split_after_send)return;
-      }
-    } else if(lane==0) {
-      // The start node joined all CPU writers. Only the pending device
-      // receipt can still touch the staging pages or final destination.
+    control([&] {
       lock.lock();
-      if(c.collective.pending!=deferred)
-        throw std::runtime_error("collective wait has no matching publication");
-      if(load(&own.termination().aborted))throw std::runtime_error("vecops communication cancelled");
-      c.transfers.finish_dma(c.stats,own,CopyEngine::DmaCompletion::deferred);
-    }
+      if (record_phases) copy_start = c.stats.copy_bytes;
+      if(c.closed || load(&own.termination().stopped))throw std::runtime_error("vecops communicator is closed");
+      if(load(&own.termination().aborted)) throw std::runtime_error("vecops communicator is aborted");
+      if(site && (graph->owner.get()!=p.owner.get() || site->descriptor!=p.descriptor_id ||
+                  site->logical_site!=logical_site || load(graph->stops[rank].word)))
+        throw std::runtime_error("invalid or closed graph collective workspace");
+      c.collective.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(c.options.timeout_ms);
+      p.team_epoch=++c.collective.epoch;
+      if (record_phases) profile_epoch = p.team_epoch;
+      // A graph only reuses a staged span within its communicator domain.
+      // Every previous local reader joins before this rank arrives, and
+      // every writer waits for all arrivals. An early snapshot can write
+      // before the arrivals are checked, so it keeps the completion fence.
+      if((!site && !graph_barrier) || c.options.early_snapshot) {
+        for(auto& peer:c.peers)c.wait(&peer.header.epochs().done,p.team_epoch-1);
+        if(!site && !graph_barrier) {
+          std::erase_if(c.eager.retired_roots,[&](const auto& retired){return retired.first<p.team_epoch;});
+          c.reserve(p.required,p.relay_needed);
+        }
+      }
+      own.publication().descriptor=p.descriptor_id;own.publication().logical_site=logical_site;
+      own.publication().workspace_generation=generation;
+      own.publication().workspace_site=workspace_site;
+      if(site)p.use_push_waves=site->push_waves;
+      else if(graph_barrier)p.use_push_waves=false;
+      store(&own.epochs().arrived,p.team_epoch);
+      mark(Phase::Arrived);
+      if(!early_snapshot) {
+        for(int peer=0;peer<size;++peer) {
+          c.wait(&c.peers[peer].header.epochs().arrived,p.team_epoch);
+          if(site || graph_barrier)check_site(peer);
+        }
+        if(!site && !graph_barrier)validate_and_map();
+      }
+      mark(Phase::ArrivalsChecked);
+      p.jobs.clear();
+      if(op==Operation::AllToAll) {
+        if(can_copy_locally)
+          p.direct_local_all_to_all=!c.transfers.dma && !p.use_push_waves &&
+              p.build_local_all_to_all(inputs[0],outputs[0]);
+        if(!can_copy_locally || !p.direct_local_all_to_all)
+          p.build_push_jobs(inputs,site?site->inbox_offsets:p.remote_inbox_offsets,address);
+      } else if(op!=Operation::Barrier && (op!=Operation::Broadcast || rank==p.spec.root))
+        p.jobs.push_back({&p.inputs[0],static_cast<const char*>(inputs[0]),address(rank),true,0});
+      if(!p.use_push_waves)prepare_copy();
+    });
+    if(p.use_push_waves) {
+      for(const auto& peers:p.all_to_all.push_waves) {
+        control([&] {
+          p.jobs.clear();
+          for(auto peer:peers)p.jobs.push_back(p.push_jobs[peer]);
+          prepare_copy();
+        });
+        copy();
+        control([&] {c.rendezvous(1+c.relay_phases());});
+      }
+    } else if(op!=Operation::Barrier)copy();
     if(can_copy_locally && p.direct_local_all_to_all) {
       // The copy already joined the local team. This plan has no peers or
       // staged payload to rendezvous with before the output can be consumed.
@@ -434,7 +341,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
       mark(Phase::ReadyChecked);
       mark(Phase::RelaysDone);
       mark(Phase::ReceivePrepared);
-    } else if(run_phase!=RunPhase::complete || split_after_send) {
+    } else {
       // Only lane 0 touches protocol state. All lanes next meet at the copy
       // preparation below; joining once here as well would be redundant.
       if(lane==0) {
@@ -448,8 +355,8 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
       if(p.relay)for(size_t level=0;level<relay_stages;++level) {
         if(!p.spec.gather_route && !p.copy_levels[level])continue;
         control([&] {
-          if (p.spec.gather_route) p.build_native_relay_jobs(level,address);
-          else p.build_relay_jobs(level,c.options.replica_levels[level],rank,address);
+          if (p.spec.gather_route) p.build_native_relay_jobs(level,address,pool);
+          else p.build_relay_jobs(level,c.options.replica_levels[level],rank,address,pool);
           prepare_copy();
         });
         copy();
@@ -462,7 +369,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         mark(Phase::RelaysDone);
         p.jobs.clear();p.team_rows=false;
         if(op==Operation::AllGather) {
-          p.build_gather_outputs(outputs,borrowed,address);
+          p.build_gather_outputs(outputs,borrowed,address,pool);
         } else if(op==Operation::AllToAll) {
           p.build_inbox_outputs(outputs,address(rank));
         } else if(op==Operation::SumFloat32) {
@@ -471,7 +378,8 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
                   (rank!=p.spec.root || !p.skip_root_broadcast_copy || outputs[0]!=inputs[0]))
           p.jobs.push_back({&p.outputs[0],address(p.spec.root),static_cast<char*>(outputs[0]),false,0,p.spec.root});
         if(team && !borrowed && c.options.row_owned_copy)
-          p.select_gather_rows(site && site->same_payload_pool && !c.transfers.dma,c.stats);
+          p.select_gather_rows(site && site->same_payload_pool && !c.transfers.dma,
+                               static_cast<bool>(c.transfers.dma),c.stats);
         if(!p.team_rows)prepare_copy();
         mark(Phase::ReceivePrepared);
       });
@@ -516,25 +424,16 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
         const auto lanes=std::min<size_t>({c.options.threads,team->worker_count,p.interleaved_rows});
         if(lane<lanes)c.transfers.backend->rows(&job,lane,lanes);
         sync();
-      } else if(team){if(!borrowed)copy(p.all_to_all.pull_lanes,run_phase==RunPhase::publish);}
+      } else if(team){if(!borrowed || !p.jobs.empty())copy(p.all_to_all.pull_lanes);}
       else if(borrowed || !p.interleaved_rows || p.packed_row_alignment ||
               !c.transfers.row_batch(p.jobs,p.borrowed,p.interleaved_rows,p.interleaved_stride,c.options,c.stats,c.executor))
         c.transfers.batch(p.jobs,p.all_to_all.pull_lanes,c.options,c.stats,c.payload->base_page,c.executor,c.collective.deadline,own);
       if(consumer)(*consumer)(p.borrowed.data(),p.borrowed.size());
       if(team_consumer){(*team_consumer)(p.borrowed.data(),p.borrowed.size(),*team);sync();}
-      if constexpr(run_phase==RunPhase::publish)return;
-    } else {
-      // This wait is the completion boundary for the destination. Do not
-      // release compute lanes while lane zero still waits on the device.
-      sync();
     }
     auto finish=[&] {
       if(load(&own.termination().aborted))throw std::runtime_error("vecops communication cancelled");
       store(&own.epochs().done,p.team_epoch);++c.stats.calls;
-      if constexpr(run_phase==RunPhase::complete) {
-        retired_payload=std::move(deferred->payload_owner_);
-        c.collective.pending=nullptr;
-      }
       if (record_phases) copied_bytes = c.stats.copy_bytes - copy_start;
       mark(Phase::Done);
     };
@@ -543,11 +442,6 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
     if(site) { if(lane==0)finish(); }
     else control(finish);
   }catch(...){p.owner->abort();throw;}
-  if constexpr(run_phase==RunPhase::complete) {
-    // Buffer owners can run arbitrary destructors. Release them after the
-    // communicator lock, and only after all readers and writers have joined.
-    if(lane==0)lock.unlock();
-  }
   if (record_phases) {
     lock.unlock();
     char record[1024];

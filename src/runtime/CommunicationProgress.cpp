@@ -103,6 +103,7 @@ struct ProgressExecutor::State {
     auto index = first;
     for (std::size_t i = 0; i < sources.size(); ++i) {
       const auto status = sources[index]->advance(options.submit_budget);
+      if (status.progressed) ++source_progress_epoch;
       result.progressed |= status.progressed;
       result.pending |= status.pending;
       if (++index == sources.size()) index = 0;
@@ -158,6 +159,7 @@ struct ProgressExecutor::State {
   bool paused = false;
   bool caller_pending = false;
   std::uint64_t caller_epoch = 0;
+  std::uint64_t source_progress_epoch = 0;
   std::jthread worker;
 };
 
@@ -167,6 +169,9 @@ ProgressExecutor::~ProgressExecutor() = default;
 bool ProgressExecutor::dedicated() const noexcept { return state_->options.cpu >= 0; }
 bool ProgressExecutor::on_owner() const noexcept { return std::this_thread::get_id() == state_->owner; }
 std::size_t ProgressExecutor::submit_budget() const noexcept { return state_->options.submit_budget; }
+std::uint64_t ProgressExecutor::source_progress_epoch() const noexcept {
+  return state_->source_progress_epoch;
+}
 
 void ProgressExecutor::on_owner_thread(const std::function<void()>& body) {
   if (on_owner()) {

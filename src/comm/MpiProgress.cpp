@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 
+#include "vecops/runtime/detail/AtomicWait.h"
 #include "vecops/runtime/detail/ControlSlots.h"
 #include "vecops/platform/Isolation.h"
 #include "vecops/comm/MpiProgress.h"
@@ -91,8 +92,9 @@ void require_executor(ProgressExecutor& executor) {
 } // namespace
 
 struct MpiProgress::State {
-  runtime::detail::ControlSlots<std::atomic<size_t>, std::atomic<size_t>,
-                               std::atomic<uint64_t>> controls;
+  // Only the producer waits for head. Multiple batch waiters share completions.
+  runtime::detail::ControlSlots<runtime::detail::AtomicWaitCounter<size_t>, std::atomic<size_t>,
+                               runtime::detail::AtomicWait64> controls;
   auto& head() noexcept { return controls.get<0>(); }
   auto& tail() noexcept { return controls.get<1>(); }
   auto& completions() noexcept { return controls.get<2>(); }

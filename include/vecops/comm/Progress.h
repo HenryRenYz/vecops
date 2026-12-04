@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -47,6 +48,9 @@ public:
   bool dedicated() const noexcept;
   bool on_owner() const noexcept;
   std::size_t submit_budget() const noexcept;
+  /** Owner-only epoch advanced by successful source visits. Take a snapshot
+   * before inspecting dependent readiness so a later source visit stays visible. */
+  std::uint64_t source_progress_epoch() const noexcept;
 
   /** Register a transport on the owner. Deregister it after stopping new
    * submissions and draining its requests, before destroying the transport.

@@ -176,7 +176,7 @@ private:
       auto candidate = transfer;
       candidate.local_method = method;
       if (!model_->estimate(candidate))
-        return transfer;
+        continue;
       const auto score = resource_load(candidate);
       if (!baseline_score || score.first < baseline_score->first * (1 - model_->minimum_gain)) {
         baseline = std::move(candidate);

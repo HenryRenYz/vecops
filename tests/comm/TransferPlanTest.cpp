@@ -199,12 +199,15 @@ void local_method_costs() {
   TransferShard shard{{0, 0, 0, false, "source"}, 1 << 20,
                       {{{1, 0, 0, true, "destination"}, true, true, true, 3}}};
   TransferCostModel cost;
+  bool device_calibrated=true;
   cost.estimate = [&](const PlannedTransfer& edge) -> std::optional<TransferCost> {
     check(edge.kind == TransferKind::local, "local method was applied to MPI");
     switch (edge.local_method) {
     case LocalTransferMethod::native: return TransferCost{0, {traffic("cpu")}};
     case LocalTransferMethod::cpu_copy: return TransferCost{0, {traffic("cpu")}};
-    case LocalTransferMethod::sdma: return TransferCost{1, {traffic("dma")}};
+    case LocalTransferMethod::sdma:
+      if(!device_calibrated)return std::nullopt;
+      return TransferCost{1, {traffic("dma")}};
     case LocalTransferMethod::readonly_view:
       return TransferCost{0, {{"read", mm::DemandKind::traffic, double(edge.read_passes), 0}}};
     }
@@ -219,6 +222,10 @@ void local_method_costs() {
   run(1, 4, 100, LocalTransferMethod::readonly_view);
   run(1, 4, 2, LocalTransferMethod::sdma);
   run(100, 4, 2, LocalTransferMethod::cpu_copy);
+  device_calibrated=false;
+  run(1, 4, 100, LocalTransferMethod::readonly_view);
+  run(100, 4, 2, LocalTransferMethod::cpu_copy);
+  device_calibrated=true;
   shard.readers.front().allow_readonly_view = false;
   run(100, 4, 3000, LocalTransferMethod::cpu_copy);
   shard.source.pool.clear();

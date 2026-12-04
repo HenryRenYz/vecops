@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "vecops/comm/Progress.h"
+#include "vecops/runtime/detail/AtomicWait.h"
 #include "comm/collective/SdmaProgress.h"
 #include "comm/collective/CopyBatch.h"
 
@@ -32,7 +33,7 @@ void require(bool condition, const char* message) {
 struct Batch final : ProgressSource {
   explicit Batch(std::atomic<unsigned>& progress) : progress_(progress) {}
   std::atomic<unsigned> input{0};
-  std::atomic<unsigned> output{0};
+  vecops::runtime::detail::AtomicWait32 output{0};
   std::atomic<unsigned>& progress_;
 
   ProgressResult advance(std::size_t budget) noexcept override {
@@ -62,17 +63,22 @@ void caller_driven() {
   Batch a(visits), b(visits);
   executor.attach(a);
   executor.attach(b);
+  require(!executor.progress_once().progressed && executor.source_progress_epoch() == 0,
+          "idle visits must preserve the progress epoch");
   a.input.store(30);
   b.input.store(2);
   const auto one = executor.progress_once();
-  require(one.progressed && one.pending && a.output == 3 && b.output == 2,
+  require(one.progressed && one.pending && a.output.load() == 3 && b.output.load() == 2,
           "a long source must leave another source room in the same visit");
+  require(executor.source_progress_epoch() == 2, "each advancing source must publish its progress");
   executor.pause_after_drain();
-  require(a.output == 30, "handoff must drain the previous owner");
+  require(a.output.load() == 30, "handoff must drain the previous owner");
   a.input.store(31);
-  require(!executor.progress_once().progressed && a.output == 30, "paused owner advanced a transport");
+  const auto drained=executor.source_progress_epoch();
+  require(!executor.progress_once().progressed && a.output.load() == 30, "paused owner advanced a transport");
+  require(executor.source_progress_epoch() == drained, "paused visits must preserve the progress epoch");
   executor.resume();
-  require(executor.progress_once().progressed && a.output == 31, "owner did not resume");
+  require(executor.progress_once().progressed && a.output.load() == 31, "owner did not resume");
   bool rejected = false;
   std::thread probe([&] {
     try { executor.progress_once(); }
@@ -185,7 +191,7 @@ void sdma_batches() {
   require(probe->submissions == std::vector<std::size_t>{3}, "caller start waited or exceeded its quota");
   peer.input = 1;
   executor->poll_between_kernels();
-  require(peer.output == 1, "pending DMA receipt prevented progress on a separate source");
+  require(peer.output.load() == 1, "pending DMA receipt prevented progress on a separate source");
   require(dma->finish() == DmaResult::completed &&
           probe->submissions == std::vector<std::size_t>{3, 3, 2}, "SDMA cursor lost an input span");
   for (std::size_t row=0;row<offsets.size();++row)
@@ -360,7 +366,7 @@ void dedicated() {
     ProgressExecutor::ReplayScope nested(executor);
     b.input.store(65, std::memory_order_release);
     executor.notify();
-    executor.on_owner_thread([&] { require(b.output == 64, "paused worker used the transport"); });
+    executor.on_owner_thread([&] { require(b.output.load() == 64, "paused worker used the transport"); });
     executor.resume();
     wait_finished(b, 65);
   }

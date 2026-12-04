@@ -14,11 +14,36 @@ namespace [[gnu::visibility("hidden")]] shm {
 
 struct PointToPointState {
   Mailbox mailbox;
-  struct MessageSlot {Root root;PayloadWire wire;bool busy=false;};
-  std::vector<MessageSlot> message_slots;
-  std::list<Root> dynamic_message_roots;
+  struct Slot {
+    char* address;
+    size_t capacity;
+  };
+  struct Source {
+    std::unique_ptr<PayloadWindow> window;
+    std::vector<Slot> slots;
+  };
+  Root eager_root;
+  std::vector<Source> eager_sources;
+  struct Overflow {
+    Root root;
+    std::string acknowledgment;
+  };
+  std::list<Overflow> dynamic_message_roots;
   std::optional<size_t> max_message_payload;
   std::map<std::tuple<bool,int,int>,uint64_t> message_sequences;
+  struct PairedMessage;
+  struct PendingMessage {
+    int peer, tag;
+    uint64_t sequence, type;
+    size_t bytes;
+    const void* source;
+    void* destination;
+    bool sending;
+    PairedMessage* paired=nullptr;
+    bool complete=false;
+    std::exception_ptr error;
+  };
+  std::list<std::shared_ptr<PendingMessage>> pending;
   size_t messages_pending=0;
   struct PairedMessage {
     Root root;

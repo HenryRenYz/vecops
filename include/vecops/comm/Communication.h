@@ -49,6 +49,9 @@ struct Specification {
   // tasks. Zero selects the replicated reduction. A sharded plan needs a
   // nonempty inter-NUMA-aligned shard for each member.
   uint32_t sum_publication_tasks = 0;
+  // Borrowed AllGather consumer's full passes over each shard. Zero records
+  // an unknown count; by itself a pass count does not grant alias access.
+  unsigned gather_read_passes = 0;
 };
 /** Optional calibrated CPU copy grain for a single copy at or below max_bytes. */
 struct SmallCopyChunks {
@@ -70,6 +73,10 @@ struct Options {
   std::vector<int> copy_levels; // 0 share, 1 copy; one per replica level
   std::optional<AllToAllCalibration> all_to_all_calibration;
   size_t initial_capacity = 1 << 20;
+  // Ordinary eager messages use a small pre-mapped rank-owned staging pool.
+  // Control-only groups can omit this pool. Explicit preparation also works
+  // on a group that did not request the default.
+  bool eager_point_to_point = false;
   size_t relay_threshold = 1 << 20;
   size_t chunk_bytes = 256 << 10;
   std::optional<SmallCopyChunks> small_copy;
@@ -144,13 +151,18 @@ struct CollectiveWorkspaceSite {
   std::shared_ptr<Plan> plan;
   uint64_t logical_site = 0;
   std::vector<SharedWorkspaceRange> ranges;
-  bool defer_publication = false;
 };
 struct PointToPointEdge {
   int source, destination, tag;
   size_t bytes;
   uint64_t type;
   bool operator==(const PointToPointEdge&) const = default;
+};
+struct PointToPointRequest {
+  /** Advance this request on the calling compute thread without blocking. */
+  std::function<bool()> test;
+  /** Cooperatively progress until the source is reusable or output is ready. */
+  std::function<void()> wait;
 };
 // Collectively rejected capacity admission. Other preparation failures retain
 // their phase/rank and must not be treated as a copy fallback.
@@ -217,6 +229,9 @@ public:
    * collective. Exchange failure or inconsistent call order poisons the group.
    */
   bool preparation_consensus(bool local_success);
+  /** Also verify the logical cold stage. Different stage signatures vote false
+   * without poisoning the group, after all receipts for this epoch arrive. */
+  bool preparation_consensus(bool local_success, uint64_t signature);
   /** Collectively create fixed page aliases outside capture/replay. Producers
    * write peer-major blocks for AllToAll or one source-owned block for
    * AllGather. Consumers see source-major blocks at stable VAs.
@@ -235,12 +250,11 @@ public:
   Statistics statistics() const;
   /** Account for a completed staged collective run by an embedding. */
   void record_collective_copies(uint64_t bytes);
-  /** Collectively provision rank-local staging for bounded tagged sends.
+  /** Collectively replace the pre-mapped rank-local staging for tagged sends.
    * Peers may reserve different bounds. Pass zero slots on ranks that only
-   * receive. A successful call fixes the send contract until the next cold
-   * preparation, and slots stay occupied until receiver ACK. A sealed group
-   * only accepts prepared sends. An unsealed group without a staging contract
-   * may still allocate staging per send.
+   * receive. A successful call fixes the send bound until the next cold
+   * preparation. Slots stay occupied independently of send completion until
+   * the receiver copies and retires the payload.
    */
   void prepare_point_to_point(size_t max_payload_bytes, uint32_t slots);
   /** Pair fixed-size tagged endpoints and map each snapshot before execution.
@@ -258,16 +272,17 @@ public:
                                          size_t bytes, uint64_t type);
   void point_to_point_phase(int peer, int tag, bool sending, PointToPointBinding binding,
                             PointToPointPhase phase);
-  /** Snapshot contiguous data and publish a tagged send. The returned operation
-   * waits for the receiver to release its mapping. A posted receive only
-   * accesses its destination while waited. Progress is independent of the
-   * collective queue; repeated peer/tag pairs match in submission order.
-   * The embedding must retain buffers until wait and complete work before close.
-   * Dropping the last wait handle without invoking it aborts the communicator.
-   * A published backing remains owned until the stopped handshake completes.
+  /** Snapshot contiguous data and publish a tagged send before returning.
+   * If a bounded slot is busy, the caller can advance posted receives while
+   * waiting for credit. The staging lease ends after receiver retirement.
+   * Receives may copy during caller-side progress, and their result is readable
+   * only after completion. Repeated peer/tag pairs match in submission order.
+   * The embedding retains buffers until completion and completes pending work
+   * before close. Abandoning incomplete work aborts the communicator. A live
+   * published backing remains owned until retirement or the stopped handshake.
    */
-  std::function<void()> send(int peer, int tag, const void* data, size_t bytes, uint64_t type);
-  std::function<void()> recv(int peer, int tag, void* data, size_t bytes, uint64_t type);
+  PointToPointRequest send(int peer, int tag, const void* data, size_t bytes, uint64_t type);
+  PointToPointRequest recv(int peer, int tag, void* data, size_t bytes, uint64_t type);
   /** Bind reusable storage and receipts for independent local transfer
    * ranges. The descriptors are collective and expressed in local ranks. */
   std::shared_ptr<LocalTransferSchedule> prepare_local_transfers(
@@ -292,8 +307,8 @@ private:
   struct State;
   std::unique_ptr<State> state_;
   explicit Communicator(std::unique_ptr<State>);
-  std::function<void()> paired_work(int peer,int tag,const void* source,void* destination,
-                                   size_t bytes,uint64_t type,bool sending);
+  PointToPointRequest eager_message(int peer,int tag,const void* source,void* destination,
+                                    size_t bytes,uint64_t type,bool sending);
   friend class Plan;
   friend class ExchangeBuffer;
   friend class CollectiveWorkspace;
@@ -304,7 +319,6 @@ private:
 class CollectiveWorkspace {
 public:
   ~CollectiveWorkspace();
-  bool deferred_publication(size_t site) const;
   /** Drop the local aliases and wait for peer unbinding before releasing
    * physical owners. The owning executable has stopped submissions. */
   void close();
@@ -318,7 +332,6 @@ private:
 class Plan : public std::enable_shared_from_this<Plan> {
 public:
   using Consumer = std::function<void(const void* const*, size_t)>;
-  class Deferred;
   ~Plan();
   /** Pointer arrays follow Specification order; no hot allocation or layout
    * construction. Null pointers are valid only for empty layouts. */
@@ -347,14 +360,6 @@ public:
       const VecopsTeamContextV1& team, const TeamConsumer* consumer = nullptr,
       uint64_t logical_site = 0, const CollectiveWorkspace* workspace = nullptr,
       size_t workspace_site = 0);
-  /** Bind a reusable split collective to an explicit graph workspace.
-   * AllToAll can defer its push receipt and AllGather its materialization.
-   * Every rank must use the same split site and run its wait before entering
-   * another collective on this communicator. Different communicators can
-   * make progress while the publication copy is in flight. */
-  std::unique_ptr<Deferred> prepare_deferred(std::shared_ptr<CollectiveWorkspace>,
-      size_t workspace_site, uint64_t logical_site);
-  bool qualifies_deferred_publication() const;
   /** Exact primary and relay requirements for this route, with page envelopes.
    * A pure barrier has no data requirements. */
   std::vector<size_t> workspace_sizes() const;
@@ -364,38 +369,13 @@ public:
   const Specification& specification() const noexcept;
 private:
   struct State;
-  enum class RunPhase { synchronous, publish, complete };
   std::unique_ptr<State> state_;
   explicit Plan(std::unique_ptr<State>);
-  template<RunPhase>
   [[gnu::visibility("hidden")]]
   void execute_impl(void* const*, const void* const*, const Consumer*,
       const VecopsTeamContextV1* = nullptr, const TeamConsumer* = nullptr, uint64_t logical_site = 0,
-      const CollectiveWorkspace* = nullptr, size_t workspace_site = 0, Deferred* = nullptr,
-      const std::shared_ptr<const void>* payload_owner = nullptr);
+      const CollectiveWorkspace* = nullptr, size_t workspace_site = 0);
   friend class Communicator;
-};
-class Plan::Deferred {
-public:
-  ~Deferred();
-  Deferred(const Deferred&) = delete;
-  Deferred& operator=(const Deferred&) = delete;
-  /** Every lane enters both operations. The replay owner provides a lease for
-   * all user buffers and calls cancel after joining the team on an error.
-   * On a caller-driven executor, wait/cancel/destruction run on the owner. */
-  void start_on_team(void* const* outputs, const void* const* inputs,
-      const VecopsTeamContextV1&, const std::shared_ptr<const void>& payload_owner);
-  void wait_on_team(const VecopsTeamContextV1&);
-  void cancel() noexcept;
-private:
-  friend class Plan;
-  Deferred(std::shared_ptr<Plan>, std::shared_ptr<CollectiveWorkspace>, size_t, uint64_t);
-  std::shared_ptr<Plan> plan_;
-  std::shared_ptr<CollectiveWorkspace> workspace_;
-  std::shared_ptr<const void> payload_owner_;
-  std::vector<void*> outputs_;
-  size_t workspace_site_;
-  uint64_t logical_site_;
 };
 class ExchangeBuffer {
 public:

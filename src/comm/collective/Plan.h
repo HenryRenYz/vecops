@@ -41,13 +41,22 @@ struct [[gnu::visibility("hidden")]] Plan::State {
   bool team_rows=false;
   std::vector<int> copy_levels;
   std::vector<std::vector<int>> relay_targets;
-  struct NativeCopy {int shard, publisher; bool replica;};
-  struct NativeRead {int publisher = -1; bool replica = false;};
+  struct NativeCopy {
+    int shard, publisher;
+    bool replica;
+    LocalTransferMethod method;
+  };
+  struct NativeRead {
+    int publisher = -1;
+    bool replica = false;
+    LocalTransferMethod method = LocalTransferMethod::native;
+  };
   std::vector<std::vector<NativeCopy>> native_relay_copies;
   std::vector<NativeRead> native_readers;
   uint64_t native_route_signature = 0;
   void lower_gather_route();
-  template<class Address> void build_native_relay_jobs(size_t level,const Address& address);
+  template<class Address,class Pool>
+  void build_native_relay_jobs(size_t level,const Address& address,const Pool& pool);
   std::vector<size_t> relay_needed;
   explicit State(std::shared_ptr<Communicator> comm, Specification value);
   void prepare_gather_rows();
@@ -58,11 +67,11 @@ struct [[gnu::visibility("hidden")]] Plan::State {
   template<class Address>
   void build_push_jobs(const void* const* sources,const std::vector<size_t>& offsets,const Address& address);
   void build_inbox_outputs(void* const* destinations,char* inbox);
-  template<class Address>
-  void build_relay_jobs(size_t level,const std::vector<int>& groups,int rank,const Address& address);
-  template<class Address>
-  void build_gather_outputs(void* const* destinations,bool borrow_outputs,const Address& address);
-  void select_gather_rows(bool same_pool_cpu,Statistics& stats);
+  template<class Address,class Pool>
+  void build_relay_jobs(size_t level,const std::vector<int>& groups,int rank,const Address& address,const Pool& pool);
+  template<class Address,class Pool>
+  void build_gather_outputs(void* const* destinations,bool borrow_outputs,const Address& address,const Pool& pool);
+  void select_gather_rows(bool same_pool_cpu,bool dma_available,Statistics& stats);
 };
 
 struct [[gnu::visibility("hidden")]] CollectiveWorkspace::State {
@@ -71,10 +80,11 @@ struct [[gnu::visibility("hidden")]] CollectiveWorkspace::State {
     size_t descriptor=0;
     std::vector<char*> primary;
     std::vector<std::vector<char*>> relays;
+    std::vector<std::string> primary_pools;
+    std::vector<std::vector<std::string>> relay_pools;
     std::vector<size_t> inbox_offsets;
     bool push_waves=false;
     bool same_payload_pool=true;
-    bool deferred=false;
   };
   std::shared_ptr<Communicator> owner;
   uint64_t generation=0;

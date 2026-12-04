@@ -61,12 +61,16 @@ void Plan::State::lower_gather_route() {
     hash(edge.destination.tensor);
     hash(edge.bytes);
     hash(edge.dependency ? 1+*edge.dependency : 0);
+    hash(static_cast<uint64_t>(edge.local_method));
+    hash(edge.read_passes);
   }
   for (size_t i=0;i<route.transfers.size();++i) {
     const auto& edge=route.transfers[i];
     const auto shard=edge.destination.tensor;
     const auto stage=stages[i];
     if (intermediate[i]) {
+      if (edge.local_method == LocalTransferMethod::readonly_view)
+        throw std::invalid_argument("native AllGather relay requires materialized storage");
       if (stage>=owner->state_->relay_phases())
         throw std::invalid_argument("native AllGather relay depth exceeds available phases");
       if (native_relay_copies.size()<=stage) native_relay_copies.resize(stage+1);
@@ -75,11 +79,17 @@ void Plan::State::lower_gather_route() {
     auto& reader=native_readers[shard];
     if (reader.publisher>=0) throw std::invalid_argument("native AllGather has more than one output producer");
     if (intermediate[i]) {
-      native_relay_copies[stage].push_back({static_cast<int>(shard),edge.source.rank,edge.source.output});
+      native_relay_copies[stage].push_back({static_cast<int>(shard),edge.source.rank,edge.source.output,
+                                          edge.local_method});
       relay_needed[shard]=edge.bytes;
       reader={rank,true};
     } else {
-      reader={edge.source.rank,edge.source.output};
+      reader={edge.source.rank,edge.source.output,edge.local_method};
+      // The borrowed entry point can still materialize a terminal edge into
+      // this receiver's local snapshot storage before passing its address
+      // to the consumer. Those slots must be charged even for eager use.
+      if(edge.local_method==LocalTransferMethod::cpu_copy || edge.local_method==LocalTransferMethod::sdma)
+        relay_needed[shard]=edge.bytes;
     }
   }
   for (size_t shard=0;shard<outputs.size();++shard) {

@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 #include <version>
 
 #if defined(__linux__)
@@ -82,13 +83,30 @@ public:
 #endif
   }
 
+  void notify_one() noexcept {
+#if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
+    value_.notify_one();
+#else
+    notify<false>();
+#endif
+  }
+
   void notify_all() noexcept {
 #if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
     value_.notify_all();
-#elif defined(__linux__) && ATOMIC_INT_LOCK_FREE == 2 && \
+#else
+    notify<true>();
+#endif
+  }
+
+private:
+#if !VECOPS_RUNTIME_HAS_ATOMIC_WAIT
+  template <bool All>
+  void notify() noexcept {
+#if defined(__linux__) && ATOMIC_INT_LOCK_FREE == 2 && \
     !defined(VECOPS_FORCE_CV_ATOMIC_WAIT)
     const auto result = ::syscall(SYS_futex, futex_address(), FUTEX_WAKE_PRIVATE,
-                                  0x7fffffff, nullptr, nullptr, 0);
+                                  All ? 0x7fffffff : 1, nullptr, nullptr, 0);
     // This zero-increment RMW pairs with CV wait registration. If notify sees
     // a registered waiter, it takes the CV mutex before notifying. If notify
     // sees zero, a later registrant acquires this RMW, so the preceding
@@ -97,17 +115,17 @@ public:
     const auto cv_waiters = cv_waiters_.fetch_add(0, std::memory_order_acq_rel);
     if (result < 0 || cv_waiters != 0) {
       std::lock_guard lock(wait_mutex_);
-      wait_cv_.notify_all();
+      if constexpr (All) wait_cv_.notify_all();
+      else wait_cv_.notify_one();
     }
 #else
-    {
-      std::lock_guard lock(wait_mutex_);
-      wait_cv_.notify_all();
-    }
+    std::lock_guard lock(wait_mutex_);
+    if constexpr (All) wait_cv_.notify_all();
+    else wait_cv_.notify_one();
 #endif
   }
+#endif
 
-private:
 #if defined(__linux__) && !VECOPS_RUNTIME_HAS_ATOMIC_WAIT && \
     ATOMIC_INT_LOCK_FREE == 2 && !defined(VECOPS_FORCE_CV_ATOMIC_WAIT)
   std::uint32_t* futex_address() const noexcept {
@@ -141,45 +159,94 @@ private:
 #endif
 };
 
+/** A 32-bit enum status. Use the original atomic type when the library
+ * provides C++20 atomic waiting, and the same parking as AtomicWait32 otherwise.
+ */
 #if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
-using AtomicWait64 = std::atomic<std::uint64_t>;
+template <typename Enum>
+using AtomicWaitEnum32 = std::atomic<Enum>;
 #else
-/** A full-width generation with a single parking waiter on older libraries. */
-class AtomicWait64 {
-public:
-  explicit AtomicWait64(std::uint64_t initial = 0) noexcept : value_(initial) {}
+template <typename Enum>
+class AtomicWaitEnum32 {
+  static_assert(std::is_enum_v<Enum> && sizeof(Enum) == sizeof(std::uint32_t));
 
-  std::uint64_t load(std::memory_order order) const noexcept {
+public:
+  explicit AtomicWaitEnum32(Enum initial = Enum{}) noexcept
+      : value_(static_cast<std::uint32_t>(initial)) {}
+
+  Enum load(std::memory_order order) const noexcept {
+    return static_cast<Enum>(value_.load(order));
+  }
+
+  void store(Enum value, std::memory_order order) noexcept {
+    value_.store(static_cast<std::uint32_t>(value), order);
+  }
+
+  void wait(Enum old, std::memory_order order) const noexcept {
+    value_.wait(static_cast<std::uint32_t>(old), order);
+  }
+
+  void notify_one() noexcept { value_.notify_one(); }
+
+private:
+  AtomicWait32 value_;
+};
+#endif
+
+/** A full-width unsigned counter with standard atomic waiting or CV parking. */
+#if VECOPS_RUNTIME_HAS_ATOMIC_WAIT
+template <typename T>
+using AtomicWaitCounter = std::atomic<T>;
+#else
+template <typename T>
+class AtomicWaitCounter {
+  static_assert(std::is_unsigned_v<T>);
+
+public:
+  explicit AtomicWaitCounter(T initial = 0) noexcept : value_(initial) {}
+
+  T load(std::memory_order order) const noexcept {
     return value_.load(order);
   }
 
-  std::uint64_t fetch_add(std::uint64_t change, std::memory_order order) noexcept {
+  void store(T value, std::memory_order order) noexcept {
+    value_.store(value, order);
+  }
+
+  T fetch_add(T change, std::memory_order order) noexcept {
     return value_.fetch_add(change, order);
   }
 
-  void wait(std::uint64_t old, std::memory_order order) const noexcept {
+  void wait(T old, std::memory_order order) const noexcept {
     std::unique_lock lock(mutex_);
     waiters_.fetch_add(1, std::memory_order_acq_rel);
     cv_.wait(lock, [&] { return value_.load(order) != old; });
     waiters_.fetch_sub(1, std::memory_order_acq_rel);
   }
 
-  void notify_one() noexcept {
+  void notify_one() noexcept { notify<false>(); }
+  void notify_all() noexcept { notify<true>(); }
+
+private:
+  template <bool All>
+  void notify() noexcept {
     // If registration races this RMW, a later registrant acquires the
     // generation update before checking its predicate.
     if (waiters_.fetch_add(0, std::memory_order_acq_rel) != 0) {
       std::lock_guard lock(mutex_);
-      cv_.notify_one();
+      if constexpr (All) cv_.notify_all();
+      else cv_.notify_one();
     }
   }
 
-private:
-  std::atomic<std::uint64_t> value_;
+  std::atomic<T> value_;
   mutable std::atomic<unsigned> waiters_{0};
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
 };
 #endif
+
+using AtomicWait64 = AtomicWaitCounter<std::uint64_t>;
 
 } // namespace vecops::runtime::detail
 

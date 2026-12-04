@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +43,45 @@ void run(MpiProgress& mpi) {
   request->wait();
   const auto previous=(mpi.rank()+mpi.size()-1)%mpi.size();
   require(request->receive_ready() && receive==previous+1,"MPI point-to-point payload mismatch");
+}
+
+void dedicated_waiters(ProgressExecutor& executor) {
+  MpiProgress mpi(executor,1,2);
+  if (mpi.size()<2) return;
+  const int send=mpi.rank();
+  int first_result=-1,second_result=-1;
+  auto first=ring(mpi,3,send,first_result);
+  auto second=ring(mpi,4,send,second_result);
+
+  executor.pause_after_drain();
+  require(mpi.try_submit(*first) && !mpi.try_submit(*second),
+          "paused MPI queue did not apply backpressure");
+  {
+    std::jthread resume([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      executor.resume();
+    });
+    mpi.submit(*second);
+  }
+  first->wait();
+  second->wait();
+
+  // Publish just one completion while two readers are waiting on the engine.
+  executor.pause_after_drain();
+  require(mpi.try_submit(*first), "MPI batch could not be reused");
+  std::atomic<unsigned> entered{0};
+  const auto wait = [&] {
+    entered.fetch_add(1, std::memory_order_release);
+    first->wait();
+  };
+  std::jthread reader_one(wait);
+  std::jthread reader_two(wait);
+  while (entered.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  executor.resume();
+  reader_one.join();
+  reader_two.join();
+  require(first->ready(), "MPI readers returned before completion");
 }
 
 void mixed(std::shared_ptr<ProgressExecutor> executor) {
@@ -149,6 +189,7 @@ int main(int argc, char** argv) {
       run(subgroup);
     }
     mixed(executor);
+    if (dedicated) dedicated_waiters(*executor);
     executor->pause_after_drain();
     MPI_Barrier(MPI_COMM_WORLD);
     executor->resume();

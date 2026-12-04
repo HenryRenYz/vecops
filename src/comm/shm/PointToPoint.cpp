@@ -1,116 +1,258 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "Group.h"
+#include "vecops/comm/Progress.h"
 
-#include <numeric>
+#include <limits>
 #include <set>
 
 namespace vecops::comm {
 using namespace shm;
 
 namespace {
+using Message = PointToPointState::PendingMessage;
+using Slot = PointToPointState::Slot;
+using Clock = std::chrono::steady_clock;
+
 struct MessageWire {
   uint64_t bytes=0,type=0;
   PayloadWire backing;
 };
+struct ArenaWire {
+  PayloadWire backing;
+  size_t small_slots=0, small_bytes=0, slots=0, bytes=0;
+};
+struct Publication {
+  uint64_t epoch, peer, tag, sequence, bytes, type;
+};
+static_assert(sizeof(Publication)<=sizeof(Header::Publication));
+
+size_t align_bytes(size_t bytes,size_t alignment) {
+  return mul(add(bytes,alignment-1)/alignment,alignment);
+}
+size_t slot_stride(size_t bytes,size_t stride) {
+  return align_bytes(add(bytes,2*stride),stride);
+}
+uint64_t* consumed(Slot slot,size_t stride) {
+  return reinterpret_cast<uint64_t*>(slot.address+stride);
+}
+Publication& publication(Slot slot) {
+  return *reinterpret_cast<Publication*>(slot.address);
+}
+std::vector<Slot> describe_slots(char* address,const ArenaWire& wire,size_t stride) {
+  std::vector<Slot> result;
+  result.reserve(add(wire.small_slots,wire.slots));
+  size_t offset=0;
+  auto add_slots=[&](size_t count,size_t capacity) {
+    for(size_t index=0;index<count;++index) {
+      result.push_back({address+offset,capacity});
+      offset=add(offset,slot_stride(capacity,stride));
+    }
+  };
+  add_slots(wire.small_slots,wire.small_bytes);
+  add_slots(wire.slots,wire.bytes);
+  if(offset>wire.backing.bytes)throw std::runtime_error("point-to-point staging descriptor exceeds backing");
+  return result;
+}
+std::string message_key(int source,int destination,int tag,uint64_t sequence) {
+  return "vecops-comm/p2p/"+std::to_string(source)+"/"+std::to_string(destination)+"/"+
+      std::to_string(tag)+"/"+std::to_string(sequence);
+}
 struct MessageWork {
   std::mutex mutex;
-  std::function<void()> run;
+  std::function<bool()> advance;
   std::function<void()> abandon;
+  Clock::time_point deadline;
   std::exception_ptr failure;
   ~MessageWork(){if(abandon)abandon();}
-  void wait() {
+  bool test() {
     std::lock_guard lock(mutex);
-    if(run) {
+    if(advance) {
+      try {
+        if(!advance()) {
+          if(Clock::now()<deadline)return false;
+          throw std::runtime_error("vecops point-to-point timeout");
+        }
+      } catch(...) {failure=std::current_exception();abandon();}
       abandon={};
-      try {run();} catch(...) {failure=std::current_exception();}
-      run={};
+      advance={};
     }
     if(failure)std::rethrow_exception(failure);
+    return true;
   }
-};
-std::function<void()> message_wait(std::function<void()> run,std::function<void()> abandon) {
-  auto work=std::make_shared<MessageWork>();
-  work->run=std::move(run);
-  work->abandon=std::move(abandon);
-  return [work=std::move(work)] {work->wait();};
-}
-
-} // namespace
-
-std::string Communicator::State::next_message(bool sending,int peer,int tag) {
-    if(!p2p.mailbox.publish || !p2p.mailbox.poll || !p2p.mailbox.erase)
-      throw std::logic_error("vecops point-to-point requires a mailbox");
-    if(peer<0 || peer>=size || peer==rank || tag<0)
-      throw std::invalid_argument("invalid vecops point-to-point peer or tag");
-    if(closed || load(&peers[rank].header.termination().aborted) || load(&peers[peer].header.termination().aborted))
-      throw std::runtime_error("vecops communicator is stopped");
-    auto& counter=p2p.message_sequences[{sending,peer,tag}];
-    return "vecops-comm/p2p/"+std::to_string(sending?rank:peer)+"/"+
-      std::to_string(sending?peer:rank)+"/"+std::to_string(tag)+"/"+std::to_string(counter++);
-  }
-std::string Communicator::State::wait_message(const std::string& key) {
-    const auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(options.timeout_ms);
-    auto delay=std::chrono::microseconds(20);
-    do {
-      for(auto& peer:peers)
-        if(load(&peer.header.termination().aborted))throw std::runtime_error("vecops point-to-point peer aborted");
-      if(auto message=p2p.mailbox.poll(key))return std::move(*message);
-      std::this_thread::sleep_for(delay);
-      delay=std::min(delay*2,std::chrono::microseconds(250));
-    } while(std::chrono::steady_clock::now()<until);
-    throw std::runtime_error("vecops point-to-point timeout");
-  }
-  void Communicator::State::wait_message_epoch(const uint64_t* token,uint64_t expected,int peer) {
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(options.timeout_ms);
+  void wait() {
     size_t spin=0;
-    while(load(token)<expected) {
+    while(!test()) {
       hint();
-      if((++spin&1023)==0) {
-        if(load(&peers[peer].header.termination().aborted) || load(&peers[rank].header.termination().aborted))
-          throw std::runtime_error("vecops prepared point-to-point peer aborted");
-        if(std::chrono::steady_clock::now()>deadline)
-          throw std::runtime_error("vecops prepared point-to-point timeout");
-        if((spin&65535)==0)std::this_thread::yield();
-      }
+      if((++spin&1023)==0)std::this_thread::yield();
     }
   }
+};
+PointToPointRequest message_work(std::function<bool()> advance,std::function<void()> abandon,
+                                uint64_t timeout_ms) {
+  auto work=std::make_shared<MessageWork>();
+  PointToPointRequest result{[work]{return work->test();},[work]{work->wait();}};
+  work->advance=std::move(advance);
+  work->abandon=std::move(abandon);
+  work->deadline=Clock::now()+std::chrono::milliseconds(timeout_ms);
+  return result;
+}
+} // namespace
+
+void Communicator::State::validate_message_peer(int peer,int tag) const {
+  if(peer<0 || peer>=size || peer==rank || tag<0)
+    throw std::invalid_argument("invalid vecops point-to-point peer or tag");
+  if(load(&peers[peer].header.termination().aborted))
+    throw std::runtime_error("vecops point-to-point peer aborted");
+  if(closed || load(&peers[rank].header.termination().aborted))
+    throw std::runtime_error("vecops point-to-point communicator is stopped");
+}
+
+void Communicator::State::check_message_compute_caller() const {
+  if(options.progress && options.progress->dedicated() && options.progress->on_owner())
+    throw std::logic_error("eager point-to-point payload work requires a compute caller");
+}
+
+void Communicator::State::wait_message_epoch(const uint64_t* token,uint64_t expected,int peer) {
+  const auto deadline=Clock::now()+std::chrono::milliseconds(options.timeout_ms);
+  size_t spin=0;
+  while(load(token)<expected) {
+    hint();
+    if((++spin&1023)==0) {
+      validate_message_peer(peer,0);
+      if(Clock::now()>deadline)
+        throw std::runtime_error("vecops prepared point-to-point timeout");
+      if((spin&65535)==0)std::this_thread::yield();
+    }
+  }
+}
+
+void Communicator::State::prepare_eager_messages(size_t small_slots,size_t small_bytes,
+                                                 size_t slots,size_t bytes) {
+  constexpr std::string_view phase="vecops-p2p-arena/v1:";
+  Root next;
+  ArenaWire wire{{},small_slots,small_bytes,slots,bytes};
+  std::string descriptor;
+  try {
+    const auto storage=add(mul(small_slots,slot_stride(small_bytes,control_stride)),
+                           mul(slots,slot_stride(bytes,control_stride)));
+    if(storage) {
+      next=payload->allocate(align_bytes(storage,payload->page),wire.backing);
+      const auto address=static_cast<char*>(take(next.allocation->data()));
+      for(const auto& slot:describe_slots(address,wire,control_stride)) {
+        store(&publication(slot).epoch,0);
+        store(consumed(slot,control_stride),0);
+      }
+    }
+    descriptor.assign(reinterpret_cast<const char*>(&wire),sizeof(wire));
+  } catch(const std::exception& error) {descriptor="error:"+std::string(error.what());}
+  const auto descriptors=exchange(std::string(phase)+descriptor);
+  if(descriptors.size()!=static_cast<size_t>(size))
+    throw std::runtime_error("point-to-point staging agreement misses a rank");
+  for(const auto& item:descriptors)
+    if(!item.starts_with(phase) || item.size()!=phase.size()+sizeof(wire))
+      throw std::runtime_error("point-to-point staging allocation failed: "+item);
+
+  std::vector<PointToPointState::Source> sources(size);
+  bool discard_confirmed=false;
+  try {
+    std::string error;
+    try {
+      for(int peer=0;peer<size;++peer) {
+        ArenaWire remote;
+        std::memcpy(&remote,descriptors[peer].data()+phase.size(),sizeof(remote));
+        if(!remote.backing.bytes) {
+          if(remote.small_slots || remote.slots)
+            throw std::runtime_error("point-to-point staging has no backing");
+          continue;
+        }
+        auto& local=sources[peer];
+        char* address;
+        if(peer==rank) {
+          address=static_cast<char*>(take(next.allocation->data()));
+        } else {
+          local.window=std::make_unique<PayloadWindow>();
+          local.window->reserve(*payload,remote.backing.bytes);
+          local.window->map(*payload,0,remote.backing.bytes,payload->import(remote.backing),0,true);
+          address=local.window->address;
+        }
+        local.slots=describe_slots(address,remote,control_stride);
+      }
+    } catch(const std::exception& exception) {error=exception.what();}
+    const auto mapping=exchange(std::string(phase)+"mapped:"+error);
+    auto failed=std::find_if(mapping.begin(),mapping.end(),[&](const auto& item){
+      return item!=std::string(phase)+"mapped:";
+    });
+    if(mapping.size()!=static_cast<size_t>(size) || failed!=mapping.end()) {
+      sources.clear();
+      const auto discard=std::string(phase)+"new-mappings-discarded";
+      const auto discarded=exchange(discard);
+      discard_confirmed=discarded.size()==static_cast<size_t>(size) &&
+          std::all_of(discarded.begin(),discarded.end(),[&](const auto& item){return item==discard;});
+      throw std::runtime_error("point-to-point staging mapping failed: "+
+          (failed==mapping.end()?std::string("incomplete mapping agreement"):*failed));
+    }
+    // Imports of the old arena end on every rank before its physical charge
+    // can be released. Pending receive leases were rejected before entry.
+    p2p.eager_sources.clear();
+    const auto retired=exchange(std::string(phase)+"old-mappings-retired");
+    if(retired.size()!=static_cast<size_t>(size) || std::any_of(retired.begin(),retired.end(),[&](const auto& item){
+      return item!=std::string(phase)+"old-mappings-retired";
+    }))throw std::runtime_error("point-to-point staging retirement agreement failed");
+  } catch(...) {
+    // If preparation was interrupted, peers may retain unproven aliases.
+    if(next.backing && !discard_confirmed)retain_unproven({std::move(next)},payload->runtime);
+    throw;
+  }
+  p2p.eager_root=std::move(next);
+  p2p.eager_sources=std::move(sources);
+  stats.p2p_staging_slots=add(small_slots,slots);
+}
+
+void Communicator::State::retire_overflow_messages() {
+  for(auto item=p2p.dynamic_message_roots.begin();item!=p2p.dynamic_message_roots.end();) {
+    if(auto acknowledgment=p2p.mailbox.poll(item->acknowledgment)) {
+      if(*acknowledgment!="1")throw std::runtime_error("invalid point-to-point retirement receipt");
+      p2p.mailbox.erase(item->acknowledgment);
+      item=p2p.dynamic_message_roots.erase(item);
+    } else ++item;
+  }
+}
+
+bool Communicator::State::has_eager_publications() {
+  retire_overflow_messages();
+  if(!p2p.dynamic_message_roots.empty())return true;
+  if(p2p.eager_sources.empty())return false;
+  return std::any_of(p2p.eager_sources[rank].slots.begin(),p2p.eager_sources[rank].slots.end(),
+     [&](auto slot){return load(&publication(slot).epoch)!=load(consumed(slot,control_stride));});
+}
 
 void Communicator::prepare_point_to_point(size_t max_payload_bytes,uint32_t slots) {
   auto& c=*state_;
   std::lock_guard lock(c.mutex);
-  std::vector<PointToPointState::MessageSlot> replacements;
-  std::string status;
-  const bool unchanged=c.p2p.max_message_payload && *c.p2p.max_message_payload>=max_payload_bytes &&
-      c.p2p.message_slots.size()>=slots;
+  constexpr std::string_view phase="vecops-p2p-prepare/v2:";
+  const bool unchanged=c.p2p.max_message_payload==max_payload_bytes && c.stats.p2p_staging_slots==slots;
+  std::string state=unchanged?"unchanged":"replace";
   try {
     if(c.closed || c.sealed || load(&c.peers[c.rank].header.termination().aborted))
       throw std::runtime_error("point-to-point staging requires an open unsealed communicator");
-    if(c.p2p.messages_pending)
-      throw std::runtime_error("point-to-point staging requires completed work");
-    if(!unchanged) {
-      replacements.resize(slots);
-      const auto page=c.payload->page;
-      const auto capacity=mul(add(add(max_payload_bytes,c.message_offset()),page-1)/page,page);
-      for(auto& entry:replacements)
-        entry.root=c.payload->allocate(capacity,entry.wire);
-    }
-  } catch(const std::exception& error) {status=error.what();}
-  constexpr std::string_view prefix="vecops-p2p-staging/v1:";
-  const auto results=c.exchange(std::string(prefix)+status);
-  for(size_t rank=0;rank<results.size();++rank) {
-    if(!results[rank].starts_with(prefix))
-      throw std::runtime_error("point-to-point staging preparation order mismatch on rank "+std::to_string(rank));
-    if(results[rank].size()!=prefix.size())
-      throw std::runtime_error("point-to-point staging preparation failed on rank "+
-          std::to_string(rank)+": "+results[rank].substr(prefix.size()));
-  }
-  if(!unchanged) {
-    c.p2p.message_slots=std::move(replacements);
+    if(c.p2p.messages_pending || c.has_eager_publications())
+      throw std::runtime_error("point-to-point staging requires retired payloads and completed work");
+  } catch(const std::exception& error) {state="error:"+std::string(error.what());}
+  const auto result=c.exchange(std::string(phase)+state);
+  if(result.size()!=static_cast<size_t>(c.size))
+    throw std::runtime_error("point-to-point staging preparation misses a rank");
+  for(const auto& item:result)
+    if(item!=std::string(phase)+"unchanged" && item!=std::string(phase)+"replace")
+      throw std::runtime_error("point-to-point staging preparation failed: "+item);
+  if(std::all_of(result.begin(),result.end(),[&](const auto& item){return item==std::string(phase)+"unchanged";}))
+    return;
+  try {
+    c.prepare_eager_messages(0,0,slots,max_payload_bytes);
     c.p2p.max_message_payload=max_payload_bytes;
-    c.stats.p2p_staging_slots=c.p2p.message_slots.size();
-  }
+  } catch(...) {abort();throw;}
 }
+
 void Communicator::prepare_point_to_point_edges(const std::vector<PointToPointEdge>& edges,
                                                 bool graph_payloads) {
   auto& c=*state_;
@@ -121,7 +263,13 @@ void Communicator::prepare_point_to_point_edges(const std::vector<PointToPointEd
         std::to_string(edge.tag)+":"+std::to_string(edge.bytes)+":"+std::to_string(edge.type)+";";
   }
   const bool reuse=edges==c.p2p.paired_edges && graph_payloads==c.p2p.paired_graph_payloads;
-  const bool unavailable=c.p2p.messages_pending || c.closed || (!reuse && c.sealed) ||
+  const auto pending_publication=std::any_of(c.p2p.paired_messages.begin(),c.p2p.paired_messages.end(),
+      [&](const auto& entry){
+        const auto& message=entry.second;
+        return message.root.backing && message.sent!=load(
+            reinterpret_cast<uint64_t*>(message.address+c.control_stride));
+      });
+  const bool unavailable=c.p2p.messages_pending || pending_publication || c.closed || (!reuse && c.sealed) ||
       load(&c.peers[c.rank].header.termination().aborted);
   const auto readiness=c.exchange(signature+(unavailable ? "busy" : reuse ? "reuse" : "new"));
   if(std::all_of(readiness.begin(),readiness.end(),[&](const auto& entry){return entry==signature+"reuse";}))
@@ -251,6 +399,10 @@ void Communicator::point_to_point_phase(int peer,int tag,bool sending,
     case PointToPointPhase::acquire:
       require(Lease::idle,true);
       start(Lease::writing);
+      if(load(consumed)!=message.sent) {
+        wait(consumed,message.sent);
+        message.lease=Lease::writing;
+      }
       break;
     case PointToPointPhase::send:
       require(Lease::writing,true);
@@ -284,158 +436,222 @@ void Communicator::point_to_point_phase(int peer,int tag,bool sending,
     }
   } catch(...) {abort();throw;}
 }
-// The caller holds the communicator mutex until the Work has been registered.
-std::function<void()> Communicator::paired_work(int peer,int tag,const void* source,void* destination,
-                                               size_t bytes,uint64_t type,bool sending) {
-  auto& c=*state_;
-  auto edge=c.p2p.paired_messages.find(sending?std::tuple(c.rank,peer,tag):std::tuple(peer,c.rank,tag));
-  if(edge==c.p2p.paired_messages.end())return {};
-  auto& message=edge->second;
-  if(c.closed || load(&c.peers[c.rank].header.termination().aborted))
-    throw std::runtime_error("vecops prepared point-to-point communicator is stopped");
-  if(message.bytes!=bytes || message.type!=type || message.busy) {
-    abort();
-    throw std::invalid_argument("vecops prepared point-to-point layout mismatch or live edge reuse");
-  }
-  const auto epoch=sending?++message.sent:++message.received;
-  auto* published=reinterpret_cast<uint64_t*>(message.address);
-  auto* consumed=reinterpret_cast<uint64_t*>(message.address+c.control_stride);
-  auto* payload=message.address+c.paired_message_offset();
-  if(sending) {
-    if(bytes)c.transfers.backend->bytes(payload,source,bytes);
-    store(published,epoch);
-    ++c.stats.sends;c.stats.p2p_send_bytes+=bytes;
-    ++c.stats.p2p_prepared_sends;
-  }
-  message.busy=true;
-  ++c.p2p.messages_pending;
-  auto release=[owner=shared_from_this(),&message] {
-    auto& state=*owner->state_;
-    std::lock_guard guard(state.mutex);
-    message.busy=false;
-    --state.p2p.messages_pending;
-  };
-  auto abandon=[owner=shared_from_this(),release] {owner->abort();release();};
-  return message_wait([owner=shared_from_this(),published,consumed,payload,peer,epoch,
-                       destination,bytes,sending,release,abandon] {
-    auto& state=*owner->state_;
-    try {
-      state.wait_message_epoch(sending?consumed:published,epoch,peer);
-      if(!sending) {
-        if(bytes)state.transfers.backend->bytes(destination,payload,bytes);
-        store(consumed,epoch);
-        std::lock_guard guard(state.mutex);
-        ++state.stats.receives;state.stats.p2p_receive_bytes+=bytes;
-        ++state.stats.p2p_prepared_receives;
-      }
-    } catch(...) {abandon();throw;}
-    release();
-  },abandon);
-}
-std::function<void()> Communicator::send(int peer,int tag,const void* data,size_t bytes,uint64_t type) {
-  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point source");
-  auto& c=*state_;
-  std::unique_lock lock(c.mutex);
-  if(auto work=paired_work(peer,tag,data,nullptr,bytes,type,true))return work;
-  const auto key=c.next_message(true,peer,tag);
-  MessageWire wire{bytes,type,{}};
-  std::optional<size_t> staging;
-  std::optional<std::list<Root>::iterator> dynamic_root;
-  bool publishing=false;
-  try {
-    mm::Allocation* allocation=nullptr;
-    if(c.p2p.max_message_payload || c.sealed) {
-      if(!c.p2p.max_message_payload || bytes>*c.p2p.max_message_payload)
-        throw std::runtime_error("point-to-point send exceeds prepared payload bound");
-      auto slot=std::find_if(c.p2p.message_slots.begin(),c.p2p.message_slots.end(),[](const auto& entry){return !entry.busy;});
-      if(slot==c.p2p.message_slots.end())throw std::runtime_error("point-to-point staging slots exhausted");
-      staging=slot-c.p2p.message_slots.begin();
-      slot->busy=true;
-      wire.backing=slot->wire;
-      allocation=slot->root.allocation.get();
+bool Communicator::State::progress_message(Message& message) {
+  validate_message_peer(message.peer,message.tag);
+  auto& peer=peers[message.peer];
+  if(message.paired) {
+    auto& pair=*message.paired;
+    auto* published=reinterpret_cast<uint64_t*>(pair.address);
+    auto* acknowledged=reinterpret_cast<uint64_t*>(pair.address+control_stride);
+    auto* data=pair.address+paired_message_offset();
+    if(message.sending) {
+      if(load(&peer.header.termination().stopped))
+        throw std::runtime_error("vecops point-to-point peer already stopped");
+      if(load(acknowledged)!=pair.sent)return false;
+      if(message.bytes)transfers.backend->bytes(data,message.source,message.bytes);
+      store(published,++pair.sent);
+      ++stats.sends;stats.p2p_send_bytes+=message.bytes;
+      ++stats.p2p_prepared_sends;
     } else {
-      const auto page=c.payload->page;
-      const auto capacity=mul(add(add(bytes,c.message_offset()),page-1)/page,page);
-      dynamic_root=c.p2p.dynamic_message_roots.emplace(c.p2p.dynamic_message_roots.end());
-      **dynamic_root=c.payload->allocate(capacity,wire.backing);
-      allocation=(**dynamic_root).allocation.get();
-      ++c.stats.p2p_dynamic_allocations;
+      const auto epoch=pair.received+1;
+      if(load(published)<epoch) {
+        if(load(&peer.header.termination().stopped))
+          throw std::runtime_error("vecops point-to-point peer stopped without publishing this message");
+        return false;
+      }
+      if(message.bytes)transfers.backend->bytes(message.destination,data,message.bytes);
+      store(acknowledged,epoch);
+      pair.received=epoch;
+      ++stats.receives;stats.p2p_receive_bytes+=message.bytes;
+      ++stats.p2p_prepared_receives;
     }
-    auto* address=static_cast<char*>(take(allocation->data()));
-    if(bytes)c.transfers.backend->bytes(address+c.message_offset(),data,bytes);
-    store(reinterpret_cast<uint64_t*>(address),1);
-    publishing=true;
-    c.p2p.mailbox.publish(key,std::string(reinterpret_cast<const char*>(&wire),sizeof(wire)));
-    ++c.p2p.messages_pending;
-    ++c.stats.sends;c.stats.p2p_send_bytes+=bytes;
-  } catch(...) {
-    if(dynamic_root && !publishing)c.p2p.dynamic_message_roots.erase(*dynamic_root);
-    if(staging && !publishing)c.p2p.message_slots[*staging].busy=false;
-    abort();
-    throw;
+    return true;
   }
-  auto abandon=[owner=shared_from_this()] {
-    owner->abort();
-    auto& state=*owner->state_;
-    std::lock_guard guard(state.mutex);
-    --state.p2p.messages_pending;
-  };
-  return message_wait([owner=shared_from_this(),key,dynamic_root,staging,abandon] {
-    auto& state=*owner->state_;
-    try {
-      if(state.wait_message(key+"/done")!="1")
-        throw std::runtime_error("invalid vecops point-to-point completion");
-      state.p2p.mailbox.erase(key+"/done");
-    } catch(...) {
-      abandon();
-      throw;
+  auto& own=peers[rank];
+  const auto peer_id=static_cast<uint64_t>(message.peer);
+  const auto tag=static_cast<uint64_t>(message.tag);
+  if(message.sending) {
+    if(load(&peer.header.termination().stopped))
+      throw std::runtime_error("vecops point-to-point peer already stopped");
+    // The shared count changes only after the receiver closes the overflow
+    // mapping and publishes its acknowledgment. No Store check is needed
+    // unless at least one of our outstanding roots can have retired.
+    if(!p2p.dynamic_message_roots.empty() &&
+       load(&own.header.point_to_point().overflow_pending)<p2p.dynamic_message_roots.size())
+      retire_overflow_messages();
+    bool fits=false;
+    if(!p2p.eager_sources.empty())for(const auto& slot:p2p.eager_sources[rank].slots) {
+      if(message.bytes>slot.capacity)continue;
+      fits=true;
+      auto& header=publication(slot);
+      const auto epoch=load(&header.epoch);
+      if(epoch!=load(consumed(slot,control_stride)))continue;
+      if(epoch==std::numeric_limits<uint64_t>::max())
+        throw std::overflow_error("vecops point-to-point publication generation overflow");
+      if(message.bytes)transfers.backend->bytes(slot.address+paired_message_offset(),message.source,message.bytes);
+      store(&header.peer,peer_id);
+      store(&header.tag,tag);
+      store(&header.sequence,message.sequence);
+      store(&header.bytes,message.bytes);
+      store(&header.type,message.type);
+      store(&header.epoch,epoch+1);
+      ++stats.sends;stats.p2p_send_bytes+=message.bytes;
+      return true;
     }
-    std::lock_guard guard(state.mutex);
-    if(dynamic_root)state.p2p.dynamic_message_roots.erase(*dynamic_root);
-    if(staging)state.p2p.message_slots[*staging].busy=false;
-    --state.p2p.messages_pending;
-  },abandon);
-}
-std::function<void()> Communicator::recv(int peer,int tag,void* data,size_t bytes,uint64_t type) {
-  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point destination");
-  auto& c=*state_;
-  std::lock_guard lock(c.mutex);
-  if(auto work=paired_work(peer,tag,nullptr,data,bytes,type,false))return work;
-  const auto key=c.next_message(false,peer,tag);
-  ++c.p2p.messages_pending;
-  auto abandon=[owner=shared_from_this()] {
-    owner->abort();
-    auto& state=*owner->state_;
-    std::lock_guard guard(state.mutex);
-    --state.p2p.messages_pending;
-  };
-  return message_wait([owner=shared_from_this(),key,data,bytes,type,abandon] {
-    auto& state=*owner->state_;
-    try {
-      const auto value=state.wait_message(key);
+
+    if(p2p.max_message_payload || sealed) {
+      if(!fits)throw std::runtime_error("point-to-point send exceeds prepared payload bound");
+      return false;
+    }
+    // Oversized or temporarily oversubscribed unprepared sends keep the
+    // overflow protocol. The normal rank-owned slots never consult the Store.
+    if(!p2p.mailbox.publish || !p2p.mailbox.poll || !p2p.mailbox.erase)
+      throw std::runtime_error("point-to-point send requires staging for this payload");
+    const auto key=message_key(rank,message.peer,message.tag,message.sequence);
+    MessageWire wire{message.bytes,message.type,{}};
+    const auto capacity=align_bytes(add(message.bytes,message_offset()),payload->page);
+    auto root=payload->allocate(capacity,wire.backing);
+    auto* address=static_cast<char*>(take(root.allocation->data()));
+    if(message.bytes)transfers.backend->bytes(address+message_offset(),message.source,message.bytes);
+    store(reinterpret_cast<uint64_t*>(address),1);
+    // Keep the backing before advertising it: a failing Store operation
+    // gives no proof that no receiver saw the key.
+    p2p.dynamic_message_roots.push_back({std::move(root),key+"/done"});
+    __atomic_fetch_add(&own.header.point_to_point().overflow_pending,1,__ATOMIC_RELEASE);
+    p2p.mailbox.publish(key,std::string(reinterpret_cast<const char*>(&wire),sizeof(wire)));
+    ++stats.p2p_dynamic_allocations;
+    ++stats.sends;stats.p2p_send_bytes+=message.bytes;
+    return true;
+  }
+
+  if(!p2p.eager_sources.empty())for(const auto& slot:p2p.eager_sources[message.peer].slots) {
+    const auto& header=publication(slot);
+    auto* acknowledged=consumed(slot,control_stride);
+    const auto epoch=load(&header.epoch);
+    if(epoch<=load(acknowledged) || load(&header.peer)!=static_cast<uint64_t>(rank) ||
+       load(&header.tag)!=tag || load(&header.sequence)!=message.sequence)continue;
+    const auto bytes=load(&header.bytes), type=load(&header.type);
+    // A slot for another receiver can be recycled concurrently. The
+    // second generation/ACK read validates this descriptor snapshot.
+    if(epoch!=load(&header.epoch) || epoch<=load(acknowledged))continue;
+    if(bytes!=message.bytes || type!=message.type || bytes>slot.capacity)
+      throw std::runtime_error("vecops point-to-point dtype or size mismatch");
+    if(bytes)transfers.backend->bytes(static_cast<char*>(message.destination),
+          slot.address+paired_message_offset(),bytes);
+    store(acknowledged,epoch);
+    ++stats.receives;stats.p2p_receive_bytes+=bytes;
+    return true;
+  }
+
+  if(load(&peer.header.point_to_point().overflow_pending)) {
+    const auto key=message_key(message.peer,rank,message.tag,message.sequence);
+    if(auto value=p2p.mailbox.poll(key)) {
       MessageWire wire;
-      if(value.size()!=sizeof(wire))throw std::runtime_error("invalid vecops point-to-point descriptor");
-      std::memcpy(&wire,value.data(),sizeof(wire));
-      if(wire.bytes!=bytes || wire.type!=type || wire.backing.bytes<add(bytes,state.message_offset()))
+      if(value->size()!=sizeof(wire))throw std::runtime_error("invalid vecops point-to-point descriptor");
+      std::memcpy(&wire,value->data(),sizeof(wire));
+      if(wire.bytes!=message.bytes || wire.type!=message.type || wire.backing.bytes<add(wire.bytes,message_offset()))
         throw std::runtime_error("vecops point-to-point dtype or size mismatch");
       {
         PayloadWindow window;
-        auto& payload=*state.payload;
-        window.reserve(payload,wire.backing.bytes);
-        window.map(payload,0,wire.backing.bytes,payload.import(wire.backing),0,false);
+        window.reserve(*payload,wire.backing.bytes);
+        window.map(*payload,0,wire.backing.bytes,payload->import(wire.backing),0,false);
         if(load(reinterpret_cast<uint64_t*>(window.address))!=1)
           throw std::runtime_error("vecops point-to-point payload is not published");
-        if(bytes)state.transfers.backend->bytes(static_cast<char*>(data),window.address+state.message_offset(),bytes);
+        if(message.bytes)transfers.backend->bytes(static_cast<char*>(message.destination),
+              window.address+message_offset(),message.bytes);
       }
-      state.p2p.mailbox.erase(key);
-      state.p2p.mailbox.publish(key+"/done","1");
-    } catch(...) {
-      abandon();
-      throw;
+      p2p.mailbox.erase(key);
+      p2p.mailbox.publish(key+"/done","1");
+      __atomic_fetch_sub(&peer.header.point_to_point().overflow_pending,1,__ATOMIC_RELEASE);
+      ++stats.receives;stats.p2p_receive_bytes+=message.bytes;
+      return true;
     }
-    std::lock_guard guard(state.mutex);--state.p2p.messages_pending;
-    ++state.stats.receives;state.stats.p2p_receive_bytes+=bytes;
-  },abandon);
+  }
+  if(load(&peer.header.termination().stopped))
+    throw std::runtime_error("vecops point-to-point peer stopped without publishing this message");
+  return false;
+}
+
+PointToPointRequest Communicator::eager_message(int peer,int tag,const void* source,void* destination,
+                                               size_t bytes,uint64_t type,bool sending) {
+  auto& c=*state_;
+  c.check_message_compute_caller();
+  std::unique_lock lock(c.mutex);
+  c.validate_message_peer(peer,tag);
+  auto edge=c.p2p.paired_messages.find(sending?std::tuple(c.rank,peer,tag):std::tuple(peer,c.rank,tag));
+  auto* paired=edge==c.p2p.paired_messages.end()?nullptr:&edge->second;
+  if(paired && (paired->bytes!=bytes || paired->type!=type || paired->busy)) {
+    abort();
+    throw std::invalid_argument("vecops prepared point-to-point layout mismatch or live edge reuse");
+  }
+  auto* sequence=paired?nullptr:&c.p2p.message_sequences[{sending,peer,tag}];
+  if(sequence && *sequence==std::numeric_limits<uint64_t>::max())
+    throw std::overflow_error("vecops point-to-point message sequence overflow");
+  auto message=std::make_shared<Message>(Message{
+      peer,tag,sequence?*sequence:0,type,bytes,source,destination,sending,paired});
+  auto owner=shared_from_this();
+  auto abandon=[owner,message] {
+    auto& state=*owner->state_;
+    std::lock_guard lock(state.mutex);
+    if(message->complete)return;
+    owner->abort();
+    if(message->paired)message->paired->busy=false;
+    state.p2p.pending.remove(message);
+    --state.p2p.messages_pending;
+  };
+  auto advance=[owner,message] {
+    auto& state=*owner->state_;
+    state.check_message_compute_caller();
+    std::lock_guard lock(state.mutex);
+    auto& pending=state.p2p.pending;
+    auto complete=[&](auto item) {
+      auto& target=**item;
+      try {if(!state.progress_message(target))return false;}
+      catch(...) {target.error=std::current_exception();owner->abort();}
+      target.complete=true;
+      if(target.paired)target.paired->busy=false;
+      pending.erase(item);
+      --state.p2p.messages_pending;
+      return true;
+    };
+    if(!message->complete) {
+      // A later send for the same peer/tag cannot occupy the only free
+      // fitting slot while the receiver is expecting its predecessor.
+      auto next=std::find_if(pending.begin(),pending.end(),[&](const auto& item){
+        return item==message || (message->sending && item->sending &&
+            item->peer==message->peer && item->tag==message->tag);
+      });
+      if(!complete(next)) {
+        // Return credit while waiting for a send slot or a later receive.
+        // With one slot the peer may be blocked behind an earlier message
+        // even when the caller waits for the newer receive first.
+        for(auto item=pending.begin();item!=pending.end();++item)
+          if(*item!=message && !(*item)->sending && complete(item))break;
+      }
+    }
+    if(message->error)std::rethrow_exception(message->error);
+    return message->complete;
+  };
+  c.p2p.pending.push_back(message);
+  PointToPointRequest request;
+  try {request=message_work(std::move(advance),std::move(abandon),c.options.timeout_ms);}
+  catch(...) {c.p2p.pending.pop_back();throw;}
+  if(sequence)++*sequence;
+  if(paired)paired->busy=true;
+  ++c.p2p.messages_pending;
+  lock.unlock();
+  if(sending)request.wait();
+  return request;
+}
+
+PointToPointRequest Communicator::send(int peer,int tag,const void* data,size_t bytes,uint64_t type) {
+  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point source");
+  return eager_message(peer,tag,data,nullptr,bytes,type,true);
+}
+
+PointToPointRequest Communicator::recv(int peer,int tag,void* data,size_t bytes,uint64_t type) {
+  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point destination");
+  return eager_message(peer,tag,nullptr,data,bytes,type,false);
 }
 
 } // namespace vecops::comm

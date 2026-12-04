@@ -10,15 +10,15 @@
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/details/SharedCapacityAuthority.h"
 #include "comm/collective/CopyEngine.h"
-#include "comm/shm/Wire.h"
+#include "comm/shm/Mapping.h"
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
@@ -26,7 +26,6 @@
 #include <stdexcept>
 #include <thread>
 #include <mutex>
-#include <source_location>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
@@ -45,9 +44,39 @@ struct Bootstrap {
   struct Record {std::atomic<int> ready{0};size_t bytes=0;char value[4096]{};} values[ranks][phases];
   std::atomic<int> cold_provision_entered{0},cold_reader_stopped{0};
 };
-void check(bool result,const std::source_location where=std::source_location::current()) {
-  if(!result)throw std::runtime_error("standalone communication assertion at line "+std::to_string(where.line()));
+void check(bool result, unsigned line = __builtin_LINE()) {
+  if (!result) throw std::runtime_error("standalone communication assertion at line " + std::to_string(line));
 }
+
+// The test releases all lanes at each phase and drops a lane if its body throws.
+class TestBarrier {
+public:
+  explicit TestBarrier(unsigned lanes) : lanes_(lanes), remaining_(lanes) {}
+
+  void arrive_and_wait() {
+    std::unique_lock lock(mutex_);
+    const auto phase = phase_;
+    if (--remaining_ == 0) next_phase();
+    else changed_.wait(lock, [&] { return phase_ != phase; });
+  }
+
+  void arrive_and_drop() {
+    std::lock_guard lock(mutex_);
+    --lanes_;
+    if (--remaining_ == 0) next_phase();
+  }
+
+private:
+  void next_phase() {
+    remaining_ = lanes_;
+    ++phase_;
+    changed_.notify_all();
+  }
+
+  unsigned lanes_, remaining_, phase_ = 0;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+};
 void replica_routing() {
   const std::vector<uint64_t> bytes(8,1024);
   const std::vector<int> contiguous{0,0,0,0,1,1,1,1};
@@ -259,14 +288,37 @@ void deferred_device_cancel(int cpu) {
   engine.dma_regions.push_back(region);
   engine.start_dma(deadline);
   check(output.front()==0);
-  release();
+  std::jthread complete([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    release();
+  });
   engine.finish_dma(stats,{},collective::CopyEngine::DmaCompletion::deferred);
   check(output==source && stats.sdma_bytes==source.size() && stats.sdma_batches==1 &&
         stats.sdma_deferred_bytes==source.size() && stats.sdma_deferred_batches==1);
+
+  // Two independently planned methods in the same batch must not be
+  // collapsed into the communicator's default DMA policy.
+  alignas(256) std::array<char,256> payload{},cpu_out{},dma_out{};
+  payload.fill(27);
+  const collective::CopyShape dense(Layout{{256},{1},1},policy);
+  std::vector<collective::Job> jobs{
+    {&dense,payload.data(),cpu_out.data(),false,0,1,LocalTransferMethod::cpu_copy},
+    {&dense,payload.data(),dma_out.data(),false,0,1,LocalTransferMethod::sdma}
+  };
+  reset();
+  auto tasks=engine.prepare_batch(jobs,policy,stats,4096);
+  check(tasks==dense.cpu_tasks && jobs[0].tasks==tasks && jobs[1].tasks==0);
+  check(engine.dma_regions.size()==1 && engine.dma_regions.front().destination==dma_out.data());
+  engine.start_dma(std::chrono::steady_clock::now()+std::chrono::seconds(2));
+  collective::Batch cpu_batch{&jobs,tasks,engine.backend};
+  collective::Batch::work(&cpu_batch,0,1);
+  release();
+  engine.finish_dma(stats,{});
+  check(cpu_out==payload && dma_out==payload);
 }
 void worker(int rank,Bootstrap* store,const std::string& directory) {
   size_t phase=0;
-  std::array<std::string,ranks>* transfer_names=nullptr;
+  std::array<shm::PayloadWire,ranks>* transfer_wires=nullptr;
   Exchange exchange=[&](const std::string& value) {
     check(phase<phases);
     auto& record=store->values[rank][phase];
@@ -284,14 +336,14 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       const auto& completed=store->values[peer][phase];
       values.emplace_back(completed.value,completed.bytes);
     }
-    if (transfer_names && value.size()==sizeof(shm::PayloadWire)) {
+    if (transfer_wires && value.size()==sizeof(shm::PayloadWire)) {
       for (int peer=0;peer<ranks;++peer) {
         check(values[peer].size()==sizeof(shm::PayloadWire));
         shm::PayloadWire wire;
         std::memcpy(&wire,values[peer].data(),sizeof(wire));
-        (*transfer_names)[peer]=shm::wire_text(wire.name,sizeof(wire.name));
+        (*transfer_wires)[peer]=wire;
       }
-      transfer_names=nullptr;
+      transfer_wires=nullptr;
     }
     ++phase;return values;
   };
@@ -335,20 +387,20 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     return 0;
   };
   auto on_team=[](auto&& body) {
-    struct Team {std::barrier<> phase{4};} team;
+    TestBarrier team{4};
     std::mutex mutex;std::exception_ptr failure;std::vector<std::thread> lanes;
     auto work=[&](uint32_t lane) {
-      struct Lane {Team* team;uint32_t id;} local{&team,lane};
+      struct Lane {TestBarrier* team;uint32_t id;} local{&team,lane};
       VecopsTeamContextV1 context{sizeof(VecopsTeamContextV1),lane,4,&local,
         [](void* opaque,VecopsError*)->int{
           auto& local=*static_cast<Lane*>(opaque);
-          local.team->phase.arrive_and_wait();
+          local.team->arrive_and_wait();
           // A join releases workers independently. Deliberately delay one
           // return to expose reuse of mutable task metadata after empty phases.
           if(local.id==3)std::this_thread::sleep_for(std::chrono::microseconds(20));
           return 0;
         }};
-      try{body(context);}catch(...){team.phase.arrive_and_drop();std::lock_guard lock(mutex);if(!failure)failure=std::current_exception();}
+      try{body(context);}catch(...){team.arrive_and_drop();std::lock_guard lock(mutex);if(!failure)failure=std::current_exception();}
     };
     for(uint32_t lane=1;lane<4;++lane)lanes.emplace_back(work,lane);
     work(0);for(auto& lane:lanes)lane.join();if(failure)std::rethrow_exception(failure);
@@ -536,16 +588,19 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   }
   {
     using Step=LocalTransferSchedule::Step;
-    std::array<std::string,ranks> names;
-    transfer_names=&names;
+    std::array<shm::PayloadWire,ranks> publications{};
+    transfer_wires=&publications;
     auto schedule=comm->prepare_local_transfers({{0,1,0,96},{0,2,0,96},{1,2,0,96}});
     exchange("fixed-transfer-roots-withdrawn");
-    check(!transfer_names && !names[0].empty() && !names[1].empty() && names[2].empty());
+    check(!transfer_wires && publications[0].bytes && publications[1].bytes && !publications[2].bytes);
+    shm::PayloadStore verifier(options.memory_runtime,options.payload_pool);
     for (int source_rank:{0,1}) {
-      const auto fd=shm_open(names[source_rank].c_str(),O_RDONLY|O_CLOEXEC,0);
-      const bool inaccessible=fd<0 && errno==ENOENT;
-      if (fd>=0) ::close(fd);
-      check(inaccessible);
+      try {
+        verifier.import(publications[source_rank]);
+        check(false);
+      } catch (const shm::MemoryFailure&) {
+        // Already mapped peers still hold the lease used by the schedule below.
+      }
     }
     const auto generation=schedule->begin();
     std::array<uint8_t,96> source, first{}, second{};
@@ -656,6 +711,39 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     const std::vector<uint32_t> expected(bytes==96?(rank==0?2:1):0,3);
     check(copy_lanes==expected);
     check(std::all_of(destination.begin(),destination.end(),[](uint8_t x){return x==42;}));
+  }
+  {
+    // A borrowed collective may mix a local materialization and read-only
+    // aliases. Count the publication and exactly one extra copy at each
+    // receiver, and verify both paths before the shared generations retire.
+    constexpr size_t bytes=1024;
+    Specification specification;
+    specification.operation=Operation::AllGather;
+    specification.inputs={Layout{{bytes},{1},1}};
+    specification.outputs.assign(ranks,specification.inputs.front());
+    auto route=std::make_shared<TransferPlan>();
+    for(int source=0;source<ranks;++source)
+      for(int receiver=0;receiver<ranks;++receiver) {
+        const auto method=source==(receiver+1)%ranks ? LocalTransferMethod::cpu_copy : LocalTransferMethod::readonly_view;
+        route->transfers.push_back({TransferKind::local,{source,0,0,false},
+                                    {receiver,static_cast<size_t>(source),0,true},bytes,{},method});
+      }
+    specification.gather_route=route;
+    auto plan=comm->prepare(specification);
+    std::array<uint8_t,bytes> payload;
+    payload.fill(static_cast<uint8_t>(rank+11));
+    const void* input[]={payload.data()};
+    for(int iteration=0;iteration<2;++iteration) {
+      const auto before=comm->statistics().copy_bytes;
+      plan->consume(input,[&](const void* const* addresses,size_t count) {
+        check(count==ranks);
+        for(size_t peer=0;peer<count;++peer) {
+          const auto* data=static_cast<const uint8_t*>(addresses[peer]);
+          check(std::all_of(data,data+bytes,[&](uint8_t value){return value==peer+11;}));
+        }
+      });
+      check(comm->statistics().copy_bytes-before==2*bytes);
+    }
   }
   // Three ranks, independent pointer rebinding, non-vector tails, empty and
   // single rows, canary padding, and unsupported large-run fallback.
@@ -770,84 +858,6 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   comm->close();exchange("all-roots-refunded");
   check(charged()==0);
   try{comm->prepare(spec);check(false);}catch(const std::runtime_error&){}
-  for(auto op:{Operation::AllToAll,Operation::AllGather}) {
-    // Keep actual graph-planned backing through a delayed push or through
-    // materialization from peer/replica pages, including graph reuse.
-    const bool gather=op==Operation::AllGather;
-    auto split=Communicator::create(rank,ranks,options,exchange,&executor);
-    const Layout layout{{17},{1},sizeof(float)};
-    Specification deferred_spec;
-    deferred_spec.operation=op;
-    deferred_spec.inputs.assign(gather?1:ranks,layout);
-    deferred_spec.outputs.assign(ranks,layout);
-    auto plan=split->prepare(deferred_spec,true);
-    auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
-    auto sizes=plan->workspace_sizes();
-    std::vector<mm::Allocation> allocations;
-    allocations.reserve(sizes.size());
-    CollectiveWorkspaceSite site{plan,77,std::vector<SharedWorkspaceRange>(sizes.size())};
-    for(size_t segment=0;segment<sizes.size();++segment) {
-      if(!sizes[segment])continue;
-      allocations.push_back(take(options.memory_runtime->allocate(view,mm::BackingRequest{
-          "split-test-"+std::to_string(segment),options.memory_runtime->participant(),options.payload_pool,
-          sizes[segment],page,mm::BackingMode::shareable_remappable,{}})));
-      site.ranges[segment].backing=take(allocations.back().export_backing());
-    }
-    auto workspace=split->bind_graph_workspace({site});
-    auto deferred=plan->prepare_deferred(workspace,0,77);
-    using Payload=std::array<std::array<float,17>,ranks>;
-    auto result=std::make_shared<Payload>();
-    for(int step=0;step<3;++step) {
-      struct Lease { Payload input; std::shared_ptr<Payload> output; };
-      auto lease=std::make_shared<Lease>();
-      lease->output=result;
-      for(int peer=0;peer<ranks;++peer) {
-        lease->input[peer].fill(static_cast<float>(step*100+rank*10+peer));
-        (*result)[peer].fill(-1);
-      }
-      std::weak_ptr<Lease> retained=lease;
-      std::shared_ptr<const void> owner=lease;
-      std::array<void*,ranks> destinations;
-      std::array<const void*,ranks> sources;
-      for(int peer=0;peer<ranks;++peer) {
-        destinations[peer]=(*result)[peer].data();
-        sources[peer]=lease->input[peer].data();
-      }
-      on_team([&](const auto& team){deferred->start_on_team(destinations.data(),sources.data(),team,owner);});
-      lease.reset();owner.reset();
-      check(!retained.expired());
-      check(split->statistics().calls==static_cast<uint64_t>(step));
-      for(int peer=0;peer<ranks;++peer) {
-        const float expected=gather?static_cast<float>(step*100+peer*10):-1;
-        check(std::ranges::all_of((*result)[peer],[&](float value){return value==expected;}));
-      }
-      try{workspace->close();check(false);}catch(const std::runtime_error& error){
-        check(std::string(error.what()).find("incomplete collective publication")!=std::string::npos);
-      }
-      try{split->close();check(false);}catch(const std::runtime_error& error){
-        check(std::string(error.what()).find("incomplete collective publication")!=std::string::npos);
-      }
-      if(step==2) {
-        deferred->cancel();
-        deferred->cancel();
-        check(retained.expired() && split->statistics().calls==2);
-        break;
-      }
-      if(rank==1)std::this_thread::sleep_for(std::chrono::milliseconds(3));
-      on_team([&](const auto& team){deferred->wait_on_team(team);});
-      check(retained.expired());
-      for(int peer=0;peer<ranks;++peer)
-        check(std::ranges::all_of((*result)[peer],[&](float value){
-          return value==step*100+peer*10+(gather?0:rank);
-        }));
-    }
-    workspace->close();
-    split->close();
-    exchange("split-workspace-closed");
-  }
-  exchange("split-collective-roots-refunded");
-  check(charged()==0);
-
   {
     // A graph-resident reducer keeps result shards separate from the peer
     // input publications. It must preserve each rank's FP32 add order.
@@ -965,30 +975,24 @@ int main(int argc,char** argv) {
       auto authority=take(mm::details::SharedCapacityAuthority::open(directory,
           {{"physical",64ULL<<20,64ULL<<20}},{},"audit"));
       const auto snapshot=take(authority->snapshot());
-      check(!snapshot.roots.empty() && snapshot.groups.front().committed_bytes>0);
+      check(snapshot.roots.empty() && !snapshot.grants.empty() && snapshot.groups.front().committed_bytes>0);
       check(snapshot.groups.front().pending_bytes==0);
-      for(const auto& root:snapshot.roots)
-        check(root.owner.state==mm::details::SharedCapacityOwnerState::owner_dead);
-      std::cout<<"3-rank Runtime payload/relay/page-alias tests passed; normal shutdown refunded all roots; "
-               <<snapshot.roots.size()<<" aborted root receipts retained conservatively\n";
-      // Every test child has been joined. The active-lease negative case must
-      // retain receipts, but its named files must not leak into later tests.
-      // Match kernel identity and test-child creator, never unlink by prefix
-      // alone. Live production owners are deliberately not reclaimed this way.
-      std::string boot;std::ifstream("/proc/sys/kernel/random/boot_id")>>boot;
-      check(!boot.empty());
-      size_t removed=0;
+      for(const auto& grant:snapshot.grants)
+        check(grant.batch && grant.owner.state==mm::details::SharedCapacityOwnerState::owner_dead);
+      // All test children have been joined. The authority can certify that the
+      // witnesses are gone and admit a new full-size grant.
+      const auto all_free=[]() -> mm::Result<std::map<std::string,uint64_t>> {
+        return {std::map<std::string,uint64_t>{{"physical",64ULL<<20}}};
+      };
+      auto probe=take(authority->reserve_batch("physical",64ULL<<20,64ULL<<20,all_free));
+      check(take(authority->snapshot()).groups.front().committed_bytes==0);
       for(const auto& entry:std::filesystem::directory_iterator("/dev/shm")) {
         const auto name=entry.path().filename().string();
-        if(std::none_of(children.begin(),children.end(),[&](auto pid){return name.starts_with("vecops-"+std::to_string(pid)+"-");}))continue;
-        struct stat info{};check(lstat(entry.path().c_str(),&info)==0);
-        check(S_ISREG(info.st_mode) && info.st_uid==getuid());
-        const auto identity="linux:"+boot+":"+std::to_string(info.st_dev)+":"+std::to_string(info.st_ino);
-        const auto receipt=std::find_if(snapshot.roots.begin(),snapshot.roots.end(),[&](const auto& r){return r.physical_identity==identity;});
-        check(receipt!=snapshot.roots.end() && receipt->bytes==static_cast<uint64_t>(info.st_size));
-        check(unlink(entry.path().c_str())==0);++removed;
+        check(std::none_of(children.begin(),children.end(),[&](auto pid){
+          return name.starts_with("vecops-"+std::to_string(pid)+"-");
+        }));
       }
-      check(removed==snapshot.roots.size());
+      std::cout<<"3-rank Runtime payload/relay/page-alias tests passed; dead credit recovered after its final witness\n";
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';okay=false;}
   }
   store->~Bootstrap();munmap(mapping,sizeof(Bootstrap));

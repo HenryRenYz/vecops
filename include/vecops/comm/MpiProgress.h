@@ -42,6 +42,8 @@ public:
   static void operator delete(void* storage) noexcept;
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] bool receive_ready() const noexcept;
+  /** Wait for full completion. Multiple readers may wait concurrently
+   * while the engine and batch stay alive and the batch is not resubmitted. */
   void wait() const noexcept;
   [[nodiscard]] bool wait_until(std::chrono::steady_clock::time_point deadline) const noexcept;
 
@@ -105,6 +107,7 @@ public:
    * batch is still in flight, or it belongs to another engine. */
   [[nodiscard]] bool try_submit(MpiBatch& batch) noexcept;
   /** Submit a ready batch, applying backpressure if its ingress is saturated.
+   * Only the producer may wait for queue space.
    * A caller-driven executor performs one bounded progress visit immediately.
    */
   void submit(MpiBatch& batch);

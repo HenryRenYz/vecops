@@ -5,12 +5,14 @@
 #include "../shm/Wire.h"
 #include "vecops/comm/Communication.h"
 #include "vecops/comm/Copy.h"
+#include "vecops/comm/TransferPlan.h"
 #include "vecops/platform/Isolation.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <span>
+#include <string_view>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -95,6 +97,8 @@ struct Job {
   bool pack;
   size_t tasks;
   int peer = -1;
+  LocalTransferMethod method = LocalTransferMethod::native;
+  std::string_view source_pool{},destination_pool{};
 };
 struct Batch {
   struct WorkerTiming {

@@ -31,11 +31,13 @@ struct Header {
     uint64_t capacity, payload_generation, descriptor, logical_site;
     uint64_t workspace_generation, workspace_site;
   };
-  static constexpr size_t slot_count = 3;
+  struct PointToPoint { uint64_t overflow_pending; };
+  static constexpr size_t slot_count = 4;
 
   Epochs& epochs() const { return *reinterpret_cast<Epochs*>(base); }
   Termination& termination() const { return *reinterpret_cast<Termination*>(base + stride); }
   Publication& publication() const { return *reinterpret_cast<Publication*>(base + 2 * stride); }
+  PointToPoint& point_to_point() const { return *reinterpret_cast<PointToPoint*>(base + 3 * stride); }
 };
 struct Descriptor {
   uint64_t operation = 0, root = 0, element_type = 0, route = 0, push_waves = 0;
@@ -87,7 +89,7 @@ inline void system_check(bool ok, const char* operation) {
 // Payload metadata is in a separate part of the existing control mapping.
 // No root descriptor is interpreted on an unchanged hot replay generation.
 struct PayloadWire {
-  uint64_t bytes=0,page=0,offset=0;
+  uint64_t bytes=0,page=0,offset=0,physical_page=0;
   char name[128]{},identity[256]{},pool[512]{},address_space[256]{};
 };
 inline constexpr size_t payload_offset=7<<20;

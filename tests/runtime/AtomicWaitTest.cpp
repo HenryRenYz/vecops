@@ -14,9 +14,32 @@ namespace {
 
 using vecops::runtime::detail::AtomicWait32;
 using vecops::runtime::detail::AtomicWait64;
+using vecops::runtime::detail::AtomicWaitEnum32;
+
+TEST(AtomicWaitTest, EnumStatusPublishesCompletionBeforeAndDuringWait) {
+  enum class Status : std::int32_t { pending, completed = -1 };
+  AtomicWaitEnum32<Status> status{Status::pending};
+  status.store(Status::completed, std::memory_order_release);
+  status.notify_one();
+  status.wait(Status::pending, std::memory_order_acquire);
+  EXPECT_EQ(status.load(std::memory_order_acquire), Status::completed);
+
+  status.store(Status::pending, std::memory_order_relaxed);
+  int result = 0;
+  std::thread reader([&] {
+    status.wait(Status::pending, std::memory_order_acquire);
+    EXPECT_EQ(status.load(std::memory_order_acquire), Status::completed);
+    EXPECT_EQ(result, 42);
+  });
+  result = 42;
+  status.store(Status::completed, std::memory_order_release);
+  status.notify_one();
+  reader.join();
+}
 
 TEST(AtomicWaitTest, SingleWaiterObservesFullWidthGenerationAcross32Bits) {
   constexpr std::uint64_t initial = 0xffff'ffff;
+  constexpr std::uint64_t next = initial + 1 + (std::uint64_t{1} << 32);
   AtomicWait64 generation{initial};
   // Exercise both a wake before registration and a concurrent wake.
   generation.fetch_add(1, std::memory_order_release);
@@ -24,9 +47,10 @@ TEST(AtomicWaitTest, SingleWaiterObservesFullWidthGenerationAcross32Bits) {
   generation.wait(initial, std::memory_order_acquire);
   std::thread waiter([&] {
     generation.wait(initial + 1, std::memory_order_acquire);
-    EXPECT_EQ(generation.load(std::memory_order_acquire), initial + 2);
+    EXPECT_EQ(generation.load(std::memory_order_acquire), next);
   });
-  EXPECT_EQ(generation.fetch_add(1, std::memory_order_release), initial + 1);
+  // Publishing the new value changes only the upper 32 bits.
+  generation.store(next, std::memory_order_release);
   generation.notify_one();
   waiter.join();
 }

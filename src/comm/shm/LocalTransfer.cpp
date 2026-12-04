@@ -58,9 +58,6 @@ struct LocalTransferSchedule::State {
   std::vector<std::unique_ptr<PayloadWindow>> imports;
   std::vector<char*> backing;
   std::vector<std::string> source_pools;
-  std::string dma_agent;
-  std::set<std::string> calibrated_sources;
-  std::map<std::tuple<std::string, std::string, std::size_t>, LocalTransferMethod> copy_methods;
   std::vector<WireEdge> edges;
   std::vector<std::vector<size_t>> publication_acks;
   std::vector<size_t> outgoing_acks, incoming_edges;
@@ -91,66 +88,6 @@ struct LocalTransferSchedule::State {
       if (generation.producers)
         roots.push_back({{},generation.producers->state_->owner});
     if (!roots.empty()) shm::retain_unproven(std::move(roots),group->state_->payload->runtime);
-  }
-
-  void bind_calibrated_device() {
-    auto& c = *group->state_;
-    if (!c.transfers.dma)
-      return;
-    const auto device = "/dev/sdma" + std::to_string(c.transfers.dma->device());
-    const auto& view = c.payload->view;
-    const auto& runtime = *c.payload->runtime;
-    for (const auto& binding : runtime.describe_bindings()) {
-      const auto id = binding.labels.find("device");
-      if (binding.backend != "linux_sdma" || id == binding.labels.end() || id->second != device ||
-          std::find(view.executable_agents.begin(), view.executable_agents.end(), binding.object) ==
-            view.executable_agents.end())
-        continue;
-      if (!dma_agent.empty())
-        return; // ambiguous aliases are not device authorization
-      dma_agent = binding.object;
-    }
-    if (dma_agent.empty())
-      return;
-    const auto& samples = runtime.performance().cases;
-    for (const auto& method : view.graph.methods)
-      for (const auto& route : method.routes)
-        if (route.agent == dma_agent &&
-            std::any_of(samples.begin(), samples.end(), [&](const auto& sample) {
-              return sample.method == method.id && sample.route == route.id && sample.operation == "copy" &&
-                     (!sample.executor || sample.executor == route.controller || sample.executor == route.agent);
-            }))
-          calibrated_sources.insert(route.source);
-  }
-
-  LocalTransferMethod materialization(const WireEdge& edge,const std::string& source_pool,void* target) {
-    if (!calibrated_sources.contains(source_pool))
-      return LocalTransferMethod::native;
-    auto& c = *group->state_;
-    const auto& runtime = *c.payload->runtime;
-    const auto& view = c.payload->view;
-    // External output placement may change between invocations. Observe this
-    // range without migrating or faulting pages, and cache costs by proved
-    // pool pair, never by a reused virtual address.
-    const mm::ExternalMemoryView range{"local-transfer", {"host", reinterpret_cast<uintptr_t>(target)},
-                                      edge.bytes, std::nullopt, {}, false, std::nullopt};
-    auto observed = runtime.observe_external(view, range);
-    if (!observed)
-      return LocalTransferMethod::native;
-    const auto& receipt = std::get<mm::ResidencyObservation>(observed.state);
-    if (!receipt.complete || receipt.observed_placement.size() != 1)
-      return LocalTransferMethod::native;
-    const auto& placed = receipt.observed_placement.front();
-    if (placed.offset_bytes || placed.size_bytes != edge.bytes)
-      return LocalTransferMethod::native;
-    const auto key = std::tuple{source_pool, placed.pool, edge.bytes};
-    const auto found = copy_methods.find(key);
-    if (found != copy_methods.end())
-      return found->second;
-    const auto method = calibrated_materialization(runtime.costs(), runtime.performance(), view,
-        source_pool, placed.pool, dma_agent, edge.bytes, .05);
-    copy_methods.emplace(key, method);
-    return method;
   }
 
   auto lower_generation(uint64_t generation) const noexcept {
@@ -328,14 +265,13 @@ std::shared_ptr<LocalTransferSchedule> Communicator::prepare_local_transfers_loc
       for (std::size_t index=0;index<plan->edges.size();++index)
         if (plan->edges[index].destination==c.rank)
           plan->dma[index].batch=c.transfers.dma->prepare();
-    plan->bind_calibrated_device();
   } catch (const std::exception& failure) {error=failure.what();}
   for (const auto& result:c.exchange(error))
     if (!result.empty()) throw std::runtime_error("host-local transfer setup failed: "+result);
   // Every incoming edge is mapped before the receipt above. A static schedule
   // only reuses these mappings, so its root needs no name during generations.
   if (plan->root.backing) {
-    const auto withdrawn=mm::LinuxPageStore::withdraw_export(*plan->root.backing);
+    const auto withdrawn=plan->root.backing->withdraw_export();
     if (!withdrawn)
       std::fprintf(stderr,"vecops could not withdraw host-local transfer backing export: %s\n",
                    withdrawn.error->message.c_str());
@@ -538,7 +474,8 @@ LocalTransferSchedule::Step LocalTransferSchedule::receive(size_t index,uint64_t
       const bool placed=c.transfers.dma_placement(source,edge.bytes,c.options,c.payload->base_page) &&
           c.transfers.dma_placement(destination,edge.bytes,c.options,c.payload->base_page);
       if (placed && method==LocalTransferMethod::native)
-        method=s.materialization(edge,bound ? bound->pool : s.source_pools[edge.source],destination);
+        method=c.transfers.materialization.choose(bound ? bound->pool : s.source_pools[edge.source],
+                                                 destination,edge.bytes);
       if (profiling) record(&Statistics::profile_sdma_probe_ns,
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count());
       if (!placed) return &Statistics::profile_sdma_residency;
@@ -657,12 +594,18 @@ const void* LocalTransferSchedule::borrow(size_t index,uint64_t generation) cons
   return load(s.word(edge.source,edge.ready_offset))==generation ? s.data(index,*current) : nullptr;
 }
 
-void LocalTransferSchedule::acknowledge(size_t index,uint64_t generation) {
+void LocalTransferSchedule::acknowledge(size_t index,uint64_t generation,bool materialized) {
   auto& s=*state_;
   const auto& edge=s.edges.at(index);
   if (!s.find_generation(generation) || edge.destination!=s.rank ||
       load(s.word(edge.source,edge.ready_offset))!=generation)
     throw std::invalid_argument("invalid host-local transfer reader retirement");
+  if (materialized) {
+    auto& c=*s.group->state_;
+    std::lock_guard lock(c.mutex);
+    c.stats.copy_bytes+=edge.bytes;
+    ++c.stats.range_cpu_jobs;
+  }
   store(s.word(edge.source,edge.ack_offset),generation);
 }
 
@@ -694,6 +637,26 @@ bool LocalTransferSchedule::cancel_unpublished(uint64_t generation) {
   s.active.pop_back();
   --s.version;
   return true;
+}
+
+void LocalTransferSchedule::check_running() const {
+  const auto& s=*state_;
+  for (const auto& peer:s.group->state_->peers)
+    if (load(&peer.header.termination().aborted) || load(&peer.header.termination().stopped))
+      throw std::runtime_error("host-local transfer communicator stopped");
+}
+
+void LocalTransferSchedule::stop_device_access(uint64_t generation) noexcept {
+  auto& s=*state_;
+  auto& c=*s.group->state_;
+  std::lock_guard lock(c.mutex);
+  for (auto& dma:s.dma) {
+    if (dma.generation!=generation) continue;
+    const auto status=dma.channel->finish(*dma.batch);
+    if (status==memory::model::details::DmaResult::unsafe) std::abort();
+    dma.channel.reset();
+    dma.generation=0;
+  }
 }
 
 void LocalTransferSchedule::close() {

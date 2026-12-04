@@ -42,7 +42,6 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   shm::PointToPointState p2p;
   struct CollectiveControl {
     RankRendezvous barrier;
-    Plan::Deferred* pending=nullptr;
     uint64_t epoch=0, provision_epoch=0, workspace_generation=0;
     size_t descriptor_count=0;
     std::chrono::steady_clock::time_point deadline;
@@ -57,8 +56,12 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   bool sealed=false;
   Statistics stats;
   collective::CopyEngine transfers;
-  std::string next_message(bool sending,int peer,int tag);
-  std::string wait_message(const std::string& key);
+  void prepare_eager_messages(size_t small_slots,size_t small_bytes,size_t slots,size_t bytes);
+  void validate_message_peer(int peer,int tag) const;
+  void check_message_compute_caller() const;
+  bool progress_message(shm::PointToPointState::PendingMessage&);
+  void retire_overflow_messages();
+  bool has_eager_publications();
   ~State();
   void wait_message_epoch(const uint64_t* token,uint64_t expected,int peer);
   void wait(const uint64_t* token, uint64_t expected) {
@@ -92,13 +95,18 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
     // AllGather source, independent of the largest AllToAll inbox.
     eager.roots.resize(size+1);
     std::vector<Root> replacements(size+1);
-    if(next!=cap)replacements[0]=payload->allocate(next,descriptors[0]);
+    if(next!=cap) {
+      replacements[0]=payload->allocate(next,descriptors[0],next);
+      for(size_t source=1;source<descriptors.size();++source)
+        if(descriptors[source].physical_page && next%descriptors[source].physical_page)
+          replacements[source]=payload->allocate(descriptors[source].bytes,descriptors[source],next);
+    }
     for(size_t source=0;source<needed.size();++source) {
       auto& wire=descriptors[source+1];
       if(needed[source]<=wire.bytes)continue;
       const size_t bytes=mul(add(needed[source],payload->page-1)/payload->page,payload->page);
       if(bytes>next)throw std::logic_error("relay payload exceeds publication stride");
-      replacements[source+1]=payload->allocate(bytes,wire);
+      replacements[source+1]=payload->allocate(bytes,wire,next);
     }
     for(size_t index=0;index<replacements.size();++index) {
       if(!replacements[index].allocation)continue;
