@@ -11,6 +11,7 @@
 #include <type_traits>
 
 #include "vec/support/Shapes.h"
+#include "vec/support/VectorCalls.h"
 #include "vecops/vec/Reduction.h"
 
 namespace vec_test::reduction_cases {
@@ -117,36 +118,36 @@ void verify_floating_reduction_specials(Tag tag) {
 
   const auto all_pos_inf = vec::fill(tag, inf);
   const auto all_neg_inf = vec::fill(tag, neg_inf);
-  EXPECT_TRUE(std::isinf(widened(vec::reduce_add(tag, all_pos_inf))));
-  EXPECT_FALSE(std::signbit(widened(vec::reduce_add(tag, all_pos_inf))));
-  EXPECT_TRUE(std::isinf(widened(vec::reduce_add(tag, all_neg_inf))));
-  EXPECT_TRUE(std::signbit(widened(vec::reduce_add(tag, all_neg_inf))));
+  EXPECT_TRUE(std::isinf(widened(invoke_vector(vec::reduce_add, tag, all_pos_inf))));
+  EXPECT_FALSE(std::signbit(widened(invoke_vector(vec::reduce_add, tag, all_pos_inf))));
+  EXPECT_TRUE(std::isinf(widened(invoke_vector(vec::reduce_add, tag, all_neg_inf))));
+  EXPECT_TRUE(std::signbit(widened(invoke_vector(vec::reduce_add, tag, all_neg_inf))));
 
   auto one_nan = vec::fill(tag, T(2));
   one_nan = vec::set(tag, one_nan, 0, nan);
-  EXPECT_TRUE(std::isnan(widened(vec::reduce_add(tag, one_nan))));
+  EXPECT_TRUE(std::isnan(widened(invoke_vector(vec::reduce_add, tag, one_nan))));
 
   if (lanes > 1) {
     auto finite_plus_inf = vec::fill(tag, T(1));
     finite_plus_inf = vec::set(tag, finite_plus_inf, 0, inf);
-    EXPECT_TRUE(std::isinf(widened(vec::reduce_add(tag, finite_plus_inf))));
-    EXPECT_FALSE(std::signbit(widened(vec::reduce_add(tag, finite_plus_inf))));
+    EXPECT_TRUE(std::isinf(widened(invoke_vector(vec::reduce_add, tag, finite_plus_inf))));
+    EXPECT_FALSE(std::signbit(widened(invoke_vector(vec::reduce_add, tag, finite_plus_inf))));
 
     auto opposing = vec::fill(tag, inf);
     opposing = vec::set(tag, opposing, 0, neg_inf);
-    EXPECT_TRUE(std::isnan(widened(vec::reduce_add(tag, opposing))));
+    EXPECT_TRUE(std::isnan(widened(invoke_vector(vec::reduce_add, tag, opposing))));
 
     auto mostly_finite = vec::fill(tag, T(-3));
     mostly_finite = vec::set(tag, mostly_finite, lanes - 1, inf);
-    EXPECT_TRUE(std::isinf(widened(vec::reduce_max(tag, mostly_finite))));
-    EXPECT_FALSE(std::signbit(widened(vec::reduce_max(tag, mostly_finite))));
-    EXPECT_EQ(-3.0, widened(vec::reduce_min(tag, mostly_finite)));
+    EXPECT_TRUE(std::isinf(widened(invoke_vector(vec::reduce_max, tag, mostly_finite))));
+    EXPECT_FALSE(std::signbit(widened(invoke_vector(vec::reduce_max, tag, mostly_finite))));
+    EXPECT_EQ(-3.0, widened(invoke_vector(vec::reduce_min, tag, mostly_finite)));
 
     auto mostly_negative = vec::fill(tag, T(3));
     mostly_negative = vec::set(tag, mostly_negative, lanes - 1, neg_inf);
-    EXPECT_TRUE(std::isinf(widened(vec::reduce_min(tag, mostly_negative))));
-    EXPECT_TRUE(std::signbit(widened(vec::reduce_min(tag, mostly_negative))));
-    EXPECT_EQ(3.0, widened(vec::reduce_max(tag, mostly_negative)));
+    EXPECT_TRUE(std::isinf(widened(invoke_vector(vec::reduce_min, tag, mostly_negative))));
+    EXPECT_TRUE(std::signbit(widened(invoke_vector(vec::reduce_min, tag, mostly_negative))));
+    EXPECT_EQ(3.0, widened(invoke_vector(vec::reduce_max, tag, mostly_negative)));
   }
 }
 
@@ -203,53 +204,53 @@ void verify_reduction_shape(Tag tag) {
     }
   }
 
-  EXPECT_TRUE(vec_test::values_identical(expected, vec::reduce_add(tag, add_value)))
+  EXPECT_TRUE(vec_test::values_identical(expected, invoke_vector(vec::reduce_add, tag, add_value)))
       << "lanes=" << lanes << ", words=" << vec::num_words(tag);
   EXPECT_TRUE(vec_test::values_identical(
-      expected_max, vec::reduce_max(tag, max_value)));
+      expected_max, invoke_vector(vec::reduce_max, tag, max_value)));
   EXPECT_TRUE(vec_test::values_identical(
-      expected_min, vec::reduce_min(tag, min_value)));
+      expected_min, invoke_vector(vec::reduce_min, tag, min_value)));
   EXPECT_TRUE(vec_test::values_identical(
       expected,
-      vec::reduce_add(tag, add_value, vec::opt::unmasked)));
+      invoke_vector(vec::reduce_add, tag, add_value, vec::opt::unmasked)));
   EXPECT_TRUE(vec_test::values_identical(
       expected_max,
-      vec::reduce_max(tag, max_value, vec::opt::unmasked)));
+      invoke_vector(vec::reduce_max, tag, max_value, vec::opt::unmasked)));
   EXPECT_TRUE(vec_test::values_identical(
       expected_min,
-      vec::reduce_min(tag, min_value, vec::opt::unmasked)));
+      invoke_vector(vec::reduce_min, tag, min_value, vec::opt::unmasked)));
   EXPECT_TRUE(vec_test::values_identical(
-      expected, vec::reduce_add(tag, add_value, vec::opt::masked(all))));
+      expected, invoke_vector(vec::reduce_add, tag, add_value, vec::opt::masked(all))));
   EXPECT_TRUE(vec_test::values_identical(
-      expected_max, vec::reduce_max(tag, max_value, vec::opt::masked(all))));
+      expected_max, invoke_vector(vec::reduce_max, tag, max_value, vec::opt::masked(all))));
   EXPECT_TRUE(vec_test::values_identical(
-      expected_min, vec::reduce_min(tag, min_value, vec::opt::masked(all))));
+      expected_min, invoke_vector(vec::reduce_min, tag, min_value, vec::opt::masked(all))));
   EXPECT_TRUE(vec_test::values_identical(
-      T{}, vec::reduce_add(tag, add_value, vec::opt::masked(none))));
+      T{}, invoke_vector(vec::reduce_add, tag, add_value, vec::opt::masked(none))));
   EXPECT_TRUE(vec_test::values_identical(
       max_identity<T>(),
-      vec::reduce_max(tag, max_value, vec::opt::masked(none))));
+      invoke_vector(vec::reduce_max, tag, max_value, vec::opt::masked(none))));
   EXPECT_TRUE(vec_test::values_identical(
       min_identity<T>(),
-      vec::reduce_min(tag, min_value, vec::opt::masked(none))));
+      invoke_vector(vec::reduce_min, tag, min_value, vec::opt::masked(none))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_pattern,
-      vec::reduce_add(tag, add_value, vec::opt::masked(patterned))));
+      invoke_vector(vec::reduce_add, tag, add_value, vec::opt::masked(patterned))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_pattern_max,
-      vec::reduce_max(tag, max_value, vec::opt::masked(patterned))));
+      invoke_vector(vec::reduce_max, tag, max_value, vec::opt::masked(patterned))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_pattern_min,
-      vec::reduce_min(tag, min_value, vec::opt::masked(patterned))));
+      invoke_vector(vec::reduce_min, tag, min_value, vec::opt::masked(patterned))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_high,
-      vec::reduce_add(tag, add_value, vec::opt::masked(high_word))));
+      invoke_vector(vec::reduce_add, tag, add_value, vec::opt::masked(high_word))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_high_max,
-      vec::reduce_max(tag, max_value, vec::opt::masked(high_word))));
+      invoke_vector(vec::reduce_max, tag, max_value, vec::opt::masked(high_word))));
   EXPECT_TRUE(vec_test::values_identical(
       expected_high_min,
-      vec::reduce_min(tag, min_value, vec::opt::masked(high_word))));
+      invoke_vector(vec::reduce_min, tag, min_value, vec::opt::masked(high_word))));
 
   // Select each logical lane independently, including every word boundary.
   for (vecops::nint_t selected = 0; selected < lanes; ++selected) {
@@ -257,15 +258,15 @@ void verify_reduction_shape(Tag tag) {
     one = vec::set(tag, one, selected, true);
     EXPECT_TRUE(vec_test::values_identical(
         reduction_value<T>(selected),
-        vec::reduce_add(tag, add_value, vec::opt::masked(one))))
+        invoke_vector(vec::reduce_add, tag, add_value, vec::opt::masked(one))))
         << "selected=" << selected << ", lanes=" << lanes
         << ", words=" << vec::num_words(tag);
     EXPECT_TRUE(vec_test::values_identical(
         reduction_value<T>(selected),
-        vec::reduce_max(tag, max_value, vec::opt::masked(one))));
+        invoke_vector(vec::reduce_max, tag, max_value, vec::opt::masked(one))));
     EXPECT_TRUE(vec_test::values_identical(
         reduction_value<T>(selected),
-        vec::reduce_min(tag, min_value, vec::opt::masked(one))));
+        invoke_vector(vec::reduce_min, tag, min_value, vec::opt::masked(one))));
   }
 
   if constexpr (::vecops::is_float_v<T>)

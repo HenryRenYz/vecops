@@ -24,12 +24,24 @@ namespace vec = vecops::vec;
 template <typename T>
 void run_consecutive_memory_test();
 enum class IndexedLoadRange { Subword, UpToFourWords, EightAndSixteenWords };
-enum class WidestIndexedLoadCase { Unscaled, WideIndicesAndScale };
+enum class IndexedLoadCase {
+  Index32,
+  Index32NonTemporal,
+  StaticStride,
+  DynamicStride,
+  MaskedIndex32,
+  Index64,
+  Index64NonTemporal,
+  Scale1,
+  Scale2,
+  Scale4,
+  Scale8,
+};
 
 template <typename T, IndexedLoadRange Range>
 void run_indexed_loads_test();
-template <typename T, WidestIndexedLoadCase Group>
-void run_widest_indexed_loads_test();
+template <typename T, IndexedLoadCase Case>
+void run_widest_indexed_load_test();
 template <typename T>
 void run_indexed_stores_test();
 template <typename T>
@@ -63,8 +75,17 @@ TYPED_TEST(VecMemoryTest, IndexedAndStridedLoadsCoverEveryShape) {
   run_indexed_loads_test<TypeParam, IndexedLoadRange::UpToFourWords>();
   if constexpr (vec_test::details::maximum_scalable_power > 2) {
     run_indexed_loads_test<TypeParam, IndexedLoadRange::EightAndSixteenWords>();
-    run_widest_indexed_loads_test<TypeParam, WidestIndexedLoadCase::Unscaled>();
-    run_widest_indexed_loads_test<TypeParam, WidestIndexedLoadCase::WideIndicesAndScale>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Index32>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Index32NonTemporal>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::StaticStride>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::DynamicStride>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::MaskedIndex32>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Index64>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Index64NonTemporal>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Scale1>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Scale2>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Scale4>();
+    run_widest_indexed_load_test<TypeParam, IndexedLoadCase::Scale8>();
   }
 }
 

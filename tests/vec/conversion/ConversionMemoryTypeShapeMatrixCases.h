@@ -262,6 +262,11 @@ void run_scalable_store_conversion_test() {
   verify_scalable_pair<ConversionMemoryOperation::Store, From, To>();
 }
 
+template <typename From, typename To>
+void run_scalable_round_trip_conversion_test() {
+  verify_scalable_pair<ConversionMemoryOperation::RoundTrip, From, To>();
+}
+
 template <ConversionMemoryOperation Operation, typename From>
 void run_scalable_conversion_memory_exhaustive_test() {
   vec_test::for_each_element_type([&]<typename To>() {

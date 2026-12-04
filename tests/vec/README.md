@@ -35,6 +35,8 @@ header and compile only their listed specializations. Keep one
 instantiation per signature and one GoogleTest registration per case.
 Split expensive sources along independent operation, type, shape or
 policy dimensions while preserving the case inventory and assertions.
+For wide Debug cases that exercise several always-inlined operations,
+`support/VectorCalls.h` lets each operation use a reusable stack frame.
 
 The conversion type/shape matrices run with the regular suite. Their
 fixed-tag subset uses representative width pairs. Wide-address

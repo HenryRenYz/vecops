@@ -19,15 +19,6 @@
 namespace vec_test::rounding_cases {
 namespace vec = vecops::vec;
 
-template <typename T>
-void run_rounding_test();
-template <typename T>
-void run_rounding_special_values_test();
-template <typename T>
-void run_rounding_environment_test();
-
-namespace case_details {
-
 enum class RoundingKind {
   Floor,
   Ceil,
@@ -37,6 +28,17 @@ enum class RoundingKind {
   NearbyInt,
   Rint
 };
+
+template <RoundingKind Kind, typename T>
+void run_rounding_test();
+template <typename T>
+void run_rounding_neighbors_test();
+template <typename T>
+void run_rounding_special_values_test();
+template <typename T>
+void run_rounding_environment_test();
+
+namespace case_details {
 
 inline double reference_round_even(double value) {
   if (!std::isfinite(value) || value == 0.0) return value;
@@ -184,18 +186,16 @@ struct RestoreRoundingMode {
 
 using namespace case_details;
 
-template <typename T>
+template <RoundingKind Kind, typename T>
 void run_rounding_test() {
   vec_test::for_each_scalable_shape<T>([]<vec::FloatingTag Tag>() {
     constexpr bool options = vec_test::exhaustive_options_shape<Tag>;
-    verify_rounding_shape<RoundingKind::Floor, options>(Tag{});
-    verify_rounding_shape<RoundingKind::Ceil, options>(Tag{});
-    verify_rounding_shape<RoundingKind::Trunc, options>(Tag{});
-    verify_rounding_shape<RoundingKind::Round, options>(Tag{});
-    verify_rounding_shape<RoundingKind::RoundEven, options>(Tag{});
-    verify_rounding_shape<RoundingKind::NearbyInt, options>(Tag{});
-    verify_rounding_shape<RoundingKind::Rint, options>(Tag{});
+    verify_rounding_shape<Kind, options>(Tag{});
   });
+}
+
+template <typename T>
+void run_rounding_neighbors_test() {
   verify_half_boundary_neighbors<T>();
 }
 

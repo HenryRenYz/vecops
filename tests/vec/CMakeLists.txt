@@ -39,13 +39,15 @@ function(vec_configure_test_launcher target arch)
 endfunction()
 
 function(vec_add_test)
-    cmake_parse_arguments(PARSE_ARGV 0 _case "" "" "CASES")
+    cmake_parse_arguments(PARSE_ARGV 0 _case "" "" "CASES;SCALAR_CASES")
     vecops_add_test(${_case_UNPARSED_ARGUMENTS} OUT_TARGETS _vec_targets)
-    if(_case_CASES)
-        foreach(_target IN LISTS _vec_targets)
+    foreach(_target IN LISTS _vec_targets)
+        if(_case_SCALAR_CASES AND _target MATCHES "-Scalar$")
+            target_sources(${_target} PRIVATE ${_case_SCALAR_CASES})
+        elseif(_case_CASES)
             target_sources(${_target} PRIVATE ${_case_CASES})
-        endforeach()
-    endif()
+        endif()
+    endforeach()
     add_dependencies(VecTests ${_vec_targets})
 endfunction()
 
@@ -62,6 +64,8 @@ vec_add_test(NAME VecByteTransferTest FILES vec/memory/ByteTransferTest.cpp
 vec_add_test(NAME VecTagRepresentationTest FILES vec/core/TagRepresentationTest.cpp
     FOLDER vec/tag_representation ARCH ${VEC_BASE_ARCH} LABELS vec)
 vec_add_test(NAME VecOptionsTest FILES vec/core/OptionsTest.cpp
+    FOLDER vec/options ARCH ${VEC_BASE_ARCH} LABELS vec)
+vec_add_test(NAME VecBroadcastTest FILES vec/core/BroadcastTest.cpp
     FOLDER vec/options ARCH ${VEC_BASE_ARCH} LABELS vec)
 vec_add_test(NAME VecArithmeticTest FILES vec/arithmetic/ArithmeticTest.cpp
     FOLDER vec/arithmetic ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Arithmetic_cases})
@@ -189,13 +193,13 @@ vec_add_test(NAME RandomCounterTest FILES vec/random/CounterTest.cpp
 vec_add_test(NAME VecRandomTransformTest FILES vec/random/RandomTransformTest.cpp
     FOLDER vec/random ARCH ${VEC_BASE_ARCH} LABELS "vec;random")
 vec_add_test(NAME VecMathSubnormalTest FILES vec/math/MathSubnormalTest.cpp
-    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec)
+    FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${MathSubnormal_cases})
 vec_add_test(NAME VecReciprocalTest FILES vec/math/ReciprocalTest.cpp
     FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Reciprocal_cases})
 vec_add_test(NAME VecLogTest FILES vec/math/LogTest.cpp
     FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Log_cases})
 vec_add_test(NAME VecTrigTest FILES
-    vec/math/TrigTest.cpp vec/math/TrigFloat16SweepTest.cpp
+    vec/math/TrigTest.cpp vec/math/TrigFloat16SweepTest.cpp vec/math/TrigBoundedTest.cpp
     FOLDER vec/math ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Trig_cases})
 vec_add_test(NAME VecMemoryTest FILES vec/memory/MemoryTest.cpp vec/memory/MemoryEdgesAndContractsTest.cpp
     FOLDER vec/memory ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Memory_cases})
@@ -236,6 +240,16 @@ vec_add_test(NAME VecConversionTest
         vec/conversion/ConversionPoliciesTest.cpp vec/conversion/ConversionTypeShapeMatrixTest.cpp
     FOLDER vec/conversion ARCH ${VEC_BASE_ARCH}
     LABELS vec vec_conversion CASES ${ConversionTypeShapeMatrix_cases} ${ConversionDefault_cases})
+if(VECOPS_ARCH_FAMILY STREQUAL "x86" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # This source already calls one oversized conversion. Bound GCC's
+    # Debug compilation cost while keeping the actual shape and assertions.
+    set_property(SOURCE vec/conversion/ConversionMemoryOversizedLoad.cpp APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Og;-g1>")
+endif()
+if(ConversionMemoryScalar_cases)
+    list(APPEND ConversionMemoryScalar_cases
+        ${ConversionMemoryFixed_cases} ${ConversionMemoryDefault_cases})
+endif()
 vec_add_test(NAME VecConversionMemoryTest
     FILES vec/conversion/ConversionMemoryTest.cpp
         vec/conversion/ConversionMemoryOversizedLoad.cpp
@@ -255,7 +269,12 @@ vec_add_test(NAME VecConversionMemoryTest
         vec/conversion/ConversionMemoryContractsTest.cpp
         vec/conversion/ConversionMemorySVETest.cpp vec/conversion/ConversionMemoryTypeShapeMatrixTest.cpp
     FOLDER vec/conversion ARCH ${VEC_BASE_ARCH}
-    LABELS vec vec_conversion CASES ${ConversionMemoryTypeShapeMatrix_cases} ${ConversionMemoryDefault_cases})
+    LABELS vec vec_conversion
+    CASES ${ConversionMemoryTypeShapeMatrix_cases} ${ConversionMemoryFixed_cases} ${ConversionMemoryDefault_cases}
+    SCALAR_CASES ${ConversionMemoryScalar_cases})
+if(ConversionMemoryScalar_cases)
+    target_compile_definitions(VecConversionMemoryTest-Scalar PRIVATE VECOPS_TEST_CONVERSION_PER_PAIR=1)
+endif()
 vec_add_test(NAME VecReductionTest FILES vec/core/ReductionTest.cpp vec/core/ReductionOptionContractsTest.cpp
     FOLDER vec/reduction ARCH ${VEC_BASE_ARCH} LABELS vec CASES ${Reduction_cases})
 vec_add_test(NAME VecBitTest FILES vec/core/BitTest.cpp
@@ -315,9 +334,13 @@ if(VECOPS_ARCH_FAMILY STREQUAL "ARM" AND VECOPS_NATIVE_HAS_SME)
     endif()
 endif()
 
-function(vec_conversion_fixture name source arch)
+function(vec_conversion_fixture name sources arch)
+    set(_files "")
+    foreach(_source IN LISTS sources)
+        list(APPEND _files "vec/conversion/fixtures/${_source}.cpp")
+    endforeach()
     vecops_add_multiarch_executable(
-        NAME ${name} FILES "vec/conversion/fixtures/${source}.cpp"
+        NAME ${name} FILES ${_files}
         FOLDER vec/conversion ARCH ${arch}
         COMPILE_OPTIONS -O2 -ffp-contract=off ${ARGN}
         INCLUDE_DIRECTORIES "${VECOPS_SOURCE_DIR}/tests"
@@ -350,6 +373,13 @@ int main() {}
             # BiSheng 19.1.7 can crash emitting Debug argument locations for
             # scalable SVE tuples. Keep line tables in this fixture.
             target_compile_options(VecOrderedF16PairLoad-Native PRIVATE "$<$<CONFIG:Debug>:-g1>")
+            # At -O0 the SVE registration TU can exceed the range of
+            # AArch64 CALL26 relocations. Keep the scalar build at -O0,
+            # where the linker succeeds and this source compiles much faster.
+            set(_special_math_optimize
+                "$<AND:$<CONFIG:Debug>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,VecSpecialMathTest-Scalar>>>")
+            set_property(SOURCE vec/math/SpecialMathTest.cpp APPEND PROPERTY
+                COMPILE_OPTIONS "$<${_special_math_optimize}:-O1>")
         endif()
     endif()
     vec_conversion_fixture(VecOrderedF16PairStore OrderedF16PairStoreProbe Native)
@@ -358,15 +388,16 @@ int main() {}
         if(VECOPS_ARCH_FAMILY STREQUAL "ARM")
             set(_fixture_arch NativeFixedSVE)
         endif()
+        set(_float_integer_sources FloatIntegerSaturatingConversionProbe FloatIntegerSaturatingConversionFloat64)
         vec_conversion_fixture(VecFloatIntegerSaturating
-            FloatIntegerSaturatingConversionProbe ${_fixture_arch})
+            "${_float_integer_sources}" ${_fixture_arch})
         vec_conversion_fixture(VecFloatIntegerSaturatingFastMath
-            FloatIntegerSaturatingConversionProbe ${_fixture_arch} -ffast-math)
+            "${_float_integer_sources}" ${_fixture_arch} -ffast-math)
         if(VECOPS_ARCH_FAMILY STREQUAL "x86")
             vec_conversion_fixture(VecFloatIntegerSaturatingFastMath
-                FloatIntegerSaturatingConversionProbe AVX -ffast-math)
+                "${_float_integer_sources}" AVX -ffast-math)
             vec_conversion_fixture(VecFloatIntegerSaturatingFastMath
-                FloatIntegerSaturatingConversionProbe AVX2 -ffast-math)
+                "${_float_integer_sources}" AVX2 -ffast-math)
         endif()
     endif()
 endif()

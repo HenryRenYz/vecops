@@ -303,9 +303,8 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_bf16_gradual(
     Op op, Tag tag, Vec<Tag> first, ForwardValues forward_values,
     Options&&... options) {
   static_assert(std::same_as<ElementOf<Tag>, bfloat16_t> &&
-                preserves_subnormals_v<Options...> &&
-                option_count_v<IsSubnormalOption, Options...> == 1);
-  static_assert(((IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
+                option_count_v<IsPreserveSubnormalsOption, Options...> == 1);
+  static_assert(((IsPreserveSubnormalsOption<std::remove_cvref_t<Options>>::value ||
                   is_arithmetic_option_for_v<Tag, Options>) && ...));
   constexpr auto masks = option_count_v<IsMaskedOption, Options...>;
   constexpr auto unmasked = option_count_v<IsUnmaskedOption, Options...>;
@@ -350,7 +349,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_bf16_gradual(
 
 
 template <typename Op, VectorTag Tag, typename... Options>
-  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+  requires (preserves_subnormals_v<Options...> &&
             (std::same_as<Op, MulOp> || std::same_as<Op, DivOp> ||
              std::same_as<Op, MinOp> || std::same_as<Op, MaxOp>))
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_arithmetic_options(
@@ -362,7 +361,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_arithmetic_options(
 }
 
 template <typename Op, VectorTag Tag, typename... Options>
-  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+  requires (preserves_subnormals_v<Options...> &&
             !std::same_as<Op, NegOp> && !std::same_as<Op, AbsOp>)
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_arithmetic_options(
     Op op, Tag tag, Vec<Tag> value, Options&&... options) {
@@ -373,7 +372,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_unary_arithmetic_options(
 }
 
 template <typename Op, VectorTag Tag, typename... Options>
-  requires (option_count_v<IsSubnormalOption, Options...> != 0 &&
+  requires (preserves_subnormals_v<Options...> &&
             (std::same_as<Op, ClampOp> || std::same_as<Op, FmaddOp> ||
              std::same_as<Op, FmsubOp> || std::same_as<Op, FnmaddOp> ||
              std::same_as<Op, FnmsubOp>))
@@ -388,7 +387,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_ternary_arithmetic_options(
 
 template <typename WrapOp, typename SaturatedOp, VectorTag Tag,
           typename... Options>
-  requires (option_count_v<IsSubnormalOption, Options...> != 0)
+  requires preserves_subnormals_v<Options...>
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_add_sub_options(
     WrapOp wrap_op, SaturatedOp, Tag tag,
     Vec<Tag> a, Vec<Tag> b, Options&&... options) {

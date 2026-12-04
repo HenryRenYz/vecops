@@ -29,7 +29,9 @@ function(vec_type_cases output name header namespace types body)
     set(${output} "${${output}}" PARENT_SCOPE)
 endfunction()
 
-set(floating_types bfloat16_t float16_t float32_t float64_t)
+set(narrow_floating_types bfloat16_t float16_t)
+set(wide_floating_types float32_t float64_t)
+set(floating_types ${narrow_floating_types} ${wide_floating_types})
 set(integer_types int8_t uint8_t int16_t uint16_t int32_t uint32_t int64_t uint64_t)
 set(element_types ${floating_types} ${integer_types})
 set(compact_store_sources bfloat16_t float16_t ${integer_types})
@@ -60,9 +62,14 @@ template void run_fixed_unary_arithmetic_test<@type@>();
 #endif
 ]=])
 
-vec_type_cases(Rounding_cases Rounding vec/arithmetic/RoundingCases.h
-    vec_test::rounding_cases "floating_types" [=[
-template void run_rounding_test<@type@>();
+foreach(kind IN ITEMS Floor Ceil Trunc Round RoundEven NearbyInt Rint)
+    vec_type_cases(Rounding_cases "Rounding${kind}" vec/arithmetic/RoundingCases.h
+        vec_test::rounding_cases floating_types
+        "template void run_rounding_test<RoundingKind::${kind}, @type@>();")
+endforeach()
+vec_type_cases(Rounding_cases RoundingEnvironmentAndSpecialValues vec/arithmetic/RoundingCases.h
+    vec_test::rounding_cases floating_types [=[
+template void run_rounding_neighbors_test<@type@>();
 template void run_rounding_special_values_test<@type@>();
 template void run_rounding_environment_test<@type@>();
 ]=])
@@ -122,12 +129,31 @@ vec_type_cases(MaskConversion_cases MaskConversion vec/conversion/MaskConversion
 template void run_mask_conversion_test<@type@>();
 ]=])
 
+set(compact_comparison_types ${wide_floating_types} ${integer_types})
 vec_type_cases(Comparison_cases Comparisons vec/core/ComparisonCases.h
-    vec_test::comparison_cases "element_types" [=[
+    vec_test::comparison_cases compact_comparison_types [=[
 template void run_comparisons_test<@type@>();
 #if defined(CPU_CAPABILITY_SVE) && defined(HAS_FIXED_SVE_BITS)
 template void run_fixed_comparisons_test<@type@>();
 #endif
+]=])
+foreach(op IN ITEMS CmpEq CmpNe CmpLt CmpGt CmpLe CmpGe)
+    vec_type_cases(Comparison_cases "Comparison${op}" vec/core/ComparisonCases.h
+        vec_test::comparison_cases narrow_floating_types
+        "template void run_comparison_operation_test<vec::${op}Op, @type@>();")
+endforeach()
+if(VECOPS_ARCH_FAMILY STREQUAL "ARM" AND VECOPS_NATIVE_FIXED_SVE_BITS)
+    vec_type_cases(Comparison_cases FixedComparisons vec/core/ComparisonCases.h
+        vec_test::comparison_cases narrow_floating_types [=[
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_FIXED_SVE_BITS)
+template void run_fixed_comparisons_test<@type@>();
+#endif
+]=])
+endif()
+
+vec_type_cases(Comparison_cases ComparisonBoundaries vec/core/ComparisonCases.h
+    vec_test::comparison_cases element_types [=[
+template void run_comparison_boundaries_test<@type@>();
 ]=])
 
 vec_type_cases(Comparison_cases Classification vec/core/ComparisonCases.h
@@ -211,13 +237,26 @@ vec_type_cases(ConversionMemoryTypeShapeMatrix_cases LoadConvertFrom vec/convers
 template void run_scalable_conversion_memory_exhaustive_test<ConversionMemoryOperation::Load, @type@>();
 ]=])
 
-vec_type_cases(ConversionMemoryTypeShapeMatrix_cases StoreConvertFrom vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
-    vec_test::conversion_memory_type_shape_matrix_cases compact_store_sources [=[
-template void run_scalable_conversion_memory_exhaustive_test<ConversionMemoryOperation::Store, @type@>();
-]=])
+# Keep destination widths separate for the narrower and integer sources.
+# f32/f64 sources retain one explicit instantiation per destination type.
+set(conversion_destinations_1 int8_t uint8_t)
+set(conversion_destinations_2 int16_t uint16_t bfloat16_t float16_t)
+set(conversion_destinations_4 int32_t uint32_t float32_t)
+set(conversion_destinations_8 int64_t uint64_t float64_t)
+foreach(from IN LISTS compact_store_sources)
+    foreach(width IN ITEMS 1 2 4 8)
+        set(_stores "")
+        foreach(to IN LISTS conversion_destinations_${width})
+            string(APPEND _stores
+                "template void run_scalable_store_conversion_test<vecops::${from}, vecops::${to}>();
+")
+        endforeach()
+        vec_case(ConversionMemoryTypeShapeMatrix_cases "StoreConvertFrom_${from}_to${width}Byte"
+            vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
+            vec_test::conversion_memory_type_shape_matrix_cases "${_stores}")
+    endforeach()
+endforeach()
 
-# For these input types the fully instantiated destination matrix exceeds
-# the single-TU build budget on x86 GCC.
 foreach(from IN ITEMS float32_t float64_t)
     vec_type_cases(ConversionMemoryTypeShapeMatrix_cases "StoreConvertFrom_${from}_to"
         vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
@@ -225,10 +264,24 @@ foreach(from IN ITEMS float32_t float64_t)
         "template void run_scalable_store_conversion_test<vecops::${from}, @type@>();")
 endforeach()
 
+set(round_trip_sources float32_t float64_t ${integer_types})
 vec_type_cases(ConversionMemoryTypeShapeMatrix_cases RoundTripConvertFrom vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
-    vec_test::conversion_memory_type_shape_matrix_cases "element_types" [=[
+    vec_test::conversion_memory_type_shape_matrix_cases round_trip_sources [=[
 template void run_scalable_conversion_memory_exhaustive_test<ConversionMemoryOperation::RoundTrip, @type@>();
 ]=])
+foreach(from IN ITEMS bfloat16_t float16_t)
+    foreach(width IN ITEMS 1 2 4 8)
+        set(_round_trips "")
+        foreach(to IN LISTS conversion_destinations_${width})
+            string(APPEND _round_trips
+                "template void run_scalable_round_trip_conversion_test<vecops::${from}, vecops::${to}>();
+")
+        endforeach()
+        vec_case(ConversionMemoryTypeShapeMatrix_cases "RoundTripConvertFrom_${from}_to${width}Byte"
+            vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
+            vec_test::conversion_memory_type_shape_matrix_cases "${_round_trips}")
+    endforeach()
+endforeach()
 
 vec_case(ConversionMemoryTypeShapeMatrix_cases ConversionMemoryTypeShapeMatrixFixedFrom1Byte vec/conversion/ConversionMemoryTypeShapeMatrixCases.h vec_test::conversion_memory_type_shape_matrix_cases [=[
 #if !defined(CPU_CAPABILITY_SVE) || defined(HAS_FIXED_SVE_BITS)
@@ -254,12 +307,53 @@ template void run_fixed_conversion_memory_exhaustive_test<8>();
 #endif
 ]=])
 
+set(ConversionMemoryFixed_cases ${ConversionMemoryTypeShapeMatrix_cases})
+list(FILTER ConversionMemoryFixed_cases INCLUDE REGEX "/ConversionMemoryTypeShapeMatrixFixedFrom")
+list(REMOVE_ITEM ConversionMemoryTypeShapeMatrix_cases ${ConversionMemoryFixed_cases})
+
+# The scalar x86 fallback instantiates the full shape ladder for each
+# conversion pair. GCC's Debug build needs a separate TU for each pair.
+if(VECOPS_ARCH_FAMILY STREQUAL "x86" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    foreach(from IN LISTS element_types)
+        vec_type_cases(ConversionMemoryScalar_cases "LoadConvertFrom_${from}_to"
+            vec/conversion/ConversionMemoryTypeShapeMatrixScalarCases.h
+            vec_test::conversion_memory_type_shape_matrix_cases element_types
+            "template void run_scalable_load_conversion_test<vecops::${from}, @type@>();")
+        vec_type_cases(ConversionMemoryScalar_cases "StoreConvertFrom_${from}_to"
+            vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
+            vec_test::conversion_memory_type_shape_matrix_cases element_types
+            "template void run_scalable_store_conversion_test<vecops::${from}, @type@>();")
+        vec_type_cases(ConversionMemoryScalar_cases "RoundTripConvertFrom_${from}_to"
+            vec/conversion/ConversionMemoryTypeShapeMatrixCases.h
+            vec_test::conversion_memory_type_shape_matrix_cases element_types
+            "template void run_scalable_round_trip_conversion_test<vecops::${from}, @type@>();")
+    endforeach()
+endif()
+
 foreach(operation IN ITEMS
         ExpStrict ExpFast ExpEstimate ExpNegStrict ExpNegFast ExpNegEstimate
         Exp2Strict Exp2Fast Exp2Estimate Exp2NegStrict Exp2NegFast Exp2NegEstimate
         Exp10Strict Exp10Fast Exp10Estimate Exp10NegStrict Exp10NegFast Exp10NegEstimate)
+    if(operation MATCHES "^(Exp|Exp2|Exp10)Strict$")
+        set(_exp_types wide_floating_types)
+        vec_type_cases(Exp_cases "${operation}SmallerShapes" vec/math/ExpCases.h
+            vec_test::exp_cases narrow_floating_types
+            "template void run_math_shapes_test<MathOperation::${operation}, @type@, false>();")
+        vec_type_cases(Exp_cases "${operation}WidestShape" vec/math/ExpCases.h
+            vec_test::exp_cases narrow_floating_types
+            "template void run_math_widest_shape_test<MathOperation::${operation}, @type@>();")
+        vec_type_cases(Exp_cases "${operation}Accuracy" vec/math/ExpCases.h
+            vec_test::exp_cases narrow_floating_types [=[
+template void run_math_dense_test<MathOperation::@operation@, @type@>();
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_FIXED_SVE_BITS)
+template void run_fixed_sve_math_test<MathOperation::@operation@, @type@>();
+#endif
+]=])
+    else()
+        set(_exp_types floating_types)
+    endif()
     vec_type_cases(Exp_cases "${operation}" vec/math/ExpCases.h
-        vec_test::exp_cases floating_types [=[
+        vec_test::exp_cases "${_exp_types}" [=[
 template void run_math_shapes_test<MathOperation::@operation@, @type@>();
 template void run_math_dense_test<MathOperation::@operation@, @type@>();
 #if defined(CPU_CAPABILITY_SVE) && defined(HAS_FIXED_SVE_BITS)
@@ -273,6 +367,12 @@ vec_type_cases(Exp_cases ExpIeeeEdges vec/math/ExpCases.h
 template void run_math_ieee_edges_test<@type@>();
 ]=])
 
+foreach(base IN ITEMS E Base2 Base10)
+    vec_type_cases(MathSubnormal_cases "ExpSubnormal${base}" vec/math/MathSubnormalCases.h
+        vec_test::math_subnormal_cases floating_types
+        "template void check_tiers<@type@, v::ExpBase::${base}>();")
+endforeach()
+
 foreach(tier IN ITEMS Strict Fast Estimate)
     vec_type_cases(SpecialMath_cases "SpecialMath${tier}" vec/math/SpecialMathCases.h
         vec_test::special_math_cases floating_types
@@ -284,28 +384,25 @@ vec_type_cases(SpecialMath_cases IntegerQuantile vec/math/SpecialMathCases.h
 template void integer_quantile_precisions<@type@>();
 ]=])
 
-set(narrow_log_types bfloat16_t float16_t)
-set(wide_log_types float32_t float64_t)
 foreach(operation IN ITEMS E Base2 Base10)
-    foreach(tier IN ITEMS Fast Estimate)
-        vec_type_cases(Log_cases "Log${operation}${tier}" vec/math/LogCases.h
-            vec_test::log_cases floating_types
+    foreach(tier IN ITEMS Strict Fast Estimate)
+        set(_log_case "Log${operation}${tier}")
+        vec_type_cases(Log_cases "${_log_case}" vec/math/LogCases.h
+            vec_test::log_cases wide_floating_types
             "template void run_log_shape_test<vec::LogBase::${operation}, vec::Accuracy::${tier}, @type@>();")
+        vec_type_cases(Log_cases "${_log_case}SmallerShapes" vec/math/LogCases.h
+            vec_test::log_cases narrow_floating_types
+            "template void run_log_smaller_shapes_test<vec::LogBase::${operation}, vec::Accuracy::${tier}, @type@>();")
+        vec_type_cases(Log_cases "${_log_case}LargestUnmasked" vec/math/LogCases.h
+            vec_test::log_cases narrow_floating_types
+            "template void run_log_largest_unmasked_test<vec::LogBase::${operation}, vec::Accuracy::${tier}, @type@>();")
+        vec_type_cases(Log_cases "${_log_case}LargestKeepAndZero" vec/math/LogCases.h
+            vec_test::log_cases narrow_floating_types
+            "template void run_log_largest_masked_test<vec::LogBase::${operation}, vec::Accuracy::${tier}, false, @type@>();")
+        vec_type_cases(Log_cases "${_log_case}LargestMerge" vec/math/LogCases.h
+            vec_test::log_cases narrow_floating_types
+            "template void run_log_largest_masked_test<vec::LogBase::${operation}, vec::Accuracy::${tier}, true, @type@>();")
     endforeach()
-    vec_type_cases(Log_cases "Log${operation}Strict" vec/math/LogCases.h
-        vec_test::log_cases wide_log_types
-        "template void run_log_shape_test<vec::LogBase::${operation}, vec::Accuracy::Strict, @type@>();")
-    # The widest emulated f16/bf16 Strict kernel dominates the mask
-    # population and prefix tests. Keep each in a separate compilation unit.
-    vec_type_cases(Log_cases "Log${operation}StrictSmallerShapes" vec/math/LogCases.h
-        vec_test::log_cases narrow_log_types
-        "template void run_log_smaller_shapes_test<vec::LogBase::${operation}, vec::Accuracy::Strict, @type@>();")
-    vec_type_cases(Log_cases "Log${operation}StrictLargestOptions" vec/math/LogCases.h
-        vec_test::log_cases narrow_log_types
-        "template void run_log_largest_options_test<vec::LogBase::${operation}, vec::Accuracy::Strict, @type@>();")
-    vec_type_cases(Log_cases "Log${operation}StrictLargestPrefixes" vec/math/LogCases.h
-        vec_test::log_cases narrow_log_types
-        "template void run_log_largest_prefix_test<vec::LogBase::${operation}, vec::Accuracy::Strict, @type@>();")
 endforeach()
 
 vec_type_cases(Log_cases LogAccuracyAndSpecialValues vec/math/LogCases.h
@@ -415,15 +512,38 @@ vec_type_cases(Memory_cases IndexedLoadsEightAndSixteenWords vec/memory/MemoryCa
 template void run_indexed_loads_test<@type@, IndexedLoadRange::EightAndSixteenWords>();
 ]=])
 
-vec_type_cases(Memory_cases WidestIndexedLoadsUnscaled vec/memory/MemoryCases.h
-    vec_test::memory_cases "element_types" [=[
-template void run_widest_indexed_loads_test<@type@, WidestIndexedLoadCase::Unscaled>();
-]=])
-
-vec_type_cases(Memory_cases WidestIndexedLoadsWideIndicesAndScale vec/memory/MemoryCases.h
-    vec_test::memory_cases "element_types" [=[
-template void run_widest_indexed_loads_test<@type@, WidestIndexedLoadCase::WideIndicesAndScale>();
-]=])
+# One addressing or cache-policy case per widest x86 translation unit.
+set(widest_indexed_load_cases
+    Index32 Index32NonTemporal StaticStride DynamicStride MaskedIndex32
+    Index64 Index64NonTemporal Scale1 Scale2 Scale4 Scale8)
+if(VECOPS_ARCH_FAMILY STREQUAL "x86")
+    foreach(case IN LISTS widest_indexed_load_cases)
+        vec_type_cases(Memory_cases "WidestIndexedLoad${case}" vec/memory/MemoryCases.h
+            vec_test::memory_cases element_types
+            "template void run_widest_indexed_load_test<@type@, IndexedLoadCase::${case}>();")
+    endforeach()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # An individual i8/u8 load via i64 indices can still take minutes
+        # at -O0: its 32 value words require 256 index words. Keep assertions
+        # enabled and let GCC eliminate the expanded temporaries in the test.
+        foreach(case IN ITEMS Index64 Index64NonTemporal)
+            foreach(type IN ITEMS int8_t uint8_t)
+                set_source_files_properties(
+                    "${CMAKE_CURRENT_BINARY_DIR}/generated/vec-cases/Memory_cases/WidestIndexedLoad${case}_${type}.cpp"
+                    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:-Og;-g1>")
+            endforeach()
+        endforeach()
+    endif()
+else()
+    set(_widest_indexed_instantiations "")
+    foreach(case IN LISTS widest_indexed_load_cases)
+        string(APPEND _widest_indexed_instantiations
+            "template void run_widest_indexed_load_test<@type@, IndexedLoadCase::${case}>();
+")
+    endforeach()
+    vec_type_cases(Memory_cases WidestIndexedLoads vec/memory/MemoryCases.h
+        vec_test::memory_cases element_types "${_widest_indexed_instantiations}")
+endif()
 
 vec_type_cases(Memory_cases FilteredMemory vec/memory/MemoryCases.h
     vec_test::memory_cases "element_types" [=[

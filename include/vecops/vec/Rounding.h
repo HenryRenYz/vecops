@@ -14,6 +14,7 @@ namespace vecops::vec {
 
 #define VECOPS_VEC_DECLARE_ROUNDING_OP(OpType)                          \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_UNARY(FloatingTag) \
     template <FloatingTag Tag>                                         \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> value) const;                                 \
@@ -90,6 +91,7 @@ namespace vecops::vec {
     requires (sizeof...(Options) > 0)                                  \
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                     \
       Tag tag, Vec<Tag> value, Options&&... options) const {            \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value) \
     return details::execute_unary_arithmetic_options(                  \
         *this, tag, value, std::forward<Options>(options)...);          \
   }                                                                     \

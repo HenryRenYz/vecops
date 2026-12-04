@@ -28,8 +28,8 @@ namespace vecops::ops {
  * The running row maximum/sum and output-rescaling recurrence follows the
  * exact tiled online-softmax algorithm in FlashAttention, adapted here to
  * CPU Matmul tiles and caller-owned workspace.
- * Both vector probabilities and scalar row-rescaling factors use vec::exp_neg
- * with Config::exp_accuracy and the vec module's subnormal-output policy.
+ * Vector probabilities and scalar row-rescaling factors use the nonpositive
+ * vec::exp path with Config::exp_accuracy and allow NaN propagation.
  * Config::cache_sparse_packs optionally packs Q once per nonempty index row
  * and each selected K/V block on first use (one logical head).
  * packed tails keep their logical extents, and selected-block traversal and
@@ -522,8 +522,9 @@ private:
                       for (nint_t row = 0; row < rows; row += vec::size(rescale_tag)) {
                         const auto active = vec::opt::first(rows - row);
                         const auto delta = vec::load(rescale_tag, row_scale + row, active, vec::opt::zero);
-                        const auto alpha = vec::exp_neg(
-                          rescale_tag, delta, vec::opt::math::accuracy<Config::exp_accuracy>, active, vec::opt::zero);
+                        const auto alpha = vec::exp(
+                            rescale_tag, delta, vec::opt::math::accuracy<Config::exp_accuracy>,
+                            vec::opt::assume(vec::fp::nonpositive_or_nan), active, vec::opt::zero);
                         vec::store(rescale_tag, row_scale + row, alpha, active);
                       }
                     }
@@ -557,10 +558,10 @@ private:
                         } else if (block_max > row_max[row]) {
                           using RescaleTag = vec::ScalableTag<Score, 0>;
                           const RescaleTag tag{};
-                          alpha = vec::get(tag,
-                                           vec::exp_neg(tag, vec::fill(tag, row_max[row] - block_max),
-                                                        vec::opt::math::accuracy<Config::exp_accuracy>),
-                                           0);
+                          alpha = vec::get(tag, vec::exp(
+                              tag, vec::fill(tag, row_max[row] - block_max),
+                              vec::opt::math::accuracy<Config::exp_accuracy>,
+                              vec::opt::assume(vec::fp::nonpositive_or_nan)), 0);
                         }
                         row_scale[row] = alpha;
                       }
@@ -576,9 +577,10 @@ private:
                                 block_tag,
                                 scores + row * columns + column, active,
                                 vec::opt::merge(negative_infinity));
-                            auto probability_v = vec::exp_neg(
+                            auto probability_v = vec::exp(
                                 block_tag, vec::sub(block_tag, score_v, next_max_v),
-                                vec::opt::math::accuracy<Config::exp_accuracy>, active, vec::opt::zero);
+                                vec::opt::math::accuracy<Config::exp_accuracy>,
+                                vec::opt::assume(vec::fp::nonpositive_or_nan), active, vec::opt::zero);
                             block_sum_v = vec::add(
                                 block_sum_v, probability_v);
                             vec::store_convert(

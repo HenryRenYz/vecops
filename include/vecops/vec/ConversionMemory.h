@@ -70,6 +70,13 @@ consteval bool valid_memory_conversion_options();
 template <VectorTag LogicalTag, Element Other>
 consteval bool memory_rebind_supported();
 
+template <VectorTag Tag, Element Other, typename... Options>
+using BroadcastConversionMaskTag = std::conditional_t<
+    option_count_v<IsUnorderedOption, Options...> == 1 &&
+        memory_rebind_supported<Tag, Other>(),
+    Rebind<Other, Tag>, Tag>;
+
+
 /**
  * Backend capability for a conversion whose memory-side Rebind exceeds the
  * public scalable-Tag representation limit.
@@ -99,7 +106,8 @@ inline constexpr bool has_oversized_memory_conversion_lowering_v =
 struct LoadConvertOp {
   template <VectorTag ToTag, Element From, typename... Options>
     requires (details::valid_memory_conversion_options<
-              ToTag, From, false, Options...>())
+              ToTag, From, false, details::BroadcastOptionType<ToTag, false, Options,
+                details::BroadcastConversionMaskTag<ToTag, From, Options...>>...>())
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, const From* pointer, Options&&... options) const;
 
@@ -120,9 +128,19 @@ struct LoadConvertOp {
 };
 
 struct StoreConvertOp {
+  template <VectorTag From, Element To, details::BroadcastOperand B,
+            typename... Options>
+    requires details::VectorOperand<From, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      From from, To* pointer, B value, Options&&... options) const {
+    (*this)(from, pointer, details::bind_vec(from, value),
+            std::forward<Options>(options)...);
+  }
+
   template <VectorTag FromTag, Element To, typename... Options>
     requires (details::valid_memory_conversion_options<
-              FromTag, To, true, Options...>())
+              FromTag, To, true, details::BroadcastOptionType<FromTag, false, Options,
+                details::BroadcastConversionMaskTag<FromTag, To, Options...>>...>())
   VECOPS_ALWAYS_INLINE void operator()(
       FromTag from, To* pointer, Vec<FromTag> value,
       Options&&... options) const;
@@ -188,9 +206,17 @@ namespace vecops::vec {
  */
 template <VectorTag ToTag, Element From, typename... Options>
   requires (details::valid_memory_conversion_options<
-            ToTag, From, false, Options...>())
+            ToTag, From, false, details::BroadcastOptionType<ToTag, false, Options,
+                details::BroadcastConversionMaskTag<ToTag, From, Options...>>...>())
 VECOPS_ALWAYS_INLINE Vec<ToTag> LoadConvertOp::operator()(
     ToTag to, const From* pointer, Options&&... options) const {
+  if constexpr (details::has_broadcast_options_v<Options...>) {
+    using MaskTag = details::BroadcastConversionMaskTag<ToTag, From, Options...>;
+    return details::with_broadcast_options<false, MaskTag>(
+        to, [&](auto&&... bound) {
+          return (*this)(to, pointer, std::forward<decltype(bound)>(bound)...);
+        }, std::forward<Options>(options)...);
+  } else
   if constexpr (std::same_as<From, ElementOf<ToTag>>) {
     auto invoke = [&](auto&&... memory_options) VECOPS_INLINE_LAMBDA {
       return LoadOp{}(
@@ -257,17 +283,25 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> LoadConvertOp::operator()(
  * uses `sizeof(To)`.
  *
  * Ordered contiguous f32-to-bf16 stores accept
- * `opt::fp::subnormals<fp::Subnormals::Preserve>` for gradual rounding.
+ * `opt::fp::preserve_subnormals` for gradual rounding.
  *
  * @see store for same-type contiguous store.
  * @see load_convert for converting loads.
  */
 template <VectorTag FromTag, Element To, typename... Options>
   requires (details::valid_memory_conversion_options<
-            FromTag, To, true, Options...>())
+            FromTag, To, true, details::BroadcastOptionType<FromTag, false, Options,
+                details::BroadcastConversionMaskTag<FromTag, To, Options...>>...>())
 VECOPS_ALWAYS_INLINE void StoreConvertOp::operator()(
     FromTag from, To* pointer, Vec<FromTag> value,
     Options&&... options) const {
+  if constexpr (details::has_broadcast_options_v<Options...>) {
+    using MaskTag = details::BroadcastConversionMaskTag<FromTag, To, Options...>;
+    return details::with_broadcast_options<false, MaskTag>(
+        from, [&](auto&&... bound) {
+          (*this)(from, pointer, value, std::forward<decltype(bound)>(bound)...);
+        }, std::forward<Options>(options)...);
+  } else
   if constexpr (details::preserves_subnormals_v<Options...>) {
     details::store_gradual_bf16(from, pointer, value, std::forward<Options>(options)...);
   } else if constexpr (std::same_as<To, ElementOf<FromTag>>) {

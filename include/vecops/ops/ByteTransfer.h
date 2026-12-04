@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "vecops/vec/Vec.h"
+#include "vecops/vec/Memory.h"
 
 namespace vecops::ops {
 

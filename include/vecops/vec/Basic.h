@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "vecops/vec/Options.h"
+#include "vecops/vec/details/Broadcast.h"
 
 namespace vecops::vec {
 
@@ -90,6 +91,27 @@ struct MaskWhileGeOp {
 /* **************************************************************************** */
 
 struct BlendOp {
+  template <VectorTag Tag, typename A, typename M, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<M> ||
+               details::BroadcastOperand<B>) &&
+              details::VectorOperand<Tag, A> && details::MaskOperand<Tag, M> &&
+              details::VectorOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, A a, M mask, B b) const {
+    return (*this)(tag, details::bind_vec(tag, a), details::bind_mask(tag, mask),
+                   details::bind_vec(tag, b));
+  }
+
+  template <typename A, typename M, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<M> ||
+               details::BroadcastOperand<B>) &&
+              VectorTag<details::BroadcastTag<A, B>> &&
+              details::VectorOperand<details::BroadcastTag<A, B>, A> &&
+              details::MaskOperand<details::BroadcastTag<A, B>, M> &&
+              details::VectorOperand<details::BroadcastTag<A, B>, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(A a, M mask, B b) const {
+    return (*this)(details::BroadcastTag<A, B>{}, a, mask, b);
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> false_value, Mask<Tag> mask,
@@ -117,30 +139,64 @@ struct BlendOp {
 };
 
 struct MaskAndOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              details::MaskOperand<Tag, A> && details::MaskOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag tag, A a, B b) const {
+    return (*this)(tag, details::bind_mask(tag, a), details::bind_mask(tag, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Mask<Tag> a, Mask<Tag> b) const;
 };
 
 struct MaskOrOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              details::MaskOperand<Tag, A> && details::MaskOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag tag, A a, B b) const {
+    return (*this)(tag, details::bind_mask(tag, a), details::bind_mask(tag, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Mask<Tag> a, Mask<Tag> b) const;
 };
 
 struct MaskXorOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              details::MaskOperand<Tag, A> && details::MaskOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag tag, A a, B b) const {
+    return (*this)(tag, details::bind_mask(tag, a), details::bind_mask(tag, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Mask<Tag> a, Mask<Tag> b) const;
 };
 
 struct MaskAndNotOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              details::MaskOperand<Tag, A> && details::MaskOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag tag, A a, B b) const {
+    return (*this)(tag, details::bind_mask(tag, a), details::bind_mask(tag, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Mask<Tag> a, Mask<Tag> b) const;
 };
 
 struct MaskNotOp {
+  template <VectorTag Tag, details::BroadcastOperand M>
+    requires details::MaskOperand<Tag, M>
+  VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag tag, M value) const {
+    return (*this)(tag, details::bind_mask(tag, value));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Mask<Tag> value) const;
@@ -152,6 +208,7 @@ struct MaskNotOp {
 
 #define VECOPS_VEC_DECLARE_MASK_QUERY(OpType, ResultType)                \
   struct OpType {                                                        \
+    VECOPS_VEC_BROADCAST_MASK_QUERY(ResultType) \
     template <VectorTag Tag>                                             \
     VECOPS_ALWAYS_INLINE ResultType operator()(                          \
         Tag tag, Mask<Tag> value) const;                                 \
@@ -166,6 +223,12 @@ VECOPS_VEC_DECLARE_MASK_QUERY(MaskLastOp, nint_t);
 #undef VECOPS_VEC_DECLARE_MASK_QUERY
 
 struct MaskNoneOp {
+  template <VectorTag Tag, details::BroadcastOperand M>
+    requires details::MaskOperand<Tag, M>
+  VECOPS_ALWAYS_INLINE bool operator()(Tag tag, M value) const {
+    return (*this)(tag, details::bind_mask(tag, value));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE bool operator()(
       Tag tag, Mask<Tag> value) const;
@@ -181,6 +244,12 @@ struct GetMaskLaneOp {};
 struct SetMaskLaneOp {};
 
 struct GetOp {
+  template <VectorTag Tag, details::BroadcastOperand B>
+    requires (details::MaskOperand<Tag, B> || details::VectorOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, B value, nint_t index) const {
+    return (*this)(tag, details::bind_value(tag, value), index);
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE ElementOf<Tag> operator()(
       Tag tag, Vec<Tag> value, nint_t index) const;
@@ -197,6 +266,12 @@ struct GetOp {
 };
 
 struct SetOp {
+  template <VectorTag Tag, details::BroadcastOperand B, typename Lane>
+    requires (details::MaskOperand<Tag, B> || details::VectorOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, B value, nint_t index, Lane lane) const {
+    return (*this)(tag, details::bind_value(tag, value), index, lane);
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, nint_t index, ElementOf<Tag> lane) const;
@@ -213,6 +288,12 @@ struct SetOp {
 };
 
 struct BitCastOp {
+  template <VectorTag To, VectorTag From, details::BroadcastOperand B>
+    requires details::VectorOperand<From, B>
+  VECOPS_ALWAYS_INLINE Vec<To> operator()(To to, From from, B value) const {
+    return (*this)(to, from, details::bind_vec(from, value));
+  }
+
   template <VectorTag ToTag, VectorTag FromTag>
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, FromTag from, Vec<FromTag> value) const;
@@ -240,6 +321,12 @@ struct ResizeBitCastOp {};
 /* **************************************************************************** */
 
 struct LowerOp {
+  template <VectorTag Tag, details::BroadcastOperand B>
+    requires (details::MaskOperand<Tag, B> || details::VectorOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, B value) const {
+    return (*this)(tag, details::bind_value(tag, value));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Half<Tag>> operator()(
       Tag tag, Vec<Tag> value) const;
@@ -250,6 +337,12 @@ struct LowerOp {
 };
 
 struct UpperOp {
+  template <VectorTag Tag, details::BroadcastOperand B>
+    requires (details::MaskOperand<Tag, B> || details::VectorOperand<Tag, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, B value) const {
+    return (*this)(tag, details::bind_value(tag, value));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Half<Tag>> operator()(
       Tag tag, Vec<Tag> value) const;
@@ -260,6 +353,18 @@ struct UpperOp {
 };
 
 struct ConcatOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              ((details::VectorOperand<Half<Tag>, A> && details::VectorOperand<Half<Tag>, B>) ||
+               (details::MaskOperand<Half<Tag>, A> && details::MaskOperand<Half<Tag>, B>)))
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, A a, B b) const {
+    constexpr Half<Tag> half{};
+    if constexpr (details::MaskOperand<Half<Tag>, A> && details::MaskOperand<Half<Tag>, B>)
+      return (*this)(tag, details::bind_mask(half, a), details::bind_mask(half, b));
+    else
+      return (*this)(tag, details::bind_vec(half, a), details::bind_vec(half, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Half<Tag>> lower_value,
@@ -276,24 +381,32 @@ struct ConcatOp {
 /* **************************************************************************** */
 
 struct EvenOp {
+  VECOPS_VEC_BROADCAST_UNARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Half<Tag>> operator()(
       Tag tag, Vec<Tag> value) const;
 };
 
 struct OddOp {
+  VECOPS_VEC_BROADCAST_UNARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Half<Tag>> operator()(
       Tag tag, Vec<Tag> value) const;
 };
 
 struct ConcatEvenOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
 };
 
 struct ConcatOddOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -304,12 +417,22 @@ struct ConcatOddOp {
 /* **************************************************************************** */
 
 struct InterleaveOp {
+  template <VectorTag Tag, typename A, typename B>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              (details::VectorOperand<Half<Tag>, A> && details::VectorOperand<Half<Tag>, B>))
+  VECOPS_ALWAYS_INLINE auto operator()(Tag tag, A a, B b) const {
+    constexpr Half<Tag> half{};
+    return (*this)(tag, details::bind_vec(half, a), details::bind_vec(half, b));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Half<Tag>> a, Vec<Half<Tag>> b) const;
 };
 
 struct InterleaveEvenOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -321,6 +444,8 @@ struct InterleaveEvenOp {
 };
 
 struct InterleaveOddOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -332,6 +457,8 @@ struct InterleaveOddOp {
 };
 
 struct LocalInterleaveLowerOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -343,6 +470,8 @@ struct LocalInterleaveLowerOp {
 };
 
 struct LocalInterleaveUpperOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -358,6 +487,20 @@ struct LocalInterleaveUpperOp {
 /* **************************************************************************** */
 
 struct ShuffleOp {
+  template <TagInferableVector V, details::BroadcastOperand I>
+    requires details::VectorOperand<IndexTag<VecToTag<V>>, I>
+  VECOPS_ALWAYS_INLINE V operator()(V value, I indices) const {
+    return (*this)(VecToTag<V>{}, value, indices);
+  }
+
+  template <VectorTag Tag, typename A, typename I>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<I>) &&
+              details::VectorOperand<Tag, A> && details::VectorOperand<IndexTag<Tag>, I>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, A a, I indices) const {
+    return (*this)(tag, details::bind_vec(tag, a),
+                   details::bind_vec(IndexTag<Tag>{}, indices));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Vec<IndexTag<Tag>> indices) const;
@@ -374,6 +517,27 @@ struct LocalShufflePatternOp {};
 }
 
 struct LocalShuffleOp {
+  template <TagInferableVector V, details::BroadcastOperand I>
+    requires details::VectorOperand<IndexTag<VecToTag<V>>, I>
+  VECOPS_ALWAYS_INLINE V operator()(V value, I indices) const {
+    return (*this)(VecToTag<V>{}, value, indices);
+  }
+
+  template <VectorTag Tag, details::BroadcastOperand B, typename... Indices>
+    requires (details::VectorOperand<Tag, B> && sizeof...(Indices) > 0 &&
+              (!details::VectorOperand<IndexTag<Tag>, Indices> && ...))
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, B value, Indices... indices) const {
+    return (*this)(tag, details::bind_vec(tag, value), indices...);
+  }
+
+  template <VectorTag Tag, typename A, typename I>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<I>) &&
+              details::VectorOperand<Tag, A> && details::VectorOperand<IndexTag<Tag>, I>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, A a, I indices) const {
+    return (*this)(tag, details::bind_vec(tag, a),
+                   details::bind_vec(IndexTag<Tag>{}, indices));
+  }
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Vec<IndexTag<Tag>> indices) const;
@@ -592,63 +756,65 @@ template <VectorTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> FillOp::operator()(
     Tag tag, ElementOf<Tag> value, Options&&... options) const {
-  static_assert(
-      (details::is_fill_option_for_v<Tag, Options> && ...),
-      "fill received an option with the wrong kind or value type");
-  constexpr std::size_t masked_count =
-      (std::size_t{0} + ... + std::size_t{details::is_masked_option_v<Options>});
-  constexpr std::size_t unmasked_count =
-      details::option_count_v<details::IsUnmaskedOption, Options...>;
-  constexpr std::size_t first_count =
-      (std::size_t{0} + ... + std::size_t{details::is_first_option_v<Options>});
-  constexpr std::size_t vector_merge_count =
-      (std::size_t{0} + ... +
-       std::size_t{details::is_vector_merge_option_v<Options>});
-  constexpr std::size_t scalar_merge_count =
-      (std::size_t{0} + ... +
-       std::size_t{details::is_scalar_merge_option_v<Options>});
-  static_assert(
-      masked_count + unmasked_count + first_count == 1,
-      "fill requires exactly one active-lane option");
-  static_assert(
-      masked_count * unmasked_count == 0,
-      "opt::masked and opt::unmasked are mutually exclusive");
-  static_assert(
-      vector_merge_count + scalar_merge_count <= 1,
-      "fill accepts at most one merge option");
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value) {
+    static_assert(
+        (details::is_fill_option_for_v<Tag, Options> && ...),
+        "fill received an option with the wrong kind or value type");
+    constexpr std::size_t masked_count =
+        (std::size_t{0} + ... + std::size_t{details::is_masked_option_v<Options>});
+    constexpr std::size_t unmasked_count =
+        details::option_count_v<details::IsUnmaskedOption, Options...>;
+    constexpr std::size_t first_count =
+        (std::size_t{0} + ... + std::size_t{details::is_first_option_v<Options>});
+    constexpr std::size_t vector_merge_count =
+        (std::size_t{0} + ... +
+         std::size_t{details::is_vector_merge_option_v<Options>});
+    constexpr std::size_t scalar_merge_count =
+        (std::size_t{0} + ... +
+         std::size_t{details::is_scalar_merge_option_v<Options>});
+    static_assert(
+        masked_count + unmasked_count + first_count == 1,
+        "fill requires exactly one active-lane option");
+    static_assert(
+        masked_count * unmasked_count == 0,
+        "opt::masked and opt::unmasked are mutually exclusive");
+    static_assert(
+        vector_merge_count + scalar_merge_count <= 1,
+        "fill accepts at most one merge option");
 
-  const auto active_value = fill(tag, value);
-  const auto inactive_value = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
-    if constexpr (vector_merge_count == 1) {
-      return details::find_option<details::IsVectorMergeOption>(
-          std::forward<Options>(options)...).value;
-    } else if constexpr (scalar_merge_count == 1) {
-      return fill(
+    const auto active_value = fill(tag, value);
+    const auto inactive_value = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
+      if constexpr (vector_merge_count == 1) {
+        return details::find_option<details::IsVectorMergeOption>(
+            std::forward<Options>(options)...).value;
+      } else if constexpr (scalar_merge_count == 1) {
+        return fill(
+            tag,
+            details::find_option<details::IsScalarMergeOption>(
+                std::forward<Options>(options)...).value);
+      } else {
+        return zeros(tag);
+      }
+    }();
+
+    if constexpr (unmasked_count == 1) {
+      return active_value;
+    } else if constexpr (masked_count == 1) {
+      return blend(
           tag,
-          details::find_option<details::IsScalarMergeOption>(
-              std::forward<Options>(options)...).value);
+          inactive_value,
+          details::find_option<details::IsMaskedOption>(
+              std::forward<Options>(options)...).value,
+          active_value);
     } else {
-      return zeros(tag);
+      const nint_t requested =
+          details::find_option<details::IsFirstOption>(
+              std::forward<Options>(options)...).count;
+      const nint_t count = requested < 0
+          ? 0
+          : (requested > size(tag) ? size(tag) : requested);
+      return blend(tag, inactive_value, mwhilelt(tag, 0, count), active_value);
     }
-  }();
-
-  if constexpr (unmasked_count == 1) {
-    return active_value;
-  } else if constexpr (masked_count == 1) {
-    return blend(
-        tag,
-        inactive_value,
-        details::find_option<details::IsMaskedOption>(
-            std::forward<Options>(options)...).value,
-        active_value);
-  } else {
-    const nint_t requested =
-        details::find_option<details::IsFirstOption>(
-            std::forward<Options>(options)...).count;
-    const nint_t count = requested < 0
-        ? 0
-        : (requested > size(tag) ? size(tag) : requested);
-    return blend(tag, inactive_value, mwhilelt(tag, 0, count), active_value);
   }
 }
 
@@ -1017,6 +1183,23 @@ VECOPS_ALWAYS_INLINE Vec<Tag> LocalShuffleOp::operator()(
   return details::execute(details::LocalShufflePatternOp{}, tag, value, pattern);
 }
 
+namespace details {
+
+template <VectorTag Tag, typename V>
+  requires VectorOperand<Tag, V>
+VECOPS_ALWAYS_INLINE Vec<Tag> bind_vec(Tag tag, V value) {
+  if constexpr (BroadcastOperand<V>) return fill(tag, value.scalar());
+  else return value;
+}
+
+template <VectorTag Tag, typename M>
+  requires MaskOperand<Tag, M>
+VECOPS_ALWAYS_INLINE Mask<Tag> bind_mask(Tag tag, M value) {
+  if constexpr (BroadcastOperand<M>) return mfill(tag, value.scalar());
+  else return value;
+}
+
+} // namespace details
 } // namespace vecops::vec
 
 #endif // VECOPS_VEC_BASIC_H

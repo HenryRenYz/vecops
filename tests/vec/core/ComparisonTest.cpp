@@ -18,6 +18,10 @@ namespace vec = vecops::vec;
 
 template <typename T>
 void run_comparisons_test();
+template <typename Op, typename T>
+void run_comparison_operation_test();
+template <typename T>
+void run_comparison_boundaries_test();
 template <typename T>
 void run_classification_test();
 template <typename T>
@@ -38,7 +42,18 @@ TYPED_TEST_SUITE(
     vec_test::ElementTypeName);
 
 TYPED_TEST(VecComparisonElementTest, AllComparisonsCoverEveryLaneAndShape) {
-  run_comparisons_test<TypeParam>();
+  if constexpr (std::same_as<TypeParam, vecops::float16_t> ||
+                std::same_as<TypeParam, vecops::bfloat16_t>) {
+    run_comparison_operation_test<vec::CmpEqOp, TypeParam>();
+    run_comparison_operation_test<vec::CmpNeOp, TypeParam>();
+    run_comparison_operation_test<vec::CmpLtOp, TypeParam>();
+    run_comparison_operation_test<vec::CmpGtOp, TypeParam>();
+    run_comparison_operation_test<vec::CmpLeOp, TypeParam>();
+    run_comparison_operation_test<vec::CmpGeOp, TypeParam>();
+  } else {
+    run_comparisons_test<TypeParam>();
+  }
+  run_comparison_boundaries_test<TypeParam>();
 }
 
 template <typename T>

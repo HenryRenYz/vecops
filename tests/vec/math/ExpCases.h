@@ -60,8 +60,10 @@ constexpr bool operation_negative(MathOperation op) {
   return static_cast<int>(op) % 6 >= 3;
 }
 
-template <MathOperation Operation, typename T>
+template <MathOperation Operation, typename T, bool IncludeWidest = true>
 void run_math_shapes_test();
+template <MathOperation Operation, typename T>
+void run_math_widest_shape_test();
 template <MathOperation Operation, typename T>
 void run_math_dense_test();
 template <typename T>
@@ -99,17 +101,22 @@ template <vec::Accuracy Tier, vec::ExpBase Base, bool NegativeOnly,
           vec::FloatingTag Tag, typename... Options>
 vec::Vec<Tag> invoke_exp(
     Tag tag, vec::Vec<Tag> value, Options&&... options) {
-  return vec::ExpCpo<Base, NegativeOnly>{}(
-      tag,
-      value,
-      std::forward<Options>(options)...,
-      vec::opt::math::accuracy<Tier>);
+  if constexpr (NegativeOnly)
+    return vec::ExpCpo<Base>{}(tag, value, std::forward<Options>(options)...,
+        vec::opt::math::accuracy<Tier>, vec::opt::assume(vec::fp::nonpositive_or_nan));
+  else
+    return vec::ExpCpo<Base>{}(tag, value, std::forward<Options>(options)...,
+        vec::opt::math::accuracy<Tier>);
 }
 
 template <vec::Accuracy Tier, vec::ExpBase Base, bool NegativeOnly,
           vec::FloatingTag Tag>
 vec::Vec<Tag> invoke_fixed_exp(Tag tag, vec::Vec<Tag> value) {
-  return vec::FixedAccuracyExpCpo<Base, Tier, NegativeOnly>{}(tag, value);
+  if constexpr (NegativeOnly)
+    return vec::FixedAccuracyExpCpo<Base, Tier>{}(
+        tag, value, vec::opt::assume(vec::fp::nonpositive_or_nan));
+  else
+    return vec::FixedAccuracyExpCpo<Base, Tier>{}(tag, value);
 }
 
 /** Full-precision reference used for the Estimate relative-error budget. */
@@ -235,8 +242,10 @@ void verify_lane_shape(Tag tag) {
   const auto default_result = [&] {
     if constexpr (Tier != vec::Accuracy::Strict) {
       return result;
+    } else if constexpr (NegativeOnly) {
+      return vec::ExpCpo<Base>{}(tag, valid_input, vec::opt::assume(vec::fp::nonpositive_or_nan));
     } else {
-      return vec::ExpCpo<Base, NegativeOnly>{}(tag, valid_input);
+      return vec::ExpCpo<Base>{}(tag, valid_input);
     }
   }();
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
@@ -351,14 +360,22 @@ void verify_dense_for_operation() {
 
 using namespace case_details;
 
-template <MathOperation Operation, typename T>
+template <MathOperation Operation, typename T, bool IncludeWidest>
 void run_math_shapes_test() {
   vec_test::for_each_scalable_shape<T>([]<vec::FloatingTag Tag>() {
-    constexpr bool options = vec_test::exhaustive_options_shape<Tag> &&
-        (vec::scale_power_v<Tag> != vec_test::details::maximum_scalable_power ||
-         std::same_as<T, vecops::float32_t>);
-    verify_every_operation<Operation, T, options>(Tag{});
+    constexpr bool widest = vec::scale_power_v<Tag> == vec_test::details::maximum_scalable_power;
+    if constexpr (IncludeWidest || !widest) {
+      constexpr bool options = vec_test::exhaustive_options_shape<Tag> &&
+          (!widest || std::same_as<T, vecops::float32_t>);
+      verify_every_operation<Operation, T, options>(Tag{});
+    }
   });
+}
+
+template <MathOperation Operation, typename T>
+void run_math_widest_shape_test() {
+  using Tag = vec::ScalableTag<T, vec_test::details::maximum_scalable_power>;
+  verify_every_operation<Operation, T, std::same_as<T, vecops::float32_t>>(Tag{});
 }
 
 template <MathOperation Operation, typename T>

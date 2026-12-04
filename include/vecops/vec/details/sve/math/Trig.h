@@ -45,6 +45,7 @@
 #include <limits>
 
 #include "vecops/vec/details/Dispatch.h"
+#include "vecops/vec/details/math/BoundedTrig.h"
 #include "vecops/vec/details/sve/Basic.h"
 #include "vecops/vec/details/sve/Bf16.h"
 
@@ -605,16 +606,20 @@ VECOPS_ALWAYS_INLINE svfloat16x2_t sve_trig_reduce_f16(svfloat16_t x) {
 
 template <Accuracy Tier>
   requires (Tier != Accuracy::Strict)
-VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_component_f16(
-    svfloat16_t r, svuint16_t quadrant) {
-  const auto r2 = svtsmul_f16(r, quadrant);
+VECOPS_ALWAYS_INLINE svfloat16_t sve_ftmad_f16(svfloat16_t r2) {
   auto y = svdup_n_f16(float16_t(0.0f));
   if constexpr (Tier == Accuracy::Fast) y = svtmad_f16(y, r2, 3);
   y = svtmad_f16(y, r2, 2);
   y = svtmad_f16(y, r2, 1);
-  y = svtmad_f16(y, r2, 0);
-  return svmul_f16_x(
-      svptrue_b16(), svtssel_f16(r, quadrant), y);
+  return svtmad_f16(y, r2, 0);
+}
+
+template <Accuracy Tier>
+  requires (Tier != Accuracy::Strict)
+VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_component_f16(
+    svfloat16_t r, svuint16_t quadrant) {
+  return svmul_f16_x(svptrue_b16(), svtssel_f16(r, quadrant),
+                     sve_ftmad_f16<Tier>(svtsmul_f16(r, quadrant)));
 }
 
 template <TrigUnit Unit, Accuracy Tier>
@@ -650,7 +655,7 @@ VECOPS_ALWAYS_INLINE svbool_t sve_trig_f16_cold_mask(
   return cold;
 }
 
-template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, typename F>
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, bool Bounded, typename F>
   requires (Tier != Accuracy::Strict)
 VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_f16_native(
     svfloat16_t x, svbool_t pg, F&& f32_operation) {
@@ -664,6 +669,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_f16_native(
   }();
   if constexpr (Kind != TrigKind::Cos)
     y = svsel_f16(svcmpeq_n_f16(pg, x, float16_t(0.0f)), x, y);
+  if constexpr (Bounded && Kind != TrigKind::Tan) return y;
   auto cold = sve_trig_f16_cold_mask<Unit>(pg, x);
   if constexpr (Kind == TrigKind::Tan) {
     auto near_pole = svaclt_n_f16(pg, cos_x, float16_t(0.125f));
@@ -684,7 +690,7 @@ VECOPS_ALWAYS_INLINE svfloat16_t sve_trig_f16_native(
   return y;
 }
 
-template <TrigUnit Unit, Accuracy Tier, typename F>
+template <TrigUnit Unit, Accuracy Tier, bool Bounded, typename F>
   requires (Tier != Accuracy::Strict)
 VECOPS_ALWAYS_INLINE svfloat16x2_t sve_sincos_f16_native(
     svfloat16_t x, svbool_t pg, F&& f32_operation) {
@@ -693,6 +699,7 @@ VECOPS_ALWAYS_INLINE svfloat16x2_t sve_sincos_f16_native(
   auto cos_x = svget2_f16(sc, 1);
   sin_x = svsel_f16(
       svcmpeq_n_f16(pg, x, float16_t(0.0f)), x, sin_x);
+  if constexpr (Bounded) return svcreate2_f16(sin_x, cos_x);
   const auto cold = sve_trig_f16_cold_mask<Unit>(pg, x);
   if (svptest_any(pg, cold)) {
     const auto widened = sve_sincos_f16_via_f32(
@@ -703,13 +710,85 @@ VECOPS_ALWAYS_INLINE svfloat16x2_t sve_sincos_f16_native(
   return svcreate2_f16(sin_x, cos_x);
 }
 
+template <TrigUnit Unit, Accuracy Tier, TrigRange Range, bool NeedSin, bool NeedCos,
+          FloatingTag Tag>
+VECOPS_ALWAYS_INLINE void sve_bounded_sincos(
+    Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sine, NativeWordVec<Tag>& cosine) {
+  if constexpr (Range == TrigRange::SingleFold && NeedSin != NeedCos) {
+    using T = ElementOf<Tag>;
+    NativeWordMask<Tag> swap;
+    const auto r = sve_basic_raw_word(bounded_trig_fold<Unit>(tag, x, swap));
+    const auto pg = sve_full_predicate<T>();
+    const svbool_t swapped = sve_basic_raw_word(swap);
+    const auto select_cos = NeedSin ? swapped : svnot_b_z(pg, swapped);
+    const auto raw = [&]() VECOPS_INLINE_LAMBDA {
+      if constexpr (std::same_as<T, float32_t>)
+        return sve_trig_component_f32<Tier>(r, svdup_n_u32_z(select_cos, 1));
+      else if constexpr (std::same_as<T, float64_t>)
+        return sve_trig_component_f64<Tier>(r, svdup_n_u64_z(select_cos, 1));
+      else
+        return sve_trig_component_f16<Tier>(r, svdup_n_u16_z(select_cos, 1));
+    }();
+    const auto result = sve_basic_wrap_word<Tag>(raw);
+    if constexpr (NeedSin) sine = copysign(tag, result, x);
+    else cosine = result;
+    return;
+  }
+  bounded_trig_components<Unit, Range, NeedSin, NeedCos>(
+      tag, x, sine, cosine,
+      [&]<bool Sin, bool Cos>(auto r, auto& s, auto& c) VECOPS_INLINE_LAMBDA {
+        using T = ElementOf<Tag>;
+        const auto z = mul(tag, r, r);
+        const auto poly = [&](auto square) VECOPS_INLINE_LAMBDA {
+          const auto raw = sve_basic_raw_word(square);
+          if constexpr (std::same_as<T, float32_t>)
+            return sve_basic_wrap_word<Tag>(sve_ftmad_f32<Tier>(raw));
+          else if constexpr (std::same_as<T, float64_t>)
+            return sve_basic_wrap_word<Tag>(sve_ftmad_f64<Tier>(raw));
+          else
+            return sve_basic_wrap_word<Tag>(sve_ftmad_f16<Tier>(raw));
+        };
+        if constexpr (Sin) s = mul(tag, r, poly(z));
+        if constexpr (Cos) c = poly(neg(tag, z));
+      });
+}
+
+template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, TrigRange Range, FloatingTag Tag>
+VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_bounded_trig(Tag tag, NativeWordVec<Tag> x) {
+  NativeWordVec<Tag> sine, cosine;
+  sve_bounded_sincos<Unit, Tier, Range, Kind != TrigKind::Cos, Kind != TrigKind::Sin>(
+      tag, x, sine, cosine);
+  if constexpr (Kind == TrigKind::Tan) return div(tag, sine, cosine);
+  else if constexpr (Kind == TrigKind::Sin) return sine;
+  else return cosine;
+}
+
+template <TrigUnit Unit, Accuracy Tier, TrigRange Range>
+VECOPS_ALWAYS_INLINE svfloat32x2_t sve_bounded_sincos_f32_pair(svfloat32_t x) {
+  using Tag = ScalableTag<float32_t>;
+  NativeWordVec<Tag> sine, cosine;
+  sve_bounded_sincos<Unit, Tier, Range, true, true>(Tag{}, sve_basic_wrap_word<Tag>(x), sine, cosine);
+  return svcreate2_f32(sve_basic_raw_word(sine), sve_basic_raw_word(cosine));
+}
+
 template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_trig_dispatch(
-    Tag, NativeWordVec<Tag> value, svbool_t pg) {
+    Tag tag, NativeWordVec<Tag> value, svbool_t pg) {
   using T = ElementOf<Tag>;
+  constexpr bool native_half = std::same_as<T, float16_t> && Tier != Accuracy::Strict;
+  // FTSSEL with the existing radian reducer is faster for these outputs.
+  constexpr bool bounded_reducer = Unit == TrigUnit::Radians &&
+      P.trig_range == TrigRange::SingleFold &&
+      (Kind == TrigKind::Sin || (Kind == TrigKind::Cos && std::same_as<T, float16_t>));
+  static constexpr auto range = bounded_reducer ? TrigRange::General : P.trig_range;
+  if constexpr (range != TrigRange::General && (sizeof(T) >= 4 || native_half))
+    return sve_bounded_trig<Kind, Unit, Tier, range>(tag, value);
   const auto raw = sve_basic_raw_word(value);
   const auto f32_op = [](svfloat32_t x) VECOPS_INLINE_LAMBDA {
-    if constexpr (Unit == TrigUnit::Radians)
+    if constexpr (range != TrigRange::General)
+      return sve_basic_raw_word(sve_bounded_trig<Kind, Unit, Tier, range>(
+          ScalableTag<float32_t>{}, sve_basic_wrap_word<ScalableTag<float32_t>>(x)));
+    else if constexpr (Unit == TrigUnit::Radians)
       return sve_radian_trig_f32<Kind, Tier, P>(x, svptrue_b32());
     else return sve_pi_trig_f32<Kind, Tier>(x, svptrue_b32());
   };
@@ -726,7 +805,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_trig_dispatch(
       return sve_basic_wrap_word<Tag>(sve_trig_f16_via_f32(raw, f32_op));
     else
       return sve_basic_wrap_word<Tag>(
-          sve_trig_f16_native<Kind, Unit, Tier>(raw, pg, f32_op));
+          sve_trig_f16_native<Kind, Unit, Tier, bounded_reducer>(raw, pg, f32_op));
   } else {
     return sve_basic_wrap_word<Tag>(sve_f32_pair_to_bf16<P.preserve_subnormals>(
         f32_op(sve_bf16_to_f32_lo(raw)), f32_op(sve_bf16_to_f32_hi(raw))));
@@ -735,12 +814,23 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> sve_trig_dispatch(
 
 template <TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
-    Tag, NativeWordVec<Tag> value, NativeWordVec<Tag>& sin_out,
+    Tag tag, NativeWordVec<Tag> value, NativeWordVec<Tag>& sin_out,
     NativeWordVec<Tag>& cos_out) {
   using T = ElementOf<Tag>;
+  constexpr bool native_half = std::same_as<T, float16_t> && Tier != Accuracy::Strict;
+  // The radian pair also benefits from the fused quadrant instructions.
+  constexpr bool bounded_reducer =
+      Unit == TrigUnit::Radians && P.trig_range == TrigRange::SingleFold;
+  static constexpr auto range = bounded_reducer ? TrigRange::General : P.trig_range;
+  if constexpr (range != TrigRange::General && (sizeof(T) >= 4 || native_half)) {
+    sve_bounded_sincos<Unit, Tier, range, true, true>(tag, value, sin_out, cos_out);
+    return;
+  }
   const auto raw = sve_basic_raw_word(value);
   const auto f32_op = [](svfloat32_t x) VECOPS_INLINE_LAMBDA {
-    if constexpr (Unit == TrigUnit::Radians)
+    if constexpr (range != TrigRange::General)
+      return sve_bounded_sincos_f32_pair<Unit, Tier, range>(x);
+    else if constexpr (Unit == TrigUnit::Radians)
       return sve_radian_sincos_f32<Tier, P>(x, svptrue_b32());
     else return sve_pi_sincos_f32<Tier>(x, svptrue_b32());
   };
@@ -761,7 +851,7 @@ VECOPS_ALWAYS_INLINE void sve_sincos_dispatch(
       if constexpr (Tier == Accuracy::Strict)
         return sve_sincos_f16_via_f32(raw, f32_op);
       else
-        return sve_sincos_f16_native<Unit, Tier>(
+        return sve_sincos_f16_native<Unit, Tier, bounded_reducer>(
             raw, svptrue_b16(), f32_op);
     }();
     sin_out = sve_basic_wrap_word<Tag>(svget2_f16(sc, 0));
@@ -789,7 +879,7 @@ struct SVETrigWordImpl {
   static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
       TrigOp<Kind, Unit, Tier, P> op, Tag tag, NativeWordVec<Tag> value,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive, Policy) {
-    if constexpr (sizeof(ElementOf<Tag>) >= 4) {
+    if constexpr (sizeof(ElementOf<Tag>) >= 4 && P.trig_range == TrigRange::General) {
       const auto computed = sve_trig_dispatch<Kind, Unit, Tier, P>(
           tag, value, sve_basic_raw_word(mask));
       return blend(tag, inactive, mask, computed);

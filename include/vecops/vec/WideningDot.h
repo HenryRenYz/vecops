@@ -34,6 +34,24 @@ template <VectorTag ToTag, TagInferableVector V>
 using InferredWideningDotSourceTag =
     typename InferredWideningDotSource<ToTag, V>::Tag;
 
+template <VectorTag To, typename V>
+struct BroadcastDotSource {};
+template <VectorTag To, TagInferableVector V>
+  requires WideningDotSourceInferable<To, V>
+struct BroadcastDotSource<To, V> {
+  using type = InferredWideningDotSourceTag<To, V>;
+};
+template <VectorTag To, BroadcastOperand B>
+  requires Element<typename B::Element>
+struct BroadcastDotSource<To, B> {
+  using type = ViewAs<typename B::Element, To>;
+};
+
+template <VectorTag To, typename Arg>
+using BroadcastDotSourceTag =
+    typename BroadcastDotSource<To, std::remove_cvref_t<Arg>>::type;
+
+
 } // namespace details
 
 namespace details {
@@ -49,6 +67,34 @@ concept GradualBf16Dot =
 } // namespace details
 
 struct WideningDotOp {
+  template <VectorTag To, typename A, typename B, typename... Tail>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B> ||
+               (details::BroadcastOperand<Tail> || ...)) &&
+              requires {
+                typename details::BroadcastDotSourceTag<To, A>;
+                typename details::BroadcastDotSourceTag<To, B>;
+                requires details::valid_widening_dot<
+                    To, details::BroadcastDotSourceTag<To, A>,
+                    details::BroadcastDotSourceTag<To, B>>();
+              })
+  VECOPS_ALWAYS_INLINE Vec<To> operator()(To to, A a, B b, Tail&&... tail) const {
+    return (*this)(to, details::BroadcastDotSourceTag<To, A>{},
+                   details::BroadcastDotSourceTag<To, B>{}, a, b,
+                   std::forward<Tail>(tail)...);
+  }
+
+  template <VectorTag To, VectorTag From1, VectorTag From2,
+            typename A, typename B, typename... Tail>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B> ||
+               (details::BroadcastOperand<Tail> || ...)) &&
+              details::VectorOperand<From1, A> && details::VectorOperand<From2, B>)
+  VECOPS_ALWAYS_INLINE Vec<To> operator()(
+      To to, From1 from1, From2 from2, A a, B b, Tail&&... tail) const {
+    return (*this)(to, from1, from2, details::bind_vec(from1, a),
+                   details::bind_vec(from2, b),
+                   details::bind_optional_vec(to, std::forward<Tail>(tail))...);
+  }
+
   template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
     requires (details::valid_widening_dot<ToTag, FromTag1, FromTag2>())
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
@@ -67,7 +113,7 @@ struct WideningDotOp {
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, FromTag1 from1, FromTag2 from2,
       Vec<FromTag1> a, Vec<FromTag2> b,
-      opt::fp::SubnormalOption<fp::Subnormals::Preserve> policy) const {
+      opt::fp::PreserveSubnormals policy) const {
     return (*this)(to, from1, from2, a, b, zeros(to), policy);
   }
 
@@ -76,7 +122,7 @@ struct WideningDotOp {
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, FromTag1 from1, FromTag2 from2,
       Vec<FromTag1> a, Vec<FromTag2> b, Vec<ToTag> c,
-      opt::fp::SubnormalOption<fp::Subnormals::Preserve>) const;
+      opt::fp::PreserveSubnormals) const;
 
   template <VectorTag ToTag, TagInferableVector FromVec1,
             TagInferableVector FromVec2>
@@ -168,7 +214,7 @@ template <VectorTag ToTag, VectorTag FromTag1, VectorTag FromTag2>
 VECOPS_ALWAYS_INLINE Vec<ToTag> WideningDotOp::operator()(
     ToTag to, FromTag1 from1, FromTag2 from2,
     Vec<FromTag1> a, Vec<FromTag2> b, Vec<ToTag> c,
-    opt::fp::SubnormalOption<fp::Subnormals::Preserve>) const {
+    opt::fp::PreserveSubnormals) const {
   return details::GenericImpl<details::CurrentBackend, WideningDotOp, ToTag>::call(
       *this, to, from1, from2, a, b, c);
 }

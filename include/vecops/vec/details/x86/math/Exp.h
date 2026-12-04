@@ -49,6 +49,7 @@
 #include <cmath>
 #include <limits>
 
+#include "vecops/util/Bitcast.h"
 #include "vecops/vec/details/Dispatch.h"
 #include "vecops/vec/details/Math.h"
 
@@ -556,7 +557,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_exp_family(
       std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint16_t>>;
   constexpr Rebind<Bits, Tag> bits_tag{};
   const auto reconstruct = cmple(bits_tag, bitcast(bits_tag, x),
-      fill_word(bits_tag, std::bit_cast<Bits>(lower)));
+      fill_word(bits_tag, vecops::bitcast<Bits>(lower)));
   if constexpr (std::same_as<T, float16_t>) {
 #if defined(HAS_AVX512_FP16)
     if constexpr (sizeof(Raw) == 16)

@@ -317,6 +317,12 @@ if(VECOPS_ENABLE_ONEDNN_BENCHMARKS)
 endif()
 
 vecops_add_benchmark(
+    NAME BroadcastBench
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/vec/BroadcastBench.cpp
+    ARCH Native
+)
+
+vecops_add_benchmark(
     NAME ConversionLoadStoreBench
     FILES ${CMAKE_CURRENT_SOURCE_DIR}/vec/ConversionLoadStoreBench.cpp
     ARCH Native

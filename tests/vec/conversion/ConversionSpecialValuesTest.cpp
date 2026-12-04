@@ -93,13 +93,13 @@ void verify_vector_float_narrowing_specials() {
   for (vecops::nint_t offset = 0; offset < 8; offset += lanes) {
     const auto source = vec::load(FromTag{}, input.data() + offset);
     // The default f32->bf16 value policy is allowed to flush a subnormal bf16
-    // output; only opt::fp::subnormals<Preserve> promises gradual RNE. Select it
+    // output; only opt::fp::preserve_subnormals promises gradual RNE. Select it
     // explicitly for that destination so the bit-exact subnormal oracle holds,
     // and leave every other destination on the default policy.
     const auto output = [&] {
       if constexpr (std::same_as<To, vecops::bfloat16_t>) {
         constexpr auto preserve =
-            vec::opt::fp::subnormals<vec::fp::Subnormals::Preserve>;
+            vec::opt::fp::preserve_subnormals;
         return vec::convert(ToTag{}, FromTag{}, source, preserve);
       } else {
         return vec::convert(ToTag{}, FromTag{}, source);

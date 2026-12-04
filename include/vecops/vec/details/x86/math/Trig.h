@@ -52,6 +52,7 @@
 #include <type_traits>
 
 #include "vecops/vec/details/Dispatch.h"
+#include "vecops/vec/details/math/BoundedTrig.h"
 #include "vecops/vec/details/x86/Arithmetic.h"
 #include "vecops/vec/details/x86/Basic.h"
 #include "vecops/vec/details/x86/Types.h"
@@ -484,9 +485,50 @@ VECOPS_ALWAYS_INLINE NativeWordMask<Tag> x86_trig_initial_cold(
   }
 }
 
+template <TrigUnit Unit, Accuracy Tier, TrigRange Range, bool NeedSin, bool NeedCos,
+          FloatingTag Tag>
+VECOPS_ALWAYS_INLINE void x86_bounded_sincos(
+    Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sine, NativeWordVec<Tag>& cosine) {
+  if constexpr (Range == TrigRange::SingleFold && NeedSin != NeedCos) {
+    // The existing wide polynomial is cheaper for a single output on this interval.
+    if constexpr (NeedSin) {
+      const auto r = bounded_trig_radians<Unit>(tag, x);
+      auto value = x86_trig_wide_sin_poly<Tier>(tag, r);
+      if constexpr (Unit == TrigUnit::Pi) {
+        using T = ElementOf<Tag>;
+        value = blend(tag, value, cmpeq(tag, abs(tag, x), fill_word(tag, T(0.5))),
+                      fill_word(tag, T(1)));
+      }
+      sine = copysign(tag, value, x);
+    } else {
+      using T = ElementOf<Tag>;
+      const auto r = bounded_trig_radians<Unit>(tag, bounded_trig_complement<Unit>(tag, abs(tag, x)));
+      cosine = blend(tag, x86_trig_wide_sin_poly<Tier>(tag, r),
+                     cmpeq(tag, x, fill_word(tag, T(0))), fill_word(tag, T(1)));
+    }
+  } else {
+    bounded_trig_components<Unit, Range, NeedSin, NeedCos>(
+        tag, x, sine, cosine,
+        [&]<bool Sin, bool Cos>(auto r, auto& s, auto& c) VECOPS_INLINE_LAMBDA {
+          if constexpr (Sin) s = x86_trig_sin_poly<Tier>(tag, r);
+          if constexpr (Cos) c = x86_trig_cos_poly<Tier>(tag, r);
+        });
+    if constexpr (Range == TrigRange::Principal && NeedSin)
+      sine = copysign(tag, sine, x);
+  }
+}
+
 template <TrigKind Kind, TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_word(
     Tag tag, NativeWordVec<Tag> x) {
+  if constexpr (P.trig_range != TrigRange::General) {
+    NativeWordVec<Tag> sine, cosine;
+    x86_bounded_sincos<Unit, Tier, P.trig_range, Kind != TrigKind::Cos, Kind != TrigKind::Sin>(
+        tag, x, sine, cosine);
+    if constexpr (Kind == TrigKind::Tan) return div(tag, sine, cosine);
+    else if constexpr (Kind == TrigKind::Sin) return sine;
+    else return cosine;
+  }
   using T = ElementOf<Tag>;
   const auto safe = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Unit == TrigUnit::Radians && P.bounded_trig) return x;
@@ -531,6 +573,10 @@ template <TrigUnit Unit, Accuracy Tier, MathPolicy P, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void x86_sincos_word(
     Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sin_x,
     NativeWordVec<Tag>& cos_x) {
+  if constexpr (P.trig_range != TrigRange::General) {
+    x86_bounded_sincos<Unit, Tier, P.trig_range, true, true>(tag, x, sin_x, cos_x);
+    return;
+  }
   using T = ElementOf<Tag>;
   const auto safe = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Unit == TrigUnit::Radians && P.bounded_trig) return x;
@@ -708,6 +754,20 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_f16_cos_poly(
   return fmadd(tag, z, p, fill_word(tag, float16_t(1.0f)));
 }
 
+template <TrigUnit Unit, Accuracy Tier, TrigRange Range, bool NeedSin, bool NeedCos,
+          FloatingTag Tag>
+VECOPS_ALWAYS_INLINE void x86_bounded_sincos_f16(
+    Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sine, NativeWordVec<Tag>& cosine) {
+  bounded_trig_components<Unit, Range, NeedSin, NeedCos>(
+      tag, x, sine, cosine,
+      [&]<bool Sin, bool Cos>(auto r, auto& s, auto& c) VECOPS_INLINE_LAMBDA {
+        if constexpr (Sin) s = x86_trig_f16_sin_poly<Tier>(tag, r);
+        if constexpr (Cos) c = x86_trig_f16_cos_poly<Tier>(tag, r);
+      });
+  if constexpr (Range == TrigRange::Principal && NeedSin)
+    sine = copysign(tag, sine, x);
+}
+
 template <TrigUnit Unit, Accuracy Tier, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE void x86_sincos_f16_native_hot(
     Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sin_x,
@@ -762,6 +822,13 @@ VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_trig_f16_native_word(
     Tag tag, NativeWordVec<Tag> x) {
   NativeWordVec<Tag> sin_x;
   NativeWordVec<Tag> cos_x;
+  if constexpr (P.trig_range != TrigRange::General) {
+    x86_bounded_sincos_f16<Unit, Tier, P.trig_range, Kind != TrigKind::Cos, Kind != TrigKind::Sin>(
+        tag, x, sin_x, cos_x);
+    if constexpr (Kind == TrigKind::Tan) return div(tag, sin_x, cos_x);
+    else if constexpr (Kind == TrigKind::Sin) return sin_x;
+    else return cos_x;
+  }
   x86_sincos_f16_native_hot<Unit, Tier>(tag, x, sin_x, cos_x);
   auto result = [&]() VECOPS_INLINE_LAMBDA {
     if constexpr (Kind == TrigKind::Sin) return sin_x;
@@ -793,6 +860,10 @@ template <TrigUnit Unit, Accuracy Tier, MathPolicy P, nint_t Index, FloatingTag 
 VECOPS_ALWAYS_INLINE void x86_sincos_f16_native_word(
     Tag tag, NativeWordVec<Tag> x, NativeWordVec<Tag>& sin_x,
     NativeWordVec<Tag>& cos_x) {
+  if constexpr (P.trig_range != TrigRange::General) {
+    x86_bounded_sincos_f16<Unit, Tier, P.trig_range, true, true>(tag, x, sin_x, cos_x);
+    return;
+  }
   x86_sincos_f16_native_hot<Unit, Tier>(tag, x, sin_x, cos_x);
   sin_x = blend(
       tag, sin_x, cmpeq(tag, x, fill_word(tag, float16_t(0.0f))), x);

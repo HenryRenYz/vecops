@@ -136,24 +136,9 @@ double log_operand(vecops::nint_t lane, bool active = true) {
   return values[lane % 8];
 }
 
-template <
-    vec::LogBase Base, vec::Accuracy Tier, bool FullOptions,
-    vec::FloatingTag Tag>
-void exercise_log_tier(Tag tag) {
+template <vec::LogBase Base, vec::Accuracy Tier, vec::FloatingTag Tag>
+void exercise_log_unmasked(Tag tag) {
   using T = vec::ElementOf<Tag>;
-  auto value = vec::zeros(tag);
-  auto vector_merge = vec::zeros(tag);
-  auto mask = vec::mfalse(tag);
-  const T scalar_merge = static_cast<T>(13.0F);
-  for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-    const bool active = (lane % 3) != 0;
-    value = vec::set(
-        tag, value, lane, static_cast<T>(log_operand<Base>(lane, active)));
-    vector_merge = vec::set(
-        tag, vector_merge, lane, static_cast<T>(lane + 17.0F));
-    mask = vec::set(tag, mask, lane, active);
-  }
-
   auto positive = vec::zeros(tag);
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane)
     positive = vec::set(
@@ -172,41 +157,56 @@ void exercise_log_tier(Tag tag) {
         << "unmasked lane=" << lane;
     expect_within_tier<Tier, Base>(input, vec::get(tag, first, lane));
   }
+}
 
-  if constexpr (FullOptions) {
-    const auto masked_default =
-        invoke_log<Base, Tier>(tag, value, vec::opt::masked(mask));
-    const auto masked_zero = invoke_log<Base, Tier>(
-        tag, value, vec::opt::masked(mask), vec::opt::zero);
-    const auto masked_scalar = invoke_log<Base, Tier>(
-        tag, value, vec::opt::merge(scalar_merge),
-        vec::opt::masked(mask));
-    const auto masked_vector = invoke_log<Base, Tier>(
-        tag, value, vec::opt::masked(mask), vec::opt::merge(vector_merge));
-    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-      const bool active = (lane % 3) != 0;
-      const T input = static_cast<T>(log_operand<Base>(lane, active));
-      if (active) {
-        expect_within_tier<Tier, Base>(
-            input, vec::get(tag, masked_default, lane));
-        expect_within_tier<Tier, Base>(
-            input, vec::get(tag, masked_zero, lane));
-        expect_within_tier<Tier, Base>(
-            input, vec::get(tag, masked_scalar, lane));
-        expect_within_tier<Tier, Base>(
-            input, vec::get(tag, masked_vector, lane));
-      } else {
-        EXPECT_TRUE(vec_test::values_identical(
-            input, vec::get(tag, masked_default, lane)));
-        EXPECT_TRUE(vec_test::values_identical(
-            T{}, vec::get(tag, masked_zero, lane)));
-        EXPECT_TRUE(vec_test::values_identical(
-            scalar_merge, vec::get(tag, masked_scalar, lane)));
-        EXPECT_TRUE(vec_test::values_identical(
-            static_cast<T>(lane + 17.0F),
-            vec::get(tag, masked_vector, lane)));
-      }
+template <vec::LogBase Base, vec::Accuracy Tier, bool Merge, vec::FloatingTag Tag>
+void exercise_log_masked(Tag tag) {
+  using T = vec::ElementOf<Tag>;
+  auto value = vec::zeros(tag);
+  auto mask = vec::mfalse(tag);
+  for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
+    const bool active = lane % 3 != 0;
+    value = vec::set(tag, value, lane, static_cast<T>(log_operand<Base>(lane, active)));
+    mask = vec::set(tag, mask, lane, active);
+  }
+  const T scalar_merge = static_cast<T>(13.0F);
+  const auto first = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (Merge)
+      return invoke_log<Base, Tier>(tag, value, vec::opt::merge(scalar_merge), vec::opt::masked(mask));
+    else
+      return invoke_log<Base, Tier>(tag, value, vec::opt::masked(mask));
+  }();
+  const auto second = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (Merge) {
+      auto vector_merge = vec::zeros(tag);
+      for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane)
+        vector_merge = vec::set(tag, vector_merge, lane, static_cast<T>(lane + 17.0F));
+      return invoke_log<Base, Tier>(tag, value, vec::opt::masked(mask), vec::opt::merge(vector_merge));
+    } else {
+      return invoke_log<Base, Tier>(tag, value, vec::opt::masked(mask), vec::opt::zero);
     }
+  }();
+  for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
+    const bool active = lane % 3 != 0;
+    const T input = static_cast<T>(log_operand<Base>(lane, active));
+    if (active) {
+      expect_within_tier<Tier, Base>(input, vec::get(tag, first, lane));
+      expect_within_tier<Tier, Base>(input, vec::get(tag, second, lane));
+    } else {
+      const T expected_first = Merge ? scalar_merge : input;
+      const T expected_second = Merge ? static_cast<T>(lane + 17.0F) : T{};
+      EXPECT_TRUE(vec_test::values_identical(expected_first, vec::get(tag, first, lane)));
+      EXPECT_TRUE(vec_test::values_identical(expected_second, vec::get(tag, second, lane)));
+    }
+  }
+}
+
+template <vec::LogBase Base, vec::Accuracy Tier, bool FullOptions, vec::FloatingTag Tag>
+void exercise_log_tier(Tag tag) {
+  exercise_log_unmasked<Base, Tier>(tag);
+  if constexpr (FullOptions) {
+    exercise_log_masked<Base, Tier, false>(tag);
+    exercise_log_masked<Base, Tier, true>(tag);
   }
 }
 
@@ -265,20 +265,23 @@ void run_log_smaller_shapes_test() {
 }
 
 template <vec::LogBase Base, vec::Accuracy Tier, typename T>
-void run_log_largest_options_test() {
-  exercise_log_tier<Base, Tier, true>(vec::ScalableTag<T, VEC_MAX_POW>{});
+void run_log_largest_unmasked_test() {
+  const vec::ScalableTag<T, VEC_MAX_POW> tag{};
+  exercise_log_unmasked<Base, Tier>(tag);
+  verify_log_prefix<Base, Tier>(tag);
 }
 
-template <vec::LogBase Base, vec::Accuracy Tier, typename T>
-void run_log_largest_prefix_test() {
-  verify_log_prefix<Base, Tier>(vec::ScalableTag<T, VEC_MAX_POW>{});
+template <vec::LogBase Base, vec::Accuracy Tier, bool Merge, typename T>
+void run_log_largest_masked_test() {
+  exercise_log_masked<Base, Tier, Merge>(vec::ScalableTag<T, VEC_MAX_POW>{});
 }
 
 template <vec::LogBase Base, vec::Accuracy Tier, typename T>
 void run_log_shape_test() {
   run_log_smaller_shapes_test<Base, Tier, T>();
-  run_log_largest_options_test<Base, Tier, T>();
-  run_log_largest_prefix_test<Base, Tier, T>();
+  run_log_largest_unmasked_test<Base, Tier, T>();
+  run_log_largest_masked_test<Base, Tier, false, T>();
+  run_log_largest_masked_test<Base, Tier, true, T>();
 }
 
 template <vec::Accuracy Tier, typename T>

@@ -61,7 +61,8 @@ Enable it where selected blocks are reused enough to offset initial packing and
 additional cache pressure.
 
 For 32×32 sparse tiles, score decoration completes before evaluating all row
-rescaling factors with vector `vec::exp_neg` calls. This removes one broadcast
+rescaling factors with vector `vec::exp` calls carrying the nonpositive input
+contract. This removes one broadcast
 exponential per rescaled row. Selected-block order, each row's maximum/sum
 reduction order and BF16 probability conversion remain unchanged. Fully masked
 rows keep zero probabilities and a neutral output rescale; partial tiles retain
@@ -133,7 +134,7 @@ and matrix optional operands as `OptionalInputOperandOf<1>` and
 the Matmul atom, block sizes, causal alignment, SDPA strategy, and vector
 exponential accuracy. `ExpAccuracy` defaults to `vec::Accuracy::Fast`; use
 `vec::Accuracy::Strict` when its stronger error contract is required.
-The contract in `vec/Math.h` applies to each `exp_neg` evaluation.
+The contract in `vec/Math.h` applies to each `exp` evaluation.
 Attention output accuracy also depends on dot products, reduction order,
 and rounding in the probability and output storage formats.
 

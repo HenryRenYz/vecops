@@ -23,7 +23,11 @@ template <ConversionMemoryOperation Operation, typename From>
 void run_scalable_conversion_memory_exhaustive_test();
 
 template <typename From, typename To>
+void run_scalable_load_conversion_test();
+template <typename From, typename To>
 void run_scalable_store_conversion_test();
+template <typename From, typename To>
+void run_scalable_round_trip_conversion_test();
 template <int SourceBytes>
 void run_fixed_conversion_memory_exhaustive_test();
 
@@ -67,22 +71,22 @@ TYPED_TEST_SUITE(
 TYPED_TEST(
     VecConversionMemoryExhaustiveTest,
     LoadsEveryDestinationAndScalableWordPair) {
+#if defined(VECOPS_TEST_CONVERSION_PER_PAIR)
+  vec_test::for_each_element_type([]<typename To>() {
+    run_scalable_load_conversion_test<TypeParam, To>();
+  });
+#else
   run_scalable_conversion_memory_exhaustive_test<
       ConversionMemoryOperation::Load, TypeParam>();
+#endif
 }
 
 TYPED_TEST(
     VecConversionMemoryExhaustiveTest,
     StoresEveryDestinationAndScalableWordPair) {
-  if constexpr (std::same_as<TypeParam, vecops::float32_t> ||
-                std::same_as<TypeParam, vecops::float64_t>) {
-    vec_test::for_each_element_type([]<typename To>() {
-      run_scalable_store_conversion_test<TypeParam, To>();
-    });
-  } else {
-    run_scalable_conversion_memory_exhaustive_test<
-        ConversionMemoryOperation::Store, TypeParam>();
-  }
+  vec_test::for_each_element_type([]<typename To>() {
+    run_scalable_store_conversion_test<TypeParam, To>();
+  });
 }
 
 TYPED_TEST(
@@ -91,8 +95,20 @@ TYPED_TEST(
   // The clang-19 scalable-SVE workaround is scoped per pair inside
   // clang_scalable_sve_round_trip_miscompiled(): only the demonstrated
   // f32<->f16 relation is suppressed, and every other pair is asserted.
-  run_scalable_conversion_memory_exhaustive_test<
-      ConversionMemoryOperation::RoundTrip, TypeParam>();
+#if defined(VECOPS_TEST_CONVERSION_PER_PAIR)
+  constexpr bool by_pair = true;
+#else
+  constexpr bool by_pair = std::same_as<TypeParam, vecops::float16_t> ||
+                           std::same_as<TypeParam, vecops::bfloat16_t>;
+#endif
+  if constexpr (by_pair) {
+    vec_test::for_each_element_type([]<typename To>() {
+      run_scalable_round_trip_conversion_test<TypeParam, To>();
+    });
+  } else {
+    run_scalable_conversion_memory_exhaustive_test<
+        ConversionMemoryOperation::RoundTrip, TypeParam>();
+  }
 }
 
 #if !defined(CPU_CAPABILITY_SVE) || defined(HAS_FIXED_SVE_BITS)

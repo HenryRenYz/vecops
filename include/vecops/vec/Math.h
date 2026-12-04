@@ -24,18 +24,17 @@
  * binade around the overflow boundary.
  *
  * `exp_strict`, `exp_fast`, and `exp_est` (and the `exp2_*` / `exp10_*`
- * spellings) are convenience forwarding CPOs.  Their `*_neg_*` counterparts
- * select the same accuracy while assuming every active input lane is
- * `x <= 0`.  Accuracy options are deliberately rejected by these
+ * spellings) are convenience forwarding CPOs. Accuracy options are rejected by these
  * fixed-accuracy CPOs; use the canonical CPO when forwarding an accuracy
  * selected by a template parameter.
  *
- * The negative-only family skips the overflow-test path. Active positive lanes
- * therefore have unspecified results. `opt::assume(fp::no_nan)` permits
- * omitting NaN checks on either exponential path. Inf is allowed by no_nan.
+ * An `opt::assume(fp::interval<...>)` with upper endpoint at most zero
+ * selects the nonpositive path, which skips positive overflow handling.
+ * Wrap the interval in `fp::or_nan` to allow NaN and retain its propagation.
+ * `opt::assume(fp::no_nan)` permits omitting NaN checks and allows infinities.
  *
  * By default every tier flushes subnormal outputs to zero.
- * `opt::fp::subnormals<fp::Subnormals::Preserve>` selects gradual output with
+ * `opt::fp::preserve_subnormals` selects gradual output with
  * Strict. Fast and Estimate always flush subnormal outputs to zero.
  * The output storage format determines this policy, including widened narrow
  * implementations. Flushing is independent of FPCR/MXCSR; a caller enabling
@@ -143,11 +142,18 @@
  * lower-cost graphics/ML tier. Every tier covers the complete finite input
  * domain; large radian arguments take a cold high-precision reduction path.
  *
+ * For all eight operations, `opt::assume(fp::interval<...>)` can prove that
+ * active inputs are already in the principal interval (|x| <= pi/4 in
+ * radians, |x| <= 1/4 in pi units) or need at most one quadrant fold
+ * (|x| <= pi/2 in radians, |x| <= 1/2 in pi units). The same accuracy and
+ * special-value contracts apply. For radians, `fp::radians_pi_over_4` and
+ * `fp::radians_pi_over_2` provide inward-rounded symmetric bounds.
+ *
  * Special results are tier-independent and follow C23 Annex F. In
  * particular, radian functions preserve the required signed zero and map
- * infinities to NaN. The pi-scaled family does not form `pi*x`: integer and
- * half-integer values are reduced exactly, including the prescribed signs
- * of zero and infinity. The fused calls accept the usual unary masking
+ * infinities to NaN. The pi-scaled family reduces in pi units before
+ * converting the small phase to radians. Integer and half-integer values
+ * preserve the prescribed signs of zero and infinity. The fused calls accept the usual unary masking
  * options; inactive lanes use the input for both outputs by default, or the
  * same zero/merge value for both outputs when requested.
  *
@@ -190,6 +196,10 @@ enum class TrigKind : std::uint8_t { Sin, Cos, Tan };
 enum class TrigUnit : std::uint8_t { Radians, Pi };
 
 namespace details {
+
+template <TrigUnit Unit>
+inline constexpr long double trig_quarter = Unit == TrigUnit::Pi
+    ? 0.25L : 0xc.90fdaa22168c235p-4L;
 
 /**
  * One related implementation token for every base/accuracy/domain
@@ -235,14 +245,16 @@ inline constexpr ExpOp<Base, A, NegativeOnly, P> exp{};
 
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_exp_options_for() {
+  if constexpr (has_broadcast_options_v<Options...>)
+    return valid_exp_options_for<Tag, BroadcastOptionType<Tag, false, Options>...>();
   constexpr std::size_t accuracy_count =
       option_count_v<IsMathAccuracyOption, Options...>;
   constexpr auto assumptions = option_count_v<IsAssumeOption, Options...>;
-  constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
+  constexpr auto subnormals = option_count_v<IsPreserveSubnormalsOption, Options...>;
   if constexpr (accuracy_count > 1 || assumptions > 1 || subnormals > 1) return false;
   if constexpr (!((is_math_accuracy_option_v<Options> ||
                     IsMathAssumption<std::remove_cvref_t<Options>>::value ||
-                    IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
+                    IsPreserveSubnormalsOption<std::remove_cvref_t<Options>>::value ||
                     is_arithmetic_option_for_v<Tag, Options> ||
                     is_first_option_v<Options>) && ...))
     return false;
@@ -287,9 +299,11 @@ inline constexpr bool has_math_accuracy_option_v =
 
 } // namespace details
 
-/** Canonical exponential CPO, parameterized by base and valid input domain. */
-template <ExpBase Base, bool NegativeOnly>
+/** Canonical exponential CPO, parameterized by base. */
+template <ExpBase Base>
 struct ExpCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const;
 
@@ -320,15 +334,17 @@ struct ExpCpo {
 };
 
 /** Fixed-accuracy forwarding CPO used by exp_fast/exp_est/etc. */
-template <ExpBase Base, Accuracy A, bool NegativeOnly>
+template <ExpBase Base, Accuracy A>
 struct FixedAccuracyExpCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
               details::valid_exp_options_for<
                   Tag, Options..., decltype(opt::math::accuracy<A>)>())
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Options&&... options) const {
-    return ExpCpo<Base, NegativeOnly>{}(
+    return ExpCpo<Base>{}(
         tag, value, opt::math::accuracy<A>,
         std::forward<Options>(options)...);
   }
@@ -428,7 +444,7 @@ template <typename Token, FloatingTag Tag, typename... Options>
 consteval bool valid_unary_math_options_for() {
   return (std::same_as<Token, RcpOp<Accuracy::Strict>> ||
           std::same_as<Token, RsqrtOp<Accuracy::Strict>> ||
-          option_count_v<IsSubnormalOption, Options...> == 0) &&
+          !preserves_subnormals_v<Options...>) &&
       valid_reciprocal_options_for<Tag, Options...>();
 }
 
@@ -437,6 +453,8 @@ consteval bool valid_unary_math_options_for() {
 /** Canonical unary-math CPO shared by rcp and rsqrt. */
 template <template <Accuracy, details::MathPolicy> class OpToken>
 struct UnaryMathCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const;
 
@@ -469,6 +487,8 @@ struct UnaryMathCpo {
 /** Fixed-accuracy forwarding CPO used by rsqrt_fast/rcp_est/etc. */
 template <template <Accuracy, details::MathPolicy> class OpToken, Accuracy A>
 struct FixedAccuracyUnaryMathCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
               details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>,
@@ -542,7 +562,7 @@ inline constexpr LogOp<Base, A> log{};
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_log_options_for() {
   return option_count_v<IsAssumeOption, Options...> == 0 &&
-      option_count_v<IsSubnormalOption, Options...> == 0 &&
+      !preserves_subnormals_v<Options...> &&
       valid_exp_options_for<Tag, Options...>();
 }
 
@@ -551,6 +571,8 @@ consteval bool valid_log_options_for() {
 /** Canonical logarithm CPO, parameterized by base. */
 template <LogBase Base>
 struct LogCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const;
 
@@ -583,6 +605,8 @@ struct LogCpo {
 /** Fixed-accuracy forwarding CPO used by log_fast/log10_est/etc. */
 template <LogBase Base, Accuracy A>
 struct FixedAccuracyLogCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
               details::valid_log_options_for<
@@ -656,9 +680,8 @@ inline constexpr SinCosOp<Unit, A, P> sincos{};
 
 template <FloatingTag Tag, typename... Options>
 consteval bool valid_trig_options_for() {
-  return (option_count_v<IsSubnormalOption, Options...> == 0 ||
-          (std::same_as<ElementOf<Tag>, bfloat16_t> &&
-           preserves_subnormals_v<Options...>)) &&
+  return (!preserves_subnormals_v<Options...> ||
+          std::same_as<ElementOf<Tag>, bfloat16_t>) &&
       valid_exp_options_for<Tag, Options...>();
 }
 
@@ -667,6 +690,8 @@ consteval bool valid_trig_options_for() {
 /** Canonical unary trigonometric CPO. */
 template <TrigKind Kind, TrigUnit Unit>
 struct TrigCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value) const;
@@ -698,6 +723,8 @@ struct TrigCpo {
 /** Fixed-accuracy unary trigonometric forwarding CPO. */
 template <TrigKind Kind, TrigUnit Unit, Accuracy A>
 struct FixedAccuracyTrigCpo {
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag)
+
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
               details::valid_trig_options_for<
@@ -724,6 +751,21 @@ struct FixedAccuracyTrigCpo {
 /** Canonical fused sin/cos CPO using two output references. */
 template <TrigUnit Unit>
 struct SinCosCpo {
+  template <FloatingTag Tag, details::BroadcastOperand B, typename... Options>
+    requires details::VectorOperand<Tag, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, B value, Vec<Tag>& sine, Vec<Tag>& cosine, Options&&... options) const {
+    (*this)(tag, details::bind_vec(tag, value), sine, cosine,
+            std::forward<Options>(options)...);
+  }
+
+  template <details::BroadcastOperand B, FloatingVectorValue V, typename... Options>
+    requires details::VectorOperand<VecToTag<V>, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      B value, V& sine, V& cosine, Options&&... options) const {
+    (*this)(VecToTag<V>{}, value, sine, cosine, std::forward<Options>(options)...);
+  }
+
   template <FloatingTag Tag, typename... Options>
     requires (details::valid_trig_options_for<Tag, Options...>())
   VECOPS_ALWAYS_INLINE void operator()(
@@ -742,6 +784,21 @@ struct SinCosCpo {
 /** Fixed-accuracy fused sin/cos forwarding CPO. */
 template <TrigUnit Unit, Accuracy A>
 struct FixedAccuracySinCosCpo {
+  template <FloatingTag Tag, details::BroadcastOperand B, typename... Options>
+    requires details::VectorOperand<Tag, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, B value, Vec<Tag>& sine, Vec<Tag>& cosine, Options&&... options) const {
+    (*this)(tag, details::bind_vec(tag, value), sine, cosine,
+            std::forward<Options>(options)...);
+  }
+
+  template <details::BroadcastOperand B, FloatingVectorValue V, typename... Options>
+    requires details::VectorOperand<VecToTag<V>, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      B value, V& sine, V& cosine, Options&&... options) const {
+    (*this)(VecToTag<V>{}, value, sine, cosine, std::forward<Options>(options)...);
+  }
+
   template <FloatingTag Tag, typename... Options>
     requires (!details::has_math_accuracy_option_v<Options...> &&
               details::valid_trig_options_for<
@@ -773,71 +830,38 @@ struct FixedAccuracySinCosCpo {
  * stay after the backend includes.
  */
 /** Full-domain exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::E, false> exp{};
-/** Negative-only exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::E, true> exp_neg{};
+inline constexpr ExpCpo<ExpBase::E> exp{};
 /** Fixed Strict forwarding entry point for exp. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Strict, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Strict>
     exp_strict{};
 /** Fixed Fast forwarding entry point for exp. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Fast, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Fast>
     exp_fast{};
 /** Fixed Estimate forwarding entry point for exp. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Estimate, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Estimate>
     exp_est{};
-/** Fixed Strict forwarding entry point for exp_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Strict, true>
-    exp_neg_strict{};
-/** Fixed Fast forwarding entry point for exp_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Fast, true>
-    exp_neg_fast{};
-/** Fixed Estimate forwarding entry point for exp_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::E, Accuracy::Estimate, true>
-    exp_neg_est{};
 /** Full-domain base-2 exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::Base2, false> exp2{};
-/** Negative-only base-2 exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::Base2, true> exp2_neg{};
+inline constexpr ExpCpo<ExpBase::Base2> exp2{};
 /** Fixed Strict forwarding entry point for exp2. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Strict, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Strict>
     exp2_strict{};
 /** Fixed Fast forwarding entry point for exp2. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Fast, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Fast>
     exp2_fast{};
 /** Fixed Estimate forwarding entry point for exp2. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Estimate, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Estimate>
     exp2_est{};
-/** Fixed Strict forwarding entry point for exp2_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Strict, true>
-    exp2_neg_strict{};
-/** Fixed Fast forwarding entry point for exp2_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Fast, true>
-    exp2_neg_fast{};
-/** Fixed Estimate forwarding entry point for exp2_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base2, Accuracy::Estimate, true>
-    exp2_neg_est{};
 /** Full-domain base-10 exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::Base10, false> exp10{};
-/** Negative-only base-10 exponential; defaults to opt::math::strict. */
-inline constexpr ExpCpo<ExpBase::Base10, true> exp10_neg{};
+inline constexpr ExpCpo<ExpBase::Base10> exp10{};
 /** Fixed Strict forwarding entry point for exp10. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Strict, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Strict>
     exp10_strict{};
 /** Fixed Fast forwarding entry point for exp10. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Fast, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Fast>
     exp10_fast{};
 /** Fixed Estimate forwarding entry point for exp10. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Estimate, false>
+inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Estimate>
     exp10_est{};
-/** Fixed Strict forwarding entry point for exp10_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Strict, true>
-    exp10_neg_strict{};
-/** Fixed Fast forwarding entry point for exp10_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Fast, true>
-    exp10_neg_fast{};
-/** Fixed Estimate forwarding entry point for exp10_neg. */
-inline constexpr FixedAccuracyExpCpo<ExpBase::Base10, Accuracy::Estimate, true>
-    exp10_neg_est{};
 /**
  * Computes the reciprocal square root 1/sqrt(x). With no math option the
  * call uses Accuracy::Strict; see the file header for the per-tier error
@@ -1060,6 +1084,8 @@ struct NormalQuantileCpo
     : UnaryMathCpo<details::SpecialMathFamily<details::SpecialMathKind::Ndtri>::Op> {
   using UnaryMathCpo::operator();
 
+  VECOPS_VEC_BROADCAST_BINARY(FloatingTag)
+
   /**
    * Computes the quantile from an independently rounded centered probability
    * (p - 0.5) and small tail probability (min(p, 1 - p)). This form lets
@@ -1114,37 +1140,44 @@ VECOPS_ALWAYS_INLINE Vec<Tag> NormalQuantileCpo::operator()(
       tag, centered, tail);
 }
 
-template <ExpBase Base, bool NegativeOnly>
+template <ExpBase Base>
 template <FloatingTag Tag>
-VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base, NegativeOnly>::operator()(
+VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base>::operator()(
     Tag tag, Vec<Tag> value) const {
   return details::execute(
-      details::ExpOp<Base, Accuracy::Strict, NegativeOnly>{}, tag, value);
+      details::ExpOp<Base, Accuracy::Strict, false>{}, tag, value);
 }
 
-template <ExpBase Base, bool NegativeOnly>
+template <ExpBase Base>
 template <Accuracy A, FloatingTag Tag, typename... ArithmeticOptions>
   requires ((!details::is_math_accuracy_option_v<ArithmeticOptions>) && ... &&
             details::valid_exp_options_for<
                 Tag,
                 opt::math::AccuracyOption<A>,
                 ArithmeticOptions...>())
-VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base, NegativeOnly>::operator()(
+VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base>::operator()(
     Tag tag,
     Vec<Tag> value,
     opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  return details::execute_exp_options<Base, NegativeOnly>(
-      tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  if constexpr (details::has_broadcast_options_v<ArithmeticOptions...>) {
+    return details::with_broadcast_options<false>(tag, [&](auto&&... bound) {
+      return (*this)(tag, value, accuracy, std::forward<decltype(bound)>(bound)...);
+    }, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  } else {
+    return details::execute_exp_options<Base>(
+        tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  }
 }
 
-template <ExpBase Base, bool NegativeOnly>
+template <ExpBase Base>
 template <FloatingTag Tag, typename... Options>
   requires (sizeof...(Options) > 0 &&
             details::valid_exp_options_for<Tag, Options...>())
-VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base, NegativeOnly>::operator()(
+VECOPS_ALWAYS_INLINE Vec<Tag> ExpCpo<Base>::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
-  return details::execute_exp_options<Base, NegativeOnly>(
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
+  return details::execute_exp_options<Base>(
       tag, value, std::forward<Options>(options)...);
 }
 
@@ -1195,8 +1228,14 @@ VECOPS_ALWAYS_INLINE Vec<Tag> UnaryMathCpo<OpToken>::operator()(
     Vec<Tag> value,
     opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  return details::execute_unary_math_options<OpToken>(
-      tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  if constexpr (details::has_broadcast_options_v<ArithmeticOptions...>) {
+    return details::with_broadcast_options<false>(tag, [&](auto&&... bound) {
+      return (*this)(tag, value, accuracy, std::forward<decltype(bound)>(bound)...);
+    }, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  } else {
+    return details::execute_unary_math_options<OpToken>(
+        tag, value, accuracy, std::forward<ArithmeticOptions>(arithmetic_options)...);
+  }
 }
 
 template <template <Accuracy, details::MathPolicy> class OpToken>
@@ -1205,6 +1244,7 @@ template <FloatingTag Tag, typename... Options>
             details::valid_unary_math_options_for<OpToken<Accuracy::Strict, details::MathPolicy{}>, Tag, Options...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> UnaryMathCpo<OpToken>::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_unary_math_options<OpToken>(
       tag, value, std::forward<Options>(options)...);
 }
@@ -1241,25 +1281,31 @@ VECOPS_ALWAYS_INLINE Vec<Tag> LogCpo<Base>::operator()(
     Vec<Tag> value,
     opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  // Re-read the tier from the option type instead of relying on the deduced
-  // A through deep inline chains (same hardening as the reciprocal CPO).
-  constexpr Accuracy tier =
-      details::IsMathAccuracyOption<opt::math::AccuracyOption<A>>::accuracy;
-  if constexpr (sizeof...(ArithmeticOptions) == 0) {
-    return details::execute(details::LogOp<Base, tier>{}, tag, value);
-  } else if constexpr (
-      details::option_count_v<
-          details::IsFirstOption, ArithmeticOptions...> == 1) {
-    // opt::first is the only masking option in a valid pack; lower it
-    // explicitly (details::execute_log_options has the spelled-out
-    // population branches).
-    return details::execute_log_options<Base>(
-        tag, value, opt::math::accuracy<tier>,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
+  if constexpr (details::has_broadcast_options_v<ArithmeticOptions...>) {
+    return details::with_broadcast_options<false>(tag, [&](auto&&... bound) {
+      return (*this)(tag, value, accuracy, std::forward<decltype(bound)>(bound)...);
+    }, std::forward<ArithmeticOptions>(arithmetic_options)...);
   } else {
-    return details::execute_unary_arithmetic_options(
-        details::LogOp<Base, tier>{}, tag, value,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
+    // Re-read the tier from the option type instead of relying on the deduced
+    // A through deep inline chains (same hardening as the reciprocal CPO).
+    constexpr Accuracy tier =
+        details::IsMathAccuracyOption<opt::math::AccuracyOption<A>>::accuracy;
+    if constexpr (sizeof...(ArithmeticOptions) == 0) {
+      return details::execute(details::LogOp<Base, tier>{}, tag, value);
+    } else if constexpr (
+        details::option_count_v<
+            details::IsFirstOption, ArithmeticOptions...> == 1) {
+      // opt::first is the only masking option in a valid pack; lower it
+      // explicitly (details::execute_log_options has the spelled-out
+      // population branches).
+      return details::execute_log_options<Base>(
+          tag, value, opt::math::accuracy<tier>,
+          std::forward<ArithmeticOptions>(arithmetic_options)...);
+    } else {
+      return details::execute_unary_arithmetic_options(
+          details::LogOp<Base, tier>{}, tag, value,
+          std::forward<ArithmeticOptions>(arithmetic_options)...);
+    }
   }
 }
 
@@ -1269,6 +1315,7 @@ template <FloatingTag Tag, typename... Options>
             details::valid_log_options_for<Tag, Options...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> LogCpo<Base>::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_log_options<Base>(
       tag, value, std::forward<Options>(options)...);
 }
@@ -1292,15 +1339,21 @@ template <Accuracy A, FloatingTag Tag, typename... ArithmeticOptions>
                 Tag, opt::math::AccuracyOption<A>,
                 ArithmeticOptions...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> TrigCpo<Kind, Unit>::operator()(
-    Tag tag, Vec<Tag> value, opt::math::AccuracyOption<A>,
+    Tag tag, Vec<Tag> value, opt::math::AccuracyOption<A> accuracy,
     ArithmeticOptions&&... arithmetic_options) const {
-  if constexpr (sizeof...(ArithmeticOptions) == 0) {
-    return details::execute(
-        details::TrigOp<Kind, Unit, A>{}, tag, value);
+  if constexpr (details::has_broadcast_options_v<ArithmeticOptions...>) {
+    return details::with_broadcast_options<false>(tag, [&](auto&&... bound) {
+      return (*this)(tag, value, accuracy, std::forward<decltype(bound)>(bound)...);
+    }, std::forward<ArithmeticOptions>(arithmetic_options)...);
   } else {
-    return details::execute_trig_options<Kind, Unit>(
-        tag, value, opt::math::accuracy<A>,
-        std::forward<ArithmeticOptions>(arithmetic_options)...);
+    if constexpr (sizeof...(ArithmeticOptions) == 0) {
+      return details::execute(
+          details::TrigOp<Kind, Unit, A>{}, tag, value);
+    } else {
+      return details::execute_trig_options<Kind, Unit>(
+          tag, value, opt::math::accuracy<A>,
+          std::forward<ArithmeticOptions>(arithmetic_options)...);
+    }
   }
 }
 
@@ -1310,6 +1363,7 @@ template <FloatingTag Tag, typename... Options>
             details::valid_trig_options_for<Tag, Options...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> TrigCpo<Kind, Unit>::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_trig_options<Kind, Unit>(
       tag, value, std::forward<Options>(options)...);
 }
@@ -1320,6 +1374,7 @@ template <FloatingTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE void SinCosCpo<Unit>::operator()(
     Tag tag, Vec<Tag> value, Vec<Tag>& sin_out,
     Vec<Tag>& cos_out, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, sin_out, cos_out)
   details::execute_sincos_options<Unit>(
       tag, value, sin_out, cos_out,
       std::forward<Options>(options)...);

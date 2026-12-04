@@ -367,9 +367,10 @@ VECOPS_INLINE void softmax_row(
         auto values = vec::load(
             block_tag, scores + i, active,
             vec::opt::merge(negative_infinity));
-        auto exponential = vec::exp_neg(
+        auto exponential = vec::exp(
             block_tag, vec::sub(block_tag, values, maximum_v),
-            vec::opt::math::accuracy<ExpAccuracy>, active, vec::opt::zero);
+            vec::opt::math::accuracy<ExpAccuracy>,
+            vec::opt::assume(vec::fp::nonpositive_or_nan), active, vec::opt::zero);
         sum_v = vec::add(sum_v, exponential);
         vec::store(block_tag, scores + i, exponential, active);
       },

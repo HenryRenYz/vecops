@@ -57,13 +57,13 @@
  * f32 special routine owns all narrow-format tails exactly.
  */
 
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <type_traits>
 
+#include "vecops/util/Bitcast.h"
 #include "vecops/vec/details/Dispatch.h"
 #include "vecops/vec/details/Math.h"
 #include "vecops/vec/details/x86/Arithmetic.h"
@@ -173,7 +173,7 @@ template <const LogF64Family& C, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f64_table_core(
     Tag tag, NativeWordVec<Tag> x) {
   constexpr IndexTag<Tag> itag{};
-  constexpr std::int64_t kOff = std::bit_cast<std::int64_t>(
+  constexpr std::int64_t kOff = vecops::bitcast<std::int64_t>(
       std::uint64_t{0x3fe6900900000000});
   constexpr std::int64_t kMantissaLow = 0xFFFFFFFFFFFFF;
   constexpr std::int64_t kExponentBits = ~kMantissaLow;
@@ -211,7 +211,7 @@ template <const LogF64PolyFamily& C, Accuracy Tier, FloatingTag Tag>
 VECOPS_ALWAYS_INLINE NativeWordVec<Tag> x86_log_f64_poly_core(
     Tag tag, NativeWordVec<Tag> x) {
   constexpr IndexTag<Tag> itag{};
-  constexpr std::int64_t kOff = std::bit_cast<std::int64_t>(
+  constexpr std::int64_t kOff = vecops::bitcast<std::int64_t>(
       std::uint64_t{0x3fe5555555555555});
   constexpr std::int64_t kMantissaLow = 0xFFFFFFFFFFFFF;
   constexpr std::int64_t kExponentBits = ~kMantissaLow;

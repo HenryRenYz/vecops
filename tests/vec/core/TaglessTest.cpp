@@ -89,19 +89,18 @@ void verify_float_tagless() {
   expect_same(tag, vec::exp_strict(tag, a), vec::exp_strict(a));
   expect_same(tag, vec::exp_fast(tag, a), vec::exp_fast(a));
   expect_same(tag, vec::exp_est(tag, a), vec::exp_est(a));
-  expect_same(tag, vec::exp_neg(tag, negative), vec::exp_neg(negative));
+  constexpr auto nonpositive = vec::opt::assume(vec::fp::nonpositive_or_nan);
+  expect_same(tag, vec::exp(tag, negative, nonpositive), vec::exp(negative, nonpositive));
   expect_same(
       tag,
-      vec::exp_neg(tag, negative, vec::opt::math::estimate),
-      vec::exp_neg(negative, vec::opt::math::estimate));
-  expect_same(
-      tag,
-      vec::exp_neg_strict(tag, negative),
-      vec::exp_neg_strict(negative));
-  expect_same(
-      tag, vec::exp_neg_fast(tag, negative), vec::exp_neg_fast(negative));
-  expect_same(
-      tag, vec::exp_neg_est(tag, negative), vec::exp_neg_est(negative));
+      vec::exp(tag, negative, vec::opt::math::estimate, nonpositive),
+      vec::exp(negative, vec::opt::math::estimate, nonpositive));
+  expect_same(tag, vec::exp_strict(tag, negative, nonpositive),
+              vec::exp_strict(negative, nonpositive));
+  expect_same(tag, vec::exp_fast(tag, negative, nonpositive),
+              vec::exp_fast(negative, nonpositive));
+  expect_same(tag, vec::exp_est(tag, negative, nonpositive),
+              vec::exp_est(negative, nonpositive));
 
   expect_same(tag, vec::sin(tag, a), vec::sin(a));
   expect_same(tag, vec::cos(tag, a), vec::cos(a));

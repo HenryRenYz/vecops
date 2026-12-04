@@ -21,6 +21,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "vecops/util/Bitcast.h"
 #include "vecops/util/Math.h"
 #include "vecops/vec/details/Dispatch.h"
 #include "vecops/vec/details/Wordwise.h"
@@ -307,9 +308,9 @@ struct NativeWordImpl<X86Backend, FillOp> {
     };
 
     if constexpr (std::same_as<T, bfloat16_t>) {
-      return NativeWordVec<Tag>{fill_i16(std::bit_cast<int16_t>(value.to_bits()))};
+      return NativeWordVec<Tag>{fill_i16(vecops::bitcast<int16_t>(value.to_bits()))};
     } else if constexpr (std::same_as<T, float16_t>) {
-      return NativeWordVec<Tag>{fill_i16(std::bit_cast<int16_t>(value.to_bits()))};
+      return NativeWordVec<Tag>{fill_i16(vecops::bitcast<int16_t>(value.to_bits()))};
     } else if constexpr (std::same_as<T, float32_t>) {
       if constexpr (sizeof(Raw) == 16) return NativeWordVec<Tag>{_mm_set1_ps(value)};
 #if VEC_WIDTH >= 256
@@ -331,19 +332,19 @@ struct NativeWordImpl<X86Backend, FillOp> {
     } else if constexpr (std::same_as<T, int8_t>) {
       return NativeWordVec<Tag>{fill_i8(value)};
     } else if constexpr (std::same_as<T, uint8_t>) {
-      return NativeWordVec<Tag>{fill_i8(std::bit_cast<int8_t>(value))};
+      return NativeWordVec<Tag>{fill_i8(vecops::bitcast<int8_t>(value))};
     } else if constexpr (std::same_as<T, int16_t>) {
       return NativeWordVec<Tag>{fill_i16(value)};
     } else if constexpr (std::same_as<T, uint16_t>) {
-      return NativeWordVec<Tag>{fill_i16(std::bit_cast<int16_t>(value))};
+      return NativeWordVec<Tag>{fill_i16(vecops::bitcast<int16_t>(value))};
     } else if constexpr (std::same_as<T, int32_t>) {
       return NativeWordVec<Tag>{fill_i32(value)};
     } else if constexpr (std::same_as<T, uint32_t>) {
-      return NativeWordVec<Tag>{fill_i32(std::bit_cast<int32_t>(value))};
+      return NativeWordVec<Tag>{fill_i32(vecops::bitcast<int32_t>(value))};
     } else if constexpr (std::same_as<T, int64_t>) {
       return NativeWordVec<Tag>{fill_i64(value)};
     } else if constexpr (std::same_as<T, uint64_t>) {
-      return NativeWordVec<Tag>{fill_i64(std::bit_cast<int64_t>(value))};
+      return NativeWordVec<Tag>{fill_i64(vecops::bitcast<int64_t>(value))};
     } else {
       static_assert(
           dispatch_dependent_false<T>,

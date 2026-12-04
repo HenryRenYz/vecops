@@ -15,7 +15,7 @@
 //   SVE: clang++ -std=c++20 -O2 -march=armv8-a+sve -Iinclude \
 //            -Iinclude/vecops tools/vec-math/MathAccuracyProbe.cpp -o ~/tmp/mathprobe
 //
-// Usage: mathprobe [--family=exp|exp2|exp10|exp_neg|rcp|rsqrt|log|log2|log10|all]
+// Usage: mathprobe [--family=exp|exp2|exp10|exp_nonpositive|rcp|rsqrt|log|log2|log10|all]
 //                  [--mode=quick|exhaustive]   (default quick)
 //
 // quick      : sweeps + random + boundary neighborhoods + masked mixed-tail
@@ -111,24 +111,27 @@ struct ExpFamily {
   static constexpr bool is_recip = false;
   static const char* name() {
     if constexpr (NegativeOnly) {
-      if constexpr (Base == vec::ExpBase::E) return "exp_neg";
-      else if constexpr (Base == vec::ExpBase::Base2) return "exp2_neg";
-      else return "exp10_neg";
+      if constexpr (Base == vec::ExpBase::E) return "exp_nonpositive";
+      else if constexpr (Base == vec::ExpBase::Base2) return "exp2_nonpositive";
+      else return "exp10_nonpositive";
     } else {
       if constexpr (Base == vec::ExpBase::E) return "exp";
       else if constexpr (Base == vec::ExpBase::Base2) return "exp2";
       else return "exp10";
     }
   }
-  // The *_neg contract only defines x <= 0 active lanes.
+  // The nonpositive contract also permits NaN inputs.
   static constexpr bool negative_only = NegativeOnly;
   static constexpr bool is_log = false;
   static constexpr bool positive_only = false;
 
   template <vec::FloatingTag Tag, typename... Options>
   static auto invoke(Tag tag, vec::Vec<Tag> v, Options&&... options) {
-    return vec::ExpCpo<Base, NegativeOnly>{}(
-        tag, v, std::forward<Options>(options)...);
+    if constexpr (NegativeOnly)
+      return vec::ExpCpo<Base>{}(tag, v, std::forward<Options>(options)...,
+          vec::opt::assume(vec::fp::nonpositive_or_nan));
+    else
+      return vec::ExpCpo<Base>{}(tag, v, std::forward<Options>(options)...);
   }
 
   template <typename T>
@@ -535,15 +538,12 @@ void report(const char* mode, const Stats& s) {
          s.violations ? "  <-- FAIL" : "");
 }
 
-// Inputs the probe is allowed to check for a family. The *_neg contract only
-// defines x <= 0 (positive lanes have unspecified results and must be
-// filtered); every other family, including the logarithms, defines all real
-// special classes and is checked over the whole domain.
+// The nonpositive contract excludes positive values and includes NaN.
 template <typename Family, typename T>
 bool probe_domain_ok(T v) {
   const double d = as_double(v);
   const bool positive_or_nan = d > 0 || std::isnan(d);
-  if constexpr (Family::negative_only) return !positive_or_nan;
+  if constexpr (Family::negative_only) return !(d > 0);
   else if constexpr (Family::positive_only) return positive_or_nan;
   else return true;
 }
@@ -765,8 +765,7 @@ long long probe_masked_mixed() {
     for (double e : extra) probes.push_back(e);
     if (probes.empty()) probes = {0.0, 1.0, -1.0};
   }
-  // The *_neg contract only defines x <= 0 active lanes; drop positive
-  // probes so "unspecified" results are not flagged as violations.
+  // Keep the masked probes within the nonpositive contract on active lanes.
   if constexpr (Family::negative_only) {
     probes.erase(
         std::remove_if(
@@ -855,14 +854,14 @@ int main(int argc, char** argv) {
     else {
       fprintf(stderr,
               "usage: %s "
-              "[--family=exp|exp2|exp10|exp_neg|rcp|rsqrt|log|log2|log10|all] "
+              "[--family=exp|exp2|exp10|exp_nonpositive|rcp|rsqrt|log|log2|log10|all] "
               "[--mode=quick|exhaustive]\n",
               argv[0]);
       return 2;
     }
   }
   static const char* const kFamilies[] = {
-      "exp", "exp2", "exp10", "exp_neg", "rcp", "rsqrt",
+      "exp", "exp2", "exp10", "exp_nonpositive", "rcp", "rsqrt",
       "log", "log2", "log10"};
   const bool want_all = family == "all";
   bool known = want_all;
@@ -871,7 +870,7 @@ int main(int argc, char** argv) {
   if (!known) {
     fprintf(stderr,
             "error: unknown family '%s' "
-            "(expected exp|exp2|exp10|exp_neg|rcp|rsqrt|log|log2|log10|all)\n",
+            "(expected exp|exp2|exp10|exp_nonpositive|rcp|rsqrt|log|log2|log10|all)\n",
             family.c_str());
     return 2;
   }
@@ -886,8 +885,11 @@ int main(int argc, char** argv) {
     probe_family<ExpFamily<vec::ExpBase::Base2, false>>(exhaustive);
   if (want_all || family == "exp10")
     probe_family<ExpFamily<vec::ExpBase::Base10, false>>(exhaustive);
-  if (want_all || family == "exp_neg")
+  if (want_all || family == "exp_nonpositive") {
     probe_family<ExpFamily<vec::ExpBase::E, true>>(exhaustive);
+    probe_family<ExpFamily<vec::ExpBase::Base2, true>>(exhaustive);
+    probe_family<ExpFamily<vec::ExpBase::Base10, true>>(exhaustive);
+  }
   if (want_all || family == "rcp")
     probe_family<RecipFamily<false>>(exhaustive);
   if (want_all || family == "rsqrt")

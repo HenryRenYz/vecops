@@ -140,9 +140,13 @@ bool math_fact_holds(long double value) {
     return !std::isnan(value);
   else if constexpr (std::same_as<Fact, fp::Finite>)
     return std::isfinite(value);
-  else
+  else {
+    if constexpr (math_fact_allows_nan_v<Fact>) {
+      if (std::isnan(value)) return true;
+    }
     return (Fact::lower_open ? value > Fact::lower : value >= Fact::lower) &&
            (Fact::upper_open ? value < Fact::upper : value <= Fact::upper);
+  }
 }
 
 template <FloatingTag Tag, typename... Facts, typename... Options>
@@ -181,7 +185,7 @@ VECOPS_ALWAYS_INLINE decltype(auto) invoke_without_math_accuracy(
     F&& f, First&& first, Rest&&... rest) {
   if constexpr (is_math_accuracy_option_v<First> ||
                 IsAssumeOption<std::remove_cvref_t<First>>::value ||
-                IsSubnormalOption<std::remove_cvref_t<First>>::value) {
+                IsPreserveSubnormalsOption<std::remove_cvref_t<First>>::value) {
     return invoke_without_math_accuracy(
         std::forward<F>(f), std::forward<Rest>(rest)...);
   } else {
@@ -225,16 +229,17 @@ VECOPS_ALWAYS_INLINE decltype(auto) invoke_replacing_first(
  * Selects one ExpOp specialization, removes the accuracy option, and reuses
  * the standard unary mask/population dispatcher for the remaining options.
  */
-template <ExpBase Base, bool NegativeOnly, FloatingTag Tag, typename... Options>
+template <ExpBase Base, FloatingTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_exp_options(
     Tag tag, Vec<Tag> value, Options&&... options) {
   static_assert(valid_exp_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
-  constexpr auto contracts = selected_math_policy<Options...>();
+  constexpr auto range = selected_math_input_range<Options...>();
+  constexpr bool nonpositive = range.upper <= 0;
   constexpr MathPolicy policy{
-      .no_nan = contracts.no_nan,
+      .no_nan = !range.allows_nan,
       .preserve_subnormals = accuracy == Accuracy::Strict &&
-                            contracts.preserve_subnormals};
+                            preserves_subnormals_v<Options...>};
 #ifndef NDEBUG
   validate_math_assumptions(tag, value, options...);
 #endif
@@ -242,7 +247,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_exp_options(
                             ArithmeticOptions&&... arithmetic_options)
       VECOPS_INLINE_LAMBDA -> Vec<Tag> {
     if constexpr (sizeof...(ArithmeticOptions) == 0) {
-      return exp<Base, accuracy, NegativeOnly, policy>(tag, value);
+      return exp<Base, accuracy, nonpositive, policy>(tag, value);
     } else if constexpr (
         option_count_v<IsFirstOption, ArithmeticOptions...> == 1) {
       const nint_t count = find_option<IsFirstOption>(
@@ -251,13 +256,13 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_exp_options(
       return invoke_replacing_first(
           [&](auto&&... lowered_options) VECOPS_INLINE_LAMBDA -> Vec<Tag> {
             return execute_unary_arithmetic_options(
-                ExpOp<Base, accuracy, NegativeOnly, policy>{}, tag, value,
+                ExpOp<Base, accuracy, nonpositive, policy>{}, tag, value,
                 std::forward<decltype(lowered_options)>(lowered_options)...);
           },
           mask, std::forward<ArithmeticOptions>(arithmetic_options)...);
     } else {
       return execute_unary_arithmetic_options(
-          ExpOp<Base, accuracy, NegativeOnly, policy>{}, tag, value,
+          ExpOp<Base, accuracy, nonpositive, policy>{}, tag, value,
           std::forward<ArithmeticOptions>(arithmetic_options)...);
     }
   };
@@ -381,17 +386,31 @@ VECOPS_ALWAYS_INLINE Vec<Tag> execute_log_options(
       dispatch, std::forward<Options>(options)...);
 }
 
+/** The same interval facts govern both unary and fused trig operations. */
+template <TrigUnit Unit, typename... Options>
+consteval MathPolicy selected_trig_policy() {
+  constexpr auto range = selected_math_input_range<Options...>();
+  MathPolicy policy{
+      .no_nan = !range.allows_nan,
+      .preserve_subnormals = preserves_subnormals_v<Options...>};
+  if constexpr (!range.allows_nan) {
+    policy.bounded_trig = Unit == TrigUnit::Radians && range.lower >= -8 && range.upper <= 8;
+    constexpr auto principal = trig_quarter<Unit>;
+    if constexpr (range.lower >= -principal && range.upper <= principal)
+      policy.trig_range = TrigRange::Principal;
+    else if constexpr (range.lower >= -2 * principal && range.upper <= 2 * principal)
+      policy.trig_range = TrigRange::SingleFold;
+  }
+  return policy;
+}
+
 /** Accuracy selection and unary population dispatch for trig operations. */
 template <TrigKind Kind, TrigUnit Unit, FloatingTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> execute_trig_options(
     Tag tag, Vec<Tag> value, Options&&... options) {
   static_assert(valid_trig_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
-  constexpr auto contracts = selected_math_policy<Options...>();
-  constexpr MathPolicy policy{
-      .no_nan = contracts.no_nan,
-      .bounded_trig = Unit == TrigUnit::Radians && contracts.bounded_trig,
-      .preserve_subnormals = contracts.preserve_subnormals};
+  constexpr auto policy = selected_trig_policy<Unit, Options...>();
 #ifndef NDEBUG
   validate_math_assumptions(tag, value, options...);
 #endif
@@ -449,11 +468,7 @@ VECOPS_ALWAYS_INLINE void execute_sincos_options(
     Vec<Tag>& cos_out, Options&&... options) {
   static_assert(valid_trig_options_for<Tag, Options...>());
   constexpr Accuracy accuracy = selected_math_accuracy<Options...>();
-  constexpr auto contracts = selected_math_policy<Options...>();
-  constexpr MathPolicy policy{
-      .no_nan = contracts.no_nan,
-      .bounded_trig = Unit == TrigUnit::Radians && contracts.bounded_trig,
-      .preserve_subnormals = contracts.preserve_subnormals};
+  constexpr auto policy = selected_trig_policy<Unit, Options...>();
 #ifndef NDEBUG
   validate_math_assumptions(tag, value, options...);
 #endif

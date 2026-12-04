@@ -31,7 +31,8 @@ consteval bool valid_memory_options();
 
 struct LoadOp {
   template <VectorTag Tag, typename... Options>
-    requires (details::valid_memory_options<Tag, false, Options...>())
+    requires (details::valid_memory_options<Tag, false,
+              details::BroadcastOptionType<Tag, false, Options>...>())
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, const ElementOf<Tag>* pointer, Options&&... options) const;
 
@@ -50,8 +51,17 @@ struct LoadOp {
 };
 
 struct StoreOp {
+  template <VectorTag Tag, details::BroadcastOperand B, typename... Options>
+    requires details::VectorOperand<Tag, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, ElementOf<Tag>* pointer, B value, Options&&... options) const {
+    (*this)(tag, pointer, details::bind_vec(tag, value),
+            std::forward<Options>(options)...);
+  }
+
   template <VectorTag Tag, typename... Options>
-    requires (details::valid_memory_options<Tag, true, Options...>())
+    requires (details::valid_memory_options<Tag, true,
+              details::BroadcastOptionType<Tag, false, Options>...>())
   VECOPS_ALWAYS_INLINE void operator()(
       Tag tag, ElementOf<Tag>* pointer, Vec<Tag> value,
       Options&&... options) const;
@@ -111,9 +121,11 @@ namespace vecops::vec {
  * @see prefetch for cache-line prefetching.
  */
 template <VectorTag Tag, typename... Options>
-  requires (details::valid_memory_options<Tag, false, Options...>())
+  requires (details::valid_memory_options<Tag, false,
+              details::BroadcastOptionType<Tag, false, Options>...>())
 VECOPS_ALWAYS_INLINE Vec<Tag> LoadOp::operator()(
     Tag tag, const ElementOf<Tag>* pointer, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, pointer)
   return details::execute_load_request(
       *this, tag, pointer,
       details::resolve_load_request<Tag>(
@@ -156,10 +168,12 @@ VECOPS_ALWAYS_INLINE Vec<Tag> LoadOp::operator()(
  * @see store_convert for converting stores.
  */
 template <VectorTag Tag, typename... Options>
-  requires (details::valid_memory_options<Tag, true, Options...>())
+  requires (details::valid_memory_options<Tag, true,
+              details::BroadcastOptionType<Tag, false, Options>...>())
 VECOPS_ALWAYS_INLINE void StoreOp::operator()(
     Tag tag, ElementOf<Tag>* pointer, Vec<Tag> value,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, pointer, value)
   details::execute_store_request(
       *this, tag, pointer, value,
       details::resolve_store_request<Tag>(

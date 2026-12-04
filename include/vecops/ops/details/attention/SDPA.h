@@ -32,7 +32,7 @@ enum class SDPAStrategy {
  * types. Tensor memory element types remain independent and are converted by
  * DataAccess. QueryBlock and KeyValueBlock are semantic sparse-block extents;
  * materialized SDPA also uses QueryBlock as its score-panel height.
- * ExpAccuracy selects the vec::exp_neg contract in vec/Math.h for
+ * ExpAccuracy selects the vec::exp contract in vec/Math.h for
  * exponential weights and rescaling. Attention output also depends on the
  * dot products, reduction order and probability/output element types.
  */

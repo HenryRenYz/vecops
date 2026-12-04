@@ -40,18 +40,19 @@ void run_log_shape_test();
 template <vec::LogBase Base, vec::Accuracy Tier, typename T>
 void run_log_smaller_shapes_test();
 template <vec::LogBase Base, vec::Accuracy Tier, typename T>
-void run_log_largest_options_test();
-template <vec::LogBase Base, vec::Accuracy Tier, typename T>
-void run_log_largest_prefix_test();
+void run_log_largest_unmasked_test();
+template <vec::LogBase Base, vec::Accuracy Tier, bool Merge, typename T>
+void run_log_largest_masked_test();
 
-template <vec::LogBase Base, typename T>
-void run_strict_log_shape_test() {
+template <vec::LogBase Base, vec::Accuracy Tier, typename T>
+void run_log_shapes_by_width() {
   if constexpr (sizeof(T) == 2) {
-    run_log_smaller_shapes_test<Base, vec::Accuracy::Strict, T>();
-    run_log_largest_options_test<Base, vec::Accuracy::Strict, T>();
-    run_log_largest_prefix_test<Base, vec::Accuracy::Strict, T>();
+    run_log_smaller_shapes_test<Base, Tier, T>();
+    run_log_largest_unmasked_test<Base, Tier, T>();
+    run_log_largest_masked_test<Base, Tier, false, T>();
+    run_log_largest_masked_test<Base, Tier, true, T>();
   } else {
-    run_log_shape_test<Base, vec::Accuracy::Strict, T>();
+    run_log_shape_test<Base, Tier, T>();
   }
 }
 
@@ -68,15 +69,15 @@ TYPED_TEST_SUITE(
     vec_test::ElementTypeName);
 
 TYPED_TEST(VecLogTest, CoversEveryLaneShapeAndPopulation) {
-  run_strict_log_shape_test<vec::LogBase::E, TypeParam>();
-  run_log_shape_test<vec::LogBase::E, vec::Accuracy::Fast, TypeParam>();
-  run_log_shape_test<vec::LogBase::E, vec::Accuracy::Estimate, TypeParam>();
-  run_strict_log_shape_test<vec::LogBase::Base2, TypeParam>();
-  run_log_shape_test<vec::LogBase::Base2, vec::Accuracy::Fast, TypeParam>();
-  run_log_shape_test<vec::LogBase::Base2, vec::Accuracy::Estimate, TypeParam>();
-  run_strict_log_shape_test<vec::LogBase::Base10, TypeParam>();
-  run_log_shape_test<vec::LogBase::Base10, vec::Accuracy::Fast, TypeParam>();
-  run_log_shape_test<vec::LogBase::Base10, vec::Accuracy::Estimate, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::E, vec::Accuracy::Strict, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::E, vec::Accuracy::Fast, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::E, vec::Accuracy::Estimate, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base2, vec::Accuracy::Strict, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base2, vec::Accuracy::Fast, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base2, vec::Accuracy::Estimate, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base10, vec::Accuracy::Strict, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base10, vec::Accuracy::Fast, TypeParam>();
+  run_log_shapes_by_width<vec::LogBase::Base10, vec::Accuracy::Estimate, TypeParam>();
 }
 
 TYPED_TEST(VecLogTest, StrictAccuracyHoldsOnMixedMagnitudes) {

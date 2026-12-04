@@ -172,16 +172,47 @@ VECOPS_ALWAYS_INLINE T scalar_radian_trig_value(T value) {
   }
 }
 
-template <TrigKind Kind, TrigUnit Unit, typename T>
+template <TrigRange Range, bool NeedSin = true, bool NeedCos = true, typename T>
+VECOPS_ALWAYS_INLINE void scalar_bounded_sincospi(
+    T value, T& sin_result, T& cos_result) {
+  const long double x = scalar_trig_widen(value);
+  if constexpr (Range == TrigRange::SingleFold) {
+    const auto magnitude = std::fabs(x);
+    if (magnitude > 0.25L) {
+      const auto r = kScalarTrigPi * (0.5L - magnitude);
+      if constexpr (NeedSin) sin_result = scalar_trig_narrow<T>(std::copysign(std::cos(r), x));
+      if constexpr (NeedCos) cos_result = scalar_trig_narrow<T>(std::sin(r));
+      return;
+    }
+  }
+  const auto r = kScalarTrigPi * x;
+  if constexpr (NeedSin) sin_result = scalar_trig_narrow<T>(std::sin(r));
+  if constexpr (NeedCos) cos_result = scalar_trig_narrow<T>(std::cos(r));
+}
+
+template <TrigKind Kind, TrigUnit Unit, TrigRange Range, typename T>
 VECOPS_ALWAYS_INLINE T scalar_trig_value(T value) {
   if constexpr (Unit == TrigUnit::Radians) {
     return scalar_radian_trig_value<Kind>(value);
+  } else if constexpr (Kind == TrigKind::Tan && Range != TrigRange::General) {
+    const auto x = scalar_trig_widen(value);
+    if constexpr (Range == TrigRange::SingleFold) {
+      if (std::fabs(x) > 0.25L) {
+        const auto r = kScalarTrigPi * (0.5L - std::fabs(x));
+        return scalar_trig_narrow<T>(std::copysign(1.0L / std::tan(r), x));
+      }
+    }
+    return scalar_trig_narrow<T>(std::tan(kScalarTrigPi * x));
   } else if constexpr (Kind == TrigKind::Tan) {
     return scalar_tanpi_value(value);
   } else {
     T sin_result;
     T cos_result;
-    scalar_sincospi_value(value, sin_result, cos_result);
+    if constexpr (Range == TrigRange::General)
+      scalar_sincospi_value(value, sin_result, cos_result);
+    else
+      scalar_bounded_sincospi<Range, Kind == TrigKind::Sin, Kind == TrigKind::Cos>(
+          value, sin_result, cos_result);
     if constexpr (Kind == TrigKind::Sin) return sin_result;
     else return cos_result;
   }
@@ -196,7 +227,7 @@ struct ScalarTrigWordImpl {
     using T = ElementOf<Tag>;
     static_assert(Index >= 0 && Index < Traits::word_count);
     for (nint_t lane = 0; lane < Traits::word_lanes; ++lane)
-      value[lane] = scalar_trig_value<Kind, Unit, T>(value[lane]);
+      value[lane] = scalar_trig_value<Kind, Unit, P.trig_range, T>(value[lane]);
     return value;
   }
 
@@ -224,7 +255,10 @@ struct NativeWordImpl<ScalarBackend, SinCosOp<Unit, A, P>> {
     static_assert(Index >= 0 && Index < Traits::word_count);
     for (nint_t lane = 0; lane < Traits::word_lanes; ++lane) {
       if constexpr (Unit == TrigUnit::Pi) {
-        scalar_sincospi_value(value[lane], sin_out[lane], cos_out[lane]);
+        if constexpr (P.trig_range == TrigRange::General)
+          scalar_sincospi_value(value[lane], sin_out[lane], cos_out[lane]);
+        else
+          scalar_bounded_sincospi<P.trig_range>(value[lane], sin_out[lane], cos_out[lane]);
       } else {
         sin_out[lane] = scalar_radian_trig_value<TrigKind::Sin, T>(
             value[lane]);

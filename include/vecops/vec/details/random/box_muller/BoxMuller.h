@@ -3,57 +3,12 @@
 #ifndef VECOPS_VEC_DETAILS_RANDOM_BOX_MULLER_BOXMULLER_H
 #define VECOPS_VEC_DETAILS_RANDOM_BOX_MULLER_BOXMULLER_H
 
-#include <concepts>
 #include <limits>
-#include <type_traits>
 
 #include "vecops/vec/details/random/IntegerGrid.h"
 #include "vecops/vec/Math.h"
 
 namespace vecops::vec::details::random {
-
-/** Taylor sin/cos on the reduced interval [0, pi/4], from integer quadrants. */
-template <vec::Accuracy A, vec::FloatingTag Tag>
-VECOPS_ALWAYS_INLINE void box_sincos_reduced(
-    Tag tag, vec::Vec<Tag> reduced, vec::Vec<Tag>& sine, vec::Vec<Tag>& cosine) {
-  using F = vec::ElementOf<Tag>;
-  const auto angle = vec::mul(tag, reduced, vec::fill(tag, F(0x1.921fb54442d18p+1)));
-  const auto square = vec::mul(tag, angle, angle);
-  auto sin_poly = vec::fill(tag, F(1.0 / 120));
-  auto cos_poly = vec::fill(tag, F(1.0 / 24));
-  if constexpr (A != vec::Accuracy::Estimate) {
-    // On [0, pi/4], the degree-7/6 pair used by Fast has less than
-    // 6e-6 relative truncation error. Estimate uses the degree-5/4 pair
-    // with at most 5e-4 relative error, within the radial error budget.
-    sin_poly = vec::fill(tag, F(-1.0 / 5040));
-    cos_poly = vec::fill(tag, F(-1.0 / 720));
-    if constexpr (A == vec::Accuracy::Strict) {
-      if constexpr (std::same_as<F, float64_t>) {
-        sin_poly = vec::fill(tag, F(1.0 / 355687428096000));
-        sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(-1.0 / 1307674368000)));
-        sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(1.0 / 6227020800)));
-        sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(-1.0 / 39916800)));
-        cos_poly = vec::fill(tag, F(1.0 / 20922789888000));
-        cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(-1.0 / 87178291200)));
-        cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(1.0 / 479001600)));
-        cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(-1.0 / 3628800)));
-      } else {
-        sin_poly = vec::fill(tag, F(-1.0 / 39916800));
-        cos_poly = vec::fill(tag, F(-1.0 / 3628800));
-      }
-      sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(1.0 / 362880)));
-      sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(-1.0 / 5040)));
-      cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(1.0 / 40320)));
-      cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(-1.0 / 720)));
-    }
-    sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(1.0 / 120)));
-    cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(1.0 / 24)));
-  }
-  sin_poly = vec::fmadd(tag, square, sin_poly, vec::fill(tag, F(-1.0 / 6)));
-  cos_poly = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(-1.0 / 2)));
-  sine = vec::fmadd(tag, vec::mul(tag, square, angle), sin_poly, angle);
-  cosine = vec::fmadd(tag, square, cos_poly, vec::fill(tag, F(1.0)));
-}
 
 template <vec::Accuracy A, typename ToTag, typename FromTag>
   requires UniformTags<ToTag, FromTag>
@@ -71,7 +26,9 @@ VECOPS_ALWAYS_INLINE void box_phase(
   const auto numerator = vec::bit_or(
       from, vec::shl(from, distance, meta::cint<1>), vec::fill(from, U{1}));
   const auto reduced = scaled_odd_integer<-width>(to, from, numerator);
-  box_sincos_reduced<A>(to, reduced, sine, cosine);
+  // The integer fold bounds the rounded phase in pi units by 1/4.
+  constexpr auto principal = vec::opt::assume(vec::fp::interval<0, 0.25>);
+  vec::sincospi(to, reduced, sine, cosine, vec::opt::math::accuracy<A>, principal);
   // With octant bits abc, the sign of sine is a, the sign of cosine
   // is a XOR b, and sine/cosine magnitudes are swapped when b XOR c.
   const auto adjacent = vec::bit_xor(from, bits, vec::shl(from, bits, meta::cint<1>));

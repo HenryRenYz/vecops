@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <thread>
@@ -16,6 +17,7 @@
 
 #include "MatmulTestArch.h"
 #include "TestUtils.h"
+#include "vecops/execution/FloatControl.h"
 #include "vecops/execution/WorkspaceContext.h"
 #if defined(HAS_AMX_BF16) || defined(HAS_SME)
 #include "vecops/execution/BufferPlan.h"
@@ -23,6 +25,7 @@
 #endif
 #include "vecops/tensor/DataAccess.h"
 #include "vecops/ops/Softmax.h"
+#include "vecops/util/Bitcast.h"
 
 using namespace vecops;
 using namespace vecops::meta;
@@ -920,6 +923,33 @@ TEST(SoftmaxOnlineOptionTest, LegacyConfigWithoutOptionRemainsCompatible) {
   constexpr LegacySoftmaxConfig config{};
   static_assert(vecops::ops::softmax_details::softmax_online_allowed(config));
   run_large_row_reference_case(config, false, "legacy-default-allowed");
+}
+
+TEST(SoftmaxSubnormalTest, GradualExponentialCacheIsOptIn) {
+  using Default = SoftmaxConfig<>;
+  using Gradual = SoftmaxConfig<float32_t, vec::Accuracy::Strict, true, true>;
+  static_assert(!Default::preserve_exp_subnormals && Gradual::preserve_exp_subnormals);
+  std::array<float32_t, 2> x{0.0f, -90.0f};
+  const auto x_spec = input<float32_t>(make_tensor<1>(x.data(), {2}));
+  const auto run = [&](auto config) {
+    std::array<float32_t, 2> y{};
+    const auto y_spec = output<float32_t>(make_tensor<1>(y.data(), {2}));
+    const auto op = softmax(config);
+    Workspace workspace(op.required_workspace(x_spec, y_spec));
+    auto view = workspace.view();
+    op(view, x_spec, y_spec);
+    return vecops::bitcast<std::uint32_t>(y[1]);
+  };
+
+  const bool previous_flush = execution::current_thread_flush_subnormals();
+  execution::set_current_thread_flush_subnormals(false);
+  const auto flushed = run(Default{});
+  const auto preserved = run(Gradual{});
+  execution::set_current_thread_flush_subnormals(previous_flush);
+
+  EXPECT_EQ(flushed, 0u);
+  EXPECT_GT(preserved, 0u);
+  EXPECT_LT(preserved, 0x00800000u);
 }
 
 TEST(SoftmaxOnlineOptionTest, PreservesRegularNonFiniteSemantics) {

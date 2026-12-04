@@ -108,10 +108,10 @@ CHECK_UNARY_CPO(exp, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(exp_strict, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(exp_fast, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(exp_est, FTag, FV, MaskedF);
-CHECK_UNARY_CPO(exp_neg, FTag, FV, MaskedF);
-CHECK_UNARY_CPO(exp_neg_strict, FTag, FV, MaskedF);
-CHECK_UNARY_CPO(exp_neg_fast, FTag, FV, MaskedF);
-CHECK_UNARY_CPO(exp_neg_est, FTag, FV, MaskedF);
+CHECK_UNARY_CPO(exp2, FTag, FV, MaskedF);
+CHECK_UNARY_CPO(exp2_strict, FTag, FV, MaskedF);
+CHECK_UNARY_CPO(exp10_fast, FTag, FV, MaskedF);
+CHECK_UNARY_CPO(exp10_est, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(log, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(log_strict, FTag, FV, MaskedF);
 CHECK_UNARY_CPO(log_fast, FTag, FV, MaskedF);
@@ -179,16 +179,17 @@ static_assert(!accepts<
               decltype(vec::rcp), FTag, FV, MaskedF, MaskedF>);
 static_assert(accepts<decltype(vec::exp), FTag, FV, MathStrict>);
 static_assert(accepts<decltype(vec::exp), FV, MathFast>);
+using Nonpositive = decltype(vec::opt::assume(vec::fp::nonpositive_or_nan));
 static_assert(accepts<
-              decltype(vec::exp_neg), FTag, FV,
-              MaskedF, MathEstimate, vec::opt::Zero>);
+              decltype(vec::exp), FTag, FV,
+              MaskedF, MathEstimate, vec::opt::Zero, Nonpositive>);
 static_assert(!accepts<
               decltype(vec::exp), FTag, FV, MathStrict, MathFast>);
 static_assert(!accepts<decltype(vec::exp_fast), FTag, FV, MathFast>);
 static_assert(!accepts<decltype(vec::exp_est), FV, MathStrict>);
 static_assert(!accepts<
-              decltype(vec::exp_neg_strict), FTag, FV, MathEstimate>);
-static_assert(!accepts<decltype(vec::exp_neg_fast), FV, MathFast>);
+              decltype(vec::exp_strict), FTag, FV, MathEstimate, Nonpositive>);
+static_assert(!accepts<decltype(vec::exp_fast), FV, MathFast, Nonpositive>);
 static_assert(accepts<decltype(vec::sin), FTag, FV, MathStrict>);
 static_assert(accepts<decltype(vec::tanpi), FV, MathEstimate>);
 static_assert(!accepts<

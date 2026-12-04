@@ -13,9 +13,8 @@
  *     y_i = exp(x_i - max(x)) / sum_j exp(x_j - max(x))
  *
  * The operator object stores only compile-time configuration
- * (`SoftmaxConfig`: compute type, exp accuracy, online toggle); all shapes
- * and operands are passed per call, so one object serves any rank and any
- * number of problem sizes.
+ * (`SoftmaxConfig`). Shapes and operands are passed per call, so one object
+ * serves any rank and any number of problem sizes.
  *
  * ## Usage
  *
@@ -39,11 +38,12 @@
  * op(view, x_spec, y_spec);
  * @endcode
  *
- * `SoftmaxConfig<ComputeType, Accuracy, AllowOnline, Subnormals>` selects the
- * compute type, vec::exp_neg accuracy, online normalization policy and
- * exponential cache's subnormal mode. The accuracy bounds in vec/Math.h
- * apply to each exponential. The normalized result also incurs reduction,
- * division and output storage rounding.
+ * `SoftmaxConfig<ComputeType, Accuracy, AllowOnline, PreserveExpSubnormals>`
+ * selects the compute type, vec::exp accuracy, online normalization
+ * policy, and whether to request gradual Strict results for the cached
+ * exponentials. The last parameter defaults to false. The accuracy bounds
+ * in vec/Math.h apply to each exponential. The normalized result also incurs
+ * reduction, division and output storage rounding.
  *
  * A third form takes an `ExecutionScope&` first argument and reuses an
  * already-active hardware region; nested calls under a compatible scope

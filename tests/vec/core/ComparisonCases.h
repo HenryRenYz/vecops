@@ -13,12 +13,17 @@
 
 #include "vecops/vec/Comparison.h"
 #include "vec/support/Shapes.h"
+#include "vec/support/VectorCalls.h"
 
 namespace vec_test::comparison_cases {
 namespace vec = vecops::vec;
 
 template <typename T>
 void run_comparisons_test();
+template <typename Op, typename T>
+void run_comparison_operation_test();
+template <typename T>
+void run_comparison_boundaries_test();
 template <typename T>
 void run_classification_test();
 template <typename T>
@@ -49,73 +54,69 @@ T comparison_value(vecops::nint_t lane, bool rhs) {
   }
 }
 
-template <vec::VectorTag Tag>
-void verify_comparisons(Tag tag) {
+template <typename Op, typename T>
+bool expected_comparison(T x, T y) {
+  if constexpr (std::same_as<Op, vec::CmpEqOp>) return x == y;
+  if constexpr (std::same_as<Op, vec::CmpNeOp>) return x != y;
+  if constexpr (std::same_as<Op, vec::CmpLtOp>) return x < y;
+  if constexpr (std::same_as<Op, vec::CmpGtOp>) return x > y;
+  if constexpr (std::same_as<Op, vec::CmpLeOp>) return x <= y;
+  if constexpr (std::same_as<Op, vec::CmpGeOp>) return x >= y;
+}
+
+template <typename Op, vec::VectorTag Tag>
+void verify_comparison_operation(Tag tag) {
   using T = vec::ElementOf<Tag>;
   auto a = vec::zeros(tag);
   auto b = vec::zeros(tag);
   auto input_mask = vec::mfalse(tag);
-  auto merge_mask = vec::mfalse(tag);
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
     a = vec::set(tag, a, lane, comparison_value<T>(lane, false));
     b = vec::set(tag, b, lane, comparison_value<T>(lane, true));
     input_mask = vec::set(tag, input_mask, lane, (lane % 3) != 1);
-    merge_mask = vec::set(tag, merge_mask, lane, (lane % 4) < 2);
   }
-
-  const auto eq = vec::cmpeq(a, b);
-  const auto ne = vec::cmpne(a, b);
-  const auto lt = vec::cmplt(a, b);
-  const auto gt = vec::cmpgt(a, b);
-  const auto le = vec::cmple(a, b);
-  const auto ge = vec::cmpge(a, b);
-  const auto unmasked_eq = vec::cmpeq(a, b, vec::opt::unmasked);
-  const auto unmasked_ne = vec::cmpne(a, b, vec::opt::unmasked);
-  const auto unmasked_lt = vec::cmplt(a, b, vec::opt::unmasked);
-  const auto unmasked_gt = vec::cmpgt(a, b, vec::opt::unmasked);
-  const auto unmasked_le = vec::cmple(a, b, vec::opt::unmasked);
-  const auto unmasked_ge = vec::cmpge(a, b, vec::opt::unmasked);
-  const auto masked_eq = vec::cmpeq(a, b, vec::opt::masked(input_mask));
-  const auto masked_ne = vec::cmpne(
-      a, b, vec::opt::masked(input_mask), vec::opt::zero);
-  const auto masked_lt = vec::cmplt(a, b, vec::opt::masked(input_mask));
-  const auto masked_gt = vec::cmpgt(
-      a, b, vec::opt::masked(input_mask), vec::opt::zero);
-  const auto masked_le = vec::cmple(a, b, vec::opt::masked(input_mask));
-  const auto masked_ge = vec::cmpge(
-      a, b, vec::opt::masked(input_mask), vec::opt::zero);
-  const auto merged_eq = vec::cmpeq(
-      a,
-      b,
-      vec::opt::masked(input_mask),
-      vec::opt::merge(merge_mask));
-
+  const auto compared = invoke_vector(Op{}, a, b);
+  const auto unmasked = invoke_vector(Op{}, a, b, vec::opt::unmasked);
+  const auto masked = [&]() VECOPS_INLINE_LAMBDA {
+    if constexpr (std::same_as<Op, vec::CmpNeOp> ||
+                  std::same_as<Op, vec::CmpGtOp> ||
+                  std::same_as<Op, vec::CmpGeOp>) {
+      return invoke_vector(Op{}, a, b, vec::opt::masked(input_mask), vec::opt::zero);
+    } else {
+      return invoke_vector(Op{}, a, b, vec::opt::masked(input_mask));
+    }
+  }();
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
     const T x = comparison_value<T>(lane, false);
     const T y = comparison_value<T>(lane, true);
-    const bool active = (lane % 3) != 1;
-    EXPECT_EQ(x == y, vec::get(tag, eq, lane)) << "lane=" << lane;
-    EXPECT_EQ(x != y, vec::get(tag, ne, lane)) << "lane=" << lane;
-    EXPECT_EQ(x < y, vec::get(tag, lt, lane)) << "lane=" << lane;
-    EXPECT_EQ(x > y, vec::get(tag, gt, lane)) << "lane=" << lane;
-    EXPECT_EQ(x <= y, vec::get(tag, le, lane)) << "lane=" << lane;
-    EXPECT_EQ(x >= y, vec::get(tag, ge, lane)) << "lane=" << lane;
-    EXPECT_EQ(vec::get(tag, eq, lane), vec::get(tag, unmasked_eq, lane));
-    EXPECT_EQ(vec::get(tag, ne, lane), vec::get(tag, unmasked_ne, lane));
-    EXPECT_EQ(vec::get(tag, lt, lane), vec::get(tag, unmasked_lt, lane));
-    EXPECT_EQ(vec::get(tag, gt, lane), vec::get(tag, unmasked_gt, lane));
-    EXPECT_EQ(vec::get(tag, le, lane), vec::get(tag, unmasked_le, lane));
-    EXPECT_EQ(vec::get(tag, ge, lane), vec::get(tag, unmasked_ge, lane));
-    EXPECT_EQ(active && x == y, vec::get(tag, masked_eq, lane));
-    EXPECT_EQ(active && x != y, vec::get(tag, masked_ne, lane));
-    EXPECT_EQ(active && x < y, vec::get(tag, masked_lt, lane));
-    EXPECT_EQ(active && x > y, vec::get(tag, masked_gt, lane));
-    EXPECT_EQ(active && x <= y, vec::get(tag, masked_le, lane));
-    EXPECT_EQ(active && x >= y, vec::get(tag, masked_ge, lane));
-    EXPECT_EQ(
-        active ? x == y : (lane % 4) < 2,
-        vec::get(tag, merged_eq, lane));
+    const bool expected = expected_comparison<Op>(x, y);
+    const auto value = invoke_vector(vec::get, tag, compared, lane);
+    EXPECT_EQ(expected, value) << "lane=" << lane;
+    EXPECT_EQ(value, invoke_vector(vec::get, tag, unmasked, lane));
+    EXPECT_EQ(((lane % 3) != 1) && expected, invoke_vector(vec::get, tag, masked, lane));
   }
+  if constexpr (std::same_as<Op, vec::CmpEqOp>) {
+    auto merge_mask = vec::mfalse(tag);
+    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane)
+      merge_mask = vec::set(tag, merge_mask, lane, (lane % 4) < 2);
+    const auto merged = invoke_vector(Op{}, a, b, vec::opt::masked(input_mask), vec::opt::merge(merge_mask));
+    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
+      const bool expected = (lane % 3) != 1
+          ? comparison_value<T>(lane, false) == comparison_value<T>(lane, true)
+          : (lane % 4) < 2;
+      EXPECT_EQ(expected, invoke_vector(vec::get, tag, merged, lane));
+    }
+  }
+}
+
+template <vec::VectorTag Tag>
+void verify_comparisons(Tag tag) {
+  verify_comparison_operation<vec::CmpEqOp>(tag);
+  verify_comparison_operation<vec::CmpNeOp>(tag);
+  verify_comparison_operation<vec::CmpLtOp>(tag);
+  verify_comparison_operation<vec::CmpGtOp>(tag);
+  verify_comparison_operation<vec::CmpLeOp>(tag);
+  verify_comparison_operation<vec::CmpGeOp>(tag);
 }
 
 /**
@@ -179,6 +180,19 @@ template <typename T>
 void run_comparisons_test() {
   vec_test::for_each_scalable_shape<T>([]<vec::VectorTag Tag>() {
     verify_comparisons(Tag{});
+  });
+}
+
+template <typename Op, typename T>
+void run_comparison_operation_test() {
+  vec_test::for_each_scalable_shape<T>([]<vec::VectorTag Tag>() {
+    verify_comparison_operation<Op>(Tag{});
+  });
+}
+
+template <typename T>
+void run_comparison_boundaries_test() {
+  vec_test::for_each_scalable_shape<T>([]<vec::VectorTag Tag>() {
     verify_comparison_boundaries(Tag{});
   });
 }

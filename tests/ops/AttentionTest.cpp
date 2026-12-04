@@ -64,8 +64,9 @@ TEST(AttentionTest, EstimateSoftmaxExpHandlesLargeNegativeScores) {
     input[static_cast<std::size_t>(lane)] =
         scores[static_cast<std::size_t>(lane) % scores.size()];
   const auto active = vec::mwhilelt(tag, 0, lanes - 1);
-  const auto result = vec::exp_neg(
+  const auto result = vec::exp(
       tag, vec::load(tag, input.data(), vec::opt::unmasked),
+      vec::opt::assume(vec::fp::nonpositive_or_nan),
       vec::opt::math::estimate, vec::opt::masked(active), vec::opt::zero);
   vec::store(tag, output.data(), result, vec::opt::unmasked);
   for (nint_t lane = 0; lane < lanes; ++lane) {
@@ -114,8 +115,9 @@ TEST(AttentionTest, EstimateSoftmaxExpTracksNormalRange) {
       input[static_cast<std::size_t>(lane)] =
           -80.0f * static_cast<float32_t>(sample % 809) / 808.0f;
     }
-    const auto result = vec::exp_neg(
+    const auto result = vec::exp(
         tag, vec::load(tag, input.data(), vec::opt::unmasked),
+        vec::opt::assume(vec::fp::nonpositive_or_nan),
         vec::opt::math::estimate, vec::opt::unmasked);
     vec::store(tag, output.data(), result, vec::opt::unmasked);
     for (nint_t lane = 0; lane < lanes; ++lane) {

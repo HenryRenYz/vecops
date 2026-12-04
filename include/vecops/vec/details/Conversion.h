@@ -66,14 +66,14 @@ consteval bool valid_conversion_options() {
         is_wrap_option_v<std::remove_cvref_t<Options>> ||
         is_unmasked_option_v<std::remove_cvref_t<Options>> ||
         conversion_fits_destination_v<Options> ||
-        IsSubnormalOption<std::remove_cvref_t<Options>>::value ||
+        IsPreserveSubnormalsOption<std::remove_cvref_t<Options>>::value ||
         is_masked_option_for_v<ToTag, Options> ||
         is_vector_population_option_for_v<ToTag, Options>) && ...);
   constexpr bool wraps = option_count_v<IsWrapOption, Options...> == 1;
   constexpr bool lane_layout = option_count_v<IsLaneOption, Options...> == 1;
   constexpr bool ordinary_layout = !lane_layout;
   constexpr auto assumptions = option_count_v<IsAssumeOption, Options...>;
-  constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
+  constexpr auto subnormals = option_count_v<IsPreserveSubnormalsOption, Options...>;
   if constexpr (!supported_options || layout_count > 1 || value_count > 1 ||
                 population_count > 1 || active_count > 1 ||
                 assumptions > 1 || subnormals > 1) {
@@ -83,8 +83,7 @@ consteval bool valid_conversion_options() {
                         lane_layout || option_count_v<IsUnorderedOption, Options...>)) {
     return false;
   } else if constexpr (subnormals != 0 &&
-                       !(preserves_subnormals_v<Options...> &&
-                         std::same_as<From, float32_t> && std::same_as<To, bfloat16_t> &&
+                       !(std::same_as<From, float32_t> && std::same_as<To, bfloat16_t> &&
                          !lane_layout && !option_count_v<IsUnorderedOption, Options...>)) {
     return false;
   } else if constexpr (

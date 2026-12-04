@@ -8,6 +8,9 @@
  * Round fallback uses GFNI or register shuffles of fixed-address S-box tables.
  */
 
+#include <bit>
+
+#include "vecops/util/Bitcast.h"
 #include "vecops/vec/Bit.h"
 
 namespace vecops::vec::details {
@@ -73,7 +76,7 @@ consteval int64_t x86_aes_affine_matrix() {
   uint64_t matrix = 0;
   for (unsigned row = 0; row < 8; ++row)
     matrix = (matrix << 8) | std::rotl(FirstRow, static_cast<int>(row));
-  return std::bit_cast<int64_t>(matrix);
+  return vecops::bitcast<int64_t>(matrix);
 }
 
 template <int Constant, bool Invert, uint8_t FirstRow, typename Raw>
@@ -195,7 +198,7 @@ template <>
 struct AesKeyAssist<X86Backend> {
   template <bool Rotate>
   static VECOPS_ALWAYS_INLINE uint32_t subword(uint32_t word) {
-    const auto repeated = _mm_set1_epi32(std::bit_cast<int32_t>(word));
+    const auto repeated = _mm_set1_epi32(vecops::bitcast<int32_t>(word));
     const auto assist = _mm_aeskeygenassist_si128(repeated, 0);
     return static_cast<uint32_t>(_mm_extract_epi32(assist, Rotate ? 1 : 0));
   }
@@ -275,7 +278,7 @@ template <>
 struct AesKeyAssist<X86Backend> {
   template <bool Rotate>
   static VECOPS_ALWAYS_INLINE uint32_t subword(uint32_t word) {
-    const auto repeated = _mm_set1_epi32(std::bit_cast<int32_t>(word));
+    const auto repeated = _mm_set1_epi32(vecops::bitcast<int32_t>(word));
 #if defined(HAS_VAES)
     const auto substituted = x86_aes_round<false, true>(repeated, _mm_setzero_si128());
 #else

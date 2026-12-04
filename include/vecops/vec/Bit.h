@@ -26,6 +26,7 @@ concept IntegerTag = VectorTag<Tag> && std::integral<ElementOf<Tag>>;
 
 #define VECOPS_VEC_DECLARE_BIT_BINARY(OpType)                            \
   struct OpType {                                                        \
+    VECOPS_VEC_BROADCAST_BINARY(IntegerTag) \
     template <IntegerTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> a, Vec<Tag> b) const;                         \
@@ -60,6 +61,8 @@ VECOPS_VEC_DECLARE_BIT_BINARY(BitAndNotOp);
 /* **************************************************************************** */
 
 struct BitNotOp {
+  VECOPS_VEC_BROADCAST_UNARY(IntegerTag)
+
   template <IntegerTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> value) const;
 
@@ -91,6 +94,7 @@ struct BitNotOp {
 
 #define VECOPS_VEC_DECLARE_BIT_COUNT(OpType)                             \
   struct OpType {                                                        \
+    VECOPS_VEC_BROADCAST_UNARY(IntegerTag) \
     template <IntegerTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> value) const;                                 \
@@ -133,6 +137,16 @@ VECOPS_VEC_DECLARE_BIT_COUNT(CountTrailingOneOp);
 // Reject metadata that has no immediate overload before it can implicitly
 // convert to int. A valid Const<N> has a more specialized exact match.
 struct BitShiftLeftOp {
+  VECOPS_VEC_BROADCAST_BINARY(IntegerTag)
+  template <IntegerTag Tag, details::BroadcastOperand B, typename Count,
+            typename... Options>
+    requires (details::VectorOperand<Tag, B> && !details::VectorOperand<Tag, Count>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, B value, Count&& count, Options&&... options) const {
+    return (*this)(tag, details::bind_vec(tag, value), std::forward<Count>(count),
+                   std::forward<Options>(options)...);
+  }
+
   template <IntegerTag Tag, meta::ValueType Count, typename... Options>
   Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;
 
@@ -214,6 +228,16 @@ struct BitShiftLeftOp {
 };
 
 struct BitShiftRightOp {
+  VECOPS_VEC_BROADCAST_BINARY(IntegerTag)
+  template <IntegerTag Tag, details::BroadcastOperand B, typename Count,
+            typename... Options>
+    requires (details::VectorOperand<Tag, B> && !details::VectorOperand<Tag, Count>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, B value, Count&& count, Options&&... options) const {
+    return (*this)(tag, details::bind_vec(tag, value), std::forward<Count>(count),
+                   std::forward<Options>(options)...);
+  }
+
   template <IntegerTag Tag, meta::ValueType Count, typename... Options>
   Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;
 
@@ -300,6 +324,15 @@ struct BitShiftRightOp {
 
 #define VECOPS_VEC_DECLARE_ROTATE(OpType)                                \
   struct OpType {                                                        \
+    VECOPS_VEC_BROADCAST_BINARY(IntegerTag) \
+    template <IntegerTag Tag, details::BroadcastOperand B, typename Count, \
+              typename... Options> \
+      requires (details::VectorOperand<Tag, B> && !details::VectorOperand<Tag, Count>) \
+    VECOPS_ALWAYS_INLINE Vec<Tag> operator()( \
+        Tag tag, B value, Count&& count, Options&&... options) const { \
+      return (*this)(tag, details::bind_vec(tag, value), std::forward<Count>(count), \
+                     std::forward<Options>(options)...); \
+    } \
     template <IntegerTag Tag, meta::ValueType Count, typename... Options> \
     Vec<Tag> operator()(Tag, Vec<Tag>, Count, Options&&...) const = delete;\
     template <IntegerTag Tag, meta::ValueType Count>                      \
@@ -607,6 +640,7 @@ template <IntegerTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftLeftOp::operator()(
     Tag tag, Vec<Tag> value, int count, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count)
   return details::execute_bit_shift_options(
       *this, tag, value, count, std::forward<Options>(options)...);
 }
@@ -616,6 +650,7 @@ template <nint_t Count, IntegerTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftLeftOp::operator()(
     Tag tag, Vec<Tag> value, meta::Const<Count> count,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count)
   return details::execute_bit_shift_options(
       *this, tag, value, count, std::forward<Options>(options)...);
 }
@@ -624,6 +659,7 @@ template <IntegerTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftLeftOp::operator()(
     Tag tag, Vec<Tag> value, Vec<Tag> counts, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, counts)
   return details::execute_bit_shift_options(
       *this, tag, value, counts, std::forward<Options>(options)...);
 }
@@ -668,6 +704,7 @@ template <IntegerTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftRightOp::operator()(
     Tag tag, Vec<Tag> value, int count, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count)
   return details::execute_bit_shift_options(
       *this, tag, value, count, std::forward<Options>(options)...);
 }
@@ -677,6 +714,7 @@ template <nint_t Count, IntegerTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftRightOp::operator()(
     Tag tag, Vec<Tag> value, meta::Const<Count> count,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count)
   return details::execute_bit_shift_options(
       *this, tag, value, count, std::forward<Options>(options)...);
 }
@@ -685,6 +723,7 @@ template <IntegerTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftRightOp::operator()(
     Tag tag, Vec<Tag> value, Vec<Tag> counts, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, counts)
   return details::execute_bit_shift_options(
       *this, tag, value, counts, std::forward<Options>(options)...);
 }
@@ -705,6 +744,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> BitShiftRightOp::operator()(
     requires (sizeof...(Options) > 0)                                   \
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                     \
       Tag tag, Vec<Tag> value, Options&&... options) const {            \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value) \
     return details::execute_bit_unary_options(                          \
         *this, tag, value, std::forward<Options>(options)...);          \
   }
@@ -743,6 +783,7 @@ VECOPS_VEC_DEFINE_BIT_COUNT(CountTrailingOneOp);
     requires (sizeof...(Options) > 0)                                   \
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                     \
       Tag tag, Vec<Tag> value, int count, Options&&... options) const { \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count) \
     return details::execute_bit_shift_options(                          \
         *this, tag, value, count, std::forward<Options>(options)...);   \
   }                                                                     \
@@ -751,6 +792,7 @@ VECOPS_VEC_DEFINE_BIT_COUNT(CountTrailingOneOp);
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                     \
       Tag tag, Vec<Tag> value, meta::Const<Count> count,                \
       Options&&... options) const {                                     \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, count) \
     return details::execute_bit_shift_options(                          \
         *this, tag, value, count, std::forward<Options>(options)...);   \
   }                                                                     \
@@ -759,6 +801,7 @@ VECOPS_VEC_DEFINE_BIT_COUNT(CountTrailingOneOp);
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                     \
       Tag tag, Vec<Tag> value, Vec<Tag> counts,                         \
       Options&&... options) const {                                     \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, counts) \
     return details::execute_bit_shift_options(                          \
         *this, tag, value, counts, std::forward<Options>(options)...);  \
   }

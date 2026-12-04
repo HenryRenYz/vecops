@@ -18,8 +18,20 @@
 namespace vec_test::rounding_cases {
 namespace vec = vecops::vec;
 
-template <typename T>
+enum class RoundingKind {
+  Floor,
+  Ceil,
+  Trunc,
+  Round,
+  RoundEven,
+  NearbyInt,
+  Rint
+};
+
+template <RoundingKind Kind, typename T>
 void run_rounding_test();
+template <typename T>
+void run_rounding_neighbors_test();
 template <typename T>
 void run_rounding_special_values_test();
 template <typename T>
@@ -38,7 +50,14 @@ TYPED_TEST_SUITE(
     vec_test::ElementTypeName);
 
 TYPED_TEST(VecRoundingTest, CoversEveryOperationLaneShapeAndPopulation) {
-  run_rounding_test<TypeParam>();
+  run_rounding_test<RoundingKind::Floor, TypeParam>();
+  run_rounding_test<RoundingKind::Ceil, TypeParam>();
+  run_rounding_test<RoundingKind::Trunc, TypeParam>();
+  run_rounding_test<RoundingKind::Round, TypeParam>();
+  run_rounding_test<RoundingKind::RoundEven, TypeParam>();
+  run_rounding_test<RoundingKind::NearbyInt, TypeParam>();
+  run_rounding_test<RoundingKind::Rint, TypeParam>();
+  run_rounding_neighbors_test<TypeParam>();
 }
 
 TYPED_TEST(VecRoundingTest, PreservesSpecialValueClassesAndZeroSigns) {

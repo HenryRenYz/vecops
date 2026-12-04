@@ -21,6 +21,8 @@ struct SaturatedSubOp {};
 /* **************************************************************************** */
 
 struct AddOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -67,6 +69,8 @@ struct AddOp {
 };
 
 struct SubOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -113,6 +117,8 @@ struct SubOp {
 };
 
 struct MulOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -160,6 +166,23 @@ struct MulOp {
 
 /** High element-width half of the exact signed or unsigned lane product. */
 struct MulHiOp {
+  template <typename A, typename B, typename... Options>
+    requires ((details::BroadcastOperand<A> || details::BroadcastOperand<B>) &&
+              VectorTag<details::BroadcastTag<A, B>> &&
+              std::integral<ElementOf<details::BroadcastTag<A, B>>> &&
+              details::BroadcastVectorOperands<details::BroadcastTag<A, B>, A, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(A a, B b, Options&&... options) const {
+    return (*this)(details::BroadcastTag<A, B>{}, a, b,
+                   std::forward<Options>(options)...);
+  }
+
+  template <VectorTag Tag, typename A, typename B, typename... Options>
+    requires (std::integral<ElementOf<Tag>> && details::BroadcastVectorOperands<Tag, A, B>)
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, A a, B b, Options&&... options) const {
+    return (*this)(tag, details::bind_vec(tag, a), details::bind_vec(tag, b),
+                   std::forward<Options>(options)...);
+  }
+
   template <VectorTag Tag>
     requires std::integral<ElementOf<Tag>>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
@@ -197,6 +220,21 @@ struct MulHiOp {
  * operands' signedness. The two output references must be distinct.
  */
 struct MulLoHiOp {
+  template <typename A, typename B, IntegerVectorValue V, typename... Options>
+    requires details::BroadcastVectorOperands<VecToTag<V>, A, B>
+  VECOPS_ALWAYS_INLINE void operator()(
+      A a, B b, V& lo, V& hi, Options&&... options) const {
+    (*this)(VecToTag<V>{}, a, b, lo, hi, std::forward<Options>(options)...);
+  }
+
+  template <VectorTag Tag, typename A, typename B, typename... Options>
+    requires (std::integral<ElementOf<Tag>> && details::BroadcastVectorOperands<Tag, A, B>)
+  VECOPS_ALWAYS_INLINE void operator()(
+      Tag tag, A a, B b, Vec<Tag>& lo, Vec<Tag>& hi, Options&&... options) const {
+    (*this)(tag, details::bind_vec(tag, a), details::bind_vec(tag, b), lo, hi,
+            std::forward<Options>(options)...);
+  }
+
   template <VectorTag Tag>
     requires std::integral<ElementOf<Tag>>
   VECOPS_ALWAYS_INLINE void operator()(
@@ -226,6 +264,8 @@ struct MulLoHiOp {
 };
 
 struct DivOp {
+  VECOPS_VEC_BROADCAST_BINARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
@@ -266,6 +306,8 @@ struct DivOp {
 
 /** Copies only the IEEE sign bit of sign into magnitude. */
 struct CopySignOp {
+  VECOPS_VEC_BROADCAST_BINARY(FloatingTag)
+
   template <FloatingTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> magnitude, Vec<Tag> sign) const;
@@ -314,6 +356,7 @@ struct CopySignOp {
 
 #define VECOPS_VEC_DECLARE_EXTREMA_OP(OpType)                           \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_BINARY(VectorTag) \
     template <VectorTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> a, Vec<Tag> b) const;                         \
@@ -358,6 +401,8 @@ VECOPS_VEC_DECLARE_EXTREMA_OP(MaxOp);
 /* **************************************************************************** */
 
 struct ClampOp {
+  VECOPS_VEC_BROADCAST_TERNARY(VectorTag)
+
   template <VectorTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> value, Vec<Tag> lower, Vec<Tag> upper) const;
@@ -406,6 +451,7 @@ struct ClampOp {
 
 #define VECOPS_VEC_DECLARE_UNARY_ARITHMETIC_OP(OpType)                 \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_UNARY(VectorTag) \
     template <VectorTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> value) const;                                 \
@@ -451,6 +497,7 @@ VECOPS_VEC_DECLARE_UNARY_ARITHMETIC_OP(AbsOp);
 
 #define VECOPS_VEC_DECLARE_FLOATING_UNARY_OP(OpType)                   \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_UNARY(FloatingTag) \
     template <FloatingTag Tag>                                         \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> value) const;                                 \
@@ -494,6 +541,7 @@ VECOPS_VEC_DECLARE_FLOATING_UNARY_OP(SqrtOp);
 
 #define VECOPS_VEC_DECLARE_FMA_OP(OpType)                               \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_TERNARY(VectorTag) \
     template <VectorTag Tag>                                           \
     VECOPS_ALWAYS_INLINE Vec<Tag> operator()(                           \
         Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag> c) const;             \
@@ -573,6 +621,7 @@ inline constexpr FnmsubOp fnmsub{};
 #include "vecops/vec/details/x86/Multiply.h"
 #elif defined(CPU_CAPABILITY_SVE)
 #include "vecops/vec/details/sve/Arithmetic.h"
+#include "vecops/vec/details/sve/BroadcastArithmetic.h"
 #endif
 
 namespace vecops::vec {
@@ -613,6 +662,7 @@ template <VectorTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> AddOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b)
   return details::execute_add_sub_options(
       *this, details::SaturatedAddOp{}, tag, a, b,
       std::forward<Options>(options)...);
@@ -651,6 +701,7 @@ template <VectorTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> SubOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b)
   return details::execute_add_sub_options(
       *this, details::SaturatedSubOp{}, tag, a, b,
       std::forward<Options>(options)...);
@@ -686,6 +737,7 @@ template <VectorTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> MulOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b)
   return details::execute_arithmetic_options(
       *this, tag, a, b, std::forward<Options>(options)...);
 }
@@ -707,6 +759,7 @@ template <VectorTag Tag, typename... Options>
   requires (std::integral<ElementOf<Tag>> && sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> MulHiOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b)
   return details::execute_arithmetic_options(
       *this, tag, a, b, std::forward<Options>(options)...);
 }
@@ -730,6 +783,7 @@ template <VectorTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE void MulLoHiOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag>& lo, Vec<Tag>& hi,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b, lo, hi)
   details::execute_mul_lohi_options(
       *this, tag, a, b, lo, hi, std::forward<Options>(options)...);
 }
@@ -758,6 +812,7 @@ template <FloatingTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> DivOp::operator()(
     Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b)
   return details::execute_arithmetic_options(
       *this, tag, a, b, std::forward<Options>(options)...);
 }
@@ -784,6 +839,7 @@ template <FloatingTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> CopySignOp::operator()(
     Tag tag, Vec<Tag> magnitude, Vec<Tag> sign,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, magnitude, sign)
   return details::execute_arithmetic_options(
       *this, tag, magnitude, sign,
       std::forward<Options>(options)...);
@@ -808,6 +864,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> CopySignOp::operator()(
     requires (sizeof...(Options) > 0)                                 \
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                    \
       Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {   \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b) \
     return details::execute_arithmetic_options(                        \
         *this, tag, a, b, std::forward<Options>(options)...);          \
   }                                                                    \
@@ -857,6 +914,7 @@ template <VectorTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> ClampOp::operator()(
     Tag tag, Vec<Tag> value, Vec<Tag> lower, Vec<Tag> upper,
     Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value, lower, upper)
   return details::execute_ternary_arithmetic_options(
       *this, tag, value, lower, upper,
       std::forward<Options>(options)...);
@@ -880,6 +938,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> ClampOp::operator()(
     requires (sizeof...(Options) > 0)                                 \
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                    \
       Tag tag, Vec<Tag> value, Options&&... options) const {           \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value) \
     return details::execute_unary_arithmetic_options(                  \
         *this, tag, value, std::forward<Options>(options)...);         \
   }                                                                    \
@@ -922,6 +981,7 @@ template <FloatingTag Tag, typename... Options>
   requires (sizeof...(Options) > 0)
 VECOPS_ALWAYS_INLINE Vec<Tag> SqrtOp::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_unary_arithmetic_options(
       *this, tag, value, std::forward<Options>(options)...);
 }
@@ -939,6 +999,7 @@ VECOPS_ALWAYS_INLINE Vec<Tag> SqrtOp::operator()(
   VECOPS_ALWAYS_INLINE Vec<Tag> OpType::operator()(                      \
       Tag tag, Vec<Tag> a, Vec<Tag> b, Vec<Tag> c,                      \
       Options&&... options) const {                                      \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, a, b, c) \
     return details::execute_ternary_arithmetic_options(                 \
         *this, tag, a, b, c, std::forward<Options>(options)...);        \
   }                                                                      \

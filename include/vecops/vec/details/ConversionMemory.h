@@ -162,7 +162,7 @@ consteval bool valid_memory_conversion_options() {
         (std::integral<Input> && std::integral<Output> &&
          sizeof(Output) < sizeof(Input));
     const bool valid_packing = !split || (IsStore && !unordered && !wraps);
-    constexpr auto subnormals = option_count_v<IsSubnormalOption, Options...>;
+    constexpr auto subnormals = option_count_v<IsPreserveSubnormalsOption, Options...>;
     const bool valid_subnormals = subnormals == 0 ||
         (subnormals == 1 && IsStore && std::same_as<Input, float32_t> &&
          std::same_as<Output, bfloat16_t> && !unordered &&
@@ -204,17 +204,22 @@ VECOPS_ALWAYS_INLINE decltype(auto) apply_identity_memory_options_impl(
  * Drops conversion-only policy dimensions before an identity conversion is
  * forwarded to LoadOp or StoreOp. Active, population, addressing, alignment,
  * and temporality options retain their value category and original order.
+ * An already valid memory option pack is forwarded directly.
  */
 template <bool IsStore, VectorTag Tag, typename F, typename... Options>
 VECOPS_ALWAYS_INLINE decltype(auto) apply_identity_memory_options(
     F&& fn, Options&&... options) {
-  auto retained = std::tuple_cat(
-      retain_identity_memory_option<IsStore, Tag>(
-          std::forward<Options>(options))...);
-  return apply_identity_memory_options_impl(
-      std::forward<F>(fn), std::move(retained),
-      std::make_index_sequence<
-          std::tuple_size_v<decltype(retained)>>{});
+  if constexpr ((is_memory_option_for_v<Tag, IsStore, std::remove_cvref_t<Options>> && ...)) {
+    return std::forward<F>(fn)(std::forward<Options>(options)...);
+  } else {
+    auto retained = std::tuple_cat(
+        retain_identity_memory_option<IsStore, Tag>(
+            std::forward<Options>(options))...);
+    return apply_identity_memory_options_impl(
+        std::forward<F>(fn), std::move(retained),
+        std::make_index_sequence<
+            std::tuple_size_v<decltype(retained)>>{});
+  }
 }
 
 /** Gradual f32-to-bf16 conversion followed by an ordinary contiguous store. */
@@ -224,7 +229,7 @@ VECOPS_ALWAYS_INLINE void store_gradual_bf16(
   using ToTag = Rebind<bfloat16_t, FromTag>;
   constexpr ToTag to{};
   const auto narrowed = convert(
-      to, from, value, opt::fp::subnormals<fp::Subnormals::Preserve>);
+      to, from, value, opt::fp::preserve_subnormals);
   const auto alignment = memory_conversion_option_or<IsMemoryAlignmentOption>(
       mem::unaligned, std::forward<Options>(options)...);
   const auto temporality = memory_conversion_option_or<IsMemoryTemporalityOption>(

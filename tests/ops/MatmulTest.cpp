@@ -13,13 +13,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
 
 #include "vecops/ops/Matmul.h"
+#include "vecops/util/Bitcast.h"
 #include "vecops/ops/MatmulPack.h"
 
 #include "MatmulConversionTestCommon.h"
@@ -1046,7 +1046,7 @@ TEST(MatmulTest, SameSignSmallVectorPreservesWrapAndTail) {
     operation(workspace);
     const uint32_t product = static_cast<uint32_t>(
         static_cast<int32_t>(input) * static_cast<int32_t>(input));
-    const int32_t expected = std::bit_cast<int32_t>(
+    const int32_t expected = vecops::bitcast<int32_t>(
         product * static_cast<uint32_t>(K));
     EXPECT_EQ(c, expected) << "signed=" << std::same_as<T, int8_t>;
   };

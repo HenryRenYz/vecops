@@ -18,6 +18,22 @@ using UniformWorkTag = vec::Rebind<
     std::conditional_t<(sizeof(vec::ElementOf<ToTag>) < sizeof(float32_t)),
                        float32_t, vec::ElementOf<ToTag>>, ToTag>;
 
+/**
+ * Whether a random transform must split its inputs before widening.
+ *
+ * Rebinding f16 or bf16 to f32 preserves the logical lane count and doubles
+ * the number of native words for a full-width Tag. On variable-length SVE,
+ * the sizeless vector and mask representations support at most four words.
+ * A four-word f16 or bf16 result would therefore require an unavailable
+ * eight-word f32 working Tag. The caller evaluates matching halves and
+ * concatenates their results instead.
+ *
+ * Fixed-width SVE stores words in sized arrays and has no such tuple limit.
+ * This predicate enforces representability before any working Vec or Mask
+ * is instantiated.
+ *
+ * TODO should be a common issue in SVE backend, maybe a uniform API for vector test & split?
+ */
 template <vec::FloatingTag ToTag>
 inline constexpr bool split_uniform_work_v = [] {
 #if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)

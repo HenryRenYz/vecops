@@ -59,8 +59,10 @@ constexpr bool operation_negative(MathOperation op) {
   return static_cast<int>(op) % 6 >= 3;
 }
 
-template <MathOperation Operation, typename T>
+template <MathOperation Operation, typename T, bool IncludeWidest = true>
 void run_math_shapes_test();
+template <MathOperation Operation, typename T>
+void run_math_widest_shape_test();
 template <MathOperation Operation, typename T>
 void run_math_dense_test();
 template <typename T>
@@ -80,21 +82,31 @@ TYPED_TEST_SUITE(
     vec_test::FloatingElementTypes,
     vec_test::ElementTypeName);
 
+template <MathOperation Operation, typename T>
+void run_strict_exp_shapes() {
+  if constexpr (sizeof(T) == 2) {
+    run_math_shapes_test<Operation, T, false>();
+    run_math_widest_shape_test<Operation, T>();
+  } else {
+    run_math_shapes_test<Operation, T>();
+  }
+}
+
 template <typename T>
 void run_all_math_shapes() {
-  run_math_shapes_test<MathOperation::ExpStrict, T>();
+  run_strict_exp_shapes<MathOperation::ExpStrict, T>();
   run_math_shapes_test<MathOperation::ExpFast, T>();
   run_math_shapes_test<MathOperation::ExpEstimate, T>();
   run_math_shapes_test<MathOperation::ExpNegStrict, T>();
   run_math_shapes_test<MathOperation::ExpNegFast, T>();
   run_math_shapes_test<MathOperation::ExpNegEstimate, T>();
-  run_math_shapes_test<MathOperation::Exp2Strict, T>();
+  run_strict_exp_shapes<MathOperation::Exp2Strict, T>();
   run_math_shapes_test<MathOperation::Exp2Fast, T>();
   run_math_shapes_test<MathOperation::Exp2Estimate, T>();
   run_math_shapes_test<MathOperation::Exp2NegStrict, T>();
   run_math_shapes_test<MathOperation::Exp2NegFast, T>();
   run_math_shapes_test<MathOperation::Exp2NegEstimate, T>();
-  run_math_shapes_test<MathOperation::Exp10Strict, T>();
+  run_strict_exp_shapes<MathOperation::Exp10Strict, T>();
   run_math_shapes_test<MathOperation::Exp10Fast, T>();
   run_math_shapes_test<MathOperation::Exp10Estimate, T>();
   run_math_shapes_test<MathOperation::Exp10NegStrict, T>();

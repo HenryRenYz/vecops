@@ -84,7 +84,7 @@ void check_f32_to_bf16_boundaries() {
     }
     const auto input_v = vec::load(FromTag{}, input.data());
     constexpr auto preserve =
-        vec::opt::fp::subnormals<vec::fp::Subnormals::Preserve>;
+        vec::opt::fp::preserve_subnormals;
     const auto output = vec::convert(ToTag{}, FromTag{}, input_v);
     const auto gradual = vec::convert(ToTag{}, FromTag{}, input_v, preserve);
     vec::store_convert(FromTag{}, stored.data() + 1, input_v);

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -14,73 +15,66 @@
 
 namespace v = vecops::vec;
 
+namespace {
+
+using MixedInterval = decltype(v::fp::interval<0, 0.25>);
+using FloatInterval = decltype(v::fp::interval<-0.25f, 0.25f>);
+using DyadicInterval = decltype(v::fp::interval<0, v::fp::dyadic<1, -2>>);
+static_assert(MixedInterval::lower == 0 && MixedInterval::upper == 0.25);
+static_assert(FloatInterval::lower == -0.25 && FloatInterval::upper == 0.25);
+static_assert(MixedInterval::upper == DyadicInterval::upper);
+static_assert(v::fp::Bound{0.1}.value() == static_cast<long double>(0.1));
+static_assert(v::fp::Bound{0.1f}.value() == static_cast<long double>(0.1f));
+static_assert(v::fp::Bound{std::numeric_limits<double>::denorm_min()}.value() ==
+              std::numeric_limits<double>::denorm_min());
+static_assert(v::fp::Bound{std::numeric_limits<double>::max()}.value() ==
+              std::numeric_limits<double>::max());
+static_assert(!v::fp::Bound{std::numeric_limits<double>::quiet_NaN()}.valid());
+static_assert(!v::fp::Bound{std::numeric_limits<unsigned long long>::max()}.valid());
+static_assert(!std::constructible_from<v::fp::Bound, long double>);
+
+constexpr auto inf = std::numeric_limits<double>::infinity();
+constexpr auto closed_nonpositive = v::fp::interval<-inf, 0>;
+constexpr auto finite_nonpositive = v::fp::interval<-inf, 0, v::fp::Endpoints::LeftOpen>;
+constexpr auto nonpositive = v::opt::assume(closed_nonpositive);
+constexpr auto nonpositive_or_nan = v::opt::assume(v::fp::or_nan(closed_nonpositive));
+static_assert(decltype(closed_nonpositive)::lower == -inf);
+static_assert(decltype(v::fp::interval<0, inf>)::upper == inf);
+static_assert(v::details::math_input_range(nonpositive).upper == 0);
+static_assert(!v::details::math_input_range(nonpositive).allows_nan);
+static_assert(v::details::math_input_range(nonpositive_or_nan).allows_nan);
+static_assert(v::details::math_input_range(
+    v::opt::assume(v::fp::nonpositive_or_nan, v::fp::finite)).lower_open);
+static_assert(v::details::math_input_range(v::opt::assume(
+    v::fp::or_nan(v::fp::interval<-4, -1>),
+    v::fp::or_nan(v::fp::interval<1, 4>))).allows_nan);
+static_assert(v::details::selected_trig_policy<v::TrigUnit::Pi,
+    decltype(v::opt::assume(v::fp::or_nan(v::fp::interval<-0.25, 0.25>)))>()
+    .trig_range == v::details::TrigRange::General);
+
+} // namespace
+
 template <typename T>
 class MathSubnormalTest : public ::testing::Test {};
 TYPED_TEST_SUITE(MathSubnormalTest, vec_test::FloatingElementTypes,
                  vec_test::ElementTypeName);
 
-template <typename T, v::ExpBase Base, v::Accuracy A, bool NegativeOnly,
-          v::fp::Subnormals Mode = v::fp::Subnormals::FlushResults>
-void check_exp_storage_contract() {
-  // Well inside each storage format's subnormal-output interval. All
-  // inputs are finite normal numbers, independently of Inf/NaN behavior.
-  constexpr bool half = std::same_as<T, vecops::float16_t>;
-  constexpr bool wide = std::same_as<T, double>;
-  const T input = Base == v::ExpBase::E ? T(half ? -12 : wide ? -710 : -90)
-      : Base == v::ExpBase::Base2 ? T(half ? -20 : wide ? -1030 : -130)
-      : T(half ? -6 : wide ? -310 : -40);
-  const v::ScalableTag<T, 1> tag;
-  const auto result = v::ExpCpo<Base, NegativeOnly>{}(
-      tag, v::fill(tag, input), v::opt::math::accuracy<A>,
-      v::opt::fp::subnormals<Mode>);
-  constexpr bool gradual = A == v::Accuracy::Strict &&
-                           Mode == v::fp::Subnormals::Preserve;
-  for (vecops::nint_t lane = 0; lane < v::size(tag); ++lane) {
-    const double value = static_cast<double>(v::get(tag, result, lane));
-    if constexpr (gradual) {
-      EXPECT_GT(value, 0);
-      EXPECT_LT(value, static_cast<double>(std::numeric_limits<T>::min()));
-    } else {
-      EXPECT_EQ(value, 0) << "Fast/Estimate and default Strict must flush";
-    }
-  }
-  // Inactive values are caller-owned and must survive even when they are
-  // subnormal. The flush contract applies only to computed active lanes.
-  const auto inactive = v::fill(tag, std::numeric_limits<T>::denorm_min());
-  const auto mask = v::mwhilelt(tag, vecops::nint_t{0}, vecops::nint_t{1});
-  const auto merged = v::ExpCpo<Base, NegativeOnly>{}(
-      tag, v::fill(tag, input), v::opt::math::accuracy<A>,
-      v::opt::fp::subnormals<Mode>, v::opt::masked(mask), v::opt::merge(inactive));
-  for (vecops::nint_t lane = 1; lane < v::size(tag); ++lane)
-    EXPECT_EQ(static_cast<double>(v::get(tag, merged, lane)),
-              static_cast<double>(std::numeric_limits<T>::denorm_min()));
-}
+namespace vec_test::math_subnormal_cases {
 
-template <typename T, v::ExpBase Base, v::Accuracy A>
-void check_domains() {
-  check_exp_storage_contract<T, Base, A, false>();
-  check_exp_storage_contract<T, Base, A, true>();
-}
 template <typename T, v::ExpBase Base>
-void check_tiers() {
-  check_domains<T, Base, v::Accuracy::Strict>();
-  check_domains<T, Base, v::Accuracy::Fast>();
-  check_domains<T, Base, v::Accuracy::Estimate>();
-  check_exp_storage_contract<T, Base, v::Accuracy::Strict, false,
-                             v::fp::Subnormals::Preserve>();
-  check_exp_storage_contract<T, Base, v::Accuracy::Strict, true,
-                             v::fp::Subnormals::Preserve>();
-}
+void check_tiers();
+
+} // namespace vec_test::math_subnormal_cases
 
 TYPED_TEST(MathSubnormalTest, EveryExponentialBaseTierAndDomain) {
+  using vec_test::math_subnormal_cases::check_tiers;
   check_tiers<TypeParam, v::ExpBase::E>();
   check_tiers<TypeParam, v::ExpBase::Base2>();
   check_tiers<TypeParam, v::ExpBase::Base10>();
 }
 
-template <typename T, v::Accuracy A,
-          v::fp::Subnormals Mode = v::fp::Subnormals::FlushResults>
-void check_reciprocal_storage_contract() {
+template <typename T, v::Accuracy A, typename... Options>
+void check_reciprocal_storage_contract(Options... options) {
   using Bits = std::conditional_t<sizeof(T) == 8, std::uint64_t,
       std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint16_t>>;
   const v::ScalableTag<T> tag;
@@ -91,14 +85,12 @@ void check_reciprocal_storage_contract() {
     for (bool flush : {false, true}) {
       vecops::execution::set_current_thread_flush_subnormals(flush);
       const auto result = v::rcp(
-          tag, v::fill(tag, input), v::opt::math::accuracy<A>,
-          v::opt::fp::subnormals<Mode>);
+          tag, v::fill(tag, input), v::opt::math::accuracy<A>, options...);
       const Bits bits = vecops::bitcast<Bits>(v::get(tag, result, 0));
       // Inspect the actual stored bits after restoring the mode: DAZ makes
       // floating comparisons alone incapable of detecting this regression.
       vecops::execution::set_current_thread_flush_subnormals(previous);
-      if constexpr (A == v::Accuracy::Strict &&
-                    Mode == v::fp::Subnormals::Preserve) {
+      if constexpr (A == v::Accuracy::Strict && sizeof...(Options) != 0) {
         if (!flush) EXPECT_NE(bits, Bits(negative) << (sizeof(T) * 8 - 1));
       } else {
         EXPECT_EQ(bits, Bits(negative) << (sizeof(T) * 8 - 1));
@@ -111,16 +103,17 @@ TYPED_TEST(MathSubnormalTest, ReciprocalFlushPreservesSignWithAndWithoutHardware
   check_reciprocal_storage_contract<TypeParam, v::Accuracy::Strict>();
   check_reciprocal_storage_contract<TypeParam, v::Accuracy::Fast>();
   check_reciprocal_storage_contract<TypeParam, v::Accuracy::Estimate>();
-  check_reciprocal_storage_contract<
-      TypeParam, v::Accuracy::Strict, v::fp::Subnormals::Preserve>();
+  check_reciprocal_storage_contract<TypeParam, v::Accuracy::Strict>(
+      v::opt::fp::preserve_subnormals);
 }
 
 template <typename T, v::Accuracy A>
 void check_negative_nan() {
   const v::ScalableTag<T, 1> tag;
-  const auto result = v::exp_neg(
+  const auto result = v::exp(
       tag, v::fill(tag, std::numeric_limits<T>::quiet_NaN()),
-      v::opt::math::accuracy<A>, v::opt::first(1), v::opt::merge(T(3)));
+      v::opt::math::accuracy<A>, nonpositive_or_nan,
+      v::opt::first(1), v::opt::merge(T(3)));
   EXPECT_TRUE(std::isnan(static_cast<double>(v::get(tag, result, 0))));
   for (vecops::nint_t lane = 1; lane < v::size(tag); ++lane)
     EXPECT_EQ(static_cast<double>(v::get(tag, result, lane)), 3);
@@ -130,6 +123,29 @@ TYPED_TEST(MathSubnormalTest, NegativeExponentialNaNsAndInactiveLanes) {
   check_negative_nan<TypeParam, v::Accuracy::Strict>();
   check_negative_nan<TypeParam, v::Accuracy::Fast>();
   check_negative_nan<TypeParam, v::Accuracy::Estimate>();
+}
+
+TEST(MathInputIntervalTest, InfiniteEndpointsAndNaNs) {
+  const v::ScalableTag<float> tag;
+  const auto negative_inf = v::fill(tag, -std::numeric_limits<float>::infinity());
+  const auto x = v::set(tag, v::fill(tag, 9.0f), 0, -0.0f);
+  EXPECT_EQ(v::get(tag, v::exp(tag, negative_inf, nonpositive), 0), 0.0f);
+  EXPECT_EQ(v::get(tag, v::exp2(tag, negative_inf, nonpositive), 0), 0.0f);
+  EXPECT_EQ(v::get(tag, v::exp10(tag, negative_inf, nonpositive), 0), 0.0f);
+  EXPECT_EQ(v::get(tag, v::exp(tag, x, v::opt::assume(finite_nonpositive),
+                              v::opt::first(1), v::opt::zero), 0), 1.0f);
+  const auto nan = v::fill(tag, std::numeric_limits<float>::quiet_NaN());
+  const auto bounded_or_nan = v::opt::assume(v::fp::or_nan(v::fp::interval<-0.25, 0.25>));
+  EXPECT_TRUE(std::isnan(v::get(tag, v::sinpi(tag, nan, bounded_or_nan), 0)));
+#ifndef NDEBUG
+  using Closed = std::remove_cvref_t<decltype(closed_nonpositive)>;
+  using Open = std::remove_cvref_t<decltype(finite_nonpositive)>;
+  using WithNaN = std::remove_cvref_t<decltype(v::fp::nonpositive_or_nan)>;
+  EXPECT_TRUE(v::details::math_fact_holds<Closed>(-inf));
+  EXPECT_FALSE(v::details::math_fact_holds<Open>(-inf));
+  EXPECT_TRUE(v::details::math_fact_holds<WithNaN>(std::numeric_limits<float>::quiet_NaN()));
+  EXPECT_FALSE(v::details::math_fact_holds<WithNaN>(1));
+#endif
 }
 
 TYPED_TEST(MathSubnormalTest, AssumptionsCoverOnlyActiveInputLanes) {
@@ -147,7 +163,7 @@ TYPED_TEST(MathSubnormalTest, AssumptionsCoverOnlyActiveInputLanes) {
 
   constexpr auto small = v::opt::assume(
       v::fp::interval<-8, 8>,
-      v::fp::interval<v::fp::dyadic<1, -2>, 1, v::fp::Endpoints::LeftOpen>);
+      v::fp::interval<0.25, 1, v::fp::Endpoints::LeftOpen>);
   auto sine = v::zeros(tag);
   auto cosine = v::zeros(tag);
   auto ref_sine = v::zeros(tag);
@@ -163,7 +179,7 @@ TYPED_TEST(MathSubnormalTest, AssumptionsCoverOnlyActiveInputLanes) {
 TEST(MathBf16StorageTest, TrigonometricCallsCanPreserveSubnormals) {
   const v::ScalableTag<vecops::bfloat16_t> tag;
   const auto x = v::fill(tag, vecops::bfloat16_t::from_bits(1));
-  constexpr auto preserve = v::opt::fp::subnormals<v::fp::Subnormals::Preserve>;
+  constexpr auto preserve = v::opt::fp::preserve_subnormals;
   auto sine = v::zeros(tag);
   auto cosine = v::zeros(tag);
   v::sincos(tag, x, sine, cosine, preserve);

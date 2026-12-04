@@ -17,6 +17,7 @@
 
 #include "vecops/vec/Memory.h"
 #include "vec/support/Shapes.h"
+#include "vec/support/VectorCalls.h"
 #include "vec/support/TestPlatform.h"
 
 namespace vec_test::memory_cases {
@@ -25,12 +26,24 @@ namespace vec = vecops::vec;
 template <typename T>
 void run_consecutive_memory_test();
 enum class IndexedLoadRange { Subword, UpToFourWords, EightAndSixteenWords };
-enum class WidestIndexedLoadCase { Unscaled, WideIndicesAndScale };
+enum class IndexedLoadCase {
+  Index32,
+  Index32NonTemporal,
+  StaticStride,
+  DynamicStride,
+  MaskedIndex32,
+  Index64,
+  Index64NonTemporal,
+  Scale1,
+  Scale2,
+  Scale4,
+  Scale8,
+};
 
 template <typename T, IndexedLoadRange Range>
 void run_indexed_loads_test();
-template <typename T, WidestIndexedLoadCase Group>
-void run_widest_indexed_loads_test();
+template <typename T, IndexedLoadCase Case>
+void run_widest_indexed_load_test();
 template <typename T>
 void run_indexed_stores_test();
 template <typename T>
@@ -234,14 +247,14 @@ void verify_scaled_indexed_load(Tag tag) {
         storage.data() + static_cast<std::size_t>(index * Scale),
         &expected, sizeof(expected));
   }
-  const auto indices = vec::load(IndexTag{}, index_values.data());
-  const auto loaded = vec::load(
+  const auto indices = invoke_vector(vec::load, IndexTag{}, index_values.data());
+  const auto loaded = invoke_vector(vec::load,
       tag, reinterpret_cast<const T*>(storage.data()),
       vec::indexed(indices, vec::scale<Scale>));
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
     EXPECT_TRUE(vec_test::values_identical(
         memory_value<T>(static_cast<int>(lane + 81)),
-        vec::get(tag, loaded, lane)));
+        invoke_vector(vec::get, tag, loaded, lane)));
   }
 }
 
@@ -254,102 +267,70 @@ inline constexpr bool memory_index_shape_supported = [] {
 #endif
 }();
 
-template <int Case = 0, vec::VectorTag Tag>
-void verify_indexed_loads(Tag tag) {
-  if constexpr (Case == 0) {
-    verify_indexed_loads<1>(tag);
-    verify_indexed_loads<2>(tag);
-    verify_indexed_loads<3>(tag);
-    verify_indexed_loads<4>(tag);
-    verify_indexed_loads<5>(tag);
-    verify_indexed_loads<6>(tag);
-    return;
-  }
+template <IndexedLoadCase Case, vec::VectorTag Tag>
+void verify_indexed_load(Tag tag) {
+  if constexpr (Case == IndexedLoadCase::Scale1) {
+    verify_scaled_indexed_load<1>(tag);
+  } else if constexpr (Case == IndexedLoadCase::Scale2) {
+    verify_scaled_indexed_load<2>(tag);
+  } else if constexpr (Case == IndexedLoadCase::Scale4) {
+    verify_scaled_indexed_load<4>(tag);
+  } else if constexpr (Case == IndexedLoadCase::Scale8) {
+    verify_scaled_indexed_load<8>(tag);
+  } else {
+    using T = vec::ElementOf<Tag>;
+    constexpr bool wide_index = Case == IndexedLoadCase::Index64 ||
+                                Case == IndexedLoadCase::Index64NonTemporal;
+    using Index = std::conditional_t<wide_index, int64_t, int32_t>;
+    if constexpr (memory_index_shape_supported<Index, Tag>) {
+      const auto lanes = static_cast<std::size_t>(vec::size(tag));
+      const auto capacity = std::max<std::size_t>(20, (lanes - 1) * 7 + 4);
+      std::vector<T> input(capacity);
+      for (std::size_t i = 0; i < capacity; ++i)
+        input[i] = memory_value<T>(static_cast<int>(i + 17));
 
-  using T = vec::ElementOf<Tag>;
-  const auto lanes = static_cast<std::size_t>(vec::size(tag));
-  const auto capacity = std::max<std::size_t>(20, (lanes - 1) * 7 + 4);
-  std::vector<T> input(capacity);
-  std::vector<int32_t> indices32_values(lanes);
-  std::vector<int64_t> indices64_values(lanes);
-  for (std::size_t i = 0; i < capacity; ++i)
-    input[i] = memory_value<T>(static_cast<int>(i + 17));
-  for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-    const auto index = lane * 7 + 3;
-    indices32_values[static_cast<std::size_t>(lane)] =
-        static_cast<int32_t>(index);
-    indices64_values[static_cast<std::size_t>(lane)] =
-        static_cast<int64_t>(index);
-  }
-  using I32Tag = vec::Rebind<int32_t, Tag>;
-  const auto indices32 = vec::load(I32Tag{}, indices32_values.data());
-
-  if constexpr (Case == 1) {
-    const auto loaded = vec::load(tag, input.data(), vec::indexed(indices32));
-    const auto non_temporal = vec::load(
-        tag, input.data(), vec::indexed(indices32), vec::mem::non_temporal);
-    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-      const T expected =
-          input[static_cast<std::size_t>(indices32_values[lane])];
-      EXPECT_TRUE(vec_test::values_identical(
-          expected, vec::get(tag, loaded, lane)));
-      EXPECT_TRUE(vec_test::values_identical(
-          expected, vec::get(tag, non_temporal, lane)));
-    }
-  }
-  else if constexpr (Case == 2) {
-    const auto constant =
-        vec::load(tag, input.data(), vec::strided(vecops::meta::cint<7>));
-    const auto dynamic =
-        vec::load(tag, input.data(), vec::strided(vecops::meta::dyn<1>(7)));
-    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-      const T expected = input[static_cast<std::size_t>(lane * 7)];
-      EXPECT_TRUE(vec_test::values_identical(
-          expected, vec::get(tag, constant, lane)));
-      EXPECT_TRUE(vec_test::values_identical(
-          expected, vec::get(tag, dynamic, lane)));
-    }
-  }
-  else if constexpr (Case == 3) {
-    auto mask = vec::mfalse(tag);
-    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane)
-      mask = vec::set(tag, mask, lane, lane % 2 == 0);
-    const T merge = memory_value<T>(701);
-    const auto filtered = vec::load(
-        tag, input.data(), vec::indexed(indices32),
-        vec::opt::masked(mask), vec::opt::merge(merge));
-    for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-      const T expected =
-          input[static_cast<std::size_t>(indices32_values[lane])];
-      EXPECT_TRUE(vec_test::values_identical(
-          lane % 2 == 0 ? expected : merge,
-          vec::get(tag, filtered, lane)));
-    }
-  }
-  else if constexpr (Case == 4) {
-    if constexpr (memory_index_shape_supported<int64_t, Tag>) {
-      using I64Tag = vec::Rebind<int64_t, Tag>;
-      const auto indices64 = vec::load(I64Tag{}, indices64_values.data());
-      const auto loaded = vec::load(tag, input.data(), vec::indexed(indices64));
-      const auto non_temporal = vec::load(
-          tag, input.data(), vec::indexed(indices64), vec::mem::non_temporal);
-      for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
-        const T expected =
-            input[static_cast<std::size_t>(indices64_values[lane])];
-        EXPECT_TRUE(vec_test::values_identical(
-            expected, vec::get(tag, loaded, lane)));
-        EXPECT_TRUE(vec_test::values_identical(
-            expected, vec::get(tag, non_temporal, lane)));
+      if constexpr (Case == IndexedLoadCase::StaticStride ||
+                    Case == IndexedLoadCase::DynamicStride) {
+        const auto stride = [] {
+          if constexpr (Case == IndexedLoadCase::StaticStride)
+            return vec::strided(vecops::meta::cint<7>);
+          else
+            return vec::strided(vecops::meta::dyn<1>(7));
+        }();
+        const auto loaded = invoke_vector(vec::load, tag, input.data(), stride);
+        for (std::size_t lane = 0; lane < lanes; ++lane)
+          EXPECT_TRUE(vec_test::values_identical(
+              input[lane * 7], invoke_vector(vec::get, tag, loaded, lane)));
+      } else {
+        using IndexTag = vec::Rebind<Index, Tag>;
+        std::vector<Index> offsets(lanes);
+        for (std::size_t lane = 0; lane < lanes; ++lane)
+          offsets[lane] = static_cast<Index>(lane * 7 + 3);
+        const auto indices = invoke_vector(vec::load, IndexTag{}, offsets.data());
+        const auto addressing = vec::indexed(indices);
+        const T merge = memory_value<T>(701);
+        const auto loaded = [&]() VECOPS_INLINE_LAMBDA {
+          if constexpr (Case == IndexedLoadCase::MaskedIndex32) {
+            auto mask = vec::mfalse(tag);
+            for (std::size_t lane = 0; lane < lanes; ++lane)
+              mask = vec::set(tag, mask, lane, lane % 2 == 0);
+            return invoke_vector(
+                vec::load, tag, input.data(), addressing,
+                vec::opt::masked(mask), vec::opt::merge(merge));
+          } else if constexpr (Case == IndexedLoadCase::Index32NonTemporal ||
+                               Case == IndexedLoadCase::Index64NonTemporal) {
+            return invoke_vector(vec::load, tag, input.data(), addressing, vec::mem::non_temporal);
+          } else {
+            return invoke_vector(vec::load, tag, input.data(), addressing);
+          }
+        }();
+        for (std::size_t lane = 0; lane < lanes; ++lane) {
+          const T expected = Case == IndexedLoadCase::MaskedIndex32 && lane % 2 != 0
+              ? merge : input[static_cast<std::size_t>(offsets[lane])];
+          EXPECT_TRUE(vec_test::values_identical(expected, invoke_vector(vec::get, tag, loaded, lane)));
+        }
       }
     }
-  }
-  else if constexpr (Case == 5) {
-    verify_scaled_indexed_load<1>(tag);
-    verify_scaled_indexed_load<2>(tag);
-  }
-  else if constexpr (Case == 6) {
-    verify_scaled_indexed_load<4>(tag);
-    verify_scaled_indexed_load<8>(tag);
   }
 }
 
@@ -496,44 +477,47 @@ void run_consecutive_memory_test() {
   });
 }
 
-template <typename T, int Power, int Case>
-void run_indexed_load_case() {
+template <typename T, int Power, IndexedLoadCase... Cases>
+void run_indexed_load_cases() {
   if constexpr (
       Power >= vec_test::details::minimum_scalable_power<T> &&
       Power <= vec_test::details::maximum_scalable_power) {
     using Tag = vec::ScalableTag<T, Power>;
     if constexpr (memory_index_shape_supported<int32_t, Tag>)
-      verify_indexed_loads<Case>(Tag{});
+      (verify_indexed_load<Cases>(Tag{}), ...);
   }
+}
+
+template <typename T, int Power>
+void run_all_indexed_load_cases() {
+  run_indexed_load_cases<T, Power,
+      IndexedLoadCase::Index32, IndexedLoadCase::Index32NonTemporal,
+      IndexedLoadCase::StaticStride, IndexedLoadCase::DynamicStride,
+      IndexedLoadCase::MaskedIndex32,
+      IndexedLoadCase::Index64, IndexedLoadCase::Index64NonTemporal,
+      IndexedLoadCase::Scale1, IndexedLoadCase::Scale2,
+      IndexedLoadCase::Scale4, IndexedLoadCase::Scale8>();
 }
 
 template <typename T, IndexedLoadRange Range>
 void run_indexed_loads_test() {
   if constexpr (Range == IndexedLoadRange::Subword) {
     []<std::size_t... I>(std::index_sequence<I...>) {
-      (run_indexed_load_case<T, static_cast<int>(I) - 6, 0>(), ...);
+      (run_all_indexed_load_cases<T, static_cast<int>(I) - 6>(), ...);
     }(std::make_index_sequence<6>{});
   } else if constexpr (Range == IndexedLoadRange::UpToFourWords) {
-    run_indexed_load_case<T, 0, 0>();
-    run_indexed_load_case<T, 1, 0>();
-    run_indexed_load_case<T, 2, 0>();
+    run_all_indexed_load_cases<T, 0>();
+    run_all_indexed_load_cases<T, 1>();
+    run_all_indexed_load_cases<T, 2>();
   } else {
-    run_indexed_load_case<T, 3, 0>();
-    run_indexed_load_case<T, 4, 0>();
+    run_all_indexed_load_cases<T, 3>();
+    run_all_indexed_load_cases<T, 4>();
   }
 }
 
-template <typename T, WidestIndexedLoadCase Group>
-void run_widest_indexed_loads_test() {
-  if constexpr (Group == WidestIndexedLoadCase::Unscaled) {
-    run_indexed_load_case<T, 5, 1>();
-    run_indexed_load_case<T, 5, 2>();
-    run_indexed_load_case<T, 5, 3>();
-  } else {
-    run_indexed_load_case<T, 5, 4>();
-    run_indexed_load_case<T, 5, 5>();
-    run_indexed_load_case<T, 5, 6>();
-  }
+template <typename T, IndexedLoadCase Case>
+void run_widest_indexed_load_test() {
+  run_indexed_load_cases<T, 5, Case>();
 }
 
 template <typename T>
@@ -657,7 +641,17 @@ void run_fixed_sve_memory_test() {
     using Tag = vec::FixedTag<T, lanes>;
     EXPECT_GT(vec::num_words(Tag{}), 4);
     verify_memory_shape<false>(Tag{});
-    verify_indexed_loads<0>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Index32>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Index32NonTemporal>(Tag{});
+    verify_indexed_load<IndexedLoadCase::StaticStride>(Tag{});
+    verify_indexed_load<IndexedLoadCase::DynamicStride>(Tag{});
+    verify_indexed_load<IndexedLoadCase::MaskedIndex32>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Index64>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Index64NonTemporal>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Scale1>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Scale2>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Scale4>(Tag{});
+    verify_indexed_load<IndexedLoadCase::Scale8>(Tag{});
     verify_indexed_stores(Tag{});
   }
 }

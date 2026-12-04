@@ -57,19 +57,19 @@ namespace vecops::ops {
 template <typename ComputeT = float32_t,
           vec::Accuracy ExpAccuracy = vec::Accuracy::Strict,
           bool AllowOnline = true,
-          vec::fp::Subnormals Subnormals = vec::fp::Subnormals::FlushResults>
+          bool PreserveExpSubnormals = false>
 /**
  * @brief Compile-time Softmax numerical and algorithm configuration.
  * @tparam ComputeT Accumulation and exponential element type.
- * @tparam ExpAccuracy Accuracy contract forwarded to `vec::exp_neg`.
+ * @tparam ExpAccuracy Accuracy contract forwarded to `vec::exp`.
  * @tparam AllowOnline Whether eligible typed shapes may use online tiling.
- * @tparam Subnormals Exponential output policy, forwarded to the vec call.
+ * @tparam PreserveExpSubnormals Request gradual Strict exponential output.
  */
 struct SoftmaxConfig {
   using ComputeType = ComputeT;
   static constexpr vec::Accuracy exp_accuracy = ExpAccuracy;
   static constexpr bool allow_online = AllowOnline;
-  static constexpr vec::fp::Subnormals subnormals = Subnormals;
+  static constexpr bool preserve_exp_subnormals = PreserveExpSubnormals;
 };
 
 namespace softmax_details {
@@ -146,9 +146,11 @@ public:
   /** Compile-time hardware-mode contract consumed by ExecutionSession. */
   using ResourceRequirements = typename execution::details::current_backend_t::DefaultRequirements;
   static constexpr vec::Accuracy ExpAccuracy = Config::exp_accuracy;
-  static constexpr auto Subnormals = [] {
-    if constexpr (requires { Config::subnormals; }) return Config::subnormals;
-    else return vec::fp::Subnormals::FlushResults;
+  static constexpr bool PreserveExpSubnormals = [] {
+    if constexpr (requires { Config::preserve_exp_subnormals; })
+      return Config::preserve_exp_subnormals;
+    else
+      return false;
   }();
 
   const Config config;
@@ -240,16 +242,19 @@ public:
           std::move(scratch), bytes};
   }
 
-  /** Centers an already-loaded block, exponentiates it, and caches it.
-   *  Shared leaf of the online and offline row paths so the numerical
-   *  sequence (subtract max, exp_neg, masked store) has one definition. */
+  /** Exponentiates an already-centered block and caches the result. */
   template <typename BlockTag, typename Active>
   VECOPS_ALWAYS_INLINE static auto exp_cache_block(BlockTag block_tag, nint_t col, Active active,
                                                    vec::Vec<BlockTag> centered, ComputeType* exp_cache) {
-    auto exponential = vec::exp_neg(
-        block_tag, centered,
-        vec::opt::math::accuracy<ExpAccuracy>,
-        vec::opt::fp::subnormals<Subnormals>, active, vec::opt::zero);
+    const auto exponential = [&] VECOPS_INLINE_LAMBDA {
+      constexpr auto accuracy = vec::opt::math::accuracy<ExpAccuracy>;
+      constexpr auto domain = vec::opt::assume(vec::fp::nonpositive_or_nan);
+      if constexpr (PreserveExpSubnormals)
+        return vec::exp(block_tag, centered, accuracy, domain, active, vec::opt::zero,
+                        vec::opt::fp::preserve_subnormals);
+      else
+        return vec::exp(block_tag, centered, accuracy, domain, active, vec::opt::zero);
+    }();
     vec::store(block_tag, exp_cache + col, exponential, active);
     return exponential;
   }
@@ -325,7 +330,7 @@ public:
     // large enough to be bandwidth-bound: element counts of 64 KiB and
     // below stay on the converting store path. (lower_bound_at_least_v with
     // 64*1024 + 1 expresses "> 64 KiB" — meta bounds are inclusive.)
-    constexpr bool CanPackBf16Output = Subnormals != vec::fp::Subnormals::Preserve &&
+    constexpr bool CanPackBf16Output = !PreserveExpSubnormals &&
                                        std::same_as<ComputeType, float32_t> &&
                                        std::same_as<typename OutSpec::MemoryElement, bfloat16_t> &&
                                        std::same_as<typename OutSpec::TransformType, tensor::NoTransform> &&
@@ -592,11 +597,7 @@ private:
             auto tile_max = vec::load(block_tag, tile_max_cache + i, active, vec::opt::merge(global_max));
             const auto maximum = vec::fill(block_tag, global_max);
             auto centered = vec::sub(tile_max, maximum);
-            auto scale = vec::exp_neg(
-                block_tag, centered,
-                vec::opt::math::accuracy<ExpAccuracy>,
-                vec::opt::fp::subnormals<Subnormals>, active, vec::opt::zero);
-            vec::store(block_tag, tile_max_cache + i, scale, active);
+            auto scale = exp_cache_block(block_tag, i, active, centered, tile_max_cache);
             auto tile_sum = vec::load(block_tag, tile_sum_cache + i, active, vec::opt::merge(ComputeType(0)));
             // sum += exp(tile_max - global_max) * tile_sum: each tile's
             // sum was centered on its own tile_max, so it must be

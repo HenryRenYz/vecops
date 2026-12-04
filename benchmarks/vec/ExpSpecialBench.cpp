@@ -33,13 +33,14 @@ void run(const char* name, double low, double high, bool masked = false) {
   // do not accidentally consume those inactive inputs.
   const auto active = v::cmpeq(tag, v::load(tag, input.data()),
                              v::fill(tag, static_cast<T>(low)));
+  constexpr auto domain = v::opt::assume(v::fp::nonpositive_or_nan);
   auto invoke = [&] {
     for (nint_t i = 0; i < count; i += lanes) {
       const auto x = v::load(tag, input.data() + i);
       const auto y = masked
-          ? v::exp_neg(tag, x, v::opt::math::accuracy<A>,
+          ? v::exp(tag, x, v::opt::math::accuracy<A>, domain,
                        v::opt::masked(active), v::opt::zero)
-          : v::exp_neg(tag, x, v::opt::math::accuracy<A>);
+          : v::exp(tag, x, v::opt::math::accuracy<A>, domain);
       v::store(tag, output.data() + i, y);
     }
     asm volatile("" : : "r"(output.data()) : "memory");

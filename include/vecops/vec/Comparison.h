@@ -20,6 +20,8 @@ namespace vecops::vec {
  * @see cmpne, cmplt, cmpgt, cmple, cmpge.
  */
 struct CmpEqOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -58,6 +60,8 @@ struct CmpEqOp {
  * @see cmpeq, cmplt, cmpgt, cmple, cmpge.
  */
 struct CmpNeOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -90,6 +94,8 @@ struct CmpNeOp {
 
 /** Lane-wise less-than. The masked overload returns mask[i] && (a[i] < b[i]). */
 struct CmpLtOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -122,6 +128,8 @@ struct CmpLtOp {
 
 /** Lane-wise greater-than. The masked overload returns mask[i] && (a[i] > b[i]). */
 struct CmpGtOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -154,6 +162,8 @@ struct CmpGtOp {
 
 /** Lane-wise <= comparison. The masked overload returns mask[i] && (a[i] <= b[i]). */
 struct CmpLeOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -186,6 +196,8 @@ struct CmpLeOp {
 
 /** Lane-wise >= comparison. The masked overload returns mask[i] && (a[i] >= b[i]). */
 struct CmpGeOp {
+  VECOPS_VEC_BROADCAST_BINARY(VectorTag)
+
   template <VectorTag Tag> VECOPS_ALWAYS_INLINE Mask<Tag> operator()(
       Tag tag, Vec<Tag> a, Vec<Tag> b) const;
   template <VectorTag Tag, typename... Options>
@@ -221,6 +233,7 @@ struct CmpGeOp {
 /* **************************************************************************** */
 
 #define VECOPS_VEC_CLASSIFICATION_MEMBERS                                 \
+  VECOPS_VEC_BROADCAST_UNARY(FloatingTag) \
   template <FloatingTag Tag>                                            \
   VECOPS_ALWAYS_INLINE Mask<Tag> operator()(Tag, Vec<Tag>) const;         \
   template <FloatingTag Tag, typename... Options>                       \
@@ -318,6 +331,7 @@ namespace vecops::vec {
     requires (sizeof...(Options) > 0)                                     \
   VECOPS_ALWAYS_INLINE Mask<Tag> OpType::operator()(                      \
       Tag tag, Vec<Tag> a, Vec<Tag> b, Options&&... options) const {      \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(true, tag, a, b) \
     return details::execute_comparison_options(                           \
         *this, tag, a, b, std::forward<Options>(options)...);             \
   }                                                                       \
@@ -359,6 +373,7 @@ VECOPS_VEC_DEFINE_BINARY_COMPARISON(CmpGeOp, cmpge, a[i] >= b[i]);
     requires (sizeof...(Options) > 0)                                   \
   VECOPS_ALWAYS_INLINE Mask<Tag> OpType::operator()(                      \
       Tag tag, Vec<Tag> value, Options&&... options) const {              \
+    VECOPS_VEC_BIND_BROADCAST_OPTIONS(true, tag, value) \
     return details::execute_comparison_options(                           \
         *this, tag, value, std::forward<Options>(options)...);            \
   }                                                                       \

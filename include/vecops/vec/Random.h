@@ -32,12 +32,26 @@ template <typename Tag>
 concept CounterTag = details::random::CounterTag<Tag>;
 
 struct Threefry2Op {
+  template <details::random::CounterTag Tag, typename... Keys>
+    requires (sizeof...(Keys) == 2 && details::BroadcastVectorOperands<Tag, Keys...>)
+  VECOPS_ALWAYS_INLINE void operator()(Tag tag, Vec<Tag>& x0, Vec<Tag>& x1,
+                                      Keys... keys) const {
+    (*this)(tag, x0, x1, details::bind_vec(tag, keys)...);
+  }
+
   template <details::random::CounterTag Tag>
   VECOPS_ALWAYS_INLINE void operator()(
       Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag> k0, Vec<Tag> k1) const;
 };
 
 struct Threefry4Op {
+  template <details::random::CounterTag Tag, typename... Keys>
+    requires (sizeof...(Keys) == 4 && details::BroadcastVectorOperands<Tag, Keys...>)
+  VECOPS_ALWAYS_INLINE void operator()(Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag>& x2, Vec<Tag>& x3,
+                                      Keys... keys) const {
+    (*this)(tag, x0, x1, x2, x3, details::bind_vec(tag, keys)...);
+  }
+
   template <details::random::CounterTag Tag>
   VECOPS_ALWAYS_INLINE void operator()(
       Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag>& x2, Vec<Tag>& x3,
@@ -45,12 +59,26 @@ struct Threefry4Op {
 };
 
 struct Philox2Op {
+  template <details::random::CounterTag Tag, typename... Keys>
+    requires (sizeof...(Keys) == 1 && details::BroadcastVectorOperands<Tag, Keys...>)
+  VECOPS_ALWAYS_INLINE void operator()(Tag tag, Vec<Tag>& x0, Vec<Tag>& x1,
+                                      Keys... keys) const {
+    (*this)(tag, x0, x1, details::bind_vec(tag, keys)...);
+  }
+
   template <details::random::CounterTag Tag>
   VECOPS_ALWAYS_INLINE void operator()(
       Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag> key) const;
 };
 
 struct Philox4Op {
+  template <details::random::CounterTag Tag, typename... Keys>
+    requires (sizeof...(Keys) == 2 && details::BroadcastVectorOperands<Tag, Keys...>)
+  VECOPS_ALWAYS_INLINE void operator()(Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag>& x2, Vec<Tag>& x3,
+                                      Keys... keys) const {
+    (*this)(tag, x0, x1, x2, x3, details::bind_vec(tag, keys)...);
+  }
+
   template <details::random::CounterTag Tag>
   VECOPS_ALWAYS_INLINE void operator()(
       Tag tag, Vec<Tag>& x0, Vec<Tag>& x1, Vec<Tag>& x2, Vec<Tag>& x3,
@@ -58,6 +86,14 @@ struct Philox4Op {
 };
 
 struct AesCounterOp {
+  template <aes::BlockTag Tag, details::BroadcastOperand B, typename KeyAt,
+            typename... Options>
+    requires details::VectorOperand<Tag, B>
+  VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
+      Tag tag, B counter, const KeyAt& keys, Options... options) const {
+    return (*this)(tag, details::bind_vec(tag, counter), keys, options...);
+  }
+
   template <aes::BlockTag Tag, details::random::CounterKeys<Tag> KeyAt, typename... Options>
     requires (details::random::valid_aes_counter_options<Options...>())
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
@@ -66,6 +102,13 @@ struct AesCounterOp {
 
 template <bool Open>
 struct UniformOp {
+  template <VectorTag To, VectorTag From, details::BroadcastOperand B>
+    requires (details::random::UniformTags<To, From> && details::VectorOperand<From, B>)
+  VECOPS_ALWAYS_INLINE Vec<To> operator()(
+      To to, From from, B bits) const {
+    return (*this)(to, from, details::bind_vec(from, bits));
+  }
+
   template <typename ToTag, typename FromTag>
     requires details::random::UniformTags<ToTag, FromTag>
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
@@ -73,6 +116,17 @@ struct UniformOp {
 };
 
 struct BoxMullerOp {
+  template <VectorTag To, VectorTag From, typename A, typename B,
+            Accuracy Tier = Accuracy::Strict>
+    requires (details::random::UniformTags<To, From> &&
+              details::BroadcastVectorOperands<From, A, B>)
+  VECOPS_ALWAYS_INLINE void operator()(
+      To to, From from, A a, B b, Vec<To>& x, Vec<To>& y,
+      opt::math::AccuracyOption<Tier> accuracy = {}) const {
+    (*this)(to, from, details::bind_vec(from, a), details::bind_vec(from, b), x, y,
+            accuracy);
+  }
+
   template <typename ToTag, typename FromTag, Accuracy A = Accuracy::Strict>
     requires details::random::UniformTags<ToTag, FromTag>
   VECOPS_ALWAYS_INLINE void operator()(
@@ -81,6 +135,13 @@ struct BoxMullerOp {
 };
 
 struct GaussianInverseCdfOp {
+  template <VectorTag To, VectorTag From, details::BroadcastOperand B, typename... Options>
+    requires (details::random::UniformTags<To, From> && details::VectorOperand<From, B>)
+  VECOPS_ALWAYS_INLINE Vec<To> operator()(
+      To to, From from, B bits, Options... options) const {
+    return (*this)(to, from, details::bind_vec(from, bits), options...);
+  }
+
   template <typename ToTag, typename FromTag, Accuracy A = Accuracy::Strict>
     requires details::random::UniformTags<ToTag, FromTag>
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
@@ -131,6 +192,8 @@ inline constexpr UniformOp<true> uniform_open{};
  * q = (angular_bits + 1/2) * 2^-W, where W is the source width. Writes
  * sqrt(-2*log(p))*cos(2*pi*q) to x and sqrt(-2*log(p))*sin(2*pi*q) to y.
  * The output references must be distinct. Tag support is as for uniform_open.
+ * The angular midpoint is folded in the integer domain before it is
+ * evaluated with the principal-interval sincospi kernel.
  * Select the tier with opt::math::accuracy<A> or its named options.
  *
  * | Output | Strict (default) | Fast | Estimate |

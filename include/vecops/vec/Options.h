@@ -3,12 +3,18 @@
 #ifndef VECOPS_VEC_OPTIONS_H
 #define VECOPS_VEC_OPTIONS_H
 
+#include <array>
+#include <cassert>
+#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <span>
 #include <type_traits>
 #include <utility>
 
 #include "vecops/Meta.h"
+#include "vecops/util/Bitcast.h"
 #include "vecops/vec/VecBase.h"
 
 /**
@@ -69,23 +75,70 @@ inline constexpr Finite finite{};
 
 enum class Endpoints { Closed, Open, LeftOpen, RightOpen };
 
-/** An exact finite binary endpoint, represented as significand * 2^exponent.
+/** An infinite endpoint or an exact finite binary endpoint.
+ * Finite endpoints are represented as significand * 2^exponent.
  * Significands use at most 53 bits and exponents are in [-1074, 971], so the
  * endpoint is exact even when long double has binary64 precision.
  */
 struct Bound {
+private:
+  static constexpr long long significand_limit = 1LL << 53;
+  static constexpr int min_exponent = -1074;
+  static constexpr int max_exponent = 971;
+
+public:
+  enum class Kind { Finite, NegativeInfinity, PositiveInfinity, Invalid };
+
   long long significand;
   int exponent;
+  Kind kind = Kind::Finite;
 
-  constexpr Bound(long long value, int power = 0)
-      : significand(value), exponent(power) {}
+  template <std::integral Integer>
+  constexpr Bound(Integer value, int power = 0)
+      : significand(0), exponent(power) {
+    if constexpr (std::signed_integral<Integer>) {
+      if (value <= -significand_limit) {
+        significand = -significand_limit;
+        return;
+      }
+    }
+    significand = value >= significand_limit
+        ? significand_limit : static_cast<long long>(value);
+  }
+
+  /** Use the exact binary value or signed infinity of a float or double. */
+  template <typename Float>
+    requires (std::same_as<Float, float> || std::same_as<Float, double>)
+  constexpr Bound(Float value) : significand(0), exponent(0) {
+    constexpr std::uint64_t implicit_bit = std::uint64_t{1} << 52;
+    const auto bits = vecops::bitcast<std::uint64_t>(static_cast<double>(value));
+    const int biased_exponent = static_cast<int>((bits >> 52) & 0x7ff);
+    const auto fraction = bits & (implicit_bit - 1);
+    if (biased_exponent == 0x7ff) {
+      if (fraction != 0) kind = Kind::Invalid;
+      else kind = bits >> 63 ? Kind::NegativeInfinity : Kind::PositiveInfinity;
+      return;
+    }
+    if (biased_exponent == 0 && fraction == 0) return;
+
+    const auto magnitude = static_cast<long long>(
+        biased_exponent == 0 ? fraction : implicit_bit | fraction);
+    significand = (bits >> 63) ? -magnitude : magnitude;
+    exponent = biased_exponent == 0 ? min_exponent : biased_exponent - 1075;
+  }
 
   constexpr bool valid() const {
-    return exponent >= -1074 && exponent <= 971 &&
-           significand > -(1LL << 53) && significand < (1LL << 53);
+    if (kind == Kind::NegativeInfinity || kind == Kind::PositiveInfinity)
+      return true;
+    return kind == Kind::Finite && exponent >= min_exponent &&
+           exponent <= max_exponent && significand > -significand_limit &&
+           significand < significand_limit;
   }
 
   constexpr long double value() const {
+    constexpr auto inf = std::numeric_limits<long double>::infinity();
+    if (kind == Kind::NegativeInfinity) return -inf;
+    if (kind == Kind::PositiveInfinity) return inf;
     if (!valid()) return 0;
     long double result = significand;
     for (int i = 0; i < exponent; ++i) result *= 2;
@@ -110,18 +163,104 @@ struct Interval {
                 "vec input interval is empty");
 };
 
+/** A compile-time input interval in the receiving operation's units.
+ * Endpoints can be integers, float or double constants, or exact dyadics.
+ * Infinities follow the same open/closed endpoint rules as finite values.
+ * NaN is invalid as an endpoint and is excluded from every interval.
+ */
 template <Bound Lo, Bound Hi, Endpoints Ends = Endpoints::Closed>
 inline constexpr Interval<Lo, Hi, Ends> interval{};
+
+template <Bound Lo, Bound Hi, Endpoints Ends>
+struct IntervalOrNaN : Interval<Lo, Hi, Ends> {};
+
+/** Allow NaN input in addition to the values in the supplied interval. */
+template <Bound Lo, Bound Hi, Endpoints Ends>
+constexpr auto or_nan(Interval<Lo, Hi, Ends>) {
+  return IntervalOrNaN<Lo, Hi, Ends>{};
+}
+
+/** The domain of max-centered exponentials, including NaN and negative infinity. */
+inline constexpr auto nonpositive_or_nan =
+    or_nan(interval<-std::numeric_limits<double>::infinity(), 0>);
+
+/** Symmetric radian intervals with endpoints rounded inward to binary64. */
+inline constexpr auto radians_pi_over_4 =
+    interval<dyadic<-0x1921fb54442d18LL, -53>, dyadic<0x1921fb54442d18LL, -53>>;
+inline constexpr auto radians_pi_over_2 =
+    interval<dyadic<-0x1921fb54442d18LL, -52>, dyadic<0x1921fb54442d18LL, -52>>;
 
 template <Bound Lo, Bound Hi>
 inline constexpr auto closed_interval = interval<Lo, Hi>;
 
-/** Result storage policy. Supported modes are defined by each operation. */
-enum class Subnormals { Preserve, FlushResults };
-
 } // namespace vecops::vec::fp
 
 namespace vecops::vec::opt {
+
+/** A scalar value to be broadcast in the receiving operand's logical domain. */
+template <typename T>
+struct BroadcastValue {
+  using Element = T;
+  T value;
+
+  constexpr T scalar() const { return value; }
+};
+
+/**
+ * A borrowed coefficient table. The selected element must be readable at
+ * consumption time. Arithmetic may also read its complete 16-byte block
+ * when the whole block is within the table. The caller must allow concurrent
+ * reads of those elements, including when the table has a const-qualified view.
+ */
+template <std::size_t K, typename T, std::size_t Extent>
+struct BroadcastElement {
+  using Element = T;
+  static constexpr std::size_t index = K;
+  static constexpr std::size_t extent = Extent;
+  static_assert(Extent == std::dynamic_extent || K < Extent,
+                "bcst index exceeds the coefficient table");
+
+  std::span<const T, Extent> table;
+
+  constexpr T scalar() const {
+    assert(K < table.size());
+    return table[K];
+  }
+};
+
+/** Broadcast a numeric element or bool. The receiving slot supplies the Tag. */
+template <typename T>
+  requires (Element<T> || std::same_as<T, bool>)
+constexpr auto bcst(T value) {
+  return BroadcastValue<T>{value};
+}
+
+/** Broadcast element K of a live, bounded coefficient table. */
+template <std::size_t K, typename T, std::size_t N>
+  requires (!std::is_volatile_v<T> &&
+            (Element<std::remove_const_t<T>> ||
+             std::same_as<std::remove_const_t<T>, bool>))
+constexpr auto bcst(std::span<T, N> table) {
+  return BroadcastElement<K, std::remove_const_t<T>, N>{table};
+}
+
+template <std::size_t K, typename T, std::size_t N>
+  requires (Element<T> || std::same_as<T, bool>)
+constexpr auto bcst(const T (&table)[N]) {
+  return bcst<K>(std::span<const T, N>{table});
+}
+
+template <std::size_t K, typename T, std::size_t N>
+void bcst(const T (&&)[N]) = delete;
+
+template <std::size_t K, typename T, std::size_t N>
+  requires (Element<T> || std::same_as<T, bool>)
+constexpr auto bcst(const std::array<T, N>& table) {
+  return bcst<K>(std::span<const T, N>{table});
+}
+
+template <std::size_t K, typename T, std::size_t N>
+void bcst(const std::array<T, N>&&) = delete;
 
 /** Compile-time facts supplied by the caller for the active logical lanes.
  * Violating a fact has unspecified results. Debug assertions can diagnose a
@@ -135,13 +274,10 @@ template <typename... Facts>
 constexpr auto assume(Facts...) { return Assume<Facts...>{}; }
 
 namespace fp {
-template <vec::fp::Subnormals Mode>
-struct SubnormalOption {
-  static constexpr auto mode = Mode;
-};
+struct PreserveSubnormals {};
 
-template <vec::fp::Subnormals Mode>
-inline constexpr SubnormalOption<Mode> subnormals{};
+/** Select gradual handling of subnormals where the operation supports it. */
+inline constexpr PreserveSubnormals preserve_subnormals{};
 } // namespace fp
 
 
@@ -243,6 +379,21 @@ template <typename M>
   requires MaskValue<M> && (!std::is_lvalue_reference_v<M>)
 Masked<std::remove_cvref_t<M>> masked(M&&) = delete;
 
+/** A broadcast predicate, materialized in the consuming operation. */
+template <typename B>
+struct BroadcastMasked {
+  B value;
+};
+
+constexpr auto masked(BroadcastValue<bool> value) {
+  return BroadcastMasked{value};
+}
+
+template <std::size_t K, std::size_t N>
+constexpr auto masked(BroadcastElement<K, bool, N> value) {
+  return BroadcastMasked{value};
+}
+
 /**
  * Selects the first count logical elements. count is clamped to [0, size(tag)]
  * at the call site: negative values act as 0, excess as size(tag).
@@ -303,6 +454,22 @@ struct ScalarMerge {
 template <Element T>
 VECOPS_ALWAYS_INLINE constexpr ScalarMerge<T> merge(T value) {
   return {value};
+}
+
+/** Supplies a broadcast value for inactive lanes in the result domain. */
+template <typename B>
+struct BroadcastMerge {
+  B value;
+};
+
+template <typename T>
+constexpr auto merge(BroadcastValue<T> value) {
+  return BroadcastMerge{value};
+}
+
+template <std::size_t K, typename T, std::size_t N>
+constexpr auto merge(BroadcastElement<K, T, N> value) {
+  return BroadcastMerge{value};
 }
 
 /**
@@ -368,6 +535,37 @@ template <typename V, int S>
            (!std::is_lvalue_reference_v<V>)
 Indexed<std::remove_cvref_t<V>, S> indexed(V&&, Scale<S>) =
     delete;
+
+/** One signed index broadcast to the selected memory-access lane domain. */
+template <typename B, int S>
+struct BroadcastIndexed {
+  static constexpr int scale = S;
+  B value;
+};
+
+template <typename T, int S>
+  requires (std::same_as<T, int32_t> || std::same_as<T, int64_t>)
+constexpr auto indexed(BroadcastValue<T> value, Scale<S>) {
+  return BroadcastIndexed<BroadcastValue<T>, S>{value};
+}
+
+template <typename T>
+  requires (std::same_as<T, int32_t> || std::same_as<T, int64_t>)
+constexpr auto indexed(BroadcastValue<T> value) {
+  return BroadcastIndexed<BroadcastValue<T>, 0>{value};
+}
+
+template <std::size_t K, typename T, std::size_t N, int S>
+  requires (std::same_as<T, int32_t> || std::same_as<T, int64_t>)
+constexpr auto indexed(BroadcastElement<K, T, N> value, Scale<S>) {
+  return BroadcastIndexed<BroadcastElement<K, T, N>, S>{value};
+}
+
+template <std::size_t K, typename T, std::size_t N>
+  requires (std::same_as<T, int32_t> || std::same_as<T, int64_t>)
+constexpr auto indexed(BroadcastElement<K, T, N> value) {
+  return BroadcastIndexed<BroadcastElement<K, T, N>, 0>{value};
+}
 
 namespace details {
 
@@ -613,23 +811,35 @@ constexpr long double widen_fp_for_contract(T x) {
     return static_cast<long double>(x);
 }
 
+enum class TrigRange { General, Principal, SingleFold };
+
 struct MathPolicy {
   bool no_nan = false;
   bool bounded_trig = false;
   bool preserve_subnormals = false;
+  TrigRange trig_range = TrigRange::General;
 };
 
 template <typename T> struct IsAssumeOption : std::false_type {};
 template <typename... Facts>
 struct IsAssumeOption<opt::Assume<Facts...>> : std::true_type {};
 
-template <typename T> struct IsSubnormalOption : std::false_type {};
-template <vec::fp::Subnormals M>
-struct IsSubnormalOption<opt::fp::SubnormalOption<M>> : std::true_type {};
+template <typename T>
+using IsPreserveSubnormalsOption = std::is_same<T, opt::fp::PreserveSubnormals>;
+
+template <typename... Options>
+inline constexpr bool preserves_subnormals_v =
+    (IsPreserveSubnormalsOption<std::remove_cvref_t<Options>>::value || ...);
 
 template <typename Fact> struct IsFPInterval : std::false_type {};
 template <fp::Bound L, fp::Bound H, fp::Endpoints E>
 struct IsFPInterval<fp::Interval<L, H, E>> : std::true_type {};
+template <fp::Bound L, fp::Bound H, fp::Endpoints E>
+struct IsFPInterval<fp::IntervalOrNaN<L, H, E>> : std::true_type {};
+
+template <typename Fact> inline constexpr bool math_fact_allows_nan_v = false;
+template <fp::Bound L, fp::Bound H, fp::Endpoints E>
+inline constexpr bool math_fact_allows_nan_v<fp::IntervalOrNaN<L, H, E>> = true;
 
 template <typename Fact>
 inline constexpr bool is_math_fact_v = IsFPInterval<Fact>::value ||
@@ -640,16 +850,19 @@ template <typename... Facts>
 struct IsMathAssumption<opt::Assume<Facts...>>
     : std::bool_constant<(sizeof...(Facts) > 0 && (is_math_fact_v<Facts> && ...))> {};
 
+struct MathInputRange {
+  long double lower = -std::numeric_limits<long double>::infinity();
+  long double upper = std::numeric_limits<long double>::infinity();
+  bool lower_open = false;
+  bool upper_open = false;
+  bool allows_nan = true;
+};
+
 template <typename... Facts>
-consteval MathPolicy math_input_policy(opt::Assume<Facts...>) {
-  struct Intersection {
-    long double lower = -std::numeric_limits<long double>::infinity();
-    long double upper = std::numeric_limits<long double>::infinity();
-    bool lower_open = false;
-    bool upper_open = false;
-  };
+consteval MathInputRange math_input_range(opt::Assume<Facts...>) {
   constexpr auto range = [] {
-    Intersection x;
+    MathInputRange x;
+    x.allows_nan = (math_fact_allows_nan_v<Facts> && ...);
     ([&] {
       if constexpr (IsFPInterval<Facts>::value) {
         if (Facts::lower > x.lower) {
@@ -660,29 +873,26 @@ consteval MathPolicy math_input_policy(opt::Assume<Facts...>) {
           x.upper = Facts::upper;
           x.upper_open = Facts::upper_open;
         } else if (Facts::upper == x.upper) x.upper_open |= Facts::upper_open;
+      } else if constexpr (std::same_as<Facts, fp::Finite>) {
+        x.lower_open |= x.lower == -std::numeric_limits<long double>::infinity();
+        x.upper_open |= x.upper == std::numeric_limits<long double>::infinity();
       }
     }(), ...);
     return x;
   }();
-  static_assert(range.lower < range.upper ||
+  static_assert(range.allows_nan || range.lower < range.upper ||
                 (range.lower == range.upper && !range.lower_open && !range.upper_open),
                 "vec input intervals have an empty intersection");
-  return {.no_nan = true,
-          .bounded_trig = range.lower >= -8 && range.upper <= 8};
+  return range;
 }
 
 template <typename... Options>
-consteval MathPolicy selected_math_policy() {
-  MathPolicy result{};
+consteval MathInputRange selected_math_input_range() {
+  MathInputRange result{};
   ([&] {
     using Option = std::remove_cvref_t<Options>;
-    if constexpr (IsMathAssumption<Option>::value) {
-      const auto input = math_input_policy(Option{});
-      result.no_nan = input.no_nan;
-      result.bounded_trig = input.bounded_trig;
-    }
-    if constexpr (IsSubnormalOption<Option>::value)
-      result.preserve_subnormals = Option::mode == fp::Subnormals::Preserve;
+    if constexpr (IsMathAssumption<Option>::value)
+      result = math_input_range(Option{});
   }(), ...);
   return result;
 }
@@ -691,11 +901,6 @@ template <typename... Options>
 inline constexpr bool conversion_fits_destination_v =
     (std::same_as<std::remove_cvref_t<Options>,
                   opt::Assume<cvt::FitsDestination>> || ...);
-
-template <typename... Options>
-inline constexpr bool preserves_subnormals_v =
-    (std::same_as<std::remove_cvref_t<Options>,
-                  opt::fp::SubnormalOption<fp::Subnormals::Preserve>> || ...);
 
 /** Detects opt::math::AccuracyOption<A> and exposes A as accuracy. */
 template <typename>

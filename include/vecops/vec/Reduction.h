@@ -29,11 +29,12 @@ concept ReductionFilterOptions =
 
 #define VECOPS_VEC_DECLARE_REDUCTION_OP(OpType)                        \
   struct OpType {                                                       \
+    VECOPS_VEC_BROADCAST_UNARY(VectorTag) \
     template <VectorTag Tag>                                            \
     VECOPS_ALWAYS_INLINE ElementOf<Tag> operator()(                     \
         Tag tag, Vec<Tag> value) const;                                 \
     template <VectorTag Tag, typename... Options>                       \
-      requires details::ReductionFilterOptions<Tag, Options...>        \
+      requires details::ReductionFilterOptions<Tag, details::BroadcastOptionType<Tag, false, Options>...>        \
     VECOPS_ALWAYS_INLINE ElementOf<Tag> operator()(                     \
         Tag tag, Vec<Tag> value, Options&&... options) const;           \
     template <VectorTag Tag, Active A>                                  \
@@ -123,9 +124,10 @@ VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceAddOp::operator()(
  * a reduction has no inactive output lanes.
  */
 template <VectorTag Tag, typename... Options>
-  requires details::ReductionFilterOptions<Tag, Options...>
+  requires details::ReductionFilterOptions<Tag, details::BroadcastOptionType<Tag, false, Options>...>
 VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceAddOp::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_reduction_options(
       *this, tag, value, std::forward<Options>(options)...);
 }
@@ -160,9 +162,10 @@ VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceMaxOp::operator()(
  * options are invalid because a reduction has no inactive output lanes.
  */
 template <VectorTag Tag, typename... Options>
-  requires details::ReductionFilterOptions<Tag, Options...>
+  requires details::ReductionFilterOptions<Tag, details::BroadcastOptionType<Tag, false, Options>...>
 VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceMaxOp::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_reduction_options(
       *this, tag, value, std::forward<Options>(options)...);
 }
@@ -198,9 +201,10 @@ VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceMinOp::operator()(
  * options are invalid because a reduction has no inactive output lanes.
  */
 template <VectorTag Tag, typename... Options>
-  requires details::ReductionFilterOptions<Tag, Options...>
+  requires details::ReductionFilterOptions<Tag, details::BroadcastOptionType<Tag, false, Options>...>
 VECOPS_ALWAYS_INLINE ElementOf<Tag> ReduceMinOp::operator()(
     Tag tag, Vec<Tag> value, Options&&... options) const {
+  VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, value)
   return details::execute_reduction_options(
       *this, tag, value, std::forward<Options>(options)...);
 }

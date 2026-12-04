@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "vecops/vec/VecBase.h"
+#include "vecops/vec/details/Broadcast.h"
 
 namespace vecops::vec::aes {
 
@@ -52,6 +53,8 @@ inline constexpr SharedKey shared_key{};
  */
 template <bool Inverse, bool Last, bool BeforeKey = false, bool Shared = false>
 struct RoundOp {
+  VECOPS_VEC_BROADCAST_BINARY(BlockTag)
+
   template <BlockTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(
       Tag tag, Vec<Tag> state, Vec<Tag> round_key) const;
@@ -82,6 +85,8 @@ struct RoundOp {
 
 template <bool Inverse>
 struct ColumnsOp {
+  VECOPS_VEC_BROADCAST_UNARY(BlockTag)
+
   template <BlockTag Tag>
   VECOPS_ALWAYS_INLINE Vec<Tag> operator()(Tag tag, Vec<Tag> state) const;
 

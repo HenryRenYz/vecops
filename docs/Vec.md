@@ -335,6 +335,32 @@ usual active + population options.
 
 ### Basic (`vec/Basic.h`)
 
+#### Broadcast operands
+
+`opt::bcst(value)` captures a scalar by value. `opt::bcst<K>(table)` borrows
+a C array, a `std::array` lvalue, or a bounded span and reads element `K` when
+the operation consumes it. Keep the table live through the consuming call.
+For dynamic spans, `K < table.size()` is a precondition.
+
+A vector slot interprets a broadcast as `fill(tag, value)`. A mask slot
+requires a bool and interprets it as `mfill(tag, value)`. When the input
+domain can be either, bool selects the mask domain. Use an explicit Tag
+for calls whose input shape cannot be inferred from a real vector. For example:
+
+```cpp
+const auto y = vec::mul(tag, x, vec::opt::bcst<1>(coefficients));
+vec::store(tag, dst, y, vec::opt::masked(vec::opt::bcst(enabled)));
+```
+
+The indexed `mul` and fused multiply-add paths on SVE may load a complete
+16-byte coefficient block. The table contract permits reading the neighboring
+elements of a complete block, so avoid concurrent writes to that block during
+the call. A partial block or unknown static extent uses the single-element
+path. Indexed SVE arithmetic uses a complete active word and a matching
+coefficient type. Predicated calls retain the existing vector semantics.
+The x86 element load and fill remain visible to the compiler for folding
+into AVX-512 memory-broadcast operands where applicable.
+
 **Generators**
 
 | Call | Semantics | Notes |
@@ -682,7 +708,9 @@ advertises it and the compiler accepts the feature.
   width's midpoint grid. The input and output Tags have the same logical
   lanes. The supported formats are u8/u16/u32/u64 and f16/bf16/f32/f64,
   subject to backend Tag size limits. Select a tier with
-  `vec::opt::math::accuracy<A>`. The default is Strict.
+  `vec::opt::math::accuracy<A>`. The default is Strict. Box–Muller folds the
+  angular midpoint in the integer domain and evaluates the reduced phase
+  with the principal-interval `sincospi` kernel.
 
 | Function and output | Strict | Fast | Estimate |
 |---|---|---|---|
@@ -729,10 +757,9 @@ the center.
 #### Exponential, reciprocal, logarithm, and trigonometric families
 
 
-The exponential family covers three bases: `exp` / `exp_neg` (e^x),
-`exp2` / `exp2_neg` (2^x), and `exp10` / `exp10_neg` (10^x), each with the
+The exponential family covers `exp` (e^x), `exp2` (2^x), and `exp10` (10^x), each with the
 fixed-accuracy spellings (`exp_strict`, `exp_fast`, `exp_est`,
-`exp2_*`/`exp10_*` and their `_neg_*` counterparts). Floating Tags only.
+`exp2_*`/`exp10_*`). Floating Tags only.
 
 | Accuracy | Normal-input error contract |
 |---|---|
@@ -747,12 +774,13 @@ A finite normal reference result stays finite, including in the top binade.
 - The fixed-accuracy CPOs (`exp_fast`, ...) deliberately **reject** a
   conflicting accuracy option; use the canonical CPO (`exp`, `exp2`, `exp10`)
   when forwarding a template-selected accuracy.
-- The `*_neg` variants assume every active lane is `x <= 0` and skip the
-  overflow test. Positive active lanes have unspecified results.
+- An assumed upper endpoint at most zero selects the nonpositive path and
+  omits positive overflow handling. For max-centered exponentials that may
+  encounter NaN, pass `opt::assume(fp::nonpositive_or_nan)`.
 - Exponential calls accept `opt::assume(fp::no_nan)` to elide NaN handling
   where the backend has a cheaper specialization.
 - The default flushes subnormal outputs in every tier. Strict can select
-  gradual output with `opt::fp::subnormals<fp::Subnormals::Preserve>`.
+  gradual output with `opt::fp::preserve_subnormals`.
   The output storage format determines the threshold. Fast and Estimate
   always flush. Hardware FTZ/DAZ can suppress gradual floating-point
   computation independently of the call option.
@@ -795,7 +823,7 @@ Special inputs are **tier-independent**: `rcp(+-0) = +-inf`,
 `rcp(+-inf) = +-0` with the input's sign, `rsqrt(+-0) = +inf`,
 `rsqrt(+inf) = +0`, `rsqrt(x < 0) = NaN` (including `-inf`), and NaN
 propagates. For huge magnitudes, Strict `rcp` can produce gradual subnormal
-results with `opt::fp::subnormals<fp::Subnormals::Preserve>`. Fast and Estimate flush
+results with `opt::fp::preserve_subnormals`. Fast and Estimate flush
 them to signed zero. The output storage format determines flushing, even
 when fp16/bf16 compute through fp32. Stored output bits follow this contract
 independently of hardware flush mode; enabling that mode may also suppress
@@ -892,11 +920,31 @@ poles.
 
 All tiers cover the complete finite radian domain. Common magnitudes take a
 vector Cody-Waite path; large arguments take a cold high-precision reduction
-or per-lane libm repair path. Pi-scaled operations never multiply the input by
-an approximate pi: they reduce the dyadic input around integers/half-integers,
-so `sinpi` integer zeros, `cospi` integer/half-integer values, and `tanpi`
-integer zeros/half-integer infinities have the C23-prescribed exact values and
-signs. Infinities map to NaN and NaNs propagate in every tier.
+or per-lane libm repair path. Pi-scaled operations reduce the dyadic input
+around integers or half-integers before converting a small phase to radians.
+This preserves the prescribed `sinpi` integer zeros, `cospi` integer and
+half-integer values, and `tanpi` integer zeros and half-integer infinities. Infinities map to NaN and NaNs propagate in every tier.
+
+All eight operations accept compile-time interval facts through
+`opt::assume`. A proof within the principal interval selects direct
+evaluation. A proof within the wider interval selects an implementation
+that can reduce the input with at most one quadrant fold. SVE radian sine,
+fused sine/cosine, and f16 cosine retain the faster SIMD reducer within this
+bound.
+
+| Unit | Principal interval | At most one fold |
+|---|---|---|
+| Radians | `[-pi/4, pi/4]` | `[-pi/2, pi/2]` |
+| Pi units | `[-1/4, 1/4]` | `[-1/2, 1/2]` |
+
+```cpp
+vec::sincos(tag, x, s, c, vec::opt::assume(vec::fp::radians_pi_over_4));
+auto t = vec::tanpi(tag, turns, vec::opt::assume(vec::fp::interval<-0.5, 0.5>));
+```
+
+The named radian intervals round their endpoints inward to binary64. The
+facts apply to active lanes and keep the same accuracy, signed-zero and
+half-integer contracts. Ordinary calls keep their existing dispatch.
 
 The SVE hot path follows Arm optimized-routines and uses the base-SVE
 `FTSSEL`/`FTSMUL`/`FTMAD` trigonometric-assist instructions for f32/f64. x86
@@ -914,8 +962,10 @@ checked over all 65536 input bit patterns.
 #### Caller-supplied input guarantees
 
 ```cpp
-const auto strict = vec::opt::fp::subnormals<vec::fp::Subnormals::Preserve>;
-const auto y = vec::exp(tag, x, vec::opt::assume(vec::fp::no_nan), strict);
+const auto y = vec::exp(tag, x, vec::opt::assume(vec::fp::no_nan),
+                        vec::opt::fp::preserve_subnormals);
+constexpr auto inf = std::numeric_limits<double>::infinity();
+const auto p = vec::exp2(tag, x, vec::opt::assume(vec::fp::interval<-inf, 0>));
 const auto z = vec::sin(
     tag, x, vec::opt::assume(vec::fp::interval<-4, 4>));
 const auto q = vec::convert(
@@ -924,11 +974,17 @@ const auto q = vec::convert(
 
 - Each call accepts one `opt::assume(...)` pack with one or more facts.
   `fp::no_nan` allows infinities. `fp::finite` excludes infinities and NaNs.
-  `fp::interval<Lo, Hi, Ends>` describes an exact finite interval in input
+  `fp::interval<Lo, Hi, Ends>` describes an exact interval in input
   units. It is closed by default. `fp::Endpoints` also provides `Open`,
-  `LeftOpen`, and `RightOpen`. Endpoints accept exact binary constants such
-  as `fp::dyadic<1, -2>` for ¼. Multiple intervals are intersected and an
-  empty intersection is a compile error.
+  `LeftOpen`, and `RightOpen`. Endpoints accept integers, `float` and `double`
+  constants including signed infinities, and exact dyadics. A closed infinite
+  endpoint allows that infinity as an input value. For example, `fp::interval<0, 0.25>`
+  uses exactly ¼, as does `fp::interval<0, fp::dyadic<1, -2>>`. Decimal
+  literals use their represented binary value. NaN is invalid as an endpoint.
+- `fp::or_nan(interval)` allows NaN alongside the interval values.
+  `fp::nonpositive_or_nan` is the closed range from `-∞` to zero with NaN allowed.
+  Facts are intersected. Every fact must allow NaN for the intersection to
+  allow it. An empty intersection is a compile error.
 - Facts apply to logical active input lanes. With assertions enabled, the
   entry point checks those lanes. With `NDEBUG`, a violated assumption has
   unspecified results and adds no validation loop to the generated code.
@@ -936,7 +992,7 @@ const auto q = vec::convert(
   for admissible inputs.
 - Exponentials accept the floating-point facts. x86 can omit the explicit
   NaN selection. Trigonometric calls accept the same facts. On x86 and
-  SVE, an interval contained in `[-8, 8]` can remove the wide radian range
+  SVE, an interval contained in `[-8, 8]` that excludes NaN can remove the wide radian range
   checks and large-argument repair. The native f16 paths may still widen
   values near a pole or outside their narrower hardware approximation
   interval. Pi-scaled functions interpret the interval in units of π and
@@ -948,8 +1004,9 @@ const auto q = vec::convert(
   because truncation yields zero. Hardware with a matching truncating
   instruction can omit saturation. Other backends or shapes can use
   the ordinary conversion path.
-- `opt::fp::subnormals<Preserve>` is an output policy, separate from input
-  facts. It also selects gradual bf16 rounding in ordered f32-to-bf16
+- `opt::fp::preserve_subnormals` selects gradual handling of subnormals
+  where the operation supports it. Omitting it selects the operation's
+  default behavior. It also selects gradual bf16 rounding in ordered f32-to-bf16
   `convert` and contiguous ordered `store_convert`. For bf16 arithmetic
   and rounding that use f32 internally, it selects gradual packing. BF16
   trigonometric calls can request the same gradual packing. For bf16-to-f32

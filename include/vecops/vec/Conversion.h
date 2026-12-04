@@ -21,6 +21,15 @@ consteval bool valid_conversion_options();
 /* **************************************************************************** */
 
 struct ConvertOp {
+  template <VectorTag To, VectorTag From, details::BroadcastOperand B,
+            typename... Options>
+    requires (details::MaskOperand<From, B> || details::VectorOperand<From, B>)
+  VECOPS_ALWAYS_INLINE auto operator()(
+      To to, From from, B value, Options&&... options) const {
+    return (*this)(to, from, details::bind_value(from, value),
+                   std::forward<Options>(options)...);
+  }
+
   template <VectorTag ToTag, VectorTag FromTag, typename... Options>
     requires (details::valid_conversion_options<
               ToTag, FromTag, Options...>())
@@ -86,7 +95,7 @@ namespace vecops::vec {
  * yields a representable integer for each active lane. This excludes NaNs
  * and infinities and permits negative fractions whose truncation is zero
  * for unsigned destinations. Debug builds validate active input lanes.
- * Ordered f32-to-bf16 conversion accepts `opt::fp::subnormals<Preserve>`
+ * Ordered f32-to-bf16 conversion accepts `opt::fp::preserve_subnormals`
  * for gradual conversion, independently of the backend's bf16 instruction.
  *
  * @see load_convert, store_convert for memory-side conversions.

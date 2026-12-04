@@ -87,19 +87,12 @@ long double reference_wide(T input) {
   else return std::tan(x);
 }
 
-template <vec::TrigKind Kind, vec::TrigUnit Unit, typename T>
-T reference(T input) {
-  if constexpr (std::same_as<T, vecops::float64_t>)
-    return static_cast<T>(reference_wide<Kind, Unit>(input));
-  else
-    return static_cast<T>(static_cast<float>(
-        reference_wide<Kind, Unit>(input)));
-}
-
-template <vec::Accuracy Tier, vec::TrigKind Kind,
-          vec::TrigUnit Unit, typename T>
-void expect_within_contract(T input, T actual) {
-  const T expected = reference<Kind, Unit>(input);
+template <vec::Accuracy Tier, typename T>
+void expect_trig_reference(T input, T actual, long double exact) {
+  const T expected = [&] {
+    if constexpr (std::same_as<T, vecops::float64_t>) return static_cast<T>(exact);
+    else return static_cast<T>(static_cast<float>(exact));
+  }();
   ASSERT_EQ(std::isnan(as_double(expected)), std::isnan(as_double(actual)))
       << "x=" << as_double(input);
   if (std::isnan(as_double(expected))) return;
@@ -131,12 +124,17 @@ void expect_within_contract(T input, T actual) {
     }();
     const long double error = std::abs(
         static_cast<long double>(as_double(actual)) -
-        reference_wide<Kind, Unit>(input));
-    const long double scale = std::max(
-        1.0L, std::abs(reference_wide<Kind, Unit>(input)));
+        exact);
+    const long double scale = std::max(1.0L, std::abs(exact));
     EXPECT_LE(error, epsilon * scale)
         << "x=" << as_double(input) << " actual=" << as_double(actual);
   }
+}
+
+template <vec::Accuracy Tier, vec::TrigKind Kind,
+          vec::TrigUnit Unit, typename T>
+void expect_within_contract(T input, T actual) {
+  expect_trig_reference<Tier>(input, actual, reference_wide<Kind, Unit>(input));
 }
 
 template <vec::TrigKind Kind, vec::TrigUnit Unit,
