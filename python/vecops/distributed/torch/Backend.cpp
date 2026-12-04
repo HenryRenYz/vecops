@@ -41,8 +41,10 @@ class Backend final:public c10d::Backend {
   std::vector<std::shared_ptr<PreparedConsumer>> consumers_;
   std::unordered_map<std::string,std::shared_ptr<PreparedConsumer>> consumer_cache_;
   std::vector<std::shared_ptr<PreparedExchange>> exchanges_;
-  std::map<std::tuple<int,int,int>,std::pair<size_t,at::ScalarType>> remote_graph_edges_;
+  std::map<std::tuple<int,int,int>,std::pair<size_t,at::ScalarType>> remote_user_edges_;
   std::vector<std::weak_ptr<RemotePointToPoint>> remote_graph_endpoints_;
+  std::mutex mpi_point_to_point_mutex_;
+  bool remote_graph_enabled_=false;
   std::unordered_map<std::string,std::shared_ptr<Prepared>> plans_;
   std::shared_ptr<RoutingLifetime> routing_lifetime_=std::make_shared<RoutingLifetime>();
   uint64_t routing_id_=next_routing_id.fetch_add(1,std::memory_order_relaxed);
@@ -126,6 +128,7 @@ public:
     options.memory_runtime=std::move(runtime);options.payload_pool=std::move(pool);
     options.locality_groups=std::move(groups);options.timeout_ms=timeout;
     options.initial_capacity=initial;options.relay_threshold=threshold;
+    options.eager_point_to_point=true;
     options.chunk_bytes=chunk;options.relay=relay;
     options.small_copy=small_copy;
     options.replica_levels=std::move(levels);options.copy_levels=std::move(modes);
@@ -136,6 +139,7 @@ public:
     options.sdma_numa_nodes=std::move(sdma_numa_nodes);
     options.all_to_all_calibration=std::move(all_to_all);
     sample_options_=options;sample_options_.sdma_min_bytes=0;sample_options_.initial_capacity=1;sample_options_.relay=false;
+    sample_options_.eager_point_to_point=false;
     sample_options_.replica_levels.clear();sample_options_.copy_levels.clear();
     sample_options_.all_to_all_calibration.reset();
     sample_exchange_=exchange;executor_=reinterpret_cast<const VecopsThreadPoolV1*>(executor);
@@ -170,7 +174,7 @@ public:
   bool is_local() const { return context_->local_members.size() == context_->locations.size(); }
   std::shared_ptr<Prepared> prepare(const std::string& kind,at::TensorList outputs,
       at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool materialized_calibration=true,
-      std::vector<int> gather_receivers={}) {
+      std::vector<int> gather_receivers={},unsigned gather_read_passes=0) {
     std::ostringstream stream;stream<<kind<<':'<<root;
     for(auto list:{outputs,inputs})for(const auto& t:list) {
       stream<<'/'<<t.scalar_type()<<':'<<t.sizes()<<':'<<t.strides();
@@ -183,6 +187,7 @@ public:
     auto modes=requested_modes.empty()?route_override_:requested_modes;
     if(materialized_calibration && modes.empty())if(auto it=routes_.find(base_key);it!=routes_.end())modes=it->second;
     if(!materialized_calibration)key="borrowed/"+key;
+    if(gather_read_passes)key+="@passes/"+std::to_string(gather_read_passes);
     for(int mode:modes)key+="@"+std::to_string(mode);
     uint32_t sum_tasks=0;
     if(kind=="sum" && outputs.size()==1) {
@@ -195,6 +200,7 @@ public:
     auto p=std::make_shared<Prepared>();p->queue=queue_;p->context=context_;
     vc::Specification spec;spec.root=root;spec.copy_levels=modes;
     spec.sum_publication_tasks=sum_tasks;
+    spec.gather_read_passes=gather_read_passes;
     spec.gather_receivers=std::move(gather_receivers);
     if(!inputs.empty())spec.element_type=static_cast<uint64_t>(inputs[0].scalar_type())+1;
     else if(!outputs.empty())spec.element_type=static_cast<uint64_t>(outputs[0].scalar_type())+1;
@@ -311,6 +317,9 @@ public:
             case LocalTransferMethod::cpu_copy: row["local_method"]="cpu_copy";break;
             case LocalTransferMethod::sdma: row["local_method"]="sdma";break;
           }
+          row["source_pool"]=edge.source.pool;
+          row["destination_pool"]=edge.destination.pool;
+          row["read_passes"]=edge.read_passes;
         }
         row["source"]=edge.source.rank;
         row["destination"]=edge.destination.rank;
@@ -428,10 +437,11 @@ public:
       exchanges_.push_back(p);
     return py::make_tuple(p->id,p->producers,p->consumers,owner);
   }
-  int64_t prepare_consumer(at::Tensor source,at::Tensor output,const std::string& name,std::vector<int64_t> specs) {
+  int64_t prepare_consumer(at::Tensor source,at::Tensor output,const std::string& name,
+                           std::vector<int64_t> specs,unsigned read_passes=0) {
     // Layout-only placeholders: no P-way full-result allocation.
     std::vector<at::Tensor> outputs(getSize(),source);
-    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},false);
+    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},false,{},read_passes);
     std::ostringstream key_stream;key_stream<<publication->id<<'/'<<name<<'/'<<output.scalar_type()<<':'<<output.sizes()<<':'<<output.strides();
     for(auto value:specs)key_stream<<'/'<<value;
     auto key=key_stream.str();std::lock_guard lock(plans_mutex_);
@@ -447,7 +457,6 @@ public:
     std::shared_ptr<Prepared> p;
     try {p=prepare(kind,out,in,std::move(os),std::move(is),root,{},true,std::move(gather_receivers));}
     catch(...){communicator_->abort();throw;}
-    check_prepared_owner(*p,*queue_);
     auto work=c10::make_intrusive<Pending>(getRank(),queue_,std::move(p),out,in);
     {
       std::lock_guard lock(queue_->mutex);
@@ -492,16 +501,14 @@ public:
     TORCH_CHECK(peer >= 0 && peer < getSize() && peer != getRank(), "invalid point-to-point peer");
     const auto local_peer = context_->local_peer(peer);
     std::function<void()> operation;
+    std::function<bool()> progress;
     if (local_peer >= 0) {
-      operation = sending
+      auto request = sending
           ? communicator_->send(local_peer,tag,tensor.const_data_ptr(),tensor.nbytes(),type)
           : communicator_->recv(local_peer,tag,tensor.mutable_data_ptr(),tensor.nbytes(),type);
+      operation=std::move(request.wait);
+      progress=std::move(request.test);
     } else {
-      const auto direction=sending ? PayloadDirection::send : PayloadDirection::receive;
-      const auto backing=sending ? PayloadBacking::compute_staging : PayloadBacking::external;
-      TORCH_CHECK(!context_->progress->dedicated() ||
-          context_->remote->graph_payload_qualified({peer,tensor.nbytes(),direction,backing}),
-          "MPI provider does not qualify transfer-only point-to-point on the dedicated communication owner");
       struct Message {
         at::Tensor tensor;
         std::byte empty;
@@ -510,18 +517,42 @@ public:
                                                                : tensor, {}});
       auto* pointer = tensor.nbytes() ? message->tensor.mutable_data_ptr() : &message->empty;
       const RemoteTransfer transfer{peer,tag,tensor.nbytes(),
-          sending ? pointer : nullptr, sending ? nullptr : pointer,backing};
-      auto remote = context_->remote;
-      auto request = remote->start(std::span(&transfer, 1), message, true);
+          sending ? pointer : nullptr, sending ? nullptr : pointer};
+      std::shared_ptr<RemoteTransport> remote;
+      std::shared_ptr<RemoteRequest> request;
+      {
+        // Protect selection through admission so preparation cannot drain a
+        // stream, switch it to the next protocol, and miss this submission.
+        std::lock_guard lock(mpi_point_to_point_mutex_);
+        remote=context_->remote;
+        TORCH_CHECK(remote && !context_->closed.load(std::memory_order_acquire),
+                    "VecOps communication was already stopped");
+        const auto key=sending ? std::tuple(getRank(),peer,tag) : std::tuple(peer,getRank(),tag);
+        const auto prepared=remote_user_edges_.find(key);
+        TORCH_CHECK(prepared==remote_user_edges_.end() ||
+                    prepared->second==std::pair(tensor.nbytes(),tensor.scalar_type()),
+                    "MPI point-to-point dtype or size mismatch with the prepared endpoint");
+        request = prepared==remote_user_edges_.end()
+            ? remote->start_user(transfer,type,message)
+            : remote->start_prepared_user(transfer,message);
+      }
       const auto deadline = std::chrono::steady_clock::now() + context_->timeout;
+      progress = [request,executor=context_->progress] {
+        if (!request->ready() && executor->on_owner()) executor->progress_once();
+        if (!request->ready()) return false;
+        request->check();
+        return true;
+      };
       operation = [transport=std::weak_ptr(remote),request=std::move(request),deadline] {
-        if (request->ready() || request->wait_until(deadline)) return;
-        if (const auto remote=transport.lock()) remote->abort();
-        std::terminate();
+        if (!request->ready() && !request->wait_until(deadline)) {
+          if (const auto remote=transport.lock()) remote->abort();
+          std::terminate();
+        }
+        request->check();
       };
     }
     return c10::make_intrusive<PointToPointWork>(getRank(),peer,communicator_,tensor,
-                                               std::move(operation),sending);
+                                               std::move(operation),std::move(progress),sending);
   }
   c10::intrusive_ptr<c10d::Work> send(std::vector<at::Tensor>& tensors,int peer,int tag) override {
     return point_to_point(tensors,peer,tag,true);
@@ -572,6 +603,7 @@ public:
       d["profile_owner_lock_attempts"]=load(profile.owner_attempts);
       d["profile_owner_lock_failures"]=load(profile.owner_failures);
       d["profile_owner_lock_acquisitions"]=load(profile.owner_acquisitions);
+      d["profile_owner_no_progress_skips"]=load(profile.owner_no_progress_skips);
       d["profile_owner_handoff_deferrals"]=load(profile.owner_deferrals);
       d["profile_owner_lock_held_ns"]=load(profile.owner_lock_held_ns);
       d["profile_owner_visits_during_copy"]=load(profile.owner_visits_during_copy);
@@ -603,7 +635,7 @@ public:
     return d;
   }
   void shutdown()override {
-    std::lock_guard lock(plans_mutex_);
+    std::scoped_lock lock(plans_mutex_,mpi_point_to_point_mutex_);
     routing_lifetime_->alive.store(false,std::memory_order_release);
     try {
       context_->stop_graph_admission();
@@ -639,46 +671,68 @@ public:
     return true;
   }
   void prepare_point_to_point_edges(const PointToPointEdges& descriptions,bool graph_payloads) {
-    TORCH_CHECK(can_prepare_point_to_point_edges(descriptions),
-                "prepared point-to-point peer is outside the provider capabilities");
-    if (graph_payloads && context_->mixed() && context_->progress->dedicated()) {
-      bool qualified=true;
-      for (const auto& [source,destination,tag,bytes,type]:descriptions) {
-        const bool sending=source==getRank();
-        if (!sending && destination!=getRank()) continue;
-        const auto peer=sending ? destination : source;
-        if (context_->local_peer(peer)>=0) continue;
-        qualified &= context_->remote->graph_payload_qualified({peer,bytes,
-            sending ? PayloadDirection::send : PayloadDirection::receive,PayloadBacking::compute_staging});
-      }
-      TORCH_CHECK(queue_->preparation_consensus(qualified),
-                  "prepared point-to-point payload requires a qualified copy-free MPI owner or a caller-owned transport");
-    }
-    std::lock_guard lock(plans_mutex_);
-    std::erase_if(remote_graph_endpoints_,[](const auto& endpoint) {return endpoint.expired();});
-    for (const auto& binding:remote_graph_endpoints_)
-      if (auto endpoint=binding.lock()) {
-        std::lock_guard access(endpoint->mutex);
-        TORCH_CHECK(endpoint->lease==RemotePointToPoint::Lease::idle,
-                    "cannot replace prepared point-to-point ranges while they are active");
-      }
+    std::scoped_lock lock(plans_mutex_,mpi_point_to_point_mutex_);
     std::vector<vc::PointToPointEdge> edges;
-    decltype(remote_graph_edges_) remote;
-    edges.reserve(descriptions.size());
-    for (const auto& [source,destination,tag,bytes,type]:descriptions) {
-      const auto source_host=context_->locations[source].host;
-      const auto destination_host=context_->locations[destination].host;
-      if (source_host==destination_host) {
-        if (const auto local=context_->local_peer(source); local>=0)
-          edges.push_back({local,context_->local_peer(destination),tag,bytes,static_cast<uint64_t>(type)+1});
-      } else if (graph_payloads && (source==getRank() || destination==getRank())) {
-        TORCH_CHECK(remote.try_emplace(std::tuple(source,destination,tag),bytes,type).second,
-                    "duplicate prepared MPI point-to-point endpoint");
+    decltype(remote_user_edges_) remote;
+    std::vector<UserEndpoint> endpoints;
+    const auto agree_preparation=[&](const std::exception_ptr& failure,const char* peer_error) {
+      const bool accepted=!context_->mixed() ||
+          group_preparation_consensus(*context_,*queue_,queue_->preparation_consensus(!failure));
+      if (failure) std::rethrow_exception(failure);
+      TORCH_CHECK(accepted,peer_error);
+    };
+    std::exception_ptr validation_error;
+    try {
+      TORCH_CHECK(can_prepare_point_to_point_edges(descriptions),
+                  "prepared point-to-point peer is outside the provider capabilities");
+      std::erase_if(remote_graph_endpoints_,[](const auto& endpoint) {return endpoint.expired();});
+      for (const auto& binding:remote_graph_endpoints_)
+        if (auto endpoint=binding.lock()) {
+          std::lock_guard access(endpoint->mutex);
+          TORCH_CHECK(endpoint->lease==RemotePointToPoint::Lease::idle,
+                      "cannot replace prepared point-to-point ranges while they are active");
+        }
+      edges.reserve(descriptions.size());
+      for (const auto& [source,destination,tag,bytes,type]:descriptions) {
+        if (context_->locations[source].host==context_->locations[destination].host) {
+          if (const auto local=context_->local_peer(source); local>=0)
+            edges.push_back({local,context_->local_peer(destination),tag,bytes,static_cast<uint64_t>(type)+1});
+        } else if (source==getRank() || destination==getRank()) {
+          TORCH_CHECK(remote.try_emplace(std::tuple(source,destination,tag),bytes,type).second,
+                      "duplicate prepared MPI point-to-point endpoint");
+          const auto sending=source==getRank();
+          const auto peer=sending ? destination : source;
+          endpoints.push_back({peer,tag,bytes,static_cast<uint64_t>(type)+1,sending});
+        }
       }
+    } catch (...) {
+      validation_error=std::current_exception();
     }
-    communicator_->prepare_point_to_point_edges(edges,graph_payloads);
-    if (remote_graph_edges_!=remote) {
-      remote_graph_edges_=std::move(remote);
+    agree_preparation(validation_error,"a peer rejected point-to-point preparation");
+    if (context_->mixed()) {
+      // A previous dynamic message must leave this private matching stream
+      // before both peers change the edge to its prepared representation.
+      context_->remote->drain();
+      struct TagLease {
+        DistributedContext& context;
+        int tag=context.reserve_tag();
+        ~TagLease() {context.release_tag(tag);}
+      } lease{*context_};
+      const bool matches=context_->remote->agree_user_endpoints(endpoints,lease.tag,graph_payloads);
+      const bool local=queue_->preparation_consensus(matches);
+      TORCH_CHECK(group_preparation_consensus(*context_,*queue_,local),
+                  "MPI point-to-point endpoint agreement failed");
+    }
+    std::exception_ptr local_error;
+    try {
+      communicator_->prepare_point_to_point_edges(edges,graph_payloads);
+    } catch (...) {
+      local_error=std::current_exception();
+    }
+    agree_preparation(local_error,"point-to-point preparation failed on another host");
+    if (remote_user_edges_!=remote || remote_graph_enabled_!=graph_payloads) {
+      remote_user_edges_=std::move(remote);
+      remote_graph_enabled_=graph_payloads;
       context_->point_to_point_generation.fetch_add(1,std::memory_order_release);
     }
   }
@@ -696,17 +750,13 @@ public:
       binding=communicator_->bind_point_to_point(local,tag,sending,bytes,static_cast<uint64_t>(type)+1);
     } else {
       const auto key=sending ? std::tuple(getRank(),peer,tag) : std::tuple(peer,getRank(),tag);
-      const auto found=remote_graph_edges_.find(key);
-      TORCH_CHECK(found!=remote_graph_edges_.end() && found->second==std::pair(bytes,type),
+      const auto found=remote_user_edges_.find(key);
+      TORCH_CHECK(remote_graph_enabled_ && found!=remote_user_edges_.end() &&
+                  found->second==std::pair(bytes,type),
                   "MPI point-to-point graph layout must be prepared before binding");
       remote=std::make_shared<RemotePointToPoint>();
       remote->owner=context_;
       remote->buffer=at::empty(shape,at::TensorOptions().dtype(type).device(at::kCPU));
-      const auto direction=sending ? PayloadDirection::send : PayloadDirection::receive;
-      TORCH_CHECK(!context_->progress->dedicated() ||
-          context_->remote->graph_payload_qualified(
-              {peer,bytes,direction,PayloadBacking::compute_staging,remote->buffer.data_ptr()}),
-          "MPI provider does not qualify the prepared point-to-point storage");
       remote->generation=context_->point_to_point_generation.load(std::memory_order_acquire);
       binding={remote->buffer.mutable_data_ptr(),remote->generation};
       remote_graph_endpoints_.push_back(remote);
@@ -729,8 +779,11 @@ public:
     return !group_preparation_consensus(*context_,*queue_,!queue_->provision_capacity(allow_growth));
   }
   bool preparation_consensus(bool success) {
+    return graph_preparation_consensus(0,success);
+  }
+  bool graph_preparation_consensus(uint64_t signature,bool success) {
     std::lock_guard lock(plans_mutex_);
-    return group_preparation_consensus(*context_,*queue_,queue_->preparation_consensus(success));
+    return group_preparation_consensus(*context_,*queue_,queue_->preparation_consensus(success,signature),signature);
   }
   void abort(){communicator_->abort();for(auto& p:exchanges_)p->buffer->abort();}
 };
@@ -834,6 +887,7 @@ void register_backend(py::module_& m) {
     .def_property_readonly("capacity_provider_id",&Backend::capacity_provider_id)
     .def("provision_capacity",&Backend::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())
     .def("preparation_consensus",&Backend::preparation_consensus,py::call_guard<py::gil_scoped_release>())
+    .def("graph_preparation_consensus",&Backend::graph_preparation_consensus,py::call_guard<py::gil_scoped_release>())
     .def("prepare_routed",[](Backend& b,const std::string& k,const std::vector<at::Tensor>& o,const std::vector<at::Tensor>& i,std::vector<int> modes){return b.prepare(k,o,i,{}, {},0,std::move(modes))->id;})
     .def("plan_key",[](Backend& b,const std::string& k,const std::vector<at::Tensor>& o,const std::vector<at::Tensor>& i){return b.plan_key(k,o,i);})
     .def("set_native_stage_cost",&Backend::set_native_stage_cost)
@@ -848,7 +902,8 @@ void register_backend(py::module_& m) {
          py::call_guard<py::gil_scoped_release>())
     .def("bind_point_to_point_graph",&Backend::bind_point_to_point_graph)
     .def("point_to_point",&Backend::point_to_point,py::call_guard<py::gil_scoped_release>())
-    .def("prepare_consumer",&Backend::prepare_consumer)
+    .def("prepare_consumer",&Backend::prepare_consumer,py::arg("source"),py::arg("output"),
+         py::arg("name"),py::arg("specs"),py::arg("read_passes")=0)
     .def("statistics",&Backend::statistics)
     .def("shutdown",&Backend::shutdown,py::call_guard<py::gil_scoped_release>())
     .def("abort",&Backend::abort)

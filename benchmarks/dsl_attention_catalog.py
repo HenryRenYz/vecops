@@ -84,7 +84,7 @@ def kernels(compiler, case, block_sizes):
     @T.template
     def dsl(Q: T.Tensor((M, D), dtype=QType), K: T.Tensor((N, D), dtype=QType),
             Value: T.Tensor((N, V), dtype=VType), O: T.Tensor((M, V), dtype=OType, access="output"),
-            Scratch: T.Tensor((W,), dtype="uint8", access="inout"), Info: T.Tensor((1,), dtype="int64", access="output"),
+            Scratch: T.Tensor((W,), dtype=T.uint8, access="inout"), Info: T.Tensor((1,), dtype=T.int64, access="output"),
             scale: float, repeat: int):
       for iteration in T.serial(repeat, unroll=1):
         for row in T.serial(0, M, 32, unroll=1):
@@ -92,8 +92,8 @@ def kernels(compiler, case, block_sizes):
           # AttentionBench fixes the native atom to BF16, independently of
           # memory dtype. Match its conversion before both matrix products.
           T.library.scaled_dot_product_attention(
-            T.cast(T.load(Q[row:end, :]), "bfloat16"), T.cast(T.load(K), "bfloat16"),
-            T.cast(T.load(Value), "bfloat16"), O[row:end, :],
+            T.cast(T.load(Q[row:end, :]), T.bfloat16), T.cast(T.load(K), T.bfloat16),
+            T.cast(T.load(Value), T.bfloat16), O[row:end, :],
             scale=scale, block_k=Block, probability_dtype="bfloat16", accuracy="fast")  # noqa: B023 -- T.template freezes captures now
         T.compiler_fence()
 
@@ -104,7 +104,7 @@ def kernels(compiler, case, block_sizes):
     @T.template(source=ROOT / "benchmarks/dsl_attention_reference.cpp")
     def cpp(Q: T.Tensor((M, D), dtype=QType), K: T.Tensor((N, D), dtype=QType),
             Value: T.Tensor((N, V), dtype=VType), O: T.Tensor((M, V), dtype=OType, access="output"),
-            Scratch: T.Tensor((W,), dtype="uint8", access="inout"), Info: T.Tensor((1,), dtype="int64", access="output"),
+            Scratch: T.Tensor((W,), dtype=T.uint8, access="inout"), Info: T.Tensor((1,), dtype=T.int64, access="output"),
             scale: float, repeat: int):
       Strategy  # noqa: B018,B023 -- T.template freezes source specialization now
 

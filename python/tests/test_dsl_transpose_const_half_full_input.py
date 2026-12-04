@@ -10,6 +10,7 @@ from pathlib import Path
 
 import arm_sme_asm_utils as asm_utils
 import numpy as np
+from dsl_test_utils import assert_snapshot_selected_loads
 import pytest
 import vecops
 import vecops.language as T
@@ -49,7 +50,7 @@ def template(
     C: T.Tensor(c_shape, c_strides, destination, access="output"),
   ):
     if batch:
-      for item in T.grid(4, parallel="require", schedule="static"):
+      for item in T.grid(4, schedule="static"):
         T.store(C[item], T.load(T.transpose(A[item]), dtype=compute), implementation="sme")
     else:
       value = T.load(T.transpose(A), dtype=compute)
@@ -154,17 +155,17 @@ def test_historical_capture_protects_full_input_path_with_original_snapshot_guar
   artifact = lower(template(source_pitch=source_pitch, output_pitch=output_pitch, capture=True))
   code = artifact.source
   aliases = re.findall(r"const bool (dsl_c_alias_\d+) = ([^\n]+);", code)
-  snapshots = re.findall(r"Buffer<float> (dsl_c_snapshot_\d+);", code)
+  snapshots = re.findall(r"auto (dsl_c_snapshot_\d+) = vecops_dsl::scratch<float>", code)
   assert len(aliases) == len(snapshots) == 2
   saved_alias, saved_snapshot = aliases[0][0], snapshots[0]
   output_alias, output_snapshot = aliases[1][0], snapshots[1]
   write = code.index("std::int64_t{42}")
-  renewal = code.index("Buffer<float> " + output_snapshot)
-  assert code.index(saved_snapshot + ".resize(") < write < renewal
+  renewal = code.index(f"auto {output_snapshot} = vecops_dsl::scratch<float>")
+  assert code.index(saved_snapshot + ".require(") < write < renewal
   assert f"({saved_alias}) ||" in aliases[1][1]
   copied = code[renewal : code.index(f"if ({output_alias}) /* overlapping operands */", renewal)]
   loads = [line for line in copied.splitlines() if "vecops::vec::load_convert(" in line]
-  assert loads and all(saved_snapshot + ".data()" in line and saved_alias + " ?" in line for line in loads)
+  assert_snapshot_selected_loads(code[:renewal], loads, saved_alias, saved_snapshot)
   assert code.index(f"if ({output_alias}) /* overlapping operands */") < code.index("/* library instruction program */")
   assert output_snapshot + ".data()" in code[code.index("/* overlapping operands */", renewal) :]
   assert_static_pairs(artifact, "sme.load", 16, source_pitch)
@@ -392,7 +393,6 @@ def arm_control(tmp_path):
 
 @pytest.mark.skipif(os.uname().machine.lower() not in {"aarch64", "arm64"}, reason="actual ARM unequal worker gate")
 def test_arm_native_named_full_input_unequal_worker_restore_and_stale_guard(tmp_path, arm_control, monkeypatch):
-  from vecops.language._compiler.cost.model import CostProfile
 
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
   assert vecops.cpu_thread_pool_capacity() >= 2, "exclusive worker allocation required"
@@ -404,7 +404,6 @@ def test_arm_native_named_full_input_unequal_worker_restore_and_stale_guard(tmp_
   compiler = make_compiler(jobs=4, output="quiet", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   options = {
     OUTPUT_OPTION: True,
-    "cost_profiles": (CostProfile("named-half-input-worker", policies=(("grid_worker_cycles", 0),)),),
   }
 
   def prepare(enabled):

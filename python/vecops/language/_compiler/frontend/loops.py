@@ -4,9 +4,9 @@
 
 import ast
 
+from ... import _dtype as DT
 from ...dsl import ExecutionLayout, Vector
 from .. import ir as I
-from ..dtypes import dtype_name
 
 
 class LoopsFrontend:
@@ -31,7 +31,7 @@ class LoopsFrontend:
     if any(not isinstance(t, ast.Name) for t in targets):
       self.error(node, "local iteration targets must be names")
     values = tuple(self.value(v, node) for v in values)
-    if any(not isinstance(v.type, I.ScalarType) or "int" not in v.type.dtype for v in values):
+    if any(not isinstance(v.type, I.ScalarType) or not v.type.dtype.is_integer for v in values):
       self.error(node, "local iteration bounds must be scalar integers")
     order = layout.order or tuple(range(len(values)))
     if sorted(order) != list(range(len(values))):
@@ -48,19 +48,19 @@ class LoopsFrontend:
     loops = []
     for axis in order:
       name = self.unique(targets[axis].id)
-      index = I.Expr(I.ScalarType("int64"), "local", data=name)
+      index = I.Expr(I.ScalarType(DT.int64), "local", data=name)
       step = I.literal(1)
       if axis == va:
         vector = layout.vector
-        dtype = dtype_name(vector.dtype)
+        dtype = vector.dtype
         step = (
           I.literal(vector.N)
           if vector.N is not None
-          else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype, vector.pow))
+          else I.Expr(I.ScalarType(DT.int64), "lanes", data=(dtype, vector.pow))
         )
         width = I.binary("min", step, I.binary("sub", values[axis], index))
         offset = I.binary("add", start, index) if kind == "simd" else index
-        typ = I.VectorType("int64", (width,), tag=I.VectorTag(vector.N, vector.pow, basis_dtype=dtype))
+        typ = I.VectorType(DT.int64, (width,), tag=I.VectorTag(vector.N, vector.pow, basis_dtype=dtype))
         self.env[targets[axis].id] = I.Expr(typ, "arange", (offset,))
       else:
         self.env[targets[axis].id] = index

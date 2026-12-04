@@ -105,7 +105,7 @@ def online_ab_template(scenario, original):
     annotations[name] for name in ("A", "B", "C", "D", "S", "SC", "SQ", "RQ", "RD", "W", "Z", "AP", "BP")
   )
   na, nb, acc = scenario.types[4:]
-  pa, pb, swap = scenario.pack_a, scenario.pack_b, T.Const(scenario.swap)
+  pa, pb = scenario.pack_a, scenario.pack_b
   format_ = packing_geometry(na)[0]
 
   @T.template
@@ -113,9 +113,9 @@ def online_ab_template(scenario, original):
     A: AT, B: BT, C: CT, D: DT, S: ST, SC: SCT, SQ: SQT, RQ: RQT, RD: RDT, W: WT, Z: ZT, AP: APT, BP: BPT, repeat: int
   ):
     for _iteration in T.serial(repeat, unroll=1):
-      a = T.packed(AP, (A.shape[0], A.shape[1]), side="A", format=format_) if pa else T.load(A, dtype=na)
-      b = T.packed(BP, (B.shape[0], B.shape[1]), side="B", format=format_) if pb else T.load(B, dtype=nb)
-      result = T.library.matmul((a, b), C, acc_dtype=acc, swap=swap, packing="AB")
+      a = T.packed_view(AP, (A.shape[0], A.shape[1]), side="A", format=format_) if pa else T.load(A, dtype=na)
+      b = T.packed_view(BP, (B.shape[0], B.shape[1]), side="B", format=format_) if pb else T.load(B, dtype=nb)
+      result = T.matmul(a, b, acc_dtype=acc, packing="AB")
       T.store(C, result)
       T.compiler_fence()
 
@@ -203,7 +203,7 @@ def probe_template():
   import vecops.language as T
 
   @T.template(source=ROOT / "benchmarks/dsl_matmul_projection_cache.cpp")
-  def probe(Information: T.Tensor((8,), dtype="int64", access="output")):
+  def probe(Information: T.Tensor((8,), dtype=T.int64, access="output")):
     pass
 
   return probe

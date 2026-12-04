@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Late owned-region proofs preserve lexical domains and guarded fallbacks."""
 
+import vecops.language as T
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -14,9 +15,9 @@ from vecops.language._compiler.backends.cpu.verification import verify_partition
 
 def geometry(*, delta=1, stride=1, step=1, width=2, dtype="int64", row=None):
   root = I.View(
-    "scratch", "float32", (I.literal(16), I.literal(8)), (I.literal(8), I.literal(stride)), I.literal(0), owned=True
+    "scratch", T.float32, (I.literal(16), I.literal(8)), (I.literal(8), I.literal(stride)), I.literal(0), owned=True
   )
-  row = row if row is not None else I.Expr(I.ScalarType(dtype), "local", data="i")
+  row = row if row is not None else I.Expr(I.ScalarType(T.DType(dtype)), "local", data="i")
 
   def view(start):
     region = I.ViewRegion(
@@ -41,7 +42,7 @@ def geometry(*, delta=1, stride=1, step=1, width=2, dtype="int64", row=None):
     )
 
   first, second = view(row), view(I.binary("add", row, I.literal(delta)))
-  value = I.Expr(I.TileType("float32", (I.literal(width),)), "literal", data=0.0)
+  value = I.Expr(I.TileType(T.float32, (I.literal(width),)), "literal", data=0.0)
   group = I.ElementwiseGroup((I.Store(first, value), I.Store(second, value)))
   return root, first, second, group
 
@@ -99,12 +100,12 @@ def test_signed_overflow_and_unknown_induction_are_not_affine_proofs():
   limit = (1 << 63) - 1
   assert not collect_partition_proofs(kernel(root, loop(I.Block([group]), limit - 1, limit)))
   unknown = I.For(
-    "i", I.literal(0), I.Expr(I.ScalarType("int64"), "raw", data="unknown_bound"), I.literal(1), I.Block([group])
+    "i", I.literal(0), I.Expr(I.ScalarType(T.int64), "raw", data="unknown_bound"), I.literal(1), I.Block([group])
   )
   assert not collect_partition_proofs(kernel(root, unknown))
 
 
-@pytest.mark.parametrize("step", [I.literal(0), I.Expr(I.ScalarType("int64"), "raw", data="unknown_step")])
+@pytest.mark.parametrize("step", [I.literal(0), I.Expr(I.ScalarType(T.int64), "raw", data="unknown_step")])
 def test_zero_or_unknown_loop_steps_do_not_establish_a_domain(step):
   root, _first, _second, group = geometry()
   statement = replace(loop(I.Block([group])), step=step)
@@ -120,7 +121,7 @@ def test_reverse_loop_uses_its_proven_signed_domain():
 def test_loop_writes_invalidate_captured_scalar_equalities():
   root, first, second, group = geometry()
   # The group reads i; writing its induction slot defeats the stable domain.
-  update = I.Assign("i", I.binary("add", I.Expr(I.ScalarType("int64"), "local", data="i"), I.literal(1)), False)
+  update = I.Assign("i", I.binary("add", I.Expr(I.ScalarType(T.int64), "local", data="i"), I.literal(1)), False)
   assert not collect_partition_proofs(kernel(root, loop(I.Block([update, group]))))
   safe = collect_partition_proofs(kernel(root, loop(I.Block([group]))))
   assert partition_key(group, first, second) in safe
@@ -128,7 +129,7 @@ def test_loop_writes_invalidate_captured_scalar_equalities():
 
 def test_opaque_scalar_operation_invalidates_the_domain():
   root, _first, _second, group = geometry()
-  opaque = I.Assign("opaque", I.Expr(I.ScalarType("int64"), "raw", data="mutate(i)"))
+  opaque = I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "raw", data="mutate(i)"))
   assert not collect_partition_proofs(kernel(root, loop(I.Block([opaque, group]))))
 
 
@@ -136,7 +137,7 @@ def test_only_required_validated_abi_dimensions_supply_entry_facts():
   from vecops.language.expr import Dynamic
   from vecops.language.types import TensorType
 
-  raw = I.Expr(I.ScalarType("int64"), "raw", data="B.size(0)")
+  raw = I.Expr(I.ScalarType(T.int64), "raw", data="B.size(0)")
   root, first, second, group = geometry(row=raw)
   ir = kernel(root, group)
   annotation = TensorType((Dynamic(lower=0, upper=7, name="K"),), (1,), "float32")
@@ -171,7 +172,7 @@ def test_partition_verifier_rejects_detached_or_incomplete_certificates():
 
 def test_allocation_metadata_is_not_reinterpreted_after_a_dependency_write():
   root, first, second, group = geometry()
-  count = I.Expr(I.ScalarType("int64"), "local", data="count")
+  count = I.Expr(I.ScalarType(T.int64), "local", data="count")
   changed_root = replace(root, shape=(count, root.shape[1]))
   stores = tuple(
     replace(
@@ -287,18 +288,18 @@ def test_different_abi_arguments_may_alias_and_unknown_extent_keeps_guard():
   ir, _external = external_kernel(I.ElementwiseGroup((group.stores[0], changed)))
   ir.parameters["other"] = ir.parameters["scratch"]
   assert not collect_partition_proofs(ir)
-  unknown = I.Expr(I.ScalarType("int64"), "raw", data="scratch.size(0)")
+  unknown = I.Expr(I.ScalarType(T.int64), "raw", data="scratch.size(0)")
   changed = replace(group.stores[0], destination=replace(first, shape=(unknown,)))
   ir, _external = external_kernel(I.ElementwiseGroup((changed, group.stores[1])))
   assert not collect_partition_proofs(ir)
 
 
 @pytest.mark.parametrize(
-  "metadata", [I.Block([]), object(), {"captured": I.Expr(I.ScalarType("int64"), "raw", data="mutate()")}]
+  "metadata", [I.Block([]), object(), {"captured": I.Expr(I.ScalarType(T.int64), "raw", data="mutate()")}]
 )
 def test_opaque_or_effectful_owned_offset_metadata_cannot_prove_abi_separation(metadata):
   _root, first, _second, group = geometry()
-  offset = I.Expr(I.ScalarType("int64"), "add", (I.literal(0), I.literal(0)), metadata)
+  offset = I.Expr(I.ScalarType(T.int64), "add", (I.literal(0), I.literal(0)), metadata)
   changed = replace(group.stores[0], destination=replace(first, offset=offset))
   ir, _external = external_kernel(I.ElementwiseGroup((changed, group.stores[1])))
   assert not collect_partition_proofs(ir)
@@ -310,9 +311,9 @@ def test_expression_subclasses_and_argument_cycles_are_not_geometry_proofs():
   class ExtendedExpr(I.Expr):
     pass
 
-  value = ExtendedExpr(I.ScalarType("int64"), "literal", data=1)
+  value = ExtendedExpr(I.ScalarType(T.int64), "literal", data=1)
   assert not _Scope({}).safe(value)
-  value = I.Expr(I.ScalarType("int64"), "add", (I.literal(0), I.literal(1)))
+  value = I.Expr(I.ScalarType(T.int64), "add", (I.literal(0), I.literal(1)))
   object.__setattr__(value, "args", (I.literal(0), value))
   assert not _Scope({}).safe(value)
 
@@ -320,13 +321,13 @@ def test_expression_subclasses_and_argument_cycles_are_not_geometry_proofs():
 def test_shared_walker_observes_prewrite_scope_after_opaque_invalidation():
   from vecops.language._compiler.backends.cpu.partitions import walk_lexical_scopes
 
-  x = I.Expr(I.ScalarType("int64"), "local", data="x")
+  x = I.Expr(I.ScalarType(T.int64), "local", data="x")
   ir = I.KernelIR(
     I.Block(
       [
         I.Assign("x", I.literal(3)),
         I.Assign("copy", x),
-        I.Assign("opaque", I.Expr(I.ScalarType("int64"), "raw", data="mutate()")),
+        I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "raw", data="mutate()")),
         I.Assign("after", x),
       ]
     ),

@@ -120,9 +120,8 @@ def assert_closed_store_consumers(prepared, source, records, *, efficient=False,
       assert plan.state.type.dtype == value.type.dtype
       assert record["result"] == record["resize_result"]
       scalable, width = record["requested_geometry"]
-      from vecops.language._compiler.dtypes import ELEMENT_BYTES
 
-      lanes = (record["native_bits"] // (8 * ELEMENT_BYTES[value.type.dtype])) * (1 << width) if scalable else width
+      lanes = (record["native_bits"] // (value.type.dtype.bits)) * (1 << width) if scalable else width
       assert lanes > piece.lanes
       assert "vecops::vec::concat(" in record["emitted"] or "vecops::vec::bitcast(" in record["emitted"]
       assert f"< {piece.lanes} ?" in record["emitted"]

@@ -6,9 +6,32 @@ from dataclasses import fields, is_dataclass, replace
 
 from ... import ir as I
 from ...analysis.loops import trivial_true
-from ...ir.traversal import children
+from ...ir.traversal import children, walk_unique
 from ...operations import Trait
 from ..manager import register_pass
+
+
+def guarded_indirect_fill(loop, catalog):
+  """Recognize a small scalar loop whose conditional write address is loaded."""
+  memory_values = set()
+
+  def memory_dependent(expression):
+    return any(
+      catalog.has(value, Trait.MEMORY_READ)
+      or catalog.has(value, Trait.REFERENCE) and value.data in memory_values
+      for value in walk_unique(expression)
+    )
+
+  for statement in loop.body.statements:
+    if isinstance(statement, I.Assign) and statement.declare:
+      if memory_dependent(statement.value):
+        memory_values.add(statement.target)
+    elif isinstance(statement, I.If) and not statement.otherwise.statements and memory_dependent(statement.condition):
+      for effect in statement.body.statements:
+        if (isinstance(effect, I.Store) and not effect.destination.shape and I.constant(effect.value) is not None
+            and memory_dependent(effect.destination.offset)):
+          return True
+  return False
 
 
 @register_pass("unroll-serial", after=("fuse-elementwise",))
@@ -31,6 +54,12 @@ def unroll_serial(ir, context):
         for s in operations
       )
       if not safe:
+        if statement.kind == "serial" and not statement.explicit_unroll and guarded_indirect_fill(
+          statement, context.environment.operations
+        ):
+          # Keep the small guarded address loop intact. Neither addresses
+          # nor later input reads are known to be independent of its writes.
+          block.statements[index] = replace(statement, unroll=1)
         ir.diagnostics.append("serial unroll retained ordered loop: control or loop-carried/effect dependency")
         continue
       targets = {s.target for s in operations if isinstance(s, I.Assign)}

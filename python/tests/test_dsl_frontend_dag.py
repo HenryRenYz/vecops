@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Capture/state membership checks are linear in shared expression DAG size."""
 
+import vecops.language as T
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.frontend.parser import Frontend
 from vecops.language._compiler.ir.traversal import walk, walk_unique
@@ -40,8 +41,8 @@ def shared_dag(leaf, depth=28):
 
 def test_freeze_preserves_shared_edges_and_captures_once_per_assignment():
   parser = frontend()
-  scalar = I.Expr(I.ScalarType("float32"), "local", data="scale")
-  typ = I.TileType("float32", (I.literal(37),))
+  scalar = I.Expr(I.ScalarType(T.float32), "local", data="scale")
+  typ = I.TileType(T.float32, (I.literal(37),))
   graph = shared_dag(I.Expr(typ, "fill", (scalar,)))
   first = parser.freeze_tile(graph)
   assert len(parser.block.statements) == 1
@@ -60,7 +61,7 @@ def test_freeze_preserves_shared_edges_and_captures_once_per_assignment():
 
 def test_state_membership_without_state_does_not_expand_the_shared_dag():
   parser = frontend()
-  typ = I.TileType("float32", (I.literal(37),))
+  typ = I.TileType(T.float32, (I.literal(37),))
   graph = shared_dag(I.Expr(typ, "fill", (I.literal(1),)))
   assert parser.snapshot_state(graph) is graph
   assert not parser.block.statements
@@ -69,7 +70,7 @@ def test_state_membership_without_state_does_not_expand_the_shared_dag():
 
 def test_state_membership_still_creates_an_independent_snapshot():
   parser = frontend()
-  typ = I.TileType("float32", (I.literal(37),))
+  typ = I.TileType(T.float32, (I.literal(37),))
   state = I.TileState("carried", typ)
   graph = shared_dag(I.Expr(typ, "state_ref", data=state))
   snapshot = parser.snapshot_state(graph)
@@ -81,7 +82,7 @@ def test_state_membership_still_creates_an_independent_snapshot():
 def test_unique_expression_walk_does_not_change_occurrence_walk_or_metadata_scope():
   leaf = I.literal(3)
   shape = I.literal(7)
-  typ = I.TileType("float32", (shape,))
+  typ = I.TileType(T.float32, (shape,))
   fill = I.Expr(typ, "fill", (leaf,))
   graph = I.Expr(typ, "add", (fill, fill))
   assert list(walk(graph)) == [graph, fill, leaf, fill, leaf]
@@ -100,8 +101,8 @@ def test_memory_dependency_identity_walk_preserves_distinct_equal_loads(monkeypa
   catalog = MemoryCatalog()
   monkeypatch.setattr(kernel, "operation_snapshot", lambda: catalog)
   shape = (I.literal(37),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
-  first = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
+  first = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   second = I.Expr(first.type, "load", data=view)
   small = I.Expr(first.type, "add", (first, first))
   assert list(I.loads(small)) == [first, first]

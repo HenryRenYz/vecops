@@ -12,6 +12,7 @@ class LoweredArtifact:
   lowered: object
   source: str
   backend_ir: object | None = None
+  translation_units: tuple[tuple[str, str], ...] = ()
 
 
 class Backend(Protocol):

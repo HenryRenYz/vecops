@@ -13,15 +13,15 @@ from vecops.language._compiler import ir as I
 from vecops.language._compiler.environment import freeze
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._compiler.ir.traversal import nodes
-from vecops.language._compiler.passes.kernel.matmul import orient_matmul
+from vecops.language._compiler.backends.cpu.matrix_orientation import orient_matmul
 
 
 def template(m, n, k, at, bt, ct):
   @T.template
-  def kernel(A: T.Tensor((m, k), (1, m) if at else (k, 1), "bfloat16"),
-             B: T.Tensor((k, n), (1, k) if bt else (n, 1), "bfloat16"),
-             C: T.Tensor((m, n), (1, m) if ct else (n, 1), "float32", access="output")):
-    T.library.matmul((A, B), C)
+  def kernel(A: T.Tensor((m, k), (1, m) if at else (k, 1), T.bfloat16),
+             B: T.Tensor((k, n), (1, k) if bt else (n, 1), T.bfloat16),
+             C: T.Tensor((m, n), (1, m) if ct else (n, 1), T.float32, access="output")):
+    T.store(C, T.matmul(A, B))
   return kernel
 
 
@@ -60,10 +60,10 @@ def test_native_amx_orientation_rectangular_provenance(ct, tmp_path):
 
 def test_column_orientation_promotes_rank_one_bias_provenance(tmp_path):
   @T.template
-  def kernel(A: T.Tensor((17, 3), dtype="float32"), B: T.Tensor((3, 19), dtype="float32"),
-             Bias: T.Tensor((2, 19), dtype="float32"),
-             C: T.Tensor((17, 19), (1, 17), "float32", access="output")):
-    product = T.library.matmul((A, B), C, implementation="vector")
+  def kernel(A: T.Tensor((17, 3), dtype=T.float32), B: T.Tensor((3, 19), dtype=T.float32),
+             Bias: T.Tensor((2, 19), dtype=T.float32),
+             C: T.Tensor((17, 19), (1, 17), T.float32, access="output")):
+    product = T.matmul(A, B, implementation="vector")
     T.store(C, product + T.load(Bias[1, :]))
 
   compiled = T.compile(kernel, compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"))

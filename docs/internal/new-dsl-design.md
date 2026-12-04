@@ -937,9 +937,9 @@ conda run --no-capture-output -n af3 python benchmarks/dsl_transpose_cross.py \
 
 ## 矩阵乘与跨 helper 融合（实现阶段）
 
-公开入口为 `T.dot((A, B), output, acc=None)`；A 的逻辑形状是 M×K，B 是
-K×N。另提供无输出参数的纯表达式 `T.dot(A, B)`，方便连接下一个乘法。
-`T.library.matmul` 在 dot 上增加缓存分块、自动 packing、输出朝向派发；
+公开入口 `T.dot(A, B, acc=None)` 返回乘积值。A 的逻辑形状是 M×K，B 是
+K×N。结果可以连接下一个乘法，也可以通过 `T.store(output, value)` 写入。
+`T.matmul` 在 dot 上增加缓存分块、自动 packing、输出朝向派发；
 dot 自身只负责 tile 内核和必要的指令格式 staging，不自动进行缓存 packing。
 原有 C++ 算子没有成为 DSL 的黑盒实现，生成代码使用公开 vec/AMX/SME 原语。
 
@@ -1609,74 +1609,40 @@ L2 事件采样文件为 `unrestricted-l2-before.data` /
 中间 `unrestricted-candidate-*` / `unrestricted-final-catalog-*`
 属于未加 M gate 的实验阶段，不作为最终报告。
 
-## CPU grid 调度实现（2026-10-03）
-
-### 接口与编译器边界
+## CPU Grid 调度实现
 
 ```python
 @T.template
 def rows(A: T.Tensor((M, N), dtype="float32"),
          C: T.Tensor((M, N), dtype="float32", access="output")):
-    for row in T.grid(M, schedule="auto", chunk=1, parallel="auto"):
+    for row in T.grid(M):
         T.store(C[row, :], T.softmax(T.load(A[row, :])))
 
 with vecops.cpu_thread_limit(8):
     kernel(a, out)
 ```
 
-`grid` 仍然表示逻辑 program 集合，不表示线程数，更不创建进程。
-`auto/static` 使用连续、均衡的静态分配；`dynamic` 使用原子游标领取
-`chunk` 个 program。chunk 为编译期正整数。program 内部不被调度器
-拆分，尾波不能凭调度消失。`parallel="serial"` 保持字典序，
-`"require"` 要求并行安全证明/运行时 guard 成立，不要求至少两个线程；
-小任务和嵌套调用仍可以串行。
+Grid 是无序的逻辑 program 域。有效 worker 数为 program 数、调用预算和
+执行器可用容量三者的最小值。静态均衡分配是默认行为。选择
+`schedule="dynamic"` 时按正整数 `chunk` 领取任务。任务之间需要有序
+访问时使用 `T.serial`。多维 Grid 可以表达矩形任务域。
 
 | 模块 | 职责 |
 | --- | --- |
-| `frontend/parser.py`、`ir/kernel.py` | 独立 Grid IR；ViewRegion 保存逻辑根坐标，不改变地址生成 |
-| `backends/cpu/grid.py`、`grid_pass.py` | 注册的 ownership、cost、region planning；与 C++ 打印分离 |
-| `backends/cpu/cpp/grid.py` | 已规划 grid、worker-private scratch、运行时 guard 和条件屏障的生成 |
-| `execution/Grid.h` | 线程数选择、static/dynamic 分发、resident-team 与 logical-lane 接口 |
-| `runtime/CallAbi.h`、`NativeThreadPool.cpp` | 可选 team ABI、同步调用、异常取消、预算和持久 worker |
+| `frontend/parser.py`、`ir/kernel.py` | 解析域、静态或动态调度、动态领任务粒度 |
+| `backends/cpu/grid.py`、`grid_pass.py` | 汇总阶段读写，选择 team 合并及任务合组 |
+| `backends/cpu/cpp/grid.py` | 生成派发、任务内的别名数据路径和阶段同步 |
+| `execution/Grid.h` | 在执行器上实现静态、动态派发与常驻 team |
+| `runtime/CallAbi.h`、`NativeThreadPool.cpp` | 提供 worker 预算、同步提交、取消和常驻 worker |
 
-调度代价来自集中的默认/处理器 cost profile，而不是在 printer 中新增
-expensive 操作列表。按 native word 估计向量吞吐、规约生产者/累加工作，
-标量 epilogue 每 program 只计一次，dot 计入 MAC 工作。选择 P 时比较
-`ceil(Q/P) * program_cost + P * worker_overhead`，并受 Q、调用预算、
-环境容量限制。依赖链启动成本不乘整个向量长度。该模型是启发式，
-尚不包含精确带宽饱和、NUMA、所有内层循环迭代数或动态分支概率。
+内核作者保证单个 Grid 中的任务相互独立。视图和别名证明仍服务于任务内
+历史 load、snapshot 和数据访问优化。任务可以私有分配 workspace，由
+各 worker 在其任务之间复用。
 
-### 安全性、共享并行域和同步
-
-ownership pass 要求写入沿 program 坐标形成可分离、不重叠的分区；
-同一根 storage 的读必须限制在本 program 的分区中。普通 slice、
-transpose 和整数索引保留根坐标；无法表示的视图变换、共享可变标量、
-未知副作用或硬件裸指令导致串行回退。重复切割已裁剪的轴也保守丢弃
-证明。临时分配、packing 和规约 materialization 为 worker 私有，
-跨本 worker 的 programs 复用容量。
-
-不能凭不同参数名推断 no-alias：运行时检查根张量布局无重叠、跨参数
-span 不相交以及分区边界。转置/负 stride 输出可以通过布局检查。
-guard 失败回到有序路径，require 模式报错。ownership 的 base/width
-不能依赖 program 内存读取、规约或内层 loop 状态，以免 guard 在
-region 外引用未定义变量/旧数据。
-
-`cpu_grid_regions` 支持：
-
-- `individual`：每个 grid 独立同步提交，作为基线/调试模式。
-- `adjacent`：连续的安全 grid 共用一个 resident team。
-- `template`：还可跨越短的纯标量声明，由 worker 0 执行并发布。
-- `auto`：目前采用 template-safe 策略；不是无条件将整个内核并行化。
-
-无法安全搬移的控制流/副作用结束 region。后续 grid 的调度元数据不能
-依赖中间或更早 single-worker phase 新定义的标量，也不能提前读取内存
-或计算规约结果。尤其不能把后续 grid 中读取前一个 grid 输出的任务数
-提前到 region 入口。此类情况拆回独立 regions。
-
-region 内按 RAW/WAR/WAW 根效果和运行时跨参数 alias 决定屏障：独立
-阶段不插入屏障；确定发生的屏障清空已完成阶段的 pending effects；
-条件屏障仍保留未必已完成的 effects。scalar phase 前同步、后发布。
-同根但同 static owner 的依赖暂未消除屏障，以保留保守正确性。
+连续 Grid 可以共用 resident team。已知的读写效果和运行时地址区间决定
+阶段之间是否插入 RAW、WAR、WAW 屏障。不能提升的元数据或未知作用会
+结束 region，各 Grid 分别派发。短纯标量阶段由 worker 0 计算和发布。
+需要正好观察前一 Grid 写入的任务域时，在前一阶段 join 后求值。
 
 ### C++ ABI 和运行时
 
@@ -2561,6 +2527,13 @@ loops remain illegal. Unknown nonlinear intervals or lost root provenance
 are diagnosed conservatively. This is a deliberately limited executable
 foundation, not a claim that arbitrary DSL control can run in streaming mode.
 
+The preflight planner imports integer facts from the enclosing lexical scope.
+A runtime loop step contributes an induction range when its direction and
+final increment are provably safe. Code generation reuses those facts to
+share representable, nonthrowing geometry across checks at the same
+instruction region. Metadata that can trap stays in its original guarded
+evaluation path.
+
 Raw `T.sme.load_hor/ver(tile, index, view)` and `store_hor/ver` expose direct
 bit-preserving memory/ZA slice instructions. `T.sme.transpose_tile` implements
 the word-sized same-dtype algorithm in DSL: load all rows, then drain columns.
@@ -2633,13 +2606,11 @@ boundary reinterprets one physical SVE word without changing logical bytes.
 This does not alter the separately measured automatic-transpose register
 programs, which retain their own placement policy.
 
-The dynamic AMX cache decision is shared before family dispatch, reducing one
-transformed-input generated source from 23.46 MB to 14.07 MB. This is a code-size
-result, not accepted performance evidence. It is currently gated by
-`cpu_amx_shared_cache_dispatch=True`; the default retains the original policy.
-In particular, automatic B-packing
-and partial-panel family selection still need large and slim-matrix paired
-measurements. Native FP16 Matmul's public C++ reference requires AMX-FP16;
+An earlier experimental shared AMX cache decision reduced one transformed-input
+source from 23.46 MB to 14.07 MB. Its switch and alternate driver have been
+retired. Automatic B-packing and partial-panel family selection require
+paired measurements across large and slim shapes. Native FP16 Matmul's public
+C++ reference requires AMX-FP16;
 Sapphire Rapids supplies only the DSL vector fallback for that dtype. Paired
 benchmarks fail early for unsupported reference kinds rather than substitute
 BF16 or silently report an incomplete catalog.

@@ -58,7 +58,7 @@ def _strided_template(dtype, output, *, transformed=False):
     C: T.Tensor((M, N), (C0, C1), output, access="output"),
   ):
     a = T.cast(T.load(A) * 0.5 + 0.125, dtype) if transformed else T.load(A)
-    value = T.dot((a, T.load(B)), C, acc=T.load(D), implementation="sme")
+    value = T.dot(a, T.load(B), acc=T.load(D), implementation="sme")
     T.store(C, T.cast(T.max(value * 0.5 + 0.125, 0), output))
 
   return kernel
@@ -102,7 +102,7 @@ def _strided_wrapper(source, dtype, output, *, transformed):
     ("C", "cp", output, ("m", "n"), ("c0", "c1")),
   ):
     definitions.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[element]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(element)]}*>({pointer}),"
       f"vecops::tensor::make_shape(vecops::meta::Any{{{shape[0]}}},vecops::meta::Any{{{shape[1]}}}),"
       f"vecops::tensor::make_strides(vecops::meta::Any{{{stride[0]}}},vecops::meta::Any{{{stride[1]}}}));"
     )

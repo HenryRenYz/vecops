@@ -138,14 +138,14 @@ def test_explicit_four_fold_keeps_one_traversal_above_default_fusion_limit(vary_
 
   groups = [fold for fold in folds(artifact.kernel.body) if fold.explicit_tuple]
   assert groups and all(len(fold.assignments) == 4 for fold in groups)
-  assert "std::tuple<float, float, float, float>" in artifact.source
+  assert "std::tuple<float, float, float, float>" not in artifact.source
 
 
 def test_shared_grouped_operands_are_loaded_once_per_full_vector_iteration():
   from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
   source = CPUBackend().lower(template("bf16", False).ir, (), target="AVX512").source
-  group = source.index("std::tuple<float, float, float, float>")
+  group = source.index("/* reduction region: no capture boundary */")
   start = source.index("/* full vector groups */ {", group) + len("/* full vector groups */ ")
   depth, end = 1, start + 1
   while depth:

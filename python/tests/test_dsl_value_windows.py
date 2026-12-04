@@ -18,7 +18,7 @@ def activation(source):
 
 def rectangle_template():
   @T.template
-  def kernel(A: T.Tensor((13, 19), dtype="float32"), C: T.Tensor((9, 12), dtype="float16", access="output")):
+  def kernel(A: T.Tensor((13, 19), dtype=T.float32), C: T.Tensor((9, 12), dtype=T.float16, access="output")):
     T.store(C, activation(A)[2:11, 3:15])
 
   return kernel
@@ -27,8 +27,8 @@ def rectangle_template():
 def captured_template():
   @T.template
   def kernel(
-    A: T.Tensor((13, 19), dtype="float32"),
-    C: T.Tensor((4, 12), dtype="float32", access="output"),
+    A: T.Tensor((13, 19), dtype=T.float32),
+    C: T.Tensor((4, 12), dtype=T.float32, access="output"),
     begin: int,
   ):
     row = begin
@@ -42,8 +42,8 @@ def captured_template():
 def row_template(*, strided_output=False):
   @T.template
   def kernel(
-    A: T.Tensor((13, 19), dtype="float32"),
-    C: T.Tensor((13, 12), (19, 1) if strided_output else None, "float32", access="output"),
+    A: T.Tensor((13, 19), dtype=T.float32),
+    C: T.Tensor((13, 12), (19, 1) if strided_output else None, T.float32, access="output"),
   ):
     value = activation(A)
     for row in T.serial(13):
@@ -76,11 +76,11 @@ def test_value_windows_interpret_and_vectorize(factory):
 
 def test_value_window_rejects_stepped_or_scalar_only_geometry():
   @T.template
-  def stepped(A: T.Tensor((8,), dtype="float32"), C: T.Tensor((4,), dtype="float32", access="output")):
+  def stepped(A: T.Tensor((8,), dtype=T.float32), C: T.Tensor((4,), dtype=T.float32, access="output")):
     T.store(C, T.load(A)[::2])
 
   @T.template
-  def scalar(A: T.Tensor((8,), dtype="float32")):
+  def scalar(A: T.Tensor((8,), dtype=T.float32)):
     T.load(A)[0]
 
   with pytest.raises(TypeError, match="unit slice"):
@@ -114,11 +114,11 @@ def test_native_value_windows(factory, tmp_path):
 def test_native_value_window_keeps_read_before_write_and_output_alias(tmp_path):
   @T.template
   def historical(
-    A: T.Tensor((13, 19), dtype="float32", access="inout"),
-    C: T.Tensor((9, 12), dtype="float32", access="output"),
+    A: T.Tensor((13, 19), dtype=T.float32, access="inout"),
+    C: T.Tensor((9, 12), dtype=T.float32, access="output"),
   ):
     part = activation(A)[2:11, 3:15]
-    T.store(A, T.full((13, 19), 99, dtype="float32"))
+    T.store(A, T.full((13, 19), 99, dtype=T.float32))
     T.store(C, part)
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
@@ -142,14 +142,14 @@ def test_native_value_window_keeps_read_before_write_and_output_alias(tmp_path):
 def test_native_window_created_after_write_projects_original_capture(scalar, tmp_path):
   @T.template
   def historical(
-    A: T.Tensor((13, 19), dtype="float32", access="inout"),
-    C: T.Tensor((1, 12), dtype="float32", access="output"),
+    A: T.Tensor((13, 19), dtype=T.float32, access="inout"),
+    C: T.Tensor((1, 12), dtype=T.float32, access="output"),
   ):
     original = T.load(A)
-    T.store(A, T.full((13, 19), 99, dtype="float32"))
+    T.store(A, T.full((13, 19), 99, dtype=T.float32))
     if scalar:
-      old = T.element_at(T.cast(T.expand_dims(original[3, 3:15], 0), "float16"), (0, 2))
-      T.store(C, T.full((1, 12), old, dtype="float32"))
+      old = T.element_at(T.cast(T.expand_dims(original[3, 3:15], 0), T.float16), (0, 2))
+      T.store(C, T.full((1, 12), old, dtype=T.float32))
     else:
       T.store(C, T.expand_dims(original[3, 3:15], 0))
 

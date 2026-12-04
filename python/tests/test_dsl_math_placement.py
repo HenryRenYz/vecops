@@ -33,11 +33,11 @@ def ordinary_template(dtype="float32"):
 def dot_template():
   @T.template
   def kernel(
-    A: T.Tensor((25, 32), dtype="bfloat16"),
-    B: T.Tensor((32, 41), (1, 32), "bfloat16"),
-    C: T.Tensor((25, 41), dtype="float32", access="output"),
+    A: T.Tensor((25, 32), dtype=T.bfloat16),
+    B: T.Tensor((32, 41), (1, 32), T.bfloat16),
+    C: T.Tensor((25, 41), dtype=T.float32, access="output"),
   ):
-    T.dot((A, B), C)
+    T.store(C, T.dot(A, B))
 
   return kernel
 
@@ -111,7 +111,7 @@ def test_real_cross_ordinary_math_has_outlined_special_helpers(tmp_path, dtype, 
     pytest.skip("set ARM cross compiler/sysroot for actual code generation")
   source = lower(ordinary_template(dtype), vl=vl, svl=svl).source
   assert POLICY not in source
-  element = CPP_TYPES[dtype]
+  element = CPP_TYPES[T.DType(dtype)]
   wrapper = "\n".join(
     (
       source,

@@ -11,7 +11,6 @@ import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, assert_source_algorithms_lowered, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.dtypes import ELEMENT_BYTES
 from vecops.language._compiler.ir.traversal import walk_unique
 from vecops.language._debug.interpreter import Interpreter
 from vecops.language._library.sme_matmul import direct_dot
@@ -27,7 +26,7 @@ def template(dtype="float32", *, dot=False):
     C: T.Tensor((m, n), (T.dynamic(), 1), dtype, access="output"),
   ):
     if dot:
-      T.dot((A, B), C, implementation="sme")
+      T.store(C, T.dot(A, B, implementation="sme"))
     else:
       direct_dot(A, B, C)
 
@@ -74,7 +73,7 @@ def test_source_za_preflight_accepts_clipped_and_empty_tiles(dtype):
 
       def value(self, expression):
         if isinstance(expression, I.Expr) and expression.op == "streaming_lanes":
-          return self.native_bytes // ELEMENT_BYTES[expression.data]
+          return self.native_bytes // T.DType(expression.data).itemsize
         return super().value(expression)
 
     for m, n, k in ((0, 19, 17), (19, 0, 17), (7, 19, 0), (1, 1, 17), (7, 19, 17), (33, 65, 31)):

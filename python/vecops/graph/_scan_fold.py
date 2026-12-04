@@ -105,8 +105,7 @@ def fold(graph, markers, cuts, invocation_inputs):
     if (len(rows) > 2 and len(last) > len(first)
         and all(_is_resident_candidate(node) for node in first)
         and all(len(row) == len(first) for row in rows[1:-1])
-        and any(node.kind() in {"aten::empty", "aten::empty_like", "aten::empty_strided"}
-                for node in last)):
+        and any(node.hasAttribute("vecops_unplanned_factory") for node in last)):
       count, reason = fold(graph, markers, cuts[:-1], invocation_inputs)
       if count:
         return count, "final iteration retains its output allocations"

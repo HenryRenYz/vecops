@@ -7,6 +7,7 @@ import builtins
 import re
 import sys
 
+from ... import _dtype as DT
 from ..._debug.options import PrintTarget
 from ..._debug.session import current_session
 from .. import ir as I
@@ -64,7 +65,7 @@ class PrintFrontend:
     if not isinstance(destination, PrintTarget):
       self.error(node, "kernel print file must be T.stdout/T.stderr or None, not a Python file object")
     flush = self.value(kwargs.get("flush", False), node)
-    if not isinstance(flush.type, I.ScalarType) or flush.type.dtype != "bool":
+    if not isinstance(flush.type, I.ScalarType) or flush.type.dtype != DT.bool_:
       self.error(node, "print flush must be boolean")
 
     def constant(value):

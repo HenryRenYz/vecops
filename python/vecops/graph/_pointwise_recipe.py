@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Relocatable pointwise lowering decisions; native bindings remain local."""
 import hashlib
-import os
+from ._torch_effects import EFFECTS_VERSION
 
 
 def _policy(parallelism, vector_token, borrow_outputs, native_donation, registry):
   from vecops._identity import implementation_identity
   from vecops.language._compiler.environment import registry_fingerprint
-  return (parallelism, vector_token, borrow_outputs, native_donation,
-          os.environ.get('VECOPS_GRAPH_SHORT_REDUCTION', '1'),
-          os.environ.get('VECOPS_GRAPH_INTEGER_SCALARS', '1'), implementation_identity(),
+  return (EFFECTS_VERSION, parallelism, vector_token, borrow_outputs, native_donation, implementation_identity(),
           registry_fingerprint() if registry is None else registry)
 
 
@@ -39,7 +37,8 @@ def contract(tape, execution, parallelism, vector_token, borrow_outputs, native_
   # Tape ordinals are significant. Tensor table insertion order is not, and
   # the persistent JSON envelope may sort those keys when saving a template.
   tensors=[(key,x.metadata.shape,x.metadata.strides,x.metadata.dtype,x.metadata.device,
-            x.metadata.layout,x.storage_id,x.escapes)for key,x in sorted(execution.tensors.items())]
+            x.metadata.layout,x.metadata.storage_offset,x.storage_id,x.escapes)
+           for key,x in sorted(execution.tensors.items())]
   return hashlib.sha256(repr((2, instructions, tensors, *policy)).encode()).hexdigest()
 
 

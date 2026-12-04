@@ -7,8 +7,8 @@ import math
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
-from ...dtypes import ELEMENT_BYTES
 from ...operations import Trait
 from ...passes.manager import register_pass
 
@@ -62,9 +62,8 @@ def closed_fixed_lanes(state, statements, programs, environment):
       and typ.tag.domain == "simd"
       and len(typ.shape) == 1
       and I.constant(typ.shape[0]) == typ.tag.N
-      and typ.dtype in ELEMENT_BYTES
-      and typ.tag.basis_dtype in ELEMENT_BYTES
-      and typ.tag.N * ELEMENT_BYTES[typ.dtype] <= limit
+      and typ.tag.basis_dtype is not None
+      and typ.tag.N * typ.dtype.itemsize <= limit
     )
 
   typ = state.type
@@ -111,7 +110,7 @@ def closed_fixed_lanes(state, statements, programs, environment):
         if len(expression.args) != 1:
           return None
         source = expression.args[0].type
-        if source.tag.N * ELEMENT_BYTES[source.dtype] != expression.type.tag.N * ELEMENT_BYTES[expression.type.dtype]:
+        if source.tag.N * source.dtype.itemsize != expression.type.tag.N * expression.type.dtype.itemsize:
           return None
   return typ.tag.N
 
@@ -121,15 +120,15 @@ def state_view(state):
   strides = [I.literal(1)] * len(shape)
   for axis in reversed(range(len(shape) - 1)):
     strides[axis] = I.binary("mul", strides[axis + 1], shape[axis + 1])
-  dtype = "uint8" if state.type.mask else state.type.dtype
+  dtype = DT.uint8 if state.type.mask else state.type.dtype
   return I.View(state.name, dtype, shape, tuple(strides), I.literal(0), owned=True)
 
 
 def stored_value(state, value):
   if not state.type.mask:
     return value
-  typ = I.TileType("uint8", state.type.shape)
-  return I.Expr(typ, "where", (value, I.literal(1, "uint8"), I.literal(0, "uint8")))
+  typ = I.TileType(DT.uint8, state.type.shape)
+  return I.Expr(typ, "where", (value, I.literal(1, DT.uint8), I.literal(0, DT.uint8)))
 
 
 @register_pass("cpu-plan-state", stage="cpu-memory", after="cpu-plan-register-programs", before="cpu-plan-grids")
@@ -161,8 +160,8 @@ def plan_state(prepared, context):
         expressions = tuple(walk_unique(statement.value))
         name = statement.state.name
         width = max(
-          (ELEMENT_BYTES[e.type.dtype] for e in expressions if isinstance(e.type, I.TileType)),
-          default=ELEMENT_BYTES[statement.state.type.dtype],
+          (e.type.dtype.itemsize for e in expressions if isinstance(e.type, I.TileType)),
+          default=statement.state.type.dtype.itemsize,
         )
         initial_word_bytes[name] = max(initial_word_bytes.get(name, 1), width)
         for expression in expressions:
@@ -214,7 +213,7 @@ def plan_state(prepared, context):
   word_bytes = dict(initial_word_bytes)
   for root in values(prepared.vectors.kernel.body):
     expressions = tuple(walk_unique(root))
-    width = max((ELEMENT_BYTES[e.type.dtype] for e in expressions if isinstance(e.type, I.TileType)), default=1)
+    width = max((e.type.dtype.itemsize for e in expressions if isinstance(e.type, I.TileType)), default=1)
     names = {e.data.name for e in expressions if e.op == "state_ref"}
     for name in names:
       word_bytes[name] = max(word_bytes.get(name, 1), width)
@@ -270,7 +269,7 @@ def plan_state(prepared, context):
         and typ.tag.domain == "simd"
         and typ.tag.basis_dtype == typ.dtype
         and len(typ.shape) == 1
-        and I.same_expr(typ.shape[0], I.Expr(I.ScalarType("int64"), "lanes", data=(typ.dtype, 0)))
+        and I.same_expr(typ.shape[0], I.Expr(I.ScalarType(DT.int64), "lanes", data=(typ.dtype, 0)))
       ):
         sve_word_states.add(neighbor)
         pending.append(neighbor)
@@ -282,15 +281,15 @@ def plan_state(prepared, context):
         shape = tuple(I.constant(s) for s in state.type.shape)
         pieces = []
         typ = state.type
-        widest = max(word_bytes.get(state.name, 1), ELEMENT_BYTES[typ.dtype])
+        widest = max(word_bytes.get(state.name, 1), typ.dtype.itemsize)
         if budget and state.name not in matrix_states and isinstance(typ, I.VectorType) and typ.tag.N is None:
           # The logical lane count retains the descriptor's basis after a
           # cast. Wider elements require more native words for the same lanes.
           basis = typ.tag.basis_dtype or typ.dtype
-          words = typ.tag.pow + widest.bit_length() - ELEMENT_BYTES[basis].bit_length()
+          words = typ.tag.pow + widest.bit_length() - basis.itemsize.bit_length()
           count = 1 << max(0, words) if words <= budget.bit_length() else budget + 1
           if count <= budget:
-            power = ELEMENT_BYTES[typ.dtype].bit_length() - widest.bit_length()
+            power = typ.dtype.itemsize.bit_length() - widest.bit_length()
             pieces = [StatePiece((i,), 0, True, power) for i in range(count)]
         # Fixed pieces always fit every intermediate in a native register.
         largest = 1 if target.isa in {"scalar", "neon"} else max(1, fixed_bytes // widest)
@@ -313,7 +312,7 @@ def plan_state(prepared, context):
             # vector boundary merely because its active prefix is dynamic.
             pass
           elif budget and len(shape) == 1 and type(shape[0]) is int and shape[0] > 0:
-            word_lanes = max(1, native_bytes // ELEMENT_BYTES[typ.dtype])
+            word_lanes = max(1, native_bytes // typ.dtype.itemsize)
             count = (shape[0] + word_lanes - 1) // word_lanes
             pieces = [StatePiece((i,), 0, True) for i in range(count)] if count <= budget else []
           else:
@@ -344,7 +343,7 @@ def plan_state(prepared, context):
             # Smaller scalable powers leave headroom for widening values;
             # each piece still emits a single named native register.
             largest = max(1, sve_bytes // widest)
-            power = ELEMENT_BYTES[typ.dtype].bit_length() - widest.bit_length()
+            power = typ.dtype.itemsize.bit_length() - widest.bit_length()
           count = math.prod(shape[:-1]) * ((shape[-1] + largest - 1) // largest)
           if count <= budget:
             for row in itertools.product(*(range(s) for s in shape[:-1])):

@@ -9,12 +9,12 @@
 #include "vecops/ops/OrderedSum.h"
 #include "vecops/ops/OrderedSumAbi.h"
 #include "vecops/platform/Isolation.h"
+#include "vecops/util/Bitcast.h"
 #include "vecops/runtime/KernelPlanAbi.h"
 
 #include <ATen/ops/from_blob.h>
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <type_traits>
 #include <cstdio>
 #include <dlfcn.h>
@@ -26,32 +26,6 @@ namespace {
 
 using Clock=std::chrono::steady_clock;
 constexpr size_t no_slot=SIZE_MAX;
-
-bool caller_transport(const DistributedContext& context) noexcept {
-  return context.progress && !context.progress->dedicated() && context.progress->on_owner();
-}
-
-bool qualified_workspace(const DistributedContext& context,const ChunkedReductionRoute& route,
-                         size_t element_bytes,const std::byte* workspace) {
-  const auto row_bytes=route.chunk_elements*element_bytes;
-  for (const auto& tile:route.chunks) {
-    for (const auto& peer:tile.peers) {
-      const auto direction=peer.send ? PayloadDirection::send : PayloadDirection::receive;
-      for (size_t replica=0;replica<2;++replica) {
-        const auto* address=workspace+(replica*route.hosts+peer.row)*row_bytes;
-        if (!context.remote->graph_payload_qualified(
-                {peer.peer,tile.elements*element_bytes,direction,PayloadBacking::compute_staging,address}))
-          return false;
-      }
-    }
-  }
-  return true;
-}
-
-bool qualified_transport(const DistributedContext& context,const ReductionPlan& plan) noexcept {
-  if (!context.mixed()) return true;
-  return context.progress->dedicated() ? plan.owner_payload_qualified() : caller_transport(context);
-}
 
 bool agree(DistributedContext& context,Queue& queue,bool local) {
   return group_preparation_consensus(context,queue,queue.preparation_consensus(local));
@@ -79,8 +53,8 @@ T integer_combine(T a,T b) noexcept {
   using Word=std::conditional_t<(sizeof(Bits)<sizeof(unsigned)),unsigned,Bits>;
   const auto x=static_cast<Word>(static_cast<Bits>(a));
   const auto y=static_cast<Word>(static_cast<Bits>(b));
-  if constexpr (Operation==ReductionOperation::sum) return std::bit_cast<T>(static_cast<Bits>(x+y));
-  else return std::bit_cast<T>(static_cast<Bits>(x*y));
+  if constexpr (Operation==ReductionOperation::sum) return vecops::bitcast<T>(static_cast<Bits>(x+y));
+  else return vecops::bitcast<T>(static_cast<Bits>(x*y));
 }
 
 template<class T,ReductionOperation Operation>
@@ -412,9 +386,11 @@ struct ResidentReduction {
     copy_completions.clear();
     materialized_bytes=0;
     if (host_fold) {
-      TORCH_CHECK((!host_fold->workspace_bytes || host_fold->workspace) &&
-                  (!context->mixed() || context->progress->dedicated() || caller_transport(*context)),
+      TORCH_CHECK(!host_fold->workspace_bytes || host_fold->workspace,
                   "resident reduction needs its bound workspace");
+      if (context->mixed() && !context->progress->dedicated())
+        TORCH_CHECK(context->progress->on_owner(),
+                    "caller-driven MPI requires the initialization thread");
       host_fold->reset();
       if (context->mixed()) {
         owns_tag=reserved_tag<0;
@@ -469,7 +445,7 @@ struct ResidentReduction {
   uint32_t advance_hosts() {
     auto& host=*host_fold;
     using SlotState=ChunkSlot::State;
-    if (context->mixed() && caller_transport(*context)) context->progress->progress_once();
+    if (context->mixed() && !context->progress->dedicated()) context->progress->progress_once();
     for (auto& slot:host.pipeline) {
       if (slot.state!=SlotState::posting) continue;
       const auto& tile=host.route.chunks[slot.chunk];
@@ -477,7 +453,7 @@ struct ResidentReduction {
         const auto& peer=tile.peers[slot.posted];
         auto* row=const_cast<void*>(slot.partials[peer.row]);
         const RemoteTransfer transfer{peer.peer,host.tag,tile.elements*element_bytes,
-            peer.send ? row : nullptr,peer.send ? nullptr : row,PayloadBacking::compute_staging};
+            peer.send ? row : nullptr,peer.send ? nullptr : row};
         auto receipt=context->remote->try_start(transfer);
         if (!receipt) return VECOPS_GRAPH_ACTION_PENDING;
         slot.requests.push_back(std::move(receipt));
@@ -795,17 +771,9 @@ struct ResidentReduction {
 
   void bind_workspace(uint64_t address,size_t extent,py::object owner) {
     std::unique_lock lock(gate,std::try_to_lock);
-    bool valid=lock.owns_lock() && host_fold && !host_fold->workspace && owner.ptr() && !owner.is_none() &&
+    const bool valid=lock.owns_lock() && host_fold && !host_fold->workspace && owner.ptr() && !owner.is_none() &&
         address && address%line==0 && extent==host_fold->workspace_bytes;
     auto* mapping=reinterpret_cast<std::byte*>(address);
-    if (context->mixed() && context->progress->dedicated()) {
-      auto group=queue.lock();
-      TORCH_CHECK(group,"resident reduction group expired before workspace activation");
-      py::gil_scoped_release release;
-      valid=agree(*context,*group,valid && qualified_workspace(*context,host_fold->route,element_bytes,mapping));
-      TORCH_CHECK(valid,
-                  "resident reduction workspace does not qualify for the MPI owner");
-    }
     TORCH_CHECK(valid,"invalid resident reduction workspace binding");
     host_fold->workspace_owner=std::shared_ptr<void>(owner.inc_ref().ptr(),[](void* value) {
       py::gil_scoped_acquire acquire;
@@ -839,21 +807,6 @@ struct ResidentReduction {
     }
     enter(reserved_tag);
     try {
-      if (context->mixed() && context->progress->dedicated()) {
-        // Pending owns Queue's mutex while it waits. Use the already reserved
-        // collective tag for this typed control agreement, before payload.
-        const auto local=context->local->preparation_consensus(
-            qualified_workspace(*context,host_fold->route,element_bytes,host_fold->workspace));
-        const auto accepted=context->local->preparation_consensus(
-            exchange_preparation_flag(*context,host_fold->tag,local));
-        if (!accepted) {
-          if (owns_tag) context->release_tag(host_fold->tag);
-          host_fold->tag=-1;
-          owns_tag=false;
-          active=false;
-          TORCH_CHECK(false,"eager reduction scratch does not qualify for the MPI owner");
-        }
-      }
       for (;;) {
         const auto next=advance();
         if (next==VECOPS_GRAPH_ACTION_COMPLETE) break;
@@ -972,21 +925,16 @@ bool independent_output(const Layout& layout,size_t count) {
 } // namespace
 
 struct EagerReduction {
-  std::unique_ptr<ReductionPlan> topology;
   std::unique_ptr<ResidentReduction> implementation;
 };
-
-bool reduction_owner_payload_qualified(const EagerReduction& plan) noexcept {
-  return plan.topology->owner_payload_qualified();
-}
 
 std::shared_ptr<EagerReduction> prepare_eager_reduction(const Prepared& plan,const std::string& kind,
                                                        uint32_t workers) {
   auto queue=plan.queue.lock();
   auto context=plan.context.lock();
   TORCH_CHECK(queue && context,"expired eager reduction group");
-  auto topology=std::make_unique<ReductionPlan>(context,plan.specification,kind);
-  if (!topology->has_data()) return {};
+  ReductionPlan topology(context,plan.specification,kind);
+  if (!topology.has_data()) return {};
   const auto& input=plan.input_metadata.front();
   const auto& output=plan.output_metadata.front();
   auto input_facts=layout_facts(input);
@@ -997,8 +945,8 @@ std::shared_ptr<EagerReduction> prepare_eager_reduction(const Prepared& plan,con
               independent_output(output,output_facts.count),"unsupported eager reduction geometry");
   const auto bytes=input_facts.count*item;
   const auto peers=static_cast<size_t>(queue->communicator->size());
-  const bool compact_sum=!context->mixed() && output_facts.dense && topology->uses_float32_sum();
-  auto route=compact_sum ? std::nullopt : topology->resident_route();
+  const bool compact_sum=!context->mixed() && output_facts.dense && topology.uses_float32_sum();
+  auto route=compact_sum ? std::nullopt : topology.resident_route();
   if (compact_sum && peers==1)
     route=ChunkedReductionRoute{0,1,input_facts.count,ReductionOperation::sum,{{0,input_facts.count,0,{}}}};
 
@@ -1017,7 +965,7 @@ std::shared_ptr<EagerReduction> prepare_eager_reduction(const Prepared& plan,con
   auto executor=std::make_unique<ResidentReduction>(plan,std::move(queue),std::move(context),bytes,lanes,
       Artifact{},Artifact{},std::move(route),std::move(input_facts.packed),input_facts.dense,output_facts.dense,
       0,std::move(boundaries));
-  return std::make_shared<EagerReduction>(EagerReduction{std::move(topology),std::move(executor)});
+  return std::make_shared<EagerReduction>(EagerReduction{std::move(executor)});
 }
 
 void run_eager_reduction(EagerReduction& plan,void* output,const void* input,int reserved_tag) {
@@ -1043,9 +991,7 @@ void register_reduction_resident(py::module_& module) {
     const auto workers=worker_capacity(*queue,eager.implementation->execution.requested_threads);
     TORCH_CHECK(agree(*context,*queue,eligible && workers),
                 "resident reduction needs supported CPU layouts and a resident caller team on every rank");
-    TORCH_CHECK(!context->mixed() || agree(*context,*queue,qualified_transport(*context,*eager.topology)),
-                "mixed resident reduction requires a qualified copy-free MPI owner or a caller-owned transport");
-    return std::pair{workers,eager.topology->uses_float32_sum()};
+    return std::pair{workers,eager.implementation->fp32_sum};
   },py::call_guard<py::gil_scoped_release>());
   module.def("prepare_reduction",[](int64_t id,size_t bytes,uint32_t workers,uint32_t dtype,
                                      uint64_t copy,uint64_t sum) {
@@ -1064,8 +1010,7 @@ void register_reduction_resident(py::module_& module) {
       copy_code=retain_artifact(copy,"vecops_graph_byte_copy_lane_v1");
       if (prepared.fp32_sum) sum_code=retain_artifact(sum,"vecops_graph_ordered_sum_float32_lane_v1");
       if (prepared.host_fold) route=prepared.host_fold->route;
-      bound=bytes==prepared.bytes && workers && workers==worker_capacity(*queue,prepared.execution.requested_threads) &&
-          qualified_transport(*context,*eager.topology);
+      bound=bytes==prepared.bytes && workers && workers==worker_capacity(*queue,prepared.execution.requested_threads);
     } catch (const std::exception& error) {
       details=error.what();
     }

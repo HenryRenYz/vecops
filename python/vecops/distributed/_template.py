@@ -197,11 +197,12 @@ def rebind(tape, execution):
     elif operation == 'vecops_comm::consume':
       name = recipe['operator_name']
       registration = _schema_bridge._registrations.get(tuple(name.split('::',1)))
-      if registration is None or not registration.materialized or not registration.library_path:
+      if registration is None or not registration.materialized:
         raise ValueError('collective consumer native registration is unavailable')
       handle = backend(group).prepare_consumer(meta(arguments[2]), meta(arguments[1]),
-                                               name, recipe['specs'])
-      remember(operation, handle, group, operator_name=name, specs=recipe['specs'])
+                                               name, recipe['specs'], recipe.get('read_passes', 0))
+      remember(operation, handle, group, operator_name=name, specs=recipe['specs'],
+               read_passes=recipe.get('read_passes', 0))
       tape.native_operators[operation] = (load_communication(), group, registration)
     else:
       raise ValueError('unsupported collective relocation operation')
@@ -214,7 +215,7 @@ def rebind(tape, execution):
   tape._collective_relocations = {}
 
 
-def record_deferred_consumer(source, output, operator_name, specs, group, owners):
+def record_deferred_consumer(source, output, operator_name, specs, group, owners, read_passes):
   """Collect a consumer kernel and logical effect before its DSO is published."""
   from .. import _precompile, _schema_bridge
   from ..graph import current_capture, AccessKind
@@ -260,6 +261,6 @@ def record_deferred_consumer(source, output, operator_name, specs, group, owners
   relocations = getattr(tape,'_collective_relocations',None)
   if relocations is None:relocations=tape._collective_relocations={}
   relocations[str(ordinal)] = dict(version=1, operation=function._schema.name,
-      **contract, operator_name=operator_name, specs=list(specs))
+      **contract, operator_name=operator_name, specs=list(specs), read_passes=read_passes)
   tape.native_operators[function._schema.name] = (load_communication(),group,tuple(owners))
   return True

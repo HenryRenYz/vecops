@@ -7,7 +7,7 @@ import platform
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import matrix_test_target, make_compiler
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -17,21 +17,21 @@ def template(family, historical=False, tiled=False, shape=None):
   ca, cb = (T.dynamic(lower=0) for _ in range(2))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="bfloat16"),
-             B: T.Tensor((k, n), dtype="bfloat16", access="inout"),
-             AP: T.Tensor((ca,), dtype="bfloat16", access="inout"),
-             BP: T.Tensor((cb,), dtype="bfloat16", access="inout"),
-             C: T.Tensor((m, n), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((m, k), dtype=T.bfloat16),
+             B: T.Tensor((k, n), dtype=T.bfloat16, access="inout"),
+             AP: T.Tensor((ca,), dtype=T.bfloat16, access="inout"),
+             BP: T.Tensor((cb,), dtype=T.bfloat16, access="inout"),
+             C: T.Tensor((m, n), dtype=T.float32, access="output")):
     T.pack(A, AP, side="A", format=family)
     T.pack(B, BP, side="B", format=family)
-    a = T.packed(AP, (m, k), side="A", format=family)
-    b = T.load(B) if historical else T.packed(BP, (k, n), side="B", format=family)
+    a = T.packed_view(AP, (m, k), side="A", format=family)
+    b = T.load(B) if historical else T.packed_view(BP, (k, n), side="B", format=family)
     if historical:
       T.store(B, T.zeros(B.shape, dtype=B.dtype))
     if tiled:
-      T.library.matmul((a, b), C, implementation=family)
+      T.store(C, T.matmul(a, b, implementation=family))
     else:
-      T.dot((a, b), C, implementation=family)
+      T.store(C, T.dot(a, b, implementation=family))
 
   return kernel
 
@@ -41,10 +41,29 @@ def template(family, historical=False, tiled=False, shape=None):
 @pytest.mark.parametrize("tiled", [False, True])
 def test_online_physical_binding_obeys_capture_order(family, historical, tiled):
   source = CPUBackend().lower(template(family, historical, tiled).ir, (),
-                              target="AVX512" if family == "amx" else "SME",
+                              target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)}).source
   assert ("dsl_recipe_dot_1_packed_a_capacity" in source) is not historical
   assert ("dsl_recipe_dot_1_packed_b_capacity" in source) is not historical
+
+
+@pytest.mark.parametrize("proof,historical", [(True, False), (False, False), (True, True)])
+def test_grid_borrows_only_unchanged_packed_captures(proof, historical):
+  @T.template
+  def kernel(A: T.Tensor((2, 32, 32), dtype=T.bfloat16),
+             W: T.Tensor((1024,), dtype=T.bfloat16, access="inout"),
+             C: T.Tensor((2, 32, 32), dtype=T.float32, access="output")):
+    if proof:
+      assert T.view_disjoint(W, C), "packed weight overlaps output"
+    b = T.packed_view(W, (32, 32), side="B", format="sme")
+    if historical:
+      T.store(W, T.zeros(W.shape, dtype=W.dtype))
+    for task in T.grid(2):
+      T.store(C[task, :, :], T.dot(A[task, :, :], b, implementation="sme"))
+
+  source = CPUBackend().lower(kernel.ir, (), target="SME",
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert ("dsl_recipe_dot_1_packed_b_capacity" in source) == (proof and not historical)
 
 
 @pytest.mark.parametrize("historical", [False, True])

@@ -12,11 +12,11 @@ from dataclasses import dataclass, replace
 from itertools import islice
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
 from ...analysis.effects import assigned_scalars, scalar_references
 from ...analysis.facts import induction_facts
-from ...dtypes import ELEMENT_BYTES, dtype_name
 from ...ir.pipeline import PipelineFor
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
@@ -104,7 +104,6 @@ def _eligible(loop, scope, catalog, native_bytes):
       type(v) is not I.View
       or v.owned
       or state.abi.get(v.storage) != v.dtype
-      or v.dtype not in ELEMENT_BYTES
       or not v.shape
       or len(v.shape) != len(v.strides)
     ):
@@ -122,7 +121,7 @@ def _eligible(loop, scope, catalog, native_bytes):
       end = I.binary(
         "add", end, I.binary("mul", I.binary("max", I.literal(0), I.binary("sub", n, I.literal(1))), stride)
       )
-    if not state.safe(I.binary("mul", I.binary("add", end, I.literal(1)), I.literal(ELEMENT_BYTES[v.dtype]))):
+    if not state.safe(I.binary("mul", I.binary("add", end, I.literal(1)), I.literal(v.dtype.itemsize))):
       return False
     # Use the exact enclosing logical root, rather than checking one ABI
     # descriptor span and asserting a different sliced/reshaped root disjoint.
@@ -159,7 +158,7 @@ def _eligible(loop, scope, catalog, native_bytes):
         count *= n[1]
       # Root checks pay for themselves on repeated short tiles; wide stores
       # already use the target's prepared streaming/alignment schedules.
-      if count * ELEMENT_BYTES[v.dtype] >= native_bytes * 8:
+      if count * v.dtype.itemsize >= native_bytes * 8:
         return False
     return True
 
@@ -193,7 +192,7 @@ def _eligible(loop, scope, catalog, native_bytes):
         # and need not acquire an integer range for the floating destination.
         numeric_cast = (
           type(value.type) is I.ScalarType
-          and value.type.dtype in {"float32", "float64"}
+          and value.type.dtype in {DT.float32, DT.float64}
           and value.op == "cast"
           and len(value.args) == 1
           and state.safe(value.args[0])
@@ -280,7 +279,7 @@ def _candidate(loop, abi, catalog, native_bytes):
         count *= extent
       # Dynamic extents receive their lexical upper bound in the proof walk.
       # Known wide axes still reject large/matrix regions before that walk.
-    if count * ELEMENT_BYTES.get(v.dtype, native_bytes * 8) >= native_bytes * 8:
+    if count * v.dtype.itemsize >= native_bytes * 8:
       return False
     terms = tuple(islice(walk_unique(store.value), 129))
     if len(terms) > 128:
@@ -320,7 +319,7 @@ def make_loop_version_collector(kernel, catalog, target):
     return None, lambda: MappingProxyType({})
   blocked, active, candidates = set(), set(), set()
   abi = {
-    name: dtype_name(value.dtype)
+    name: value.dtype
     for name, value in kernel.parameters.items()
     if type(value) is TensorType and not value.optional
   }

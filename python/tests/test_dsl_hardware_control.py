@@ -34,9 +34,9 @@ def amx_template():
 
   @T.template
   def kernel(
-    A: T.Tensor((count, 2, 2), dtype="int32"),
-    C: T.Tensor((count, 2, 2), dtype="int32", access="inout"),
-    D: T.Tensor((count, 2, 2), dtype="int32", access="output"),
+    A: T.Tensor((count, 2, 2), dtype=T.int32),
+    C: T.Tensor((count, 2, 2), dtype=T.int32, access="inout"),
+    D: T.Tensor((count, 2, 2), dtype=T.int32, access="output"),
     enabled: bool = True,
   ):
     original = T.load(C)
@@ -67,8 +67,8 @@ def test_streaming_geometry_is_reconstructed_but_runtime_extent_stays_captured()
   count = T.dynamic(lower=1)
 
   @T.template
-  def kernel(A: T.Tensor((count,), dtype="int32"), C: T.Tensor((count,), dtype="int32", access="output")):
-    width = (2 * T.sme.streaming_lanes("int32")) // 2
+  def kernel(A: T.Tensor((count,), dtype=T.int32), C: T.Tensor((count,), dtype=T.int32, access="output")):
+    width = (2 * T.sme.streaming_lanes(T.int32)) // 2
     extent = A.shape[0]
     with T.sme.region():
       for i in T.serial(0, extent):
@@ -88,9 +88,9 @@ def test_mutable_streaming_geometry_is_not_reconstructed_from_its_initializer():
   count = T.dynamic(lower=1)
 
   @T.template
-  def kernel(A: T.Tensor((count,), dtype="int32"), C: T.Tensor((count,), dtype="int32", access="output"),
+  def kernel(A: T.Tensor((count,), dtype=T.int32), C: T.Tensor((count,), dtype=T.int32, access="output"),
              short: bool):
-    width = T.sme.streaming_lanes("int32")
+    width = T.sme.streaming_lanes(T.int32)
     if short:
       width = 1
     with T.sme.region():
@@ -106,8 +106,8 @@ def test_mutable_streaming_geometry_is_not_reconstructed_from_its_initializer():
 
 def test_owned_hardware_view_and_immutable_metadata():
   @T.template
-  def kernel(A: T.Tensor((7, 2, 2), dtype="int32"), C: T.Tensor((7, 2, 2), dtype="int32", access="output")):
-    scratch = T.alloc((7, 2, 2), dtype="int32")
+  def kernel(A: T.Tensor((7, 2, 2), dtype=T.int32), C: T.Tensor((7, 2, 2), dtype=T.int32, access="output")):
+    scratch = T.alloc((7, 2, 2), dtype=T.int32)
     T.copy(A, scratch)
     with T.amx.region(((2, 8),)):
       stop = scratch.shape[0]
@@ -124,7 +124,7 @@ def test_owned_hardware_view_and_immutable_metadata():
 
 def test_hardware_square_transpose_loops_are_not_fused():
   @T.template
-  def kernel(A: T.Tensor((4, 4), dtype="float32", access="inout")):
+  def kernel(A: T.Tensor((4, 4), dtype=T.float32, access="inout")):
     with T.sme.region():
       T.sme.transpose_tile(A, A)
 
@@ -159,8 +159,8 @@ def test_sme_transpose_tile_is_source_parsed(dtype):
 
 @pytest.mark.parametrize("extent", [1, 7, 16, 17, 33])
 def test_correlated_nested_interval_proves_clipped_root(extent):
-  outer = I.Expr(I.ScalarType("int64"), "local", data="outer")
-  inner = I.Expr(I.ScalarType("int64"), "local", data="inner")
+  outer = I.Expr(I.ScalarType(T.int64), "local", data="outer")
+  inner = I.Expr(I.ScalarType(T.int64), "local", data="inner")
   total = I.literal(extent)
   bound = I.binary("min", I.literal(16), I.binary("sub", total, outer))
   lo, hi = interval(
@@ -172,7 +172,7 @@ def test_correlated_nested_interval_proves_clipped_root(extent):
 
 
 def test_hardware_affine_interval_preserves_cancellation():
-  i = I.Expr(I.ScalarType("int64"), "local", data="i")
+  i = I.Expr(I.ScalarType(T.int64), "local", data="i")
   width = I.literal(16)
   value = I.binary("sub", I.binary("add", i, width), i)
   lo, hi = interval(value, {"i": (I.literal(0), I.literal(1023))})
@@ -180,10 +180,10 @@ def test_hardware_affine_interval_preserves_cancellation():
 
 
 def test_integer_metadata_simplification_is_domain_scoped_and_keeps_ssa():
-  extent = I.Expr(I.ScalarType("int64"), "raw", data="M")
-  index = I.Expr(I.ScalarType("int64"), "local", data="i")
+  extent = I.Expr(I.ScalarType(T.int64), "raw", data="M")
+  index = I.Expr(I.ScalarType(T.int64), "local", data="i")
   clipped = I.binary("max", I.literal(0), I.binary("min", index, extent))
-  width = I.Expr(I.ScalarType("int64"), "local", data="width")
+  width = I.Expr(I.ScalarType(T.int64), "local", data="width")
   operation = I.Assign("address", I.binary("add", clipped, width))
   first = I.For("i", I.literal(0), extent, I.literal(1), I.Block([operation]))
   second = I.For("i", I.literal(-2), extent, I.literal(1), I.Block([operation]))
@@ -198,7 +198,7 @@ def test_integer_metadata_simplification_is_domain_scoped_and_keeps_ssa():
 def test_metadata_clamps_do_not_expand_into_cartesian_arms():
   from vecops.language._compiler.ir.traversal import nodes
 
-  i = I.Expr(I.ScalarType("int64"), "local", data="i")
+  i = I.Expr(I.ScalarType(T.int64), "local", data="i")
   value = I.literal(0)
   for offset in range(12):
     value = I.binary("add", value, I.binary("min", I.binary("add", i, I.literal(offset)), I.literal(20)))
@@ -210,21 +210,41 @@ def test_metadata_clamps_do_not_expand_into_cartesian_arms():
     assert reference.value(normalized) == sum(min(index + offset, 20) for offset in range(12))
 
 
+def test_interval_keeps_nested_invariant_transforms_compact():
+  from vecops.language._compiler.ir.traversal import nodes
+
+  raw = lambda name: I.Expr(I.ScalarType(T.int64), "raw", data=name)
+  index = I.Expr(I.ScalarType(T.int64), "local", data="i")
+  limit = raw("limit")
+  value = index
+  for _ in range(12):
+    value = I.binary("add", I.binary("min", limit, I.binary("max", I.literal(0), value)), I.literal(2))
+    value = I.binary("mul", I.literal(3), value)
+  low, high = interval(value, {"i": (I.literal(0), I.literal(17))})
+  assert sum(isinstance(node, I.Expr) for node in nodes(high)) < 90
+  for n in (0, 3, 611):
+    reference = Interpreter(I.KernelIR(I.Block([]), {}, {}), {"limit": n})
+    reference.environment.update(limit=n, i=0)
+    assert reference.value(low) == reference.value(value)
+    reference.environment["i"] = 17
+    assert reference.value(high) == reference.value(value)
+
+
 def test_native_extent_products_are_positive_but_unknown_parameters_are_not():
   from vecops.language._compiler.operations import snapshot
 
-  width = I.Expr(I.ScalarType("int64"), "streaming_lanes", data="uint32")
+  width = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.uint32)
   assert positive_extent(I.binary("mul", I.literal(2), width), snapshot())
   assert not positive_extent(I.binary("mul", I.literal(-1), width), snapshot())
-  assert not positive_extent(I.Expr(I.ScalarType("int64"), "raw", data="unknown"), snapshot())
+  assert not positive_extent(I.Expr(I.ScalarType(T.int64), "raw", data="unknown"), snapshot())
 
 
 def test_instruction_metadata_ssa_stays_in_its_loop_and_branch_scope():
-  i = I.Expr(I.ScalarType("int64"), "local", data="i")
+  i = I.Expr(I.ScalarType(T.int64), "local", data="i")
   repeated = I.binary("mul", I.binary("add", i, I.literal(1)), I.literal(4))
-  view = I.View("A", "uint8", (repeated,), (I.literal(1),), repeated)
+  view = I.View("A", T.uint8, (repeated,), (I.literal(1),), repeated)
   move = I.ArchitectureCall("sme.load_hor", view=view, operands=("uint32",), slice_index=i)
-  condition = I.Expr(I.ScalarType("bool"), "raw", data="enabled")
+  condition = I.Expr(I.ScalarType(T.bool_), "raw", data="enabled")
   branch = I.If(condition, I.Block([move, move]), I.Block([move]))
   loop = I.For("i", I.literal(0), I.literal(3), I.literal(1), I.Block([branch]))
   result = bind_instruction_metadata(I.Block([loop]))
@@ -241,8 +261,8 @@ def test_instruction_metadata_ssa_stays_in_its_loop_and_branch_scope():
 
 
 def test_instruction_metadata_ssa_preserves_literal_geometry():
-  width = I.literal(16, dtype="int32")
-  vector = I.SMEVector("word", "uint32", width, 1)
+  width = I.literal(16, dtype=T.int32)
+  vector = I.SMEVector("word", T.uint32, width, 1)
   move = I.ArchitectureCall("sme.read_ver", 0, slice_index=I.literal(0), vector=vector)
   result = bind_instruction_metadata(I.Block([I.Assign("width", width), move]))
   extent = result.statements[-1].vector.extent
@@ -263,21 +283,22 @@ def test_streaming_full_mask_requires_actual_svl_not_ordinary_vl(svl):
       return str(expression.data)
 
   emitter = Emitter()
-  for dtype, size in (("uint8", 1), ("uint16", 2), ("uint32", 4), ("uint64", 8)):
-    explicit = I.Expr(I.ScalarType("int64"), "streaming_lanes", data=dtype)
+  for dtype in (T.uint8, T.uint16, T.uint32, T.uint64):
+    size = dtype.itemsize
+    explicit = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=dtype)
     assert emitter.streaming_mask("Tag", dtype, explicit) == "vecops::vec::mtrue(Tag{})"
     for count in (0, 256 // size, (svl // size if svl is not None else 3)):
       full = svl is not None and count == svl // size
       result = emitter.streaming_mask("Tag", dtype, I.literal(count))
       assert ("mtrue" in result) == full
       assert ("mwhilelt" in result) != full
-    wider = I.Expr(I.ScalarType("int64"), "streaming_lanes", data="uint64" if size < 8 else "uint8")
+    wider = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.uint64 if size < 8 else T.uint8)
     assert "mwhilelt" in emitter.streaming_mask("Tag", dtype, wider)
 
 
 @T.func
 def streaming_prefix(count):
-  return T.sme.mask(count, dtype="uint32")
+  return T.sme.mask(count, dtype=T.uint32)
 
 
 def test_streaming_mask_is_constructed_once_before_its_consumer_loop():
@@ -285,10 +306,10 @@ def test_streaming_mask_is_constructed_once_before_its_consumer_loop():
   from vecops.language._compiler.ir.traversal import nodes
 
   @T.template
-  def kernel(A: T.Tensor((4, 4), dtype="uint32"), O: T.Tensor((4, 4), dtype="uint32", access="output")):
+  def kernel(A: T.Tensor((4, 4), dtype=T.uint32), O: T.Tensor((4, 4), dtype=T.uint32, access="output")):
     with T.sme.region():
       prefix = streaming_prefix(4)
-      T.static_assert(prefix.dtype == "uint32")
+      T.static_assert(prefix.dtype == T.uint32)
       for row in T.serial(4):
         T.sme.load_hor(0, row, A[row, :])
       for column in T.serial(4):
@@ -310,11 +331,11 @@ def test_streaming_mask_is_constructed_once_before_its_consumer_loop():
 @pytest.mark.parametrize("other_region", [False, True])
 def test_streaming_mask_rejects_wrong_width_and_cross_owner_reuse(other_region):
   @T.template
-  def kernel(A: T.Tensor((4,), dtype="uint32")):
+  def kernel(A: T.Tensor((4,), dtype=T.uint32)):
     with T.sme.region():
-      prefix = T.sme.mask(4, dtype="uint32")
+      prefix = T.sme.mask(4, dtype=T.uint32)
       if not other_region:
-        T.sme.read_ver(0, 0, prefix, dtype="uint16")
+        T.sme.read_ver(0, 0, prefix, dtype=T.uint16)
     if other_region:
       with T.sme.region():
         T.sme.read_ver(0, 0, prefix)
@@ -331,11 +352,11 @@ def test_sme_full_word_packing_is_source_parsed_and_operation_ordered():
   from vecops.language._library.sme_packing import pack_full_words
 
   def raw(name):
-    return I.Expr(I.ScalarType("int64"), "raw", data=name)
+    return I.Expr(I.ScalarType(T.int64), "raw", data=name)
 
-  source = I.View("source", "float16", (raw("M"), raw("K")), (raw("pitch"), I.literal(1)), I.literal(0))
+  source = I.View("source", T.float16, (raw("M"), raw("K")), (raw("pitch"), I.literal(1)), I.literal(0))
   elements = I.binary("mul", raw("width"), I.literal(4))
-  destination = I.View("output", "float16", (raw("groups"), elements), (elements, I.literal(1)), I.literal(0))
+  destination = I.View("output", T.float16, (raw("groups"), elements), (elements, I.literal(1)), I.literal(0))
   result, body = expand_helper(
     pack_full_words,
     (source, destination),
@@ -349,7 +370,7 @@ def test_sme_full_word_packing_is_source_parsed_and_operation_ordered():
   assert any(isinstance(node, I.Prefetch) for node in graph)
   moves = [node for node in graph if isinstance(node, I.ArchitectureCall)]
   assert {node.tile for node in moves} == {0, 1, 2, 3}
-  assert all(node.operands == ("uint32",) for node in moves)
+  assert all(node.operands == (T.uint32,) for node in moves)
   assert not any(isinstance(node, I.Control) for node in graph)
   transfer = next(
     node
@@ -383,7 +404,7 @@ def test_sme_packing_stages_executable_library_before_emission(monkeypatch):
   capacity = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((37, 129), dtype="float16"), O: T.Tensor((capacity,), dtype="float16", access="output")):
+  def kernel(A: T.Tensor((37, 129), dtype=T.float16), O: T.Tensor((capacity,), dtype=T.float16, access="output")):
     T.pack(A, O, side="A", format="sme")
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
@@ -406,22 +427,23 @@ def test_sme_packing_stages_executable_library_before_emission(monkeypatch):
 
 def test_sme_packing_uses_all_external_packed_dimensions():
   @T.template
-  def kernel(A: T.Tensor((37, 129), dtype="uint8"), O: T.Tensor((2, 33, 32, 4), dtype="uint8", access="output")):
+  def kernel(A: T.Tensor((37, 129), dtype=T.uint8), O: T.Tensor((2, 33, 32, 4), dtype=T.uint8, access="output")):
     T.pack(A, O, side="A", format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   actual = "std::int64_t{2}, std::int64_t{33}, std::int64_t{32}, std::int64_t{4}"
-  assert "checked_shape(" + actual + ")" in source and "packed output buffer too small" in source
+  assert "packed_storage_valid<4>(" in source and "{" + actual + "}" in source
+  assert "packed output buffer too small" in source
   assert "sme_pack_capacity_value" not in source, "packed logical axes replace per-store capacity clamps"
 
 
 def test_two_sme_library_programs_keep_separate_lexical_names():
   @T.template
   def kernel(
-    A: T.Tensor((16, 16), dtype="float32"),
-    B: T.Tensor((16, 16), dtype="float32"),
-    C: T.Tensor((16, 16), dtype="float32", access="output"),
-    D: T.Tensor((16, 16), dtype="float32", access="output"),
+    A: T.Tensor((16, 16), dtype=T.float32),
+    B: T.Tensor((16, 16), dtype=T.float32),
+    C: T.Tensor((16, 16), dtype=T.float32, access="output"),
+    D: T.Tensor((16, 16), dtype=T.float32, access="output"),
   ):
     with T.sme.region():
       T.copy(T.transpose(A), C, implementation="sme")
@@ -436,7 +458,7 @@ def test_hardware_prefetch_is_checked_before_ownership():
   extent = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((extent,), dtype="float32")):
+  def kernel(A: T.Tensor((extent,), dtype=T.float32)):
     with T.sme.region():
       for i in T.serial(extent, unroll=1):
         T.prefetch(A[i])
@@ -450,7 +472,7 @@ def test_hardware_prefetch_is_checked_before_ownership():
 
 def test_hardware_prefetch_retains_scalar_index_bounds():
   @T.template
-  def kernel(A: T.Tensor((8,), dtype="float32")):
+  def kernel(A: T.Tensor((8,), dtype=T.float32)):
     with T.sme.region():
       for i in T.serial(8, unroll=1):
         T.prefetch(A[i + 1])
@@ -459,21 +481,34 @@ def test_hardware_prefetch_retains_scalar_index_bounds():
   plans = tuple(artifact.backend_ir.hardware.values())
   assert len(plans) == 1
   reference = Interpreter(artifact.lowered.kernel, {"A": np.empty(8, dtype=np.float32)})
-  assert any(not reference.value(condition) for condition, _ in plans[0].checks)
+  assert any(reference.value(active) and not reference.value(condition) for active, condition, _ in plans[0].checks)
+
+
+def test_hardware_preflight_uses_enclosing_runtime_step_bounds():
+  @T.template
+  def kernel(A: T.Tensor((8,), dtype=T.float32), step: T.int64):
+    for i in T.serial(0, 8, T.max(1, T.min(step, 4))):
+      with T.sme.region():
+        T.prefetch(A[i])
+        T.prefetch(A[i + 1])
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="SME")
+  plan, = artifact.backend_ir.hardware.values()
+  assert len(plan.checks) == 1
+  assert plan.checks[0][2] == "hardware view index is outside its tensor"
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "int8", "float16", "float32", "float64"])
 @pytest.mark.parametrize("side", ["A", "B"])
 def test_native_sme_dsl_full_word_packing(dtype, side, tmp_path, matrix_recipe=False):
-  from vecops.language._compiler.dtypes import ELEMENT_BYTES
   from vecops.language._library.sme_matmul import _pack_dense
 
   state = get_vector_state()
   if state.sme_bytes is None:
     pytest.skip("actual SME target required")
   panel = 2 * (state.sme_bytes // (8 if dtype == "float64" else 4))
-  quantum = max(1, 4 // ELEMENT_BYTES[dtype])
-  spatial, k = panel + 5, 5 * (state.sme_bytes // ELEMENT_BYTES[dtype]) + 1
+  quantum = max(1, 4 // T.DType(dtype).itemsize)
+  spatial, k = panel + 5, 5 * (state.sme_bytes // T.DType(dtype).itemsize) + 1
   capacity = ((spatial + panel - 1) // panel) * ((k + quantum - 1) // quantum) * panel * quantum
   shape, strides = ((spatial, k), (k, 1)) if side == "A" else ((k, spatial), (1, k))
 
@@ -543,7 +578,7 @@ def test_sme_matrix_transpose_has_one_owner_and_correlated_tail_bounds():
   m, n = T.dynamic(lower=0), T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((m, n), dtype="float32"), C: T.Tensor((n, m), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((m, n), dtype=T.float32), C: T.Tensor((n, m), dtype=T.float32, access="output")):
     with T.sme.region():
       T.sme.transpose_matrix(A, C)
 
@@ -558,7 +593,6 @@ def test_sme_matrix_transpose_has_one_owner_and_correlated_tail_bounds():
 @pytest.mark.parametrize("dtype,compute", [("uint8", "uint8"), ("float16", "float32"), ("float32", "float64")])
 @pytest.mark.parametrize("streaming_bytes", [16, 32, 64, 128])
 def test_sme_matrix_preflight_accepts_empty_and_clipped_tiles(dtype, compute, streaming_bytes):
-  from vecops.language._compiler.dtypes import ELEMENT_BYTES
 
   m, n = T.dynamic(lower=0), T.dynamic(lower=0)
 
@@ -573,7 +607,7 @@ def test_sme_matrix_preflight_accepts_empty_and_clipped_tiles(dtype, compute, st
   class MetadataInterpreter(Interpreter):
     def value(self, expression):
       if isinstance(expression, I.Expr) and expression.op == "streaming_lanes":
-        return streaming_bytes // ELEMENT_BYTES[expression.data]
+        return streaming_bytes // T.DType(expression.data).itemsize
       return super().value(expression)
 
   for rows, columns in ((0, 31), (31, 0), (3, 5), (31, 65), (129, 63)):
@@ -581,12 +615,12 @@ def test_sme_matrix_preflight_accepts_empty_and_clipped_tiles(dtype, compute, st
       artifact.lowered.kernel,
       {"A": np.empty((rows, columns), dtype=dtype), "C": np.empty((columns, rows), dtype=compute)},
     )
-    for condition, message in plan.checks:
+    for active, condition, message in plan.checks:
 
       def describe(value):
         return f"{value.op}({', '.join(describe(a) for a in value.args)})" if value.args else str(value.data)
 
-      assert reference.value(condition), (rows, columns, message, describe(condition))
+      assert not reference.value(active) or reference.value(condition), (rows, columns, message, describe(condition))
 
 
 def test_automatic_transpose_stages_dsl_before_cpp_emission(monkeypatch):
@@ -596,8 +630,8 @@ def test_automatic_transpose_stages_dsl_before_cpp_emission(monkeypatch):
   m, n = T.dynamic(lower=0), T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((m, n), dtype="float16"), C: T.Tensor((n, m), dtype="float32", access="output")):
-    T.transpose_copy(A, C, compute_dtype="float32", implementation="sme")
+  def kernel(A: T.Tensor((m, n), dtype=T.float16), C: T.Tensor((n, m), dtype=T.float32, access="output")):
+    T.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   plans = tuple(artifact.backend_ir.transposes.values())
@@ -675,7 +709,7 @@ def test_streaming_mopa_loop_codegen(dtype):
 
 def test_sme_compute_dtype_uses_shared_normalizer():
   @T.template
-  def kernel(A: T.Tensor((3, 5), dtype="float16"), C: T.Tensor((5, 3), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3, 5), dtype=T.float16), C: T.Tensor((5, 3), dtype=T.float32, access="output")):
     with T.sme.region():
       T.sme.transpose_tile(A, C, compute_dtype=T.float32)
 
@@ -686,7 +720,7 @@ def test_sme_compute_dtype_uses_shared_normalizer():
 
 def test_sme_rank_one_store_retains_preflight_and_write_effect():
   @T.template
-  def kernel(C: T.Tensor((3, 5), dtype="float32", access="inout")):
+  def kernel(C: T.Tensor((3, 5), dtype=T.float32, access="inout")):
     with T.sme.region():
       T.sme.store_hor(0, 7, C[2, :])
 
@@ -706,7 +740,7 @@ def word_reinterpret_template():
   extent = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((extent,), dtype="uint8"), C: T.Tensor((extent,), dtype="uint8", access="output")):
+  def kernel(A: T.Tensor((extent,), dtype=T.uint8), C: T.Tensor((extent,), dtype=T.uint8, access="output")):
     with T.sme.region():
       T.sme.load_hor(2, 0, A, word_dtype=T.uint32)
       T.sme.store_hor(2, 0, C, word_dtype=T.uint32)
@@ -769,13 +803,13 @@ def test_native_sme_mopa_loop(dtype, tmp_path):
 @pytest.mark.parametrize("mode", ("ordinary_load", "allocation", "unbounded", "divide", "mutable"))
 def test_unsafe_hardware_control_rejected(mode):
   @T.template
-  def kernel(A: T.Tensor((4, 2, 2), dtype="int32"), C: T.Tensor((4, 2, 2), dtype="int32", access="output")):
+  def kernel(A: T.Tensor((4, 2, 2), dtype=T.int32), C: T.Tensor((4, 2, 2), dtype=T.int32, access="output")):
     with T.amx.region(((2, 8),)):
       if mode == "ordinary_load":
         for i in T.serial(4):
           T.store(C[i, :, :], T.load(A[i, :, :]))
       elif mode == "allocation":
-        T.alloc((2, 2), dtype="int32")
+        T.alloc((2, 2), dtype=T.int32)
       elif mode == "unbounded":
         while True:
           T.amx.zero(0)

@@ -34,7 +34,7 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
             scratch_aux=False, repeated=0, return_capture=False, input_override=None,
             overlap=False, view_while_live=False, optional_grid=None, alias_receipts=None,
             unrelated_view=False, bound_alias=None, bitcast_alias=False, unknown_effect=False,
-            boxed_view=None):
+            boxed_view=None, fresh_target=False, factory_out=False):
   import torch
   from vecops import _schema_bridge
   from vecops import graph
@@ -89,6 +89,8 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
       output=output.view(2,3).view(6)
     if scratch_aux:
       auxiliary=torch.empty_like(auxiliary)
+    if fresh_target:
+      target=torch.empty_like(target).view(2,3).view(6)
     if boxed_view:
       reshaped = auxiliary.view(2,3).t()
       if boxed_view!='copy':
@@ -97,6 +99,11 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
         reshaped = reshaped+1
     ops.grid(source,source,0)
     ticket=ops.submit(target,source)
+    if factory_out:
+      torch.empty(target.shape, out=target)
+    if fresh_target:
+      # A boxed ATen read may overlap the prepared transfer's lifetime.
+      independent=auxiliary.clone()
     if boxed_view:
       if boxed_view=='reshape-as':
         reshaped = torch.ops.aten.reshape_as.default(reshaped,target)
@@ -117,6 +124,8 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
       ops.grid(auxiliary,target if hazard else auxiliary,2)
     ops.wait(ticket,target,source)
     ops.grid(output,consuming,4)
+    if fresh_target:
+      return output,target,independent
     return (output,reshaped) if boxed_view else output
 
   native_size = 8 if views else 6
@@ -253,9 +262,10 @@ def test_action_rejects_fixed_view_with_same_physical_backing(monkeypatch, nativ
     prepare(monkeypatch, native_fixture, input_override=inputs, bound_alias=bound)
 
 
-def test_action_rejects_unproven_intervening_native_operand(monkeypatch, native_fixture):
-  with pytest.raises(ValueError, match='before its await'):
-    prepare(monkeypatch, native_fixture, unknown_effect=True)
+@pytest.mark.parametrize('fresh_target', [False, True])
+def test_action_rejects_unproven_intervening_native_operand(monkeypatch, native_fixture, fresh_target):
+  with pytest.raises(ValueError, match='reason=unproved-physical-range'):
+    prepare(monkeypatch, native_fixture, unknown_effect=True, fresh_target=fresh_target)
 
 
 @pytest.mark.parametrize('bitcast',[False,True])
@@ -294,6 +304,40 @@ def test_planned_scratch_is_disjoint_from_external_action_operands(monkeypatch,n
     assert graph.allocator_policy['static_factory_count']==1
   finally:
     graph.close()
+
+
+def test_fresh_escaping_factory_view_with_disjoint_boxed_clone(monkeypatch,native_fixture):
+  capture,inputs,owners,_=prepare(monkeypatch,native_fixture,split=True,fresh_target=True,
+                                   return_capture=True)
+  capture._torch_replay_tape.resource_output_prototypes=(inputs[-1], inputs[-2], inputs[-2].clone())
+  capture._executor_recipe_enabled=True
+  for hit in (False,True):
+    graph=capture.compile_torch(native_operators=owners)
+    try:
+      assert capture._executor_recipe_hit is hit
+      native_fixture.action_fixture_reset(False,True,False)
+      inputs[2].fill_(17)
+      first=graph.run_tensors(inputs)
+      native_fixture.action_fixture_reset(False,True,False)
+      inputs[2].fill_(21)
+      second=graph.run_tensors(inputs)
+      written=[7,7,7,8,8,8]
+      assert first[1].tolist()==second[0].tolist()==second[1].tolist()==written
+      assert first[1].data_ptr()!=second[1].data_ptr()
+      assert first[2].tolist()==[17]*6 and second[2].tolist()==[21]*6
+      assert [row[1] for row in graph.native_graph_actions()]==['test.submit','test.await']
+    finally:
+      graph.close()
+
+
+def test_fresh_factory_view_overlap_still_rejected_before_await(monkeypatch,native_fixture):
+  with pytest.raises(ValueError,match='reason=logical-overlap'):
+    prepare(monkeypatch,native_fixture,split=True,fresh_target=True,hazard=True)
+
+
+def test_out_factory_cannot_rebind_a_live_destination(monkeypatch,native_fixture):
+  with pytest.raises(ValueError,match='aten::empty.out.*reason=logical-overlap'):
+    prepare(monkeypatch,native_fixture,split=True,factory_out=True)
 
 
 def test_action_rejects_unproved_storage_on_dynamic_rebind(monkeypatch,native_fixture):

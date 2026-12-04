@@ -9,8 +9,8 @@ deliberate placement fallback, never an array of Vec or predicate objects.
 from contextlib import contextmanager
 from dataclasses import replace
 
+from ..... import _dtype as DT
 from .... import ir as I
-from ....dtypes import ELEMENT_BYTES
 from ....ir.traversal import walk
 from ....operations import Trait
 from ..capabilities import CPP_TYPES
@@ -50,7 +50,7 @@ class StateEmitter:
       self.state_tag(
         dtype,
         piece.scalable,
-        piece.power + ELEMENT_BYTES[dtype].bit_length() - ELEMENT_BYTES[plan.state.type.dtype].bit_length()
+        piece.power + dtype.itemsize.bit_length() - plan.state.type.dtype.itemsize.bit_length()
         if piece.scalable
         else piece.lanes,
       )
@@ -112,16 +112,14 @@ class StateEmitter:
         self.line(f"{'auto ' if isinstance(statement, I.DeclareState) else ''}{name} = {root};")
     else:
       if isinstance(statement, I.DeclareState):
-        count = ", ".join(self.scalar(s) for s in state.type.shape)
-        self.allocate_buffer(plan.view.dtype, state.name, self.checked_shape(count))
+        self.allocate_buffer(plan.view.dtype, state.name, state.type.shape)
       # A private staging buffer keeps all old-state reads alive until an
       # update finishes, including non-elementwise recurrences/alias copies.
       destination = plan.view
       if isinstance(statement, I.UpdateState):
         name = self.unique("state_next")
         destination = I.View(name, plan.view.dtype, plan.view.shape, plan.view.strides, plan.view.offset, owned=True)
-        count = ", ".join(self.scalar(s) for s in state.type.shape)
-        self.allocate_buffer(destination.dtype, name, self.checked_shape(count))
+        self.allocate_buffer(destination.dtype, name, state.type.shape)
       effects = tuple(replace(e, store=I.Store(destination, e.store.value)) for e in region.effects)
       proxy = replace(region, effects=effects)
       self.traverse_region(
@@ -194,7 +192,7 @@ class StateEmitter:
       and self.tag_dtypes.get(tag) == value.type.dtype
     ):
       return None
-    native = target.vector_bits // (8 * ELEMENT_BYTES[value.type.dtype])
+    native = target.vector_bits // (8 * value.type.dtype.itemsize)
     if not 0 < wanted <= native:
       return None
     source_tag = f"vecops::vec::FixedTag<{CPP_TYPES[value.type.dtype]}, {native}>"
@@ -282,7 +280,7 @@ class StateEmitter:
       and geometry[1] > 0
     ):
       return None
-    native = target.vector_bits // (8 * ELEMENT_BYTES[value.type.dtype])
+    native = target.vector_bits // (8 * value.type.dtype.itemsize)
     lanes = native * (1 << geometry[1])
     source_tag = f"vecops::vec::FixedTag<{CPP_TYPES[value.type.dtype]}, {native}>"
     destination_tag = f"vecops::vec::FixedTag<{CPP_TYPES[value.type.dtype]}, {lanes}>"
@@ -338,10 +336,10 @@ class StateEmitter:
     if not (
       type(source_lanes) is int
       and source_lanes > 1
-      and source_lanes * ELEMENT_BYTES[value.type.dtype] * 8 <= target.vector_bits
+      and source_lanes * value.type.dtype.itemsize * 8 <= target.vector_bits
       and type(extent) is I.Expr
       and type(extent.type) is I.ScalarType
-      and extent.type.dtype == "int64"
+      and extent.type.dtype == DT.int64
       and extent.op == "literal"
       and not extent.args
       and type(extent.data) is int
@@ -351,7 +349,7 @@ class StateEmitter:
     scalable, width = geometry
     if type(width) is not int or (scalable and width < 0):
       return None
-    native = target.vector_bits // (8 * ELEMENT_BYTES[value.type.dtype])
+    native = target.vector_bits // (8 * value.type.dtype.itemsize)
     lanes = native * (1 << width) if scalable else width
     if lanes <= source_lanes:
       return None

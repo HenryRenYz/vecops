@@ -95,7 +95,17 @@ replay when a lowered graph can launch asynchronous communication or contains
 an operator with unknown effects. Eager execution and graphs with only compute
 and known synchronous SHM operations use a short spin followed by a park when
 idle. A synchronous operation that submits a device copy wakes the worker and
-waits for its completion.
+waits for its completion. The owning progress thread publishes the terminal
+SDMA batch status with release ordering and wakes the submitting thread,
+which observes completion with acquire ordering before retiring the batch.
+This process-local wait uses standard atomic waiting when available and the
+32-bit parking primitive on older standard libraries.
+
+When the MPI ingress queue fills, only its producer waits for the queue head
+to advance. Separate threads can wait on batches from the same engine, so
+batch completion advances a shared 64-bit generation and wakes all waiters.
+Both counters keep their original width on older standard libraries, where
+the blocking operations park through a process-local condition variable.
 
 The `vecops` process group applies the same cold range planner to eager
 collectives and graph bindings. A shard names an input extent and its final
@@ -278,25 +288,23 @@ Separate processes should use spawn/forkserver with disjoint CPU affinities
 or explicit per-process budgets. There is no cross-process work queue,
 automatic NUMA placement, or support for inheriting live workers across fork.
 
-The generated Torch extension is a typed, schema-shaped adapter artifact; it
-does not bake a dispatcher namespace or operator name into its source. At load
-time the DSO registers each namespace/name/schema separately, with a stateful
-typed CPU functor holding that operator's runtime handle, specialization names,
-allocation observer, and thread-pool context. Meta registration uses a typed
-Meta functor. Thus multiple Torch names—including distinct read-write and
-cache-only JIT wrappers—can share one bridge artifact without sharing operator
-state. Re-registering the same name with a different handle is rejected. The
-bridge cache identity includes the typed signature/spec ordering, Torch and
-compiler identities, and parallel-runtime policy, but excludes the registration
-name and cache mode; cache-only lookup checks its deterministic signature key
-and never builds or writes a missing bridge.
+The shared Torch adapter registers each namespace, name and schema using an
+immutable descriptor with the operator's runtime handle, argument and
+specialization order, output indices and thread-pool context. The CPU
+implementation reads Torch's boxed stack and borrows tensor data and metadata
+for the VecOps call ABI. The Meta implementation returns the existing output
+arguments without accessing storage. Multiple registrations share one DSO
+and keep independent operator state. Re-registering an operator with a different
+handle is rejected.
 
-The generated Torch extension uses Torch's intra-op runtime by default. It
-reports `at::get_num_threads()` and detects an existing
-`at::in_parallel_region()`. The default generated adapter uses
-`at::parallel_for`. When Torch identifies its packaged GNU OpenMP runtime and
-the selected bridge compiler is Clang, vecops emits a separate guarded adapter
-that calls `GOMP_parallel` from that exact packaged runtime; it does not enable
+The cache identity covers the adapter source, ABI headers, Torch installation,
+C++ toolchain and OpenMP runtime. Cache-only lookup uses an attested artifact
+without building or writing one.
+
+The adapter uses Torch's intra-op runtime by default. It reports
+`at::get_num_threads()`, detects an existing `at::in_parallel_region()`, and
+submits work using `at::parallel_for`. When Torch identifies its packaged GNU OpenMP runtime and
+the selected C++ compiler is Clang, the adapter calls `GOMP_parallel` from that exact packaged runtime; it does not enable
 compiler OpenMP or link a second runtime. This adapter matches ATen's
 grain-size-one chunking, lazy thread initialization, thread-ID and parallel
 guards, nested serialization, and post-join exception propagation. Before
@@ -310,12 +318,10 @@ bridge cache key and publication guard.
 Unknown or ambiguous runtimes fail with an actionable error instead of
 silently switching compilers or running serially. The direct GOMP entry point
 is a GNU runtime ABI boundary, so it is intentionally limited to the
-validated packaged runtime path. A bridge compiler override is available only
-when both `VECOPS_TORCH_BRIDGE_CC` and `VECOPS_TORCH_BRIDGE_CXX` are explicitly
-set.
+validated packaged runtime path. Select the adapter compiler with `CXX`.
 
 Set `VECOPS_THREAD_POOL=native` before importing vecops to inject the optional
-process-local persistent pool into every generated Torch bridge. The pool is
+process-local persistent pool into the shared Torch adapter. The pool is
 created once in the `_C` module, uses `VECOPS_NUM_THREADS` when set (otherwise
 `torch.get_num_threads()`), and parks its worker threads after a short bounded
 spin so idle vecops workers do not compete with Torch OpenMP work. On Linux,
@@ -339,9 +345,9 @@ binding is retired after all callbacks leave.
 Leaving a team joins its callbacks; the persistent worker threads are retained
 and revert to their separate bounded idle spin/parking policy. Thus the default
 does not keep workers actively spinning across intervening ATen/communication.
-Set `VECOPS_NATIVE_THREAD_POOL_OPS` to comma-separated qualified-name glob
-patterns to opt in only selected bridges, for example
-`alphafold3_native::diffusion_*`; unmatched bridges retain the Torch pool.
+Select the process-local provider with `VECOPS_THREAD_POOL`. `native` uses
+the private pool, `torch-resident` uses Torch's resident OpenMP provider,
+and `torch` uses ordinary Torch intra-op tasks for source operators.
 
 For a bounded model region containing many short native submissions,
 `vecops_native_thread_pool_begin_active(threads)` and
@@ -431,8 +437,8 @@ callback pointers are validated before it is used. `workspace` reports an
 external byte count; source kernels generated by vecops report zero because
 their `Workspace` is internal to `__kernel__`.
 
-`OperatorBridgeAbi.h` is separate and process-local. Generated framework
-extensions use an opaque handle to enter a Python-owned `Operator`; that
+`OperatorBridgeAbi.h` is the process-local framework protocol. The Torch
+adapter uses an opaque handle to enter a Python-owned `Operator`. That
 handle must not be stored after the owner goes away. It is not part of an
 independently distributed kernel artifact's ABI.
 
@@ -448,8 +454,6 @@ operator resolution; operator destruction invalidates the cached weak owner.
 Recordable instances also guard the thread-pool pointer, workspace-provider
 identity and raw requested-thread budget. Changing that context retires the
 old instance and prepares a new one even when tensor metadata is identical.
-Set `VECOPS_TORCH_PREPARED_CALL=0` before process startup to disable this hot
-path for diagnostics.
 
 `VECOPS_TORCH_HOT_CAPACITY=1..128` selects a smaller cache for A/B checks.
 `VECOPS_TORCH_HOT_STATS=1` enables calling-thread counters, available through
@@ -457,17 +461,18 @@ path for diagnostics.
 context misses). `reset_bridge_hot_cache_stats()` resets counters while keeping
 entries warm. These source-bridge counters exclude dedicated graph plan leases.
 
-Source kernels without an external workspace also use a small thread-local
-workspace replay cache. Its identity includes the observed Dynamic axes,
-decision fingerprint, and effective execution parallelism. This is a second,
-workspace-specific guard in addition to the artifact's compile-time `P`: a
-plan with `P` worker replicas cannot be replayed as though it had another lane
-count.
+Generated artifacts with `VECOPS_KERNEL_WORKSPACE_REPLAY_V1` can bind an
+optional `VecopsWorkspaceReplaySlotV1` through `VecopsExecutionContext`. Eager
+`Executable` callers can set `enable_workspace_replay` to use its bounded
+per-thread cache. The cache retains the artifact and matches its workspace
+provider and executor. Replay validates observed dynamic axes and effective
+parallelism. A resource scope that enables retention must clear the cache before
+changing allocation authority. External ABI callers may supply their own slot
+with the lifetime contract in `CallAbi.h`.
 
-DSL `T.workspace` uses this existing replay mechanism, without another ABI.
-Sites are unconditional serial declarations; extents depend on tensor metadata,
-compile-time values or effective worker capacity, not arbitrary runtime scalar
-payloads or data. Replay retains allocation plans rather than tensor contents.
+DSL `T.workspace` sites are unconditional serial declarations. Extents depend
+on tensor metadata, compile-time values or effective worker capacity. Replay
+retains scratch capacity. The kernel initializes scratch values on each call.
 The public `WorkspaceContext::thread_pool()` accessor borrows the executor for
 grid/team scheduling; it does not grant workers concurrent allocation authority.
 Dense manually replicated worker buffers need explicit cache-line padding when
@@ -505,17 +510,23 @@ Its external tensors remain caller-owned and must outlive synchronous execution.
 
 `bind` checks exact captured metadata/context and patches storage addresses and
 scalar payloads. `replay` executes the internal grids without decoding the
-source entry again. The generated Torch bridge retains a prepared object in
-its metadata hot cache for recordable artifacts. Shared metadata does not fix
-weight addresses or runtime values: every invocation binds its actual storage.
+source entry again. The process-local VecOps runtime retains a prepared object
+in its eager metadata hot cache for recordable artifacts. Native graph replay
+owns its plan and binds the actual storage and scalars on every invocation.
 
-The ABI also exposes `enter`, `run_lane` and `leave`. An embedding must enter
+Resident plans also expose `enter`, `run_lane` and `leave`. An embedding must enter
 once, invoke run_lane on every real resident worker, wait for all workers to
 finish (including cancellation), and leave exactly once. This protocol allows
 several prepared kernels to share a resident submission. Do not implement a
 barrier with callbacks that a provider may virtualize sequentially. The ABI's
 `thread_pool` identifies the actual provider; check its resident-team extension.
 The prepared object and all callbacks stay alive until every lane has finished.
+
+Generated DSL plans expose synchronous replay and describe scratch using the
+same ABI. The graph supplies the physical bindings before replay. A DSL plan
+submits its own Grid or Team and stays outside resident islands until it
+exports a resident lane entry. Eager preparation uses the same scratch
+description. Metadata preparation does not execute tensor computations.
 
 `execution::KernelSequence` provides this composition for C++ instances, with
 one team sized for the largest member. Smaller grids skip extra lanes while
@@ -549,6 +560,30 @@ only after all lanes have exited. Communication failure also poisons the group
 so remote ranks leave their polling loops. The C++ `comm::Plan::execute_on_team`
 entry point has the same all-lanes and cancellation contract; it does not own or
 launch a thread team itself.
+
+On a pure shared-memory team, a prepared publication and its consumer can
+lower to resident `comm.submit` and `comm.await` actions without an MPI
+progress agent. Ranks agree on admission before entering replay. Direct CPU
+edges can write a strided final slice using the live team and acknowledge the
+producer after the lanes complete. For packing, unpacking, and direct copies,
+graph preparation merges the largest suffix that is contiguous in both
+layouts and assigns whole runs to lanes. A layout with a single dense run
+can split that run among lanes. Replay binds buffer addresses to the prepared
+intervals. Relay and device edges keep a staging range when their execution
+contract requires one.
+
+Once every peer has acknowledged importing a host-local transfer root, the
+backing owner withdraws its import name. The call dispatches through the
+exporting backing, including when communication and memory are loaded from
+separate SDK modules. Existing peer mappings keep their ownership and remain
+usable through retirement.
+
+The transfer plan prices eligible read-only views against local replicas when
+the source and target pools and consumer read count are known. Copy execution
+selects the materialization per edge. It uses calibrated CPU and SDMA costs
+for the actual endpoints and byte size, with a native fallback where the
+required proof is unavailable. The topology fan-out score does not currently
+include these late SDMA decisions.
 
 The graph adapter may describe static tensor argument paths for an effect whose
 schema contains TensorLists. Lowering resolves those paths once, binds individual
@@ -653,12 +688,22 @@ slots only adapt native buffer metadata to the provider ABI, and do not identify
 HBM/DDR hardware classes. Explicit `KernelBufferBinding` instances already own
 their storage and never open a second default runtime.
 
+Linux admission samples free ordinary pages for the configured NUMA bindings
+when reporting capacity and reserving a new physical root. With a shared
+authority, the same live sample feeds the shared reservation and local
+accounting. Committed pages are already reflected in the kernel sample and
+pending grants are deducted when computing capacity. Arena cache hits reuse
+existing roots. The memory policy can reserve free-page headroom for activity
+outside the application.
+
 Recorded grid actions use declared buffers and borrowed workspace views. Owning
 `Workspace`/`ParallelWorkspace` or a dynamic scratch spill inside an action is
 rejected on every worker, so replay cannot silently allocate outside its plan.
 Source kernels using a dynamic `WorkspaceContext` perform scoped allocations
-through the supplied resource provider and release them after the invocation;
-the generated DSO retains no independent workspace cache.
+through the supplied resource provider and release them after the invocation.
+Workspace replay uses the same effective executor budget for its cache key,
+scratch description, and execution. A grid applies its own worker limit and
+the provider's nesting state to that budget.
 
 Managed eager registrations can retain the same signature in several programs.
 `PreparedEagerKernel.select()` selects that owner's existing instance;

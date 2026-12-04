@@ -32,7 +32,7 @@ typedef enum VecopsSpecializationValueKind {
 } VecopsSpecializationValueKind;
 
 /**
- * @brief One named specialization passed by a generated framework bridge.
+ * @brief One named specialization passed by a framework adapter.
  *
  * `name` is a nul-terminated symbol name declared by the KernelDef and the
  * active union member follows `kind`.  The bridge retains the string and the
@@ -54,7 +54,7 @@ typedef struct VecopsSpecializationArgument {
 } VecopsSpecializationArgument;
 
 /**
- * @brief Invoke a Python-owned runtime Operator from generated framework code.
+ * @brief Invoke a Python-owned runtime Operator from a framework adapter.
  * @param handle Process-local opaque operator identifier supplied by vecops.
  * @param call Positional metadata and framework-owned tensor addresses.
  * @param num_specialization_values Number of entries in @p specialization_values.

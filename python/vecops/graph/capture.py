@@ -142,7 +142,7 @@ class GraphCapture:
       return capture_metadata(self, function, args, kwargs)
 
   def prepare_torch(self,*,native_operators=None,borrow_readonly_state=False,
-                    native_pointwise=False,borrow_outputs=False,native_donation=False):
+                    native_pointwise=False,borrow_outputs=False,native_donation=False,_preparation=None):
     """Optimize graph storage/communication effects before assigning addresses.
 
     The returned plan exposes final memory_requirements, framework_requirements
@@ -151,7 +151,7 @@ class GraphCapture:
     from ._replay import prepare_torch
     return prepare_torch(self,native_operators=native_operators,
         borrow_readonly_state=borrow_readonly_state,native_pointwise=native_pointwise,
-        borrow_outputs=borrow_outputs,native_donation=native_donation)
+        borrow_outputs=borrow_outputs,native_donation=native_donation,_preparation=_preparation)
 
   def memory_requirements(self,*,allowed_pools=(),consumers=(),owned_outputs=False):
     """Describe a default optimized plan; use prepare_torch for explicit policy."""
@@ -169,9 +169,9 @@ class GraphCapture:
     qualified custom operator names to strong C++ registration/module owners;
     materialized vecops Torch registrations are discovered automatically.
     ``memory_program`` accepts a compiled or prepared resource program. Its
-    integer storage bindings select runtime-owned factory buffers; other ATen
-    functional outputs retain their framework allocation contract and are
-    reported as unplanned. ``runtime`` and ``view`` select the same resource
+    integer storage bindings supply the factory buffers selected by
+    ``prepare_torch``. Unsupported factory and functional outputs retain their
+    framework allocation contract. ``runtime`` and ``view`` select the same resource
     authority used by model state and native operator workspace.
     ``native_pointwise=True`` lowers supported floating intermediates to SIMD
     grids whose buffers are compiled through that authority. Serialized graphs
@@ -180,6 +180,10 @@ class GraphCapture:
     pointwise outputs in a separate private arena. Those returned tensors may
     be overwritten on the next call; clone values that must outlive a replay.
     Unsupported functional ATen results still use their native allocator.
+    If deterministic uninitialized-memory filling is active, empty factories
+    execute in ATen. A graph that elided those factories must be prepared again
+    before enabling deterministic filling. Captured ``out=`` targets must
+    keep their geometry and storage.
     ``native_donation=True`` permits audited same-index pointwise grids to
     reuse a dead, internal, nonescaping temporary. Alias-group liveness is
     checked and extended through the new result. Inputs, state, broadcast

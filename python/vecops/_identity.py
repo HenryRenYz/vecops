@@ -211,7 +211,8 @@ _RUNTIME_ONLY_PYTHON = frozenset({
     'graph/_replay.py', 'graph/_replay_scratch.py', 'graph/_replay_arena.py',
     'graph/_metadata.py', 'graph/_template.py', 'graph/_pointwise_recipe.py', 'graph/_donation.py',
     'planner/runtime.py', 'memory/_buffers.py', '_prepare_cache.py',
-    'distributed/_template.py',
+    'distributed/_template.py', '_installed_torch.py', '_schema_bridge.py',
+    '_torch_bridge_build.py', '_torch_openmp.py', '_torch_pool.py', 'workspace_observer.py',
 })
 
 
@@ -226,10 +227,12 @@ def _implementation_identity(*, binary=False):
 
   if binary:
     from ._build_session import snapshot_value
-    paths = snapshot_value('binary-python-inventory', str(package),
-        lambda:tuple(str(p.relative_to(package))for p in sorted(package.rglob('*.py'))if p.is_file()),leaf=True)
-    python = ['native-python-v1',paths,
-              [(name,file_identity(package/name))for name in paths if name not in _RUNTIME_ONLY_PYTHON]]
+    def native_sources():
+      paths = (str(path.relative_to(package)) for path in sorted(package.rglob('*.py')) if path.is_file())
+      return tuple(path for path in paths if path not in _RUNTIME_ONLY_PYTHON)
+
+    paths = snapshot_value('binary-python-inventory', str(package), native_sources, leaf=True)
+    python = ['native-python-v1', [(name, file_identity(package / name)) for name in paths]]
   else:
     python = tree_identity(package, {".py"})
   items = [sys.version, file_identity(_C.__file__), python, tree_identity(sdk / "include")]

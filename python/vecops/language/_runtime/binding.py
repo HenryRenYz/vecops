@@ -7,7 +7,7 @@ from __future__ import annotations
 import inspect
 from typing import Any
 
-from ..._dtype import normalize_dtype
+from .._dtype import DType
 from ..._schema import TensorMeta
 from ..expr import Const, Dynamic, IntExpr, SymbolicInt
 
@@ -42,17 +42,17 @@ def _normalize_out_idx(
 
 def _metadata(value: Any):
   if isinstance(value, TensorMeta):
-    return value.shape, value.strides or (), normalize_dtype(value.dtype), "meta"
+    return value.shape, value.strides or (), DType(value.dtype), "meta"
   torch = __import__("sys").modules.get("torch")
   if torch is not None and isinstance(value, torch.Tensor):
-    return tuple(map(int, value.shape)), tuple(map(int, value.stride())), normalize_dtype(value.dtype), "torch"
+    return tuple(map(int, value.shape)), tuple(map(int, value.stride())), DType(value.dtype), "torch"
   numpy = __import__("sys").modules.get("numpy")
   if numpy is not None and isinstance(value, numpy.ndarray):
     itemsize = int(value.dtype.itemsize)
     return (
       tuple(map(int, value.shape)),
       tuple(int(item) // itemsize for item in value.strides),
-      normalize_dtype(value.dtype),
+      DType(value.dtype),
       "numpy",
     )
   return None

@@ -7,9 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.affine import bind_instruction_metadata, simplify_loop_metadata
-from ...dtypes import ELEMENT_BYTES
 from ...frontend.helpers import expand_helper
 from ...ir.traversal import walk
 from ...ir.vector import RegisterProgram
@@ -17,6 +17,7 @@ from ...lowering.tile_to_vector import attach_stores, lower_region, store_roots,
 from ...operations import Trait, snapshot
 from ...passes.manager import register_pass
 from .registers import register_transpose
+from .partitions import walk_lexical_scopes
 
 MAX_STATIC_HALF_INPUT_ROWS = 16
 
@@ -26,7 +27,7 @@ class TransposePlan:
   """CPU-only physical layout schedule; not a portable IR contract."""
 
   statement: object
-  dtype: str
+  dtype: DT.DType
   source_axis: int
   variants: tuple[tuple[str, RegisterProgram], ...]
   sme: bool = False
@@ -36,6 +37,8 @@ class TransposePlan:
   loop_order: str = "output"
   dense_destination: bool = False
   lane_bytes: int = 0
+  constant_shape: tuple = ()
+  shape_guards: tuple[tuple[I.Expr, I.Expr], ...] = ()
   # Captured SVL proves these bounded schedules; ordinary VL cannot.
   sme_const_half_output_columns: int | None = None
   sme_const_half_full_input_rows: int | None = None
@@ -49,13 +52,15 @@ def plan_memory(prepared, context):
   gathers = {}
   seen = set()
 
+  layout_plans = plan_layout_stores(prepared.vectors.kernel, context.options)
+
   def visit(node):
     if isinstance(node, I.Node):
       if id(node) in seen:
         return
       seen.add(id(node))
     if isinstance(node, I.Store):
-      plan = plan_transpose(node, context.options)
+      plan = layout_plans.get(id(node))
       if node.implementation == "sme" and (plan is None or not plan.sme):
         raise TypeError("explicit SME transpose requires a simple unmasked last-two-axis load and supported strides")
       if plan is not None and small_vla_conversion(plan, context.options):
@@ -157,7 +162,54 @@ def small_vla_conversion(plan, options):
   return state.sve_bytes // plan.lane_bytes > prefix_lanes
 
 
-def plan_transpose(statement, options=None):
+def plan_layout_stores(kernel, options):
+  """Intersect eligible transpose plans over all lexical occurrences."""
+  plans, rejected = {}, set()
+
+  def observe(statement, scope):
+    if isinstance(statement, I.ElementwiseGroup):
+      for store in statement.stores:
+        observe(store, scope)
+      return
+    if not isinstance(statement, I.Store) or id(statement) in rejected:
+      return
+
+    def equal(lhs, rhs):
+      if I.same_expr(lhs, rhs):
+        return True
+      lhs, rhs = scope.normalize(lhs), scope.normalize(rhs)
+      return lhs is not None and rhs is not None and scope.range(I.binary("sub", lhs, rhs)) == (0, 0)
+
+    plan = plan_transpose(statement, options, equal=equal)
+    if plan is None:
+      plans.pop(id(statement), None)
+      rejected.add(id(statement))
+    else:
+      shape = tuple(
+        bounds[0] if (bounds := scope.range(extent)) is not None and bounds[0] == bounds[1] else None
+        for extent in statement.destination.shape
+      )
+      previous = plans.get(id(statement))
+      if previous is not None:
+        shape = tuple(a if a == b else None for a, b in zip(previous.constant_shape, shape))
+      plans[id(statement)] = replace(plan, constant_shape=shape)
+
+  # A transpose candidate needs a non-unit last source stride, or an
+  # explicit SME request. Avoid lexical analysis for kernels without one.
+  from ...ir.traversal import nodes
+
+  if any(
+    isinstance(node, I.Store) and len(node.destination.shape) >= 2 and node.implementation != "gather"
+    and (node.implementation == "sme" or any(
+      load.data.strides and I.constant(load.data.strides[-1]) != 1 for load in I.loads_unique(node.value)
+    ))
+    for node in nodes(kernel.body, skip=(I.Expr, I.View))
+  ):
+    walk_lexical_scopes(kernel, observe)
+  return plans
+
+
+def plan_transpose(statement, options=None, *, equal=I.same_expr):
   options = options or {}
   environment = options.get("_compiler_environment")
   default = 0 if environment is None else environment.costs.policy("sme_const_half_transpose", 0)
@@ -185,7 +237,19 @@ def plan_transpose(statement, options=None):
     return None
   if not isinstance(value.type, I.TileType) or len(value.type.shape) != rank:
     return None
-  if not all(I.same_expr(a, b) for a, b in zip(value.type.shape, destination.shape)):
+  shape_guards = []
+
+  def matches(shape):
+    for source, target in zip(shape, destination.shape, strict=True):
+      if equal(source, target):
+        continue
+      if statement.implementation == "sme" or all(I.constant(v) is not None for v in (source, target)):
+        return False
+      if not any(I.same_extent(source, a) and I.same_extent(target, b) for a, b in shape_guards):
+        shape_guards.append((source, target))
+    return True
+
+  if not matches(value.type.shape):
     return None
   # Initially transpose the last two axes; preceding axes are batch planes.
   axis = rank - 2
@@ -198,7 +262,7 @@ def plan_transpose(statement, options=None):
     if (
       load.args
       or len(view.shape) != rank
-      or not all(I.same_expr(a, b) for a, b in zip(view.shape, destination.shape))
+      or not matches(view.shape)
       or I.constant(view.strides[axis]) not in (None, 1)
     ):
       return None
@@ -207,16 +271,16 @@ def plan_transpose(statement, options=None):
   # A final cast can be fused into store_convert after the permutation.
   compute = value.args[0] if value.op == "cast" and value.type.dtype == destination.dtype else value
   dtype = compute.type.dtype
-  width = ELEMENT_BYTES[dtype]
+  width = dtype.itemsize
   lane_bytes = max(
     (
       width,
-      ELEMENT_BYTES[destination.dtype],
-      *(ELEMENT_BYTES[v.data.dtype] for v in loads),
-      *(ELEMENT_BYTES[v.type.dtype] for v in walk(value) if isinstance(v.type, I.TileType)),
+      destination.dtype.itemsize,
+      *(v.data.dtype.itemsize for v in loads),
+      *(v.type.dtype.itemsize for v in walk(value) if isinstance(v.type, I.TileType)),
     )
   )
-  if dtype == "bool":
+  if dtype == DT.bool_:
     return None
   variants = []
   for bytes_ in (64, 32, 16):
@@ -237,7 +301,7 @@ def plan_transpose(statement, options=None):
       compute.op == "load"
       and not compute.args
       and destination.dtype == dtype
-      and ELEMENT_BYTES[compute.data.dtype] < width
+      and compute.data.dtype.itemsize < width
     )
     deferred = options.get("cpu_transpose_defer_conversion")
     if deferred is not None and not isinstance(deferred, bool):
@@ -248,13 +312,13 @@ def plan_transpose(statement, options=None):
       # network there; constants retain narrow-bit permutation's advantage.
       deferred = not (
         compute.op == "load"
-        and ELEMENT_BYTES[compute.data.dtype] == 1
+        and compute.data.dtype.itemsize == 1
         and width == 8
         and any(I.constant(v) is None for v in destination.shape[-2:])
       )
     move_conversion = move_conversion and deferred
     network_dtype = compute.data.dtype if move_conversion else dtype
-    network_width = ELEMENT_BYTES[network_dtype]
+    network_width = network_dtype.itemsize
     columns = min(bytes_ // network_width, 16)
     rows = min(columns, 8 if network_width >= 4 else 16)
     variants.append(
@@ -270,11 +334,11 @@ def plan_transpose(statement, options=None):
     converts = memory != dtype or destination.dtype != dtype
     # Mirror the measured C++ selection thresholds; do not guess new SME
     # thresholds without a machine on which to benchmark streaming state.
-    preferred = not (converts and (elements <= 256 or ELEMENT_BYTES[memory] == 8 and elements <= 8192))
+    preferred = not (converts and (elements <= 256 or memory.itemsize == 8 and elements <= 8192))
     if memory == dtype:
       if destination.dtype == dtype:
         pairs = elements >= 1024 * 1024 and (width in (1, 4) or width == 8 and extents[0] == extents[1])
-      elif width == 4 and ELEMENT_BYTES[destination.dtype] == 2:
+      elif width == 4 and destination.dtype.itemsize == 2:
         pairs = elements >= 8000
   # Input-major microtiles collect adjacent partial output cache lines. This
   # matters especially for narrowing stores; a 128-square cache tile also
@@ -301,6 +365,7 @@ def plan_transpose(statement, options=None):
     loop_order=order,
     dense_destination=dense,
     lane_bytes=lane_bytes,
+    shape_guards=tuple(shape_guards),
     sme_const_half_output_columns=(
       constant_half_output_columns(compute, destination, options) if simple and static_half else None
     ),
@@ -316,7 +381,7 @@ def plan_transpose(statement, options=None):
       raise TypeError("cpu_transpose_sme_dynamic_unroll must be bool")
 
     def raw(name):
-      return I.Expr(I.ScalarType("int64"), "raw", data="sme_library." + name)
+      return I.Expr(I.ScalarType(DT.int64), "raw", data="sme_library." + name)
 
     m, n, source_pitch, target_pitch = (raw(name) for name in ("m", "n", "source_pitch", "target_pitch"))
 
@@ -390,7 +455,7 @@ def constant_half_output_columns(compute, destination, options):
     return None
   if environment.codegen_target.isa != "sme":
     return None
-  if compute.type.dtype != "float32" or compute.data.dtype != "float32" or destination.dtype != "float16":
+  if compute.type.dtype != DT.float32 or compute.data.dtype != DT.float32 or destination.dtype != DT.float16:
     return None
   pitch = I.constant(destination.strides[-2])
   if type(pitch) is not int or pitch == 0:
@@ -399,7 +464,7 @@ def constant_half_output_columns(compute, destination, options):
   svl = None if state is None else state.sme_bytes
   if type(svl) is not int or not 16 <= svl <= 256 or svl % 16:
     return None
-  columns = svl // ELEMENT_BYTES[compute.type.dtype]
+  columns = svl // compute.type.dtype.itemsize
   # A static pointer offset must itself fit the signed C++ index domain;
   # otherwise keep runtime layout validation and the original leaf. This
   # also avoids emitting an out-of-range literal for a dead zero-size view.

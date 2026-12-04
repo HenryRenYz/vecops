@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Union, get_args, get_origin
 
+from ._dtype import DType
 from .expr import Const, SymbolicInt
 
 
@@ -38,9 +39,13 @@ class TensorType:
 
   shape: tuple[SymbolicInt, ...]
   strides: tuple[SymbolicInt, ...] | None
-  dtype: Any
+  dtype: DType | None
   optional: bool = False
   access: str = "input"
+
+  def __post_init__(self):
+    if self.dtype is not None:
+      object.__setattr__(self, "dtype", DType(self.dtype))
 
   def __hash__(self):
     """Support typing unions without hashing mutable symbolic metadata.

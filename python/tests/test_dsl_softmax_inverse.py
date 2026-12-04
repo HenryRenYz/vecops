@@ -23,7 +23,7 @@ def template(dtype="float32", rank=2, *, masked=False, accuracy="strict", explic
   @T.template
   def kernel(
     A: T.Tensor(Shape, InputStrides, dtype),
-    Mask: T.Tensor(Shape, dtype="float32"),
+    Mask: T.Tensor(Shape, dtype=T.float32),
     C: T.Tensor(Shape, OutputStrides, dtype, access="output"),
   ):
     x = T.load(A)
@@ -40,7 +40,7 @@ def template(dtype="float32", rank=2, *, masked=False, accuracy="strict", explic
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 @pytest.mark.parametrize("accuracy", ("strict", "fast", "estimate"))
 def test_visible_inverse_helper_keeps_dtype_and_accuracy_contract(dtype, accuracy):
-  denominator = I.Expr(I.ScalarType(dtype), "local", data="denominator")
+  denominator = I.Expr(I.ScalarType(T.DType(dtype)), "local", data="denominator")
   result, prelude = expand_helper(
     softmax_inverse, (denominator, accuracy), catalog=snapshot(), prefix="inverse_test"
   )
@@ -64,7 +64,7 @@ def test_visible_inverse_helper_keeps_dtype_and_accuracy_contract(dtype, accurac
 @pytest.mark.parametrize("streaming", (False, True))
 def test_strict_softmax_inverse_is_scalar_division_in_all_schedules(dtype, rank, streaming):
   lowered = CPUBackend().lower(
-    template(dtype, rank).ir, (), target="SVE", options={"row_normalization_streaming": streaming}
+    template(dtype, rank).ir, (), target="SVE", options={"row_map_streaming": streaming}
   )
   expressions = [node for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr)]
   divisions = [node for node in expressions if node.op == "div" and isinstance(node.type, I.ScalarType)]
@@ -80,7 +80,7 @@ def test_strict_softmax_inverse_is_scalar_division_in_all_schedules(dtype, rank,
 @pytest.mark.parametrize("streaming", (False, True))
 def test_masked_rank_two_uses_typed_division_of_a_safe_denominator(dtype, streaming):
   lowered = CPUBackend().lower(
-    template(dtype, masked=True).ir, (), target="SVE", options={"row_normalization_streaming": streaming}
+    template(dtype, masked=True).ir, (), target="SVE", options={"row_map_streaming": streaming}
   )
   expressions = [node for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr)]
   assert any(

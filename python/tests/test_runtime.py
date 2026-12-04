@@ -452,194 +452,35 @@ def test_cache_only_does_not_discover_tools_or_create_directories(tmp_path: Path
   assert not build.exists()
 
 
-def test_generated_torch_bridge_uses_mutable_out_schema() -> None:
-  from vecops._schema_bridge import _generate_torch_source, _torch_schema
+def test_torch_bridge_uses_mutable_out_schema() -> None:
+  from vecops._schema_bridge import _torch_schema
 
   definition = make_test_kernel(vecops.Compiler(target="Scalar", cache_mode="cache-only")).kernel_def._native()
   schema = _torch_schema("run", definition)
   assert "Tensor(a!) output" in schema
   assert schema.endswith("-> ()")
-  source = _generate_torch_source("vecops_test", "run", definition)
-  assert "TORCH_LIBRARY_FRAGMENT(vecops_test" not in source
-  assert "vecops_operator_bridge_invoke_v1" in source
-  assert "vecops_torch_bridge_register_v2" in source
-  assert "struct CpuFunctor" in source and "struct MetaFunctor" in source
-  assert "std::shared_ptr<State> state" in source
-  assert "at::parallel_for(0, count, 1" in source
-  assert "libgomp.so.1" not in source
-  assert "GOMP_parallel" not in source
-  assert "dlsym" not in source
-  assert "RTLD_DEFAULT" not in source
-  assert "state->pool ? state->pool : &state->torch_pool" in source
-  assert "torch/extension.h" not in source
-  assert "PYBIND11_MODULE" not in source
-  returning_schema = _torch_schema("run", definition, return_outputs=True)
-  assert returning_schema.endswith("-> Tensor")
-  returning_source = _generate_torch_source("vecops_test", "run", definition, return_outputs=True)
-  assert "at::Tensor operator()(" in returning_source
-  assert "return p1;" in returning_source
-
-
-def test_gnu_torch_bridge_filters_only_clang_gcc_install_selector(monkeypatch):
-  from vecops import _schema_bridge
-
-  toolchain = vecops._C.ToolchainSpec()
-  toolchain.c_compiler = "/kernel/clang"
-  toolchain.cxx_compiler = "/kernel/clang++"
-  toolchain.environment = {
-    "CXXFLAGS": (
-      "--gcc-install-dir=/opt/gcc/14 --gcc-toolchain=/opt/gcc -nostdinc++ "
-      "-isystem /private/include -L/private/lib -Wl,-rpath,/private/lib"
-    ),
-    "KEEP_ME": "unchanged",
-  }
-  config = vecops._C.KernelCompilerConfig()
-  config.toolchain = toolchain
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_CC", "gcc")
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_CXX", "g++")
-  monkeypatch.setattr(_schema_bridge, "_torch_openmp_runtime", lambda *_args: "gomp")
-  monkeypatch.setattr(
-    _schema_bridge.shutil,
-    "which",
-    lambda name: {"g++": "/opt/gcc/bin/g++", "gcc": "/opt/gcc/bin/gcc"}[name],
-  )
-  policy = _schema_bridge._torch_bridge_build_policy(config, (), "")
-  bridge = policy.toolchain
-  assert policy.compile_flags == ("-fopenmp",)
-  assert str(bridge.cxx_compiler) == "/opt/gcc/bin/g++"
-  normalized = bridge.environment["CXXFLAGS"]
-  assert "--gcc-install-dir" not in normalized and "--gcc-toolchain" not in normalized
-  for retained in (
-    "-nostdinc++",
-    "-isystem /private/include",
-    "-L/private/lib",
-    "-Wl,-rpath,/private/lib",
-  ):
-    assert retained in normalized
-  assert bridge.environment["KEEP_ME"] == "unchanged"
-  assert toolchain.environment["CXXFLAGS"].startswith("--gcc-install-dir=")
-
-
-def test_gnu_torch_bridge_normalizes_split_clang_selector(monkeypatch):
-  from vecops._schema_bridge import _gnu_compatible_cxxflags
-
-  flags = "--gcc-install-dir /opt/gcc/14 --gcc-toolchain /opt/gcc -isystem /private/include -L /private/lib"
-  normalized = _gnu_compatible_cxxflags(flags)
-  assert "--gcc-install-dir" not in normalized
-  assert "-isystem /private/include" in normalized
-  assert "-L /private/lib" in normalized
-  with pytest.raises(ValueError, match="without a path"):
-    _gnu_compatible_cxxflags("-O2 --gcc-install-dir")
-
-
-def test_cache_only_torch_bridge_loads_existing_artifact_without_writes(monkeypatch, tmp_path):
-  from vecops import _schema_bridge
-
-  class TorchStub:
-    pass
-
-  class CompilerStub:
-    cache_mode = vecops._C.ArtifactCacheMode.cache_only
-
-    def _native_config(self):
-      pytest.fail("cache-only bridge lookup must not resolve compiler tools")
-
-  base = tmp_path / "bridge-cache"
-  source = "generated bridge source"
-  registration = _schema_bridge._BridgeRegistration(
-    "lib", "op", object(), object(), CompilerStub(), None, False, (), False
-  )
-  registration.ready[0] = False
-  loaded = []
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_DIR", str(base))
-  monkeypatch.setattr(
-    _schema_bridge,
-    "_torch_bridge_inputs",
-    lambda: (TorchStub(), None, (), (), "", tmp_path / "native.so", ("torch-identity",)),
-  )
-  monkeypatch.setattr(_schema_bridge, "_generate_torch_source", lambda *_args, **_kwargs: source)
-  monkeypatch.setattr(_schema_bridge, "_bridge_signature_identity", lambda _registration: "signature")
-
-  def load_bridge(reg, path, *_args):
-    loaded.append(path)
-    reg.materialized = True
-
-  monkeypatch.setattr(_schema_bridge, "_load_bridge", load_bridge)
-  import vecops._identity as identity_module
-
-  monkeypatch.setattr(identity_module, "compiler_identity", lambda _compiler: "compiler-attestation")
-  monkeypatch.setattr(identity_module, "file_identity", lambda path: (str(path), f"{path}-content"))
-  key = _schema_bridge._bridge_artifact_key(source, ("torch-identity",), "compiler-attestation", (), "signature")
-  directory = base / key
-  directory.mkdir(parents=True)
-  output_name = f"vecops_bridge_{key}"
-  (directory / f"{output_name}.so").write_bytes(b"bridge")
-  manifest_identity = (
-    source,
-    ("torch-identity",),
-    "signature",
-    ("torch-bridge-v8", "compiler-attestation", (), None, None, "aten"),
-  )
-  (directory / f"{output_name}.identity").write_text(repr(manifest_identity))
-  before = sorted((path.relative_to(tmp_path), path.stat().st_mtime_ns) for path in tmp_path.rglob("*"))
-  monkeypatch.setattr(_schema_bridge, "_bridge_cache_base", lambda _registration: base)
-  monkeypatch.setattr(
-    _schema_bridge,
-    "_compile_pending_torch_bridges_impl",
-    lambda **_kwargs: pytest.fail("cache-only must never call the bridge compiler"),
-  )
-  monkeypatch.setattr(_schema_bridge, "_registrations", {("lib", "op"): registration})
-
-  assert _schema_bridge.compile_pending_torch_bridges() == 0
-  assert loaded == [directory / f"{output_name}.so"]
-  assert registration.materialized
-  assert sorted((path.relative_to(tmp_path), path.stat().st_mtime_ns) for path in tmp_path.rglob("*")) == before
+  assert _torch_schema("run", definition, return_outputs=True).endswith("-> Tensor")
 
 
 def test_cache_only_torch_bridge_miss_is_import_error_without_creation(monkeypatch, tmp_path):
-  from vecops import _schema_bridge
-
-  class TorchStub:
-    pass
-
-  class CompilerStub:
-    cache_mode = vecops._C.ArtifactCacheMode.cache_only
-
-    def _native_config(self):
-      pytest.fail("cache-only bridge miss must not resolve compiler tools")
+  pytest.importorskip("torch")
+  from vecops import _schema_bridge, _torch_bridge_build
 
   cache = tmp_path / "not-created"
   registration = _schema_bridge._BridgeRegistration(
-    "lib", "missing", object(), object(), CompilerStub(), None, False, (), False
+    "lib", "missing", object(), object(), vecops.Compiler(cache_mode="cache-only"), False
   )
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_DIR", str(cache))
-  monkeypatch.setattr(
-    _schema_bridge,
-    "_torch_bridge_inputs",
-    lambda: (TorchStub(), None, (), (), "", tmp_path / "native.so", ("torch-identity",)),
-  )
-  monkeypatch.setattr(_schema_bridge, "_generate_torch_source", lambda *_args, **_kwargs: "source")
-  monkeypatch.setattr(_schema_bridge, "_bridge_signature_identity", lambda _registration: "signature")
-  import vecops._identity as identity_module
-
-  monkeypatch.setattr(identity_module, "compiler_identity", lambda _compiler: "compiler-attestation")
-  monkeypatch.setattr(
-    _schema_bridge,
-    "_torch_bridge_build_policy",
-    lambda config, *_args: _schema_bridge._TorchBridgeBuildPolicy(config.toolchain),
-  )
+  monkeypatch.setenv("VECOPS_CACHE_DIR", str(cache))
+  monkeypatch.setattr(_schema_bridge, "_adapter", None)
   monkeypatch.setattr(_schema_bridge, "_registrations", {("lib", "missing"): registration})
-  monkeypatch.setattr(
-    _schema_bridge,
-    "_compile_pending_torch_bridges_impl",
-    lambda **_kwargs: pytest.fail("cache-only must never compile a missing bridge"),
-  )
+  monkeypatch.setattr(_torch_bridge_build.subprocess, "run",
+                      lambda *_args, **_kwargs: pytest.fail("cache-only must never compile a missing bridge"))
   with pytest.raises(ImportError, match="cache-only Torch bridge.*not found"):
     _schema_bridge.compile_pending_torch_bridges()
   assert not cache.exists()
 
 
-def test_native_thread_pool_operator_filter(monkeypatch) -> None:
+def test_explicit_thread_pool_modes(monkeypatch) -> None:
   from vecops import _schema_bridge
 
   class TorchStub:
@@ -654,14 +495,10 @@ def test_native_thread_pool_operator_filter(monkeypatch) -> None:
     raising=False,
   )
   monkeypatch.setattr(_schema_bridge, "_native_thread_pool", None)
+  monkeypatch.setenv("VECOPS_THREAD_POOL", "torch")
+  assert not _schema_bridge._thread_pool_pointer(TorchStub()).value
   monkeypatch.setenv("VECOPS_THREAD_POOL", "native")
-  monkeypatch.setenv(
-    "VECOPS_NATIVE_THREAD_POOL_OPS",
-    "alphafold3_native::diffusion_*,other::exact",
-  )
-  assert not _schema_bridge._thread_pool_pointer(TorchStub(), "alphafold3_native::linear_packed").value
-  assert _schema_bridge._thread_pool_pointer(TorchStub(), "alphafold3_native::diffusion_self_attention").value == 1234
-  assert _schema_bridge._thread_pool_pointer(TorchStub(), "other::exact").value == 1234
+  assert _schema_bridge._thread_pool_pointer(TorchStub()).value == 1234
 
 
 def test_native_thread_pool_region_is_scoped_and_nestable(monkeypatch) -> None:

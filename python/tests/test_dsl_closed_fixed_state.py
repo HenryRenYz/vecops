@@ -89,7 +89,7 @@ def test_matrix_accumulator_does_not_acquire_fixed_state_marker():
   reference = I.Expr(state.type, "state_ref", data=state)
   product = I.Expr(state.type, "dot", (reference, reference, reference))
   prepared.vectors.kernel.body.statements.append(
-    I.Store(I.View("output", "float64", state.type.shape, (I.literal(1),), I.literal(0)), product)
+    I.Store(I.View("output", T.float64, state.type.shape, (I.literal(1),), I.literal(0)), product)
   )
   assert not plan_state(prepared, context).states[state.name].closed_fixed
 
@@ -135,6 +135,20 @@ def test_public_transpose_planning_proves_fixed_states_before_emission():
   artifact = CPUBackend().lower(transpose_template((2, 8)).ir, (), target="AVX512")
   plans = [plan for plan in artifact.backend_ir.states.values() if plan.closed_fixed]
   assert plans and all(plan.pieces == (StatePiece((0,), 2),) for plan in plans)
+  verify_closed_fixed_states(artifact.backend_ir)
+
+
+def test_fixed_register_program_keeps_basis_across_reinterpretation():
+  @T.template
+  def kernel(A: T.Tensor((32, 32), (1, 32), dtype=T.bfloat16),
+             C: T.Tensor((32, 32), dtype=T.bfloat16, access="output")):
+    T.copy(A, C)
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
+  fixed = [plan for plan in artifact.backend_ir.states.values() if plan.closed_fixed]
+  assert any(plan.state.type.dtype != plan.state.type.tag.basis_dtype for plan in fixed)
+  assert "aligned fixed register slice" in artifact.source
+  assert "vecops::vec::get(" not in artifact.source
   verify_closed_fixed_states(artifact.backend_ir)
 
 

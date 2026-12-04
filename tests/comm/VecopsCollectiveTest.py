@@ -119,7 +119,8 @@ def run():
                any(edge['transport'] == 'local' and edge['source'] == rank and edge['dependency'] is not None
                    for edge in edges))
     dist.barrier()
-    published = native.statistics()['owner_ready_publications']
+    before_delay = native.statistics()
+    published = before_delay['owner_ready_publications']
     if rank == 0:
         time.sleep(0.2)
     pending = dist.broadcast(large, src=0, async_op=True)
@@ -127,7 +128,10 @@ def run():
         deadline = time.monotonic() + 5
         while native.statistics()['owner_ready_publications'] == published and time.monotonic() < deadline:
             time.sleep(.01)
-        assert native.statistics()['owner_ready_publications'] > published
+        after_delay = native.statistics()
+        assert after_delay['owner_ready_publications'] > published
+        if 'profile_owner_no_progress_skips' in before_delay:
+            assert after_delay['profile_owner_no_progress_skips'] > before_delay['profile_owner_no_progress_skips']
         print(f'VecOps rank {rank} published a delayed ingress before wait', flush=True)
     pending.wait()
     assert (large == 81).all()

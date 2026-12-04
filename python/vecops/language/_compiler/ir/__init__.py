@@ -41,7 +41,7 @@ from .kernel import (
   same_extent,
   shaped_type,
 )
-from .matmul import DotOptions, Pack, PackedView, transpose_matrix
+from .matmul import DotOptions, Pack, PackedView
 from .pipeline import PipelineFor, Prefetch
 from .printing import FormattedText, Print
 from .state import DeclareState, Exit, ExitRegion, TileState, UpdateState

@@ -17,10 +17,11 @@
 
 namespace vecops::execution::source_plan_details {
 
-inline void error(VecopsError* output, const char* message) noexcept {
+inline void error(VecopsError* output, const char* message,
+                  int32_t status = VECOPS_STATUS_EXECUTION_ERROR) noexcept {
   if (!output || output->struct_size < sizeof(VecopsError))
     return;
-  output->code = VECOPS_STATUS_EXECUTION_ERROR;
+  output->code = status;
   const auto length = std::strlen(message);
   output->message_required = length + 1;
   if (output->message && output->message_capacity) {

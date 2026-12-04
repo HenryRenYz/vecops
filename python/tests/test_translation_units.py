@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Additional C++ translation units are linked and attested as recipe inputs."""
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -59,3 +60,35 @@ float companion(float x) { return x + static_cast<float>(vecops::spec::N); }
   with pytest.raises(ValueError, match="source inputs changed"):
     _prepare_cache.restore_requests(CompileRequestCollector(), saved)
   np.testing.assert_array_equal(factory(x.size)(x), x - 5)
+
+
+def test_lowered_translation_units_enter_native_batch(tmp_path, monkeypatch):
+  from vecops.language._compiler import _worker
+
+  original = _worker.lower
+
+  def lower(inputs):
+    artifact, debug, seconds = original(inputs)
+    units = (("helper.cpp", "int batch_companion() { return 3; }\n"),)
+    return replace(artifact, translation_units=units), debug, seconds
+
+  monkeypatch.setattr(_worker, "lower", lower)
+  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build", jobs=1)
+
+  @T.jit(out_idx=[1])
+  def factory():
+    @T.template(compiler=compiler)
+    def kernel(x: T.Tensor((4,), dtype=T.float32), y: T.Tensor((4,), dtype=T.float32)):
+      T.store(y, T.load(x))
+    return kernel
+
+  x = np.arange(4, dtype=np.float32)
+  with collect_compile_requests() as captured:
+    op = factory()
+    op(x)
+  assert op.operator.source is None
+  vecops.compile_batch(captured.requests, parallelism=1)
+  np.testing.assert_array_equal(op(x), x)
+  compile_database = next((tmp_path / "build").glob("kernel-batch-*/build/compile_commands.json"))
+  names = {Path(item["file"]).name for item in json.loads(compile_database.read_text())}
+  assert {"vecops_adapter.cpp", "helper.cpp"} <= names

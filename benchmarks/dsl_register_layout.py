@@ -51,12 +51,12 @@ def kernel(compiler, shape, dtype, meta, inputs, mode):
     repeat: int,
   ):
     for iteration in T.serial(repeat, unroll=1):
-      y = (T.load(A, dtype="float32") - 0.25) * 0.5
-      y = y * T.load(G, dtype="float32")
+      y = (T.load(A, dtype=T.float32) - 0.25) * 0.5
+      y = y * T.load(G, dtype=T.float32)
       if inputs >= 3:
-        y = y + T.load(B, dtype="float32")
+        y = y + T.load(B, dtype=T.float32)
       if inputs >= 4:
-        y = y * T.load(D, dtype="float32")
+        y = y * T.load(D, dtype=T.float32)
       T.store(C, y)
       T.compiler_fence()
 

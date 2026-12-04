@@ -9,8 +9,13 @@ Both paths share executable scalar and reduction IR construction.
 
 from dataclasses import fields, replace
 
+from .... import _dtype as DT
 from ... import ir as I
-from ...ir.traversal import children, nodes, walk_unique
+from ...analysis.loops import nonoverlap_proven
+from ...analysis.projection import broadcast_coordinate
+from ...analysis.scoped_geometry import ScopedGeometry
+from ...analysis.view_footprints import select_view_axis
+from ...ir.traversal import children, map_expression_arguments, nodes, walk_unique
 from ...operations import Trait
 from ..manager import register_pass
 
@@ -20,21 +25,15 @@ def _slice_row(value, row, catalog):
     return value
   if len(value.type.shape) != 2:
     raise TypeError("row projection requires scalar or rank-two elementwise operands")
-  if value.op != "load" and not catalog.has(value, Trait.ELEMENTWISE):
+  index = broadcast_coordinate(value.type.shape[0], row)
+  if value.op == "arange" or value.op != "load" and not catalog.has(value, Trait.ELEMENTWISE):
     # Index/layout/state boundaries own their coordinates. Do not slice their
     # children as though an expanded row predicate were a column predicate.
     typ = I.TileType(value.type.dtype, (value.type.shape[1],), value.type.mask)
-    index = I.literal(0) if I.constant(value.type.shape[0]) == 1 else row
     return I.Expr(typ, "value_transform", (value,), ("row", index))
   data = value.data
   if value.op == "load":
-    index = I.literal(0) if I.constant(data.shape[0]) == 1 else row
-    data = replace(
-      data,
-      shape=(data.shape[1],),
-      strides=(data.strides[1],),
-      offset=I.binary("add", data.offset, I.binary("mul", index, data.strides[0])),
-    )
+    data = select_view_axis(data, 0, index)
   return replace(
     value,
     type=I.TileType(value.type.dtype, (value.type.shape[1],), value.type.mask),
@@ -92,8 +91,9 @@ def _row_program(value, row, prefix, context, *, preserve_capture=False):
   return invariant, body, clone(recipe.result), x
 
 
-def _streamable(value, normalization, shape, catalog):
+def _streamable(value, normalization, shape, catalog, geometry):
   """Prove row-separability; unknown transforms remain materialized."""
+  one = I.literal(1)
   for expression in walk_unique(value):
     if expression is normalization:
       continue
@@ -111,7 +111,8 @@ def _streamable(value, normalization, shape, catalog):
     if not isinstance(expression.type, I.ScalarType):
       own_shape = expression.type.shape
       if not 1 <= len(own_shape) <= 2 or any(
-        I.constant(a) != 1 and not I.same_expr(a, b) for a, b in zip(reversed(own_shape), reversed(shape))
+        not geometry.same(a, one) and not geometry.same(a, b)
+        for a, b in zip(reversed(own_shape), reversed(shape))
       ):
         return False
   return True
@@ -124,7 +125,7 @@ def _streamable(value, normalization, shape, catalog):
 )
 def stream_row_maps(ir, context):
   """Fuse a sole direct store, guarded by full-region read/write disjointness."""
-  if not context.options.get("row_map_streaming", context.options.get("row_normalization_streaming", True)):
+  if not context.options.get("row_map_streaming", True):
     return ir
   catalog, consumers, bindings, read_consumers, serial = context.environment.operations, {}, {}, {}, 0
 
@@ -146,6 +147,9 @@ def stream_row_maps(ir, context):
         collect(child)
 
   collect(ir.body)
+  if not consumers:
+    return ir
+  geometry = ScopedGeometry(ir)
 
   def visit(block):
     nonlocal serial
@@ -161,11 +165,12 @@ def stream_row_maps(ir, context):
         continue
       identity, normalization = next(iter(normalizations.items()))
       shape = normalization.type.shape
+      if consumers.get(identity) != {id(statement)} or len(shape) != 2:
+        continue
+      scope = geometry.at(block, index)
       if (
-        consumers.get(identity) != {id(statement)}
-        or len(shape) != 2
-        or not all(I.same_expr(a, b) for a, b in zip(shape, statement.destination.shape))
-        or not _streamable(statement.value, normalization, shape, catalog)
+        not scope.same_extents(shape, statement.destination.shape)
+        or not _streamable(statement.value, normalization, shape, catalog, scope)
       ):
         continue
       loads = tuple(I.loads_unique(statement.value))
@@ -175,13 +180,18 @@ def stream_row_maps(ir, context):
         # Keep its original evaluation/storage boundary in this first pass.
         continue
       first = min((position for _, position in captured), default=index)
-      if any(not isinstance(previous, I.BindTile) for previous in block.statements[first:index]):
-        # Do not move normalization through writes, scalar state updates or
-        # other effects between a lazy tile capture and its sole consumer.
+      if any(
+        not isinstance(previous, I.BindTile)
+        and not (isinstance(previous, I.Assert) and I.boolean_literal(previous.condition) is True)
+        and not (isinstance(previous, I.Assign) and previous.target in scope.definitions)
+        for previous in block.statements[first:index]
+      ):
+        # Lazy captures and immutable metadata declarations keep their
+        # versions. Writes, mutations and other effects retain the old plan.
         continue
       serial += 1
       prefix = f"dsl_o_map_stream_{serial}"
-      row = I.Expr(I.ScalarType("int64"), "local", data=prefix + "_row")
+      row = I.Expr(I.ScalarType(DT.int64), "local", data=prefix + "_row")
       invariant, body, tail, _ = _row_program(normalization, row, prefix, context)
       row_values = {}
 
@@ -206,30 +216,33 @@ def stream_row_maps(ir, context):
       destination = statement.destination
       sink = replace(
         statement,
-        destination=replace(
-          destination,
-          shape=(destination.shape[1],),
-          strides=(destination.strides[1],),
-          offset=I.binary("add", destination.offset, I.binary("mul", row, destination.strides[0])),
-        ),
+        destination=select_view_axis(destination, 0, row),
         value=substitute(statement.value),
       )
       body.append(sink)
       # Per-row writable checks cannot prove that distinct output rows do
       # not overlap. Invalid full layouts must take the original diagnostic.
-      guard = I.Expr(I.ScalarType("bool"), "view_nonoverlap", data=destination)
+      layout = replace(
+        destination,
+        shape=tuple(scope.normalized(v) for v in destination.shape),
+        strides=tuple(scope.normalized(v) for v in destination.strides),
+      )
+      guard = (
+        I.literal(True) if nonoverlap_proven(layout)
+        else I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=destination)
+      )
       views = set()
       for load in loads:
         view = load.data
         if (view.owned or destination.owned) and view.storage != destination.storage or repr(view) in views:
           continue
         views.add(repr(view))
-        guard = I.binary("and", guard, I.Expr(I.ScalarType("bool"), "view_disjoint", data=(view, destination)))
+        guard = I.binary("and", guard, I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(view, destination)))
       fused = I.Block([*invariant, I.For(row.data, I.literal(0), shape[0], I.literal(1), I.Block(body), unroll=1)])
-      candidates[id(statement)] = (normalization, I.If(guard, fused, I.Block([statement])))
-      if context.options.get(
-        "row_map_release_captures", context.options.get("row_normalization_release_captures", True)
-      ) and all(read_consumers.get(id(load)) == {id(statement)} for load in loads):
+      guarded = I.boolean_literal(guard) is not True
+      replacement = (I.If(guard, fused, I.Block([statement])),) if guarded else tuple(fused.statements)
+      candidates[id(statement)] = normalization, replacement
+      if all(read_consumers.get(id(load)) == {id(statement)} for load in loads):
         # Only this sink consumes these reads, and the interval from their
         # earliest local capture contains no writes, scalar assignments or
         # other effects. The guard can therefore dominate their preservation:
@@ -239,6 +252,8 @@ def stream_row_maps(ir, context):
         private_reads = {id(load) for load in loads}
         consumer_values = {id(value) for value in walk_unique(statement.value)}
         for previous in block.statements[first:index]:
+          if not isinstance(previous, I.BindTile):
+            continue
           own_reads = tuple(I.loads_unique(previous.value))
           if (
             own_reads and all(id(load) in private_reads for load in own_reads) and id(previous.value) in consumer_values
@@ -265,7 +280,8 @@ def stream_row_maps(ir, context):
               continue
             released_bindings.add(id(previous))
       ir.diagnostics.append(
-        "row-map streaming: scalar intermediates and sole consumer fused under whole-region non-alias guard"
+        "row-map streaming: scalar intermediates and sole consumer fused"
+        + (" under whole-region non-alias guard" if guarded else " on proven disjoint layouts")
       )
     if not candidates:
       return
@@ -283,15 +299,15 @@ def stream_row_maps(ir, context):
       provenance_values[id(value)] = result
       return result
 
-    block.statements = [
-      candidates[id(statement)][1]
-      if id(statement) in candidates
-      else I.BindTile(provenance(statement.value))
-      if isinstance(statement, I.BindTile)
-      else statement
-      for statement in block.statements
-      if id(statement) not in released_bindings
-    ]
+    output = []
+    for statement in block.statements:
+      if id(statement) in released_bindings:
+        continue
+      if id(statement) in candidates:
+        output.extend(candidates[id(statement)][1])
+      else:
+        output.append(I.BindTile(provenance(statement.value)) if isinstance(statement, I.BindTile) else statement)
+    block.statements = output
 
   visit(ir.body)
   return ir
@@ -321,21 +337,20 @@ def decompose_row_maps(ir, context):
       if isinstance(value, I.Expr):
         if id(value) in memo:
           return memo[id(value)]
-        args = tuple(rewrite(argument) for argument in value.args)
+        normalized = map_expression_arguments(value, rewrite)
         if value.op != "map_rows":
-          memo[id(value)] = replace(value, args=args)
+          memo[id(value)] = normalized
           return memo[id(value)]
         captured = [captures[id(load)] for load in I.loads_unique(value.args[0]) if id(load) in captures]
         preserve_capture = any(
           owner != id(block) or any(not isinstance(previous, I.BindTile) for previous in block.statements[first:index])
           for owner, first in captured
         )
-        normalized = replace(value, args=args)
-        source = args[0]
+        source = normalized.args[0]
         height = source.type.shape[0]
         counter += 1
         prefix = f"dsl_o_map_{counter}"
-        row = I.Expr(I.ScalarType("int64"), "local", data=prefix + "_row")
+        row = I.Expr(I.ScalarType(DT.int64), "local", data=prefix + "_row")
         invariant, body, tail, row_source = _row_program(
           normalized, row, prefix, context, preserve_capture=preserve_capture
         )
@@ -362,7 +377,7 @@ def decompose_row_maps(ir, context):
         for name, expression in statistics.items():
           view = I.View(name + "_rows", expression.type.dtype, (height,), (I.literal(1),), I.literal(0), owned=True)
           result.append(I.Allocate(view))
-          body.append(I.Store(replace(view, shape=(), strides=(), offset=row), expression))
+          body.append(I.Store(select_view_axis(view, 0, row), expression))
           broadcast = replace(view, shape=(height, I.literal(1)), strides=(I.literal(1), I.literal(0)))
           broadcasts[name] = I.Expr(I.TileType(view.dtype, broadcast.shape), "load", data=broadcast)
         result.extend(invariant)
@@ -380,6 +395,20 @@ def decompose_row_maps(ir, context):
               arguments = tuple(lift(a) for a in expression.args)
               shaped = [a.type for a in arguments if isinstance(a.type, I.TileType)]
               typ = expression.type
+              if expression.op == "fill" and shaped:
+                # A per-row scalar is now a height-by-one tile loaded from
+                # the saved statistics. Broadcast it over the original fill.
+                (answer,) = arguments
+                target = I.TileType(typ.dtype, (height, *typ.shape), typ.mask)
+                if answer.type.dtype != target.dtype or answer.type.mask != target.mask:
+                  cast_type = replace(target, shape=answer.type.shape)
+                  answer = I.Expr(cast_type, "cast", (answer,))
+                if len(answer.type.shape) != len(target.shape) or any(
+                  not I.same_extent(a, b) for a, b in zip(answer.type.shape, target.shape)
+                ):
+                  answer = I.Expr(target, "value_transform", (answer,), ("broadcast_to", target.shape))
+                lifted[id(expression)] = answer
+                return answer
               if shaped:
                 shape = shaped[0].shape
                 for own in shaped[1:]:

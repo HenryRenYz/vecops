@@ -6,7 +6,10 @@ import numpy as np
 import pytest
 import vecops.language as T
 from dsl_test_utils import make_compiler
-from vecops._arm_vector_state import get_vector_state
+from vecops._arm_vector_state import VectorState, get_vector_state
+from vecops.language._compiler.backends.cpu.backend import CPUBackend
+from vecops.language._compiler import ir as I
+from vecops.language._compiler.ir.traversal import nodes
 
 
 def template(side, shape=None, strides=None):
@@ -15,8 +18,8 @@ def template(side, shape=None, strides=None):
     strides = (T.dynamic(), T.dynamic())
   capacity = T.dynamic(lower=0)
   @T.template
-  def kernel(X: T.Tensor(shape, strides, dtype="int8"),
-             P: T.Tensor((capacity,), dtype="int8", access="output")):
+  def kernel(X: T.Tensor(shape, strides, dtype=T.int8),
+             P: T.Tensor((capacity,), dtype=T.int8, access="output")):
     T.pack(T.load(X), P, side=side, format="sme")
   return kernel
 
@@ -28,6 +31,25 @@ def oracle(x, side, span):
   for i in range(s):
     for j in range(k): p[i//span,j//4,i%span,j%4] = logical[i,j]
   return p.reshape(-1)
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_pack_borrows_current_view_across_known_hardware_effects(historical):
+  @T.template
+  def kernel(X: T.Tensor((32, 32), dtype=T.float32, access="inout"),
+             P: T.Tensor((1024,), dtype=T.float32, access="output")):
+    old = T.load(X)
+    with T.sme.region():
+      value = T.sme.load(X[0, :16])
+      T.sme.store(value, X[1, :16])
+    source = old if historical else T.load(X)
+    T.pack(source, P, side="A", format="sme")
+
+  artifact = CPUBackend().lower(kernel.ir, (1,), target="SME", options={"_vector_state": VectorState(64, 64)})
+  assert any(
+    isinstance(node, I.ArchitectureCall) and node.operation == "sme.load_hor" and node.view.storage == "X"
+    for node in nodes(artifact.kernel.body)
+  ) is not historical
 
 
 @pytest.mark.skipif(platform.machine().lower() not in {"aarch64","arm64"}, reason="requires native SME")

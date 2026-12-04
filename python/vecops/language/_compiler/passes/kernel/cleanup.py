@@ -10,6 +10,7 @@ deliberately outside this layer.
 
 from dataclasses import fields, replace
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts, type_range
@@ -65,7 +66,7 @@ def simplify_ir(ir, context):
         limits = type_range(result.type.dtype) if isinstance(result.type, I.ScalarType) else None
         if (
           limits is not None
-          and result.type.dtype != "bool"
+          and result.type.dtype != DT.bool_
           and candidate.type.dtype == result.type.dtype
           and type(candidate.data) is int
           and limits.lower <= candidate.data <= limits.upper

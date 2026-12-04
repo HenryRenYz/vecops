@@ -169,6 +169,7 @@ if(VECOPS_BUILD_PYTHON)
             cmake/VecopsKernelTargets.cmake
             cmake/VecopsTargetArch.cmake
             cmake/VecopsSMEMatmulLeaves.cmake
+            cmake/VecopsSMELeafCache.py
             "${CMAKE_CURRENT_BINARY_DIR}/VecopsConfig.cmake"
             "${CMAKE_CURRENT_BINARY_DIR}/VecopsConfigVersion.cmake"
         DESTINATION vecops/_sdk/lib/cmake/Vecops
@@ -281,6 +282,7 @@ install(
         cmake/VecopsKernelTargets.cmake
         cmake/VecopsTargetArch.cmake
         cmake/VecopsSMEMatmulLeaves.cmake
+        cmake/VecopsSMELeafCache.py
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops"
 )
 install(FILES ${_VECOPS_SME_MATMUL_LEAF_SOURCES}
@@ -325,6 +327,7 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/VecopsSMEMatmulLeaves.cmake"
     COPYONLY
 )
+configure_file(cmake/VecopsSMELeafCache.py "${CMAKE_CURRENT_BINARY_DIR}/VecopsSMELeafCache.py" COPYONLY)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/sme")
 foreach(_VECOPS_SME_SOURCE IN LISTS _VECOPS_SME_MATMUL_LEAF_SOURCES)
     get_filename_component(_VECOPS_SME_FILENAME "${_VECOPS_SME_SOURCE}" NAME)

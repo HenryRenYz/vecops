@@ -30,10 +30,10 @@ def variant(compiler, m, n, k, mode, schedule, blocks):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (K, 1), "bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
-    D: T.Tensor((M, N), dtype="float32"),
+    A: T.Tensor((M, K), (K, 1), T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
+    D: T.Tensor((M, N), dtype=T.float32),
     repeat: int,
   ):
     for iteration in T.serial(repeat, unroll=1):
@@ -44,9 +44,9 @@ def variant(compiler, m, n, k, mode, schedule, blocks):
       if schedule == "pack_b" or schedule == "pack_ab":
         b = T.pack(b, side="B", format=format_)
       if schedule == "dot" or schedule == "pack_b" or schedule == "pack_ab":
-        T.dot((a, b), C)
+        T.store(C, T.dot(a, b))
       else:
-        T.library.matmul((a, b), C, BM=BM, BN=BN, BK=BK)
+        T.store(C, T.matmul(a, b, BM=BM, BN=BN, BK=BK))
       T.compiler_fence()
 
   return T.compile(kernel, compiler=compiler)

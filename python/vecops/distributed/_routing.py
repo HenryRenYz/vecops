@@ -3,7 +3,6 @@
 """Cold graph-placement handshake; repeated native replay never enters Python."""
 import json
 import hashlib
-from pathlib import Path
 import statistics
 
 _registry={}
@@ -11,12 +10,15 @@ _binary_hashes={}
 
 
 def consumer_contract(operator,source,output,specs):
-  """Exact consumer identity, including the executed DSO, without addresses."""
+  """Consumer build identity and framework adapter attestation, without addresses."""
   from vecops import _schema_bridge
   registration=_schema_bridge._registrations.get(tuple(operator.split('::',1)))
-  if registration is None or registration.library_path is None:
+  if registration is None or not registration.materialized:
     return None
-  path=Path(registration.library_path).resolve()
+  declaration = registration.declaration
+  if declaration is None:
+    return None
+  path = registration.adapter.artifact.resolve()
   stat=path.stat();receipt=(str(path),stat.st_ino,stat.st_size,stat.st_mtime_ns)
   if receipt not in _binary_hashes:
     with path.open('rb') as stream:
@@ -25,7 +27,8 @@ def consumer_contract(operator,source,output,specs):
     return dict(shape=list(tensor.shape),strides=list(tensor.stride()),dtype=str(tensor.dtype),device=str(tensor.device.type))
   # Meta tensors stand for CPU payloads during graph preparation.
   result=dict(operator=operator,specs=list(specs),source=metadata(source),output=metadata(output),
-              binary_sha256=_binary_hashes[receipt])
+              adapter_sha256=_binary_hashes[receipt], source_identity=declaration._source_identity,
+              build_identity=declaration._build_identity)
   result['source']['device']=result['output']['device']='cpu'
   return result
 

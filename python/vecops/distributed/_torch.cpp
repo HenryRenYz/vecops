@@ -36,7 +36,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
   m.def("abort_exchange",abort_exchange);
   m.def("close_exchange",close_exchange,py::call_guard<py::gil_scoped_release>());
   m.def("copy_exchange",copy_exchange,py::call_guard<py::gil_scoped_release>());
-  m.def("qualifies_deferred",qualifies_deferred);
   register_resident(m);
   register_reduction_resident(m);
   register_backend(m);

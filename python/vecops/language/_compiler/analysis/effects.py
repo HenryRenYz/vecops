@@ -12,11 +12,26 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, fields
 
+from ... import _dtype as DT
 from .. import ir as I
 from ..ir.iteration import AxisFold, AxisResult, IterationDomain, LoopSchedule, ReductionSpec
 from ..ir.traversal import nodes
 from ..operations import Trait
 from .facts import ValueFacts, type_range
+
+# Architectural register mutations and program-memory effects are independent.
+# Every native instruction that takes memory names its single View in the IR.
+ARCH_MEMORY_READS = frozenset({
+  "amx.load", "amx.stream_load", "sme.load", "sme.load_bits", "sme.load_hor", "sme.load_ver",
+})
+ARCH_MEMORY_WRITES = frozenset({
+  "amx.store", "sme.store", "sme.store_bits", "sme.store_tile", "sme.store_hor", "sme.store_ver",
+})
+ARCH_REGISTER_ONLY = frozenset({
+  "amx.zero", "amx.tdp", "sme.zero_za", "sme.mopa", "sme.addha", "sme.mask", "sme.apply",
+  "sme.read_hor", "sme.read_ver", "sme.write_hor", "sme.write_ver",
+})
+
 
 # Value descriptors own expression dependencies without evaluating statements.
 # Use exact classes: an extension subclass can add executable ownership. Other
@@ -84,7 +99,7 @@ class ValueEffects:
     return self._owned[expression]
 
   def overflow_safe(self, expression):
-    if expression.op not in {"add", "sub", "mul", "neg"} or not expression.type.dtype.startswith("int"):
+    if expression.op not in {"add", "sub", "mul", "neg"} or not expression.type.dtype.is_signed_integer:
       return True
     if expression.op == "neg":
       value = self.facts.infer(expression.args[0])
@@ -111,7 +126,7 @@ class ValueEffects:
     limits = type_range(expression.type.dtype) if isinstance(expression.type, I.ScalarType) else None
     return (
       isinstance(expression.type, I.ScalarType)
-      and "int" in expression.type.dtype
+      and expression.type.dtype.is_integer
       and type(divisor) is int
       and limits is not None
       and 0 < divisor <= min(limits.upper, (1 << 63) - 1)
@@ -146,7 +161,7 @@ class ValueEffects:
       owned = self.owned_expressions(expression)
       self._speculate[expression] = (
         isinstance(expression.type, I.ScalarType)
-        and (expression.type.dtype == "bool" or "int" in expression.type.dtype)
+        and (expression.type.dtype == DT.bool_ or expression.type.dtype.is_integer)
         and (self.catalog.get(expression).speculatable or self.total_division(expression))
         and self.discardable(expression)
         and self.overflow_safe(expression)
@@ -175,7 +190,7 @@ class ReadAccess:
 
   expression: I.Expr
   view: I.View
-  indices: I.Expr | None = None
+  indices: tuple[I.Expr, ...] | None = None
 
 
 def read_accesses(expressions, catalog):
@@ -221,7 +236,7 @@ def read_accesses(expressions, catalog):
         data = expression.data
         if expression.op == "gather":
           view = data[0] if type(data) is tuple else data
-          indices = expression.args[0] if expression.args else None
+          indices = expression.args[:-2]
         elif expression.op == "packed_load" and type(data) is I.PackedView:
           view, indices = data.view, None
         else:

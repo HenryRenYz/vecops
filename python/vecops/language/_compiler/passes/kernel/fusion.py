@@ -153,7 +153,8 @@ def fuse_loop_regions(ir, context):
       if proof is not None:
         body, guards = proof
         combined = replace(
-          left, body=I.Block([*left.body.statements, *body.statements]), unroll=max(left.unroll, statement.unroll)
+          left, body=I.Block([*left.body.statements, *body.statements]), unroll=max(left.unroll, statement.unroll),
+          explicit_unroll=left.explicit_unroll or statement.explicit_unroll,
         )
         grouped = []
         for operation in combined.body.statements:

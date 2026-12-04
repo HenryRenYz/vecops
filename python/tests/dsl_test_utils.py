@@ -135,6 +135,8 @@ def assert_source_algorithms_lowered(prepared) -> None:
 
 def parameter_snapshot_name(source: str, expression: str) -> str:
   """Resolve an ABI entry local without hardcoding generated suffixes."""
+  if "void __kernel__" in source:
+    source = source.split("void __kernel__", 1)[1]
   spellings = [expression]
   axis = re.fullmatch(r"(\w+)\.(size|stride)\((\d+)\)", expression)
   if axis:
@@ -144,6 +146,15 @@ def parameter_snapshot_name(source: str, expression: str) -> str:
   assert len(matches) == 1, f"expected one entry snapshot for {expression!r}"
   assert sum(source.count(spelling) for spelling in spellings) == 1, f"ABI metadata {expression!r} must be read once"
   return matches[0]
+
+
+def assert_snapshot_selected_loads(source, loads, alias, storage):
+  """Every load selects the saved base when the historical guard is set."""
+  pointer = storage + ".data()"
+  selected = re.findall(rf"const auto\* (\w+) = {re.escape(alias)} \? {re.escape(pointer)} :", source)
+  assert loads and all(
+    pointer in load and alias + " ?" in load or any(name in load for name in selected) for load in loads
+  )
 
 
 def assert_full_sve_memory_words(body: str, *, kind: str, words: int, bits="scalable") -> None:
@@ -183,3 +194,15 @@ def assert_full_sve_memory_words(body: str, *, kind: str, words: int, bits="scal
     assert suffix == "" or bits != "scalable" and suffix == expected, (line, definition, bits)
     accesses += 1
   assert accesses == words, (kind, accesses, words, body)
+
+
+def matrix_test_target(name):
+  """Simulate instruction capabilities for IR-only tests on either host."""
+  from dataclasses import replace
+  from vecops.language._compiler.backends.cpu.cost import resolve_target
+
+  features = {
+    "AVX512": ("HAS_AMX_BF16", "HAS_AMX_FP16", "HAS_AMX_INT8", "HAS_AMX_TILE"),
+    "SME": ("HAS_SME", "HAS_SME2", "HAS_SME_F64F64", "HAS_SME_FA64", "HAS_SME_I16I64"),
+  }
+  return replace(resolve_target(name), matrix_features=features[name])

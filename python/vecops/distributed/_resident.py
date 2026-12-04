@@ -18,7 +18,6 @@ class _Lease:
   routing: object = None
   consumer_contract: object = None
   logical_site: int = 0
-  publication_ticket: object = None
 
   @property
   def placement_paths(self):
@@ -27,7 +26,7 @@ class _Lease:
   def set_logical_site(self,graph,scope,ordinal,operation):
     from hashlib import sha256
     import json
-    if self.publication_ticket is not None:
+    if operation == 'vecops_comm::wait_publication':
       operation='vecops_comm::run'
     encoded=json.dumps([graph,scope,ordinal,operation],separators=(',',':')).encode()
     self.logical_site=int.from_bytes(sha256(encoded).digest()[:8],'big') or 1
@@ -184,22 +183,28 @@ def validate_exchange_leases(execution, phases, boundary_tensors):
     raise ValueError('page exchange lease must be retired before graph exit')
 
 
+def has_safe_publication_window(instructions):
+  from ._graph_contracts import may_wait_for_peer
+
+  operations = [instruction.function for instruction in instructions]
+  # Keep the resident synchronous collective if there is no independent
+  # work. Do not move a publication across any peer wait.
+  return (any(not op.is_view for op in operations) and
+          not any(may_wait_for_peer(op._schema.name) for op in operations))
+
+
 def install(module):
   from vecops import _schema_bridge
   from ._graph_contracts import register_tensor_transfer
   from ._reduction_resident import prepare as prepare_reduction
   register_tensor_transfer('vecops_comm::start_publication', 'vecops_comm::wait_publication', match_binding=True)
 
-  def prepare_publication_pair(start, wait, describe, *, describe_only=False):
+  def prepare_publication_pair(start, wait, describe, *, window, describe_only=False):
     out, inputs, identity = start
     _, wait_out, wait_inputs, wait_id = wait
     if identity != wait_id or tuple(out) != tuple(wait_out) or tuple(inputs) != tuple(wait_inputs):
       raise ValueError('graph transfer submit and await operands differ')
-    if any(output in inputs for output in out):
-      return None
     workers = module.graph_publication_workers(identity)
-    if not workers:
-      return None
     import torch
     from vecops._dtype import normalize_dtype
     from vecops.graph._output_transfer import prepare_byte_copy_lane
@@ -212,11 +217,19 @@ def install(module):
           tensor.shape, tensor.strides, device='meta',
           dtype=getattr(torch, tensor.dtype.removeprefix('torch.')))
 
-    out_meta, in_meta = [meta(ref) for ref in out], [meta(ref) for ref in inputs]
-    if any(value.is_complex() for value in out_meta + in_meta):
+    ready = (workers and not any(output in inputs for output in out) and
+             (not module.graph_publication_is_local(identity) or has_safe_publication_window(window)))
+    if ready:
+      try:
+        out_meta,in_meta = [meta(ref) for ref in out], [meta(ref) for ref in inputs]
+        ready = not any(value.is_complex() for value in out_meta + in_meta)
+        if ready:
+          types = [int(normalize_dtype(str(t.dtype).removeprefix('torch.'))) for t in out_meta + in_meta]
+          address,code = prepare_byte_copy_lane(workers)
+      except (OSError, RuntimeError, ValueError, TypeError):
+        ready=False
+    if not module.graph_publication_consensus(identity,bool(ready)):
       return None
-    types = [int(normalize_dtype(str(t.dtype).removeprefix('torch.'))) for t in out_meta + in_meta]
-    address, code = prepare_byte_copy_lane(workers)
     actions = module.resident_publication_actions(identity, out_meta, in_meta, types, address)
     if actions is None:
       return None
@@ -229,7 +242,8 @@ def install(module):
     return tuple(result)
 
   _schema_bridge.register_replay_action_pair(
-      'vecops_comm::start_publication', 'vecops_comm::wait_publication', prepare_publication_pair)
+      'vecops_comm::start_publication', 'vecops_comm::wait_publication',
+      prepare_publication_pair, describe_window=True)
 
   def prepare(function, arguments, describe, *, describe_only=False):
     import torch
@@ -253,9 +267,8 @@ def install(module):
       return _ExchangeLease(native), [2, 2], [0, 0], []
 
     borrowed = name == 'vecops_comm::consume'
-    ticket = None
     if name == 'vecops_comm::wait_publication':
-      ticket, outputs, inputs, identity = arguments
+      _, outputs, inputs, identity = arguments
       name = 'vecops_comm::run'
     else:
       identity = arguments[0]
@@ -299,7 +312,6 @@ def install(module):
     input_paths=('2',) if borrowed else tuple(f'2:{i}' for i in range(len(inputs)))
     lease = _Lease(native, paths, nested,planner,kind or 'all_gather',
         in_meta[0].numel()*in_meta[0].element_size() if len(in_meta)==1 else 0,output_paths,input_paths)
-    lease.publication_ticket = ticket
     if borrowed:
       from ._routing import consumer_contract
       lease.consumer_contract=consumer_contract(name,in_meta[0],out_meta[0],specs)
@@ -312,41 +324,18 @@ def install(module):
     _schema_bridge.register_replay_plan_provider(name, prepare)
 
 
-def deferred_publications(instructions, prepared):
-  """Pick sites with useful overlap that preserve the order of peer waits."""
-  from bisect import bisect_right
-  from collections import defaultdict
-  from ._graph_contracts import may_wait_for_peer
-
-  waits = {}
-  sites = defaultdict(list)
-  for ordinal, item in sorted(prepared.items()):
-    if item is None or getattr(item[0], 'collective_workspace_provider', None) is None:
-      continue
-    lease = item[0]
-    sites[lease.capacity_provider_id].append(ordinal)
-    if lease.publication_ticket is not None:
-      waits[lease.publication_ticket.id] = (ordinal, lease)
+def synchronous_publications(instructions, action_phases):
+  """Map a publication with no asynchronous action to its ordinary run site."""
+  pending = {}
   pairs = {}
-  if not waits:
-    return pairs
-  for begin, instruction in enumerate(instructions):
-    result = instruction.result
-    if not hasattr(result, 'id') or result.id not in waits:
+  for ordinal, instruction in enumerate(instructions):
+    if ordinal in action_phases:
       continue
-    end, lease = waits.pop(result.id)
-    group_sites = sites[lease.capacity_provider_id]
-    no_conflict = group_sites[bisect_right(group_sites, begin)] == end
-    interval = [op.function for op in instructions[begin+1:end]]
-    # Publication can rendezvous with peers. Moving that rendezvous ahead of
-    # a wait in another transport can strand a peer before its publication.
-    # Nonblocking submissions and local work may still share the window.
-    enabled = (no_conflict
-               and not any(may_wait_for_peer(op._schema.name) for op in interval)
-               and any(not op.is_view for op in interval))
-    if enabled:
-      lease.native.enable_deferred()
-    pairs[end] = (begin, enabled)
-  if waits:
-    raise ValueError('collective publication is missing its captured start')
+    name = instruction.function._schema.name
+    if name == 'vecops_comm::start_publication':
+      pending[instruction.result.id] = ordinal
+    elif name == 'vecops_comm::wait_publication':
+      pairs[ordinal] = pending.pop(instruction.arguments[0].id)
+  if pending:
+    raise ValueError('collective publication is missing its captured wait')
   return pairs

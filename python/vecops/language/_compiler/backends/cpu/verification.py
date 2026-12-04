@@ -4,6 +4,7 @@
 
 from ...ir import kernel as I
 from ...ir.verification import require, verify_kernel, verify_vector
+from .captures import has_capture_boundary
 
 
 def verify_prepared(prepared):
@@ -220,7 +221,6 @@ def verify_private_captures(prepared):
   """Reject stale, mutable or out-of-scope positive value-capture proofs."""
   from ....types import TensorType
   from ...ir.collective import TeamReduce
-  from ...ir.state import ExitRegion
   from ...ir.traversal import children, nodes
   from ...operations import Trait, current
   from .capabilities import CPP_TYPES
@@ -281,7 +281,7 @@ def verify_private_captures(prepared):
   def block(body, available, hardware=False):
     available = set(available)
     for statement in body.statements:
-      if isinstance(statement, ExitRegion) and statement.outlined:
+      if has_capture_boundary(statement):
         plan = prepared.private_captures.get(id(statement))
         require(plan is not None and plan.region is statement, "private capture plan has a missing/stale subject")
         seen.add(id(statement))
@@ -290,7 +290,7 @@ def verify_private_captures(prepared):
         require(set(plan.scalars) <= available, "private scalar capture is mutable or lacks lexical dominance")
         require(set(plan.metadata) <= metadata, "private metadata capture is not an ABI snapshot")
         require(set(plan.pointers) <= tensors.keys(), "private pointer capture is not an ABI tensor")
-        reads = read_references(statement)
+        reads = read_references(statement) if plan.snapshot_reads else {}
         require(
           len({id(read) for read in plan.snapshot_reads}) == len(plan.snapshot_reads),
           "private snapshot capture contains duplicate reads",

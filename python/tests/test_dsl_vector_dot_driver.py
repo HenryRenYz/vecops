@@ -22,8 +22,8 @@ def template(dtype="float32", *, seed=False, affine=False):
   def kernel(
     A: T.Tensor((m, k), dtype=dtype),
     B: T.Tensor((k, n), dtype=dtype),
-    D: T.Tensor((1, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    D: T.Tensor((1, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     a, b = T.load(A), T.load(B)
     if affine:
@@ -88,9 +88,9 @@ def test_native_streaming_vector_driver_preserves_overlapping_input(tmp_path):
 def test_value_disjointness_expands_all_producer_reads_without_recomputation():
   @T.template
   def kernel(
-    A: T.Tensor((4, 17), dtype="float32"),
-    B: T.Tensor((4, 17), dtype="float32"),
-    C: T.Tensor((4, 17), dtype="float32", access="output"),
+    A: T.Tensor((4, 17), dtype=T.float32),
+    B: T.Tensor((4, 17), dtype=T.float32),
+    C: T.Tensor((4, 17), dtype=T.float32, access="output"),
   ):
     x = T.load(A) * 2 + T.load(B)
     if T.view_disjoint(x, C):

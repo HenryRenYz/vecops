@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Replay promotion is opt-in, metadata-only and limited to top-level sites."""
+"""Replay storage follows geometry provenance and lexical execution ownership."""
 
 from types import SimpleNamespace
 
@@ -9,119 +9,101 @@ import pytest
 import vecops.language as T
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.backends.cpu.workspace import promote_workspace_scratch
-from vecops.language._compiler.frontend.parser import lower
-from vecops.language._compiler.ir.traversal import nodes
-from vecops.language._compiler.passes.manager import PassContext
+from vecops.language._compiler.backends.cpu.workspace import ScratchGeometry
 
 
-def promote(program, enabled=True):
-  prepared = SimpleNamespace(vectors=SimpleNamespace(kernel=program))
-  result = promote_workspace_scratch(prepared, PassContext("cpu-memory", {"cpu_workspace_scratch": enabled}))
-  return result
+def lower_scratch(kernel):
+  return CPUBackend().lower(
+    kernel.ir, (), target="AVX512", options={"private_store_forwarding": False}
+  )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_top_level_metadata_site_promotes_without_changing_view_or_accesses(enabled):
+def test_top_level_metadata_site_has_replay_without_changing_logical_identity():
   n = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((n, 7), dtype="float32"), C: T.Tensor((n, 7), dtype="float32", access="output")):
-    scratch = T.alloc(A.shape, dtype="float32")
+  def kernel(A: T.Tensor((n, 7), dtype=T.float32), C: T.Tensor((n, 7), dtype=T.float32, access="output")):
+    scratch = T.alloc(A.shape, dtype=T.float32)
     for row in T.serial(A.shape[0]):
       T.store(scratch[row, :], T.load(A[row, :]) + 1)
     for row in T.serial(C.shape[0]):
       T.store(C[row, :], T.load(scratch[row, :]) * 2)
 
-  program = lower(kernel.ir)
-  old = next(s for s in program.body.statements if isinstance(s, I.Allocate))
-  result = promote(program, enabled)
-  updated = next(s for s in program.body.statements if isinstance(s, (I.Allocate, I.WorkspaceAllocate)))
-  assert updated.view is old.view
-  assert isinstance(updated, I.WorkspaceAllocate) == enabled
-  assert result.changed == enabled
-  if not enabled:
-    assert updated is old
-  source = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_workspace_scratch": enabled}).source
-  assert ("WorkspaceContext& dsl_workspace" in source) == enabled
-  assert ("dsl_workspace.tensor<float>" in source) == enabled
+  source = CPUBackend().lower(
+    kernel.ir, (), target="AVX512", options={"private_store_forwarding": False}
+  )
+  allocation = next(s for s in source.kernel.body.statements if isinstance(s, I.Allocate))
+  assert f'dsl_workspace.request("{allocation.view.storage}"' in source.source
+  assert "WorkspaceContext& dsl_workspace" in source.source
+  assert "__vecops_dsl_scratch__" in source.source
 
 
 @pytest.mark.parametrize("scope", ["loop", "branch"])
-def test_nested_allocation_retains_invocation_lifetime(scope):
+def test_nested_allocation_uses_invocation_scratch(scope):
   use_loop = scope == "loop"
 
   @T.template
-  def kernel(A: T.Tensor((3, 7), dtype="float32"), C: T.Tensor((3, 7), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3, 7), dtype=T.float32), C: T.Tensor((3, 7), dtype=T.float32, access="output")):
     if use_loop:
       for row in T.serial(3):
-        scratch = T.alloc((7,), dtype="float32")
+        scratch = T.alloc((7,), dtype=T.float32)
         T.store(scratch, T.load(A[row, :]) + 1)
         T.store(C[row, :], T.load(scratch))
     else:
       if T.element_at(T.load(A), (0, 0)) > 0:
-        scratch = T.alloc((3, 7), dtype="float32")
+        scratch = T.alloc((3, 7), dtype=T.float32)
         T.store(scratch, T.load(A) + 1)
         T.store(C, T.load(scratch))
 
-  program = lower(kernel.ir)
-  promote(program)
-  assert not any(isinstance(s, I.WorkspaceAllocate) for s in nodes(program.body))
+  source = lower_scratch(kernel).source
+  assert "dsl_workspace.request(" in source
+  assert "BufferDomain::Global" in source
 
 
 def test_payload_extent_is_never_promoted():
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="int64"), C: T.Tensor((7,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((1,), dtype=T.int64), C: T.Tensor((7,), dtype=T.float32, access="output")):
     count = T.element_at(T.load(A), (0,))
-    scratch = T.alloc((count,), dtype="float32")
+    scratch = T.alloc((count,), dtype=T.float32)
     for i in T.serial(count):
       T.store(scratch[i : i + 1], 1)
     T.store(C, T.load(scratch[:7]))
 
-  program = lower(kernel.ir)
-  promote(program)
-  assert not any(isinstance(s, I.WorkspaceAllocate) for s in nodes(program.body))
+  with pytest.raises(TypeError, match="metadata-only capacity bound"):
+    lower_scratch(kernel)
 
 
 @pytest.mark.parametrize("conditional", [False, True])
 def test_mutated_metadata_local_is_not_a_replay_extent(conditional):
   @T.template
-  def kernel(A: T.Tensor((7,), dtype="int64"), C: T.Tensor((7,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((7,), dtype=T.int64), C: T.Tensor((7,), dtype=T.float32, access="output")):
     count = A.shape[0]
     if conditional:
       if T.element_at(T.load(A), (0,)) > 0:
         count = T.element_at(T.load(A), (1,))
     else:
       count = T.element_at(T.load(A), (1,))
-    scratch = T.alloc((count,), dtype="float32")
+    scratch = T.alloc((count,), dtype=T.float32)
     for i in T.serial(count):
       T.store(scratch[i : i + 1], 1)
     T.store(C, T.load(scratch[:7]))
 
-  program = lower(kernel.ir)
-  promote(program)
-  assert not any(isinstance(s, I.WorkspaceAllocate) for s in nodes(program.body))
+  with pytest.raises(TypeError, match="metadata-only capacity bound"):
+    lower_scratch(kernel)
 
 
-@pytest.mark.parametrize("enabled", [1, "true", None])
-def test_workspace_scratch_option_requires_a_boolean(enabled):
-  program = I.KernelIR(I.Block([]), {}, {})
-  with pytest.raises(TypeError, match="cpu_workspace_scratch must be bool"):
-    promote(program, enabled)
-
-
-def test_default_workspace_scratch_option_preserves_generated_body():
+def test_scratch_after_payload_dependent_return_is_described():
   @T.template
-  def kernel(A: T.Tensor((3, 7), dtype="float32"), C: T.Tensor((3, 7), dtype="float32", access="output")):
-    scratch = T.alloc(A.shape, dtype="float32")
-    for row in T.serial(3):
-      T.store(scratch[row, :], T.load(A[row, :]) + 1)
-    for row in T.serial(3):
-      T.store(C[row, :], T.load(scratch[row, :]))
+  def kernel(A: T.Tensor((17,), dtype=T.float32), C: T.Tensor((17,), dtype=T.float32, access="output"),
+             skip: T.int32):
+    if skip:
+      return
+    scratch = T.alloc((17,), dtype=T.float32)
+    T.store(scratch, T.load(A) + 1)
+    T.compiler_fence()
+    T.store(C, T.load(scratch))
 
-  default = CPUBackend().lower(kernel.ir, (), target="AVX512").source
-  disabled = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_workspace_scratch": False}).source
-  assert default == disabled
+  assert "dsl_workspace.request(" in lower_scratch(kernel).source
 
 
 def test_native_promoted_scratch_replays_capacity_without_new_heap_site(tmp_path):
@@ -131,8 +113,8 @@ def test_native_promoted_scratch_replays_capacity_without_new_heap_site(tmp_path
   rows = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((rows, 7), dtype="float32"), C: T.Tensor((rows, 7), dtype="float32", access="output")):
-    scratch = T.alloc(A.shape, dtype="float32")
+  def kernel(A: T.Tensor((rows, 7), dtype=T.float32), C: T.Tensor((rows, 7), dtype=T.float32, access="output")):
+    scratch = T.alloc(A.shape, dtype=T.float32)
     for row in T.serial(rows):
       T.store(scratch[row, :], T.load(A[row, :]) + 1)
     for row in T.serial(rows):
@@ -141,7 +123,7 @@ def test_native_promoted_scratch_replays_capacity_without_new_heap_site(tmp_path
   compiled = T.compile(
     kernel,
     compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
-    pass_options={"cpu_workspace_scratch": True},
+    pass_options={"private_store_forwarding": False},
   )
   a, c = np.arange(21, dtype=np.float32).reshape(3, 7), np.empty((3, 7), np.float32)
   with tracking():
@@ -152,10 +134,18 @@ def test_native_promoted_scratch_replays_capacity_without_new_heap_site(tmp_path
     a[:] = a + 3
     compiled(a, c)
     second = drain()
+    np.testing.assert_array_equal(c, (a + 1) * 2)
+    a = np.arange(35, dtype=np.float32).reshape(5, 7)
+    c = np.empty_like(a)
+    compiled(a, c)
+    resized = drain()
+    compiled(a, c)
+    resized_replay = drain()
   np.testing.assert_array_equal(c, (a + 1) * 2)
-  assert first and second
+  assert first and second and resized and resized_replay
   assert all(event["tier"] == 3 for event in second), second
-  assert not any(event["tier"] == 2 for event in second), second
+  assert all(event["alignment"] == 64 for event in resized_replay), resized_replay
+  assert all(event["tier"] == 3 and event["bytes"] == a.nbytes for event in resized_replay), resized_replay
 
 
 def test_metadata_proof_visits_shared_dag_once_and_rejects_definition_cycles():
@@ -170,34 +160,314 @@ def test_metadata_proof_visits_shared_dag_once_and_rejects_definition_cycles():
       return False
 
   catalog = Catalog()
-  context = SimpleNamespace(options={"cpu_workspace_scratch": True}, environment=SimpleNamespace(operations=catalog))
   extent = I.literal(1)
   for _ in range(18):
-    extent = I.Expr(I.ScalarType("int64"), "add", (extent, extent))
-  scratch = I.View("saved", "float32", (extent,), (I.literal(1),), I.literal(0), owned=True)
-  output = I.View("C", "float32", (extent,), (I.literal(1),), I.literal(0), writable=True)
+    extent = I.Expr(I.ScalarType(T.int64), "add", (extent, extent))
+  scratch = I.View("saved", T.float32, (extent,), (I.literal(1),), I.literal(0), owned=True)
+  output = I.View("C", T.float32, (extent,), (I.literal(1),), I.literal(0), writable=True)
   program = I.KernelIR(
-    I.Block([I.Allocate(scratch), I.Store(output, I.Expr(I.TileType("float32", (extent,)), "load", data=scratch))]),
+    I.Block([I.Allocate(scratch), I.Store(output, I.Expr(I.TileType(T.float32, (extent,)), "load", data=scratch))]),
     {},
     {},
   )
-  result = promote_workspace_scratch(SimpleNamespace(vectors=SimpleNamespace(kernel=program)), context)
-  assert result.changed
+  assert ScratchGeometry(program, catalog).capacity(scratch.shape) is not None
   assert catalog.calls == 18
 
-  cycle = I.Expr(I.ScalarType("int64"), "local", data="cycle")
-  scratch = I.View("saved", "float32", (cycle,), (I.literal(1),), I.literal(0), owned=True)
-  output = I.View("C", "float32", (cycle,), (I.literal(1),), I.literal(0), writable=True)
+  cycle = I.Expr(I.ScalarType(T.int64), "local", data="cycle")
+  scratch = I.View("saved", T.float32, (cycle,), (I.literal(1),), I.literal(0), owned=True)
+  output = I.View("C", T.float32, (cycle,), (I.literal(1),), I.literal(0), writable=True)
   program = I.KernelIR(
     I.Block(
       [
         I.Assign("cycle", cycle, declare=True),
         I.Allocate(scratch),
-        I.Store(output, I.Expr(I.TileType("float32", (cycle,)), "load", data=scratch)),
+        I.Store(output, I.Expr(I.TileType(T.float32, (cycle,)), "load", data=scratch)),
       ]
     ),
     {},
     {},
   )
-  result = promote_workspace_scratch(SimpleNamespace(vectors=SimpleNamespace(kernel=program)), context)
-  assert not result.changed
+  assert ScratchGeometry(program, catalog).capacity(scratch.shape) is None
+
+
+def test_resident_workers_share_one_entry_capacity_and_bind_independent_replicas(tmp_path):
+  import vecops
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(C: T.Tensor((8, 19), dtype=T.int64, access="output")):
+    with T.team() as worker:
+      scratch = T.alloc((19,), dtype=T.int64)
+      T.store(scratch, worker + 100 * T.worker_capacity())
+      T.compiler_fence()
+      T.store(C[worker, :], T.load(scratch))
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  source = compiled.generated_source
+  assert source.count("dsl_workspace.parallelism()") == 1
+  assert source.index("dsl_workspace.request(") < source.index("vecops::execution::grid_team")
+  with tracking():
+    for requested in (4, 2, 4):
+      with vecops.cpu_thread_limit(requested):
+        workers = vecops.cpu_thread_pool_capacity()
+        if workers < 2:
+          pytest.skip("requires a resident native CPU pool")
+        for _ in range(2):
+          c = np.full((8, 19), -1, dtype=np.int64)
+          drain()
+          compiled(c)
+          events = drain()
+          np.testing.assert_array_equal(c[:workers], np.broadcast_to(
+            100 * workers + np.arange(workers)[:, None], (workers, 19)
+          ))
+          assert np.all(c[workers:] == -1)
+        assert len(events) == 1 and events[0]["tier"] == 3
+        assert events[0]["replicas"] == workers
+        assert events[0]["alignment"] == 64
+
+
+def test_team_worker_geometry_bounds_private_scratch(tmp_path):
+  import vecops
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(C: T.Tensor((4, 4), dtype=T.int64, access="output")):
+    with T.team(workers=3) as worker:
+      width = T.min(worker + 1, T.worker_count())
+      scratch = T.alloc((width,), dtype=T.int64)
+      T.store(scratch, worker + 11)
+      T.compiler_fence()
+      T.store(C[worker, :width], T.load(scratch))
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  for requested in (4, 2):
+    with vecops.cpu_thread_limit(requested), tracking():
+      workers = min(3, vecops.cpu_thread_pool_capacity())
+      c = np.full((4, 4), -1, dtype=np.int64)
+      expected = c.copy()
+      for worker in range(workers):
+        expected[worker, :worker + 1] = worker + 11
+      drain()
+      compiled(c)
+      np.testing.assert_array_equal(c, expected)
+      [request] = drain()
+      assert request["replicas"] == workers
+      assert request["bytes"] == workers * np.dtype("int64").itemsize
+
+
+def test_inactive_metadata_branches_do_not_evaluate_scratch_shapes(tmp_path):
+  from dsl_test_utils import make_compiler
+
+  M, N = T.dynamic(lower=0), T.dynamic(lower=0)
+
+  @T.template
+  def kernel(
+    A: T.Tensor((M, N), dtype=T.float32),
+    C: T.Tensor((4,), dtype=T.float32, access="output"),
+  ):
+    T.store(C, -1)
+    if M > 0 and N > 0:
+      for program in T.grid(4 // M):
+        scratch = T.alloc((16 // M,), dtype=T.float32)
+        T.store(scratch, 3)
+        T.compiler_fence()
+        T.store(C[program], T.element_at(T.load(scratch), 0))
+    elif M == 0:
+      scratch = T.alloc((16 // (1 - M),), dtype=T.float32)
+      T.store(scratch, 7)
+      T.compiler_fence()
+      T.store(C[0], T.element_at(T.load(scratch), 0))
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  for shape, expected in (
+    ((0, 1), [7, -1, -1, -1]),
+    ((1, 1), [3, 3, 3, 3]),
+    ((1, 0), [-1, -1, -1, -1]),
+  ):
+    c = np.empty((4,), dtype=np.float32)
+    compiled(np.empty(shape, dtype=np.float32), c)
+    np.testing.assert_array_equal(c, expected)
+
+
+def test_grid_scratch_replays_with_empty_smaller_and_full_phases(tmp_path):
+  import vecops
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  rows = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(A: T.Tensor((rows, 17), dtype=T.float32), C: T.Tensor((rows, 17), dtype=T.float32, access="output"),
+             D: T.Tensor((13, 17), dtype=T.float32, access="output")):
+    for i in T.grid(rows, schedule="dynamic"):
+      scratch = T.alloc((17,), dtype=T.float32)
+      T.store(scratch, T.load(A[i, :]) + 2)
+      T.compiler_fence()
+      T.store(C[i, :], T.load(scratch) * 3)
+    for i in T.grid(13, schedule="static"):
+      T.store(D[i, :], i)
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  assert "/* shared grid team */" in compiled.generated_source
+  assert compiled.generated_source.count("dsl_workspace.request(") == 1
+  with vecops.cpu_thread_limit(4), tracking():
+    workers = vecops.cpu_thread_pool_capacity()
+    for count in (0, 1, 3, 13):
+      a = np.arange(count * 17, dtype=np.float32).reshape(count, 17)
+      c, d = np.empty_like(a), np.empty((13, 17), np.float32)
+      for _ in range(2):
+        drain()
+        compiled(a, c, d)
+        events = drain()
+      np.testing.assert_array_equal(c, (a + 2) * 3)
+      np.testing.assert_array_equal(d, np.broadcast_to(np.arange(13)[:, None], (13, 17)))
+      if count:
+        assert len(events) == 1 and events[0]["tier"] == 3 and events[0]["replicas"] == min(workers, count)
+
+
+def test_grid_scratch_replays_across_disjoint_and_exact_alias_calls(tmp_path):
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(A: T.Tensor((17,), dtype=T.int64), C: T.Tensor((17,), dtype=T.int64, access="output")):
+    for i in T.grid(17):
+      scratch = T.alloc((1,), dtype=T.int64)
+      T.store(scratch, T.load(A[i]) + 1)
+      T.compiler_fence()
+      T.store(scratch, T.load(scratch) * 2)
+      T.compiler_fence()
+      T.store(C[i], T.load(scratch[0]))
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  assert compiled.generated_source.count("dsl_workspace.request(") == 1
+  assert "dsl_c_snapshot_" not in compiled.generated_source
+  source = np.arange(34, dtype=np.int64)[::2].copy()
+  target = np.empty(17, dtype=np.int64)
+  aliased = np.arange(17, dtype=np.int64) * 2
+  with tracking():
+    drain()
+    compiled(source, target)
+    np.testing.assert_array_equal(target, (source + 1) * 2)
+    drain()
+    compiled(aliased, aliased)
+    np.testing.assert_array_equal(aliased, (np.arange(17, dtype=np.int64) * 2 + 1) * 2)
+    events = drain()
+    assert len(events) == 1 and events[0]["tier"] == 3
+
+
+def test_nonoverlapping_private_allocations_keep_one_replay_slot():
+  @T.template
+  def kernel(C: T.Tensor((8, 37), dtype=T.float32, access="output")):
+    with T.team(workers=2) as worker:
+      wide = T.alloc((21,), dtype=T.float32)
+      T.store(wide, worker)
+      T.compiler_fence()
+      T.store(C[worker, :21], T.load(wide))
+      narrow = T.alloc((16,), dtype=T.float32)
+      T.store(narrow, worker + 2)
+      T.compiler_fence()
+      T.store(C[worker, 21:], T.load(narrow))
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"private_store_forwarding": False})
+  slots = artifact.backend_ir.storage.slots
+  assert len(slots) == 2 and len(set(slots.values())) == 1
+  assert artifact.source.count("dsl_workspace.request(") == 1
+
+
+def test_clipped_grid_scratch_reserves_the_proven_capacity(tmp_path):
+  import vecops
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(A: T.Tensor((31, 3), dtype=T.float32), C: T.Tensor((31, 3), dtype=T.float32, access="output")):
+    for i in T.grid(4):
+      row = i * 8
+      end = T.min(row + 8, 31)
+      source, target = A[row:end, :], C[row:end, :]
+      scratch = T.alloc(source.shape)
+      T.store(scratch, T.load(source) + 2)
+      T.compiler_fence()
+      T.store(target, T.load(scratch) * 3)
+
+  options = {"private_store_forwarding": False}
+  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512", options=options)
+  assert "scratch_bytes<float>" in artifact.source
+  assert "BufferDomain::WorkerLocal" in artifact.source
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler, pass_options=options)
+  a = np.arange(93, dtype=np.float32).reshape(31, 3)
+  c = np.empty_like(a)
+  with vecops.cpu_thread_limit(4), tracking():
+    for _ in range(2):
+      drain()
+      compiled(a, c)
+      events = drain()
+    assert len(events) == 1 and events[0]["tier"] == 3
+    assert events[0]["bytes"] == 8 * 3 * 4
+    assert events[0]["replicas"] == min(4, vecops.cpu_thread_pool_capacity())
+  np.testing.assert_array_equal(c, (a + 2) * 3)
+
+
+def test_unbounded_payload_dependent_grid_extent_requires_capacity():
+  @T.template
+  def kernel(A: T.Tensor((4,), dtype=T.int64), C: T.Tensor((4,), dtype=T.int64, access="output")):
+    for i in T.grid(4):
+      bound = T.load(A[i]) + 1
+      scratch = T.alloc((bound,), dtype=T.int64)
+      T.store(scratch, i)
+      T.compiler_fence()
+      T.store(C[i], T.load(scratch[0]))
+
+  with pytest.raises(TypeError, match="metadata-only capacity bound"):
+    lower_scratch(kernel)
+
+
+def test_payload_clamp_keeps_metadata_capacity_and_dynamic_logical_extent(tmp_path):
+  from dsl_test_utils import make_compiler
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(N: T.Tensor((1,), dtype=T.int64), C: T.Tensor((11,), dtype=T.float32, access="output")):
+    size = T.max(0, T.min(T.load(N[0]), 11))
+    scratch = T.alloc((size,), dtype=T.float32)
+    T.store(C, 0)
+    T.store(scratch, 3)
+    T.compiler_fence()
+    T.store(C[:size], T.load(scratch))
+
+  compiled = T.compile(
+    kernel,
+    compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"),
+    pass_options={"private_store_forwarding": False},
+  )
+  c = np.empty(11, dtype=np.float32)
+  with tracking():
+    for payload in (5, 15, -1, 7):
+      drain()
+      compiled(np.array([payload], dtype=np.int64), c)
+      assert [event["bytes"] for event in drain()] == [44]
+      np.testing.assert_array_equal(c, (np.arange(11) < max(0, payload)) * 3)

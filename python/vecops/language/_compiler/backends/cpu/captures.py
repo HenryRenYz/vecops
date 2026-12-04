@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Plan immutable value captures without changing private-call boundaries.
+"""Plan immutable value captures for private calls and synchronous workers.
 
 This is a positive whitelist, not a closed helper ABI. Unknown bindings,
 writeback slots, induction variables, state and storage owners retain the
@@ -22,11 +22,15 @@ from .capabilities import CPP_TYPES
 @dataclass(frozen=True)
 class PrivateCapturePlan:
   # Retain the subject so an identity-indexed plan cannot outlive its region.
-  region: I.ExitRegion
+  region: I.ExitRegion | I.Grid | I.Team
   scalars: tuple[str, ...]
   metadata: tuple[str, ...]
   pointers: tuple[str, ...]
   snapshot_reads: tuple[I.Expr, ...] = ()
+
+
+def has_capture_boundary(statement):
+  return isinstance(statement, (I.Grid, I.Team)) or isinstance(statement, I.ExitRegion) and statement.outlined
 
 
 @register_pass(
@@ -99,8 +103,12 @@ def plan_private_captures(prepared, context):
   def block(body, available, hardware=False):
     available = set(available)
     for statement in body.statements:
-      if isinstance(statement, I.ExitRegion) and statement.outlined:
+      if has_capture_boundary(statement):
         scalar, metadata, pointers, snapshot_reads = references(statement)
+        if isinstance(statement, (I.Grid, I.Team)):
+          # Read versions belong to the phase that established them.
+          snapshot_reads = ()
+          scalar = set()
         if hardware:
           scalar, metadata, pointers = set(), set(), set()
           snapshot_reads = ()

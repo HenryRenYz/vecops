@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Kernel passes: reuse."""
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...cost import estimate
 from ...ir.traversal import children, values, walk_unique
@@ -70,7 +71,7 @@ def plan_computation_reuse(ir, context):
           if (
             last_use.get(id(source), -1) <= index
             or any(catalog.has(e, Trait.STATE_REFERENCE) for e in walk_unique(source))
-            or source.type.dtype not in {"float32", "float64"}
+            or source.type.dtype not in {DT.float32, DT.float64}
             or estimate(source, costs, boundaries=ir.materializations).compute_cycles
             < costs.policy("reuse_compute_budget", 6)
             or any(catalog.has(e, Trait.UNSTABLE_EXTENT) for extent in source.type.shape for e in walk_unique(extent))

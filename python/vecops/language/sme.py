@@ -7,6 +7,9 @@ context manager. load(view) creates one region-local streaming vector.
 load(view, strided=True) permits signed element strides through the public
 vector memory primitives. Its prefix still fits one streaming word and root
 bounds are checked before ownership; raw ZA slice/bit moves remain contiguous.
+load(view, prefix=other_vector) uses the logical prefix of a region-local
+vector of the same lane width. Loads are bounded by the input view and zero
+fill any remaining lanes in that prefix.
 mopa(tile, A, B) selects a typed outer-product instruction, store_tile(tile, C)
 writes the clipped accumulator tile. T.dot owns a separately planned schedule.
 I16 inputs default to I64 accumulation; acc_dtype="int32" selects SME2's
@@ -49,6 +52,7 @@ mask = Intrinsic("sme.mask")
 load = Intrinsic("sme.load")
 load_bits = Intrinsic("sme.load_bits")
 mopa = Intrinsic("sme.mopa")
+addha = Intrinsic("sme.addha")
 store_tile = Intrinsic("sme.store_tile")
 load_hor = Intrinsic("sme.load_hor")
 load_ver = Intrinsic("sme.load_ver")
@@ -187,7 +191,7 @@ def transpose_tile(source, destination, *, compute_dtype=None):
   T.static_assert(len(source.shape) == 2 and len(destination.shape) == 2)
   if compute_dtype is None:
     compute_dtype = source.dtype
-  compute_dtype = T.dtype_name(compute_dtype)
+  compute_dtype = T.DType(compute_dtype)
   assert source.shape[0] == destination.shape[1], "ZA transpose shape mismatch"
   assert source.shape[1] == destination.shape[0], "ZA transpose shape mismatch"
   for row in T.serial(source.shape[0], unroll=2):
@@ -219,7 +223,7 @@ def transpose_matrix(source, destination, *, compute_dtype=None):
   assert source.shape[1] == destination.shape[0], "ZA transpose shape mismatch"
   if compute_dtype is None:
     compute_dtype = source.dtype
-  compute_dtype = T.dtype_name(compute_dtype)
+  compute_dtype = T.DType(compute_dtype)
   width = streaming_lanes(compute_dtype)
   for mi in T.serial(0, source.shape[0], width, unroll=1):
     for ni in T.serial(0, source.shape[1], width, unroll=1):
@@ -231,11 +235,13 @@ def transpose_matrix(source, destination, *, compute_dtype=None):
 
 
 __all__ = [
+  "addha",
   "load",
   "load_bits",
   "load_hor",
   "load_ver",
   "mopa",
+  "mask",
   "read_hor",
   "read_ver",
   "region",

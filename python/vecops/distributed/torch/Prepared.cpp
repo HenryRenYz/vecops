@@ -77,9 +77,9 @@ static void advance_point_to_point(const PreparedPointToPoint& endpoint, PointTo
     auto storage=std::make_shared<at::Tensor>(state.buffer);
     auto* data=storage->mutable_data_ptr();
     const RemoteTransfer message{endpoint.peer,endpoint.tag,storage->nbytes(),
-        sending ? data : nullptr,sending ? nullptr : data,PayloadBacking::compute_staging};
+        sending ? data : nullptr,sending ? nullptr : data};
     state.deadline=std::chrono::steady_clock::now()+context->timeout;
-    state.work=context->remote->start(std::span(&message,1),std::move(storage),true);
+    state.work=context->remote->start_prepared_user(message,std::move(storage));
   };
   const auto wait=[&] {
     if (!state.work->wait_until(state.deadline)) context->remote->abort();
@@ -128,7 +128,6 @@ void run(int64_t id,at::TensorList outputs,at::TensorList inputs) {
   TORCH_CHECK(p,"expired prepared communication owner");
   auto queue=p->queue.lock();
   TORCH_CHECK(queue,"expired prepared communication queue");
-  check_prepared_owner(*p,*queue);
   queue->drain();
   try{p->execute(outputs,inputs);}catch(...){abort_queue(p->queue);throw;}
 }
@@ -141,7 +140,6 @@ void consume(int64_t id,at::Tensor output,at::Tensor input) {
   TORCH_CHECK(p,"expired borrowed consumer owner");
   auto queue=p->publication->queue.lock();
   TORCH_CHECK(queue,"expired borrowed communication queue");
-  check_prepared_owner(*p->publication,*queue);
   try{p->execute(output,input);}catch(...){abort_queue(p->publication->queue);throw;}
 }
 void meta_consume(int64_t,at::Tensor,at::Tensor) {}

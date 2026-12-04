@@ -9,6 +9,7 @@ transform, not a separate implementation for every scan combiner.
 
 from dataclasses import replace
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.loops import trivial_true
 from ...analysis.projection import broadcast_coordinate
@@ -42,7 +43,7 @@ def fuse_loop_consumers(ir, context):
         continue
       load = next(iter(reads.values()))
       view = load.data
-      if I.constant(view.offset) != 0:
+      if load.args or I.constant(view.offset) != 0:
         index += 1
         continue
       producer_nodes = tuple(nodes(producer.body))
@@ -96,20 +97,17 @@ def fuse_loop_consumers(ir, context):
       def scalarize(e, view=view, site=site, coords=coords):
         if isinstance(e.type, I.ScalarType):
           return e
-        if e.op == "load":
-          if e.data.storage == view.storage:
-            return I.Expr(I.ScalarType(view.dtype), "cast", (site.value,))
-          offset = e.data.offset
-          own = coords[len(coords) - len(e.data.shape) :]
-          for coord, extent, stride in zip(own, e.data.shape, e.data.strides):
-            coord = broadcast_coordinate(extent, coord)
-            offset = I.binary("add", offset, I.binary("mul", coord, stride))
-          return I.Expr(
-            I.ScalarType(e.type.dtype), "load", e.args, replace(e.data, shape=(), strides=(), offset=offset)
-          )
-        return replace(
-          e, type=I.ScalarType("bool" if e.type.mask else e.type.dtype), args=tuple(scalarize(a) for a in e.args)
-        )
+        if e.op == "load" and e.data.storage == view.storage:
+          return I.Expr(I.ScalarType(view.dtype), "cast", (site.value,))
+        typ = I.ScalarType(DT.bool_ if e.type.mask else e.type.dtype)
+        if e.op in {"load", "arange"}:
+          # A new scalar View would read current rather than captured bytes.
+          # A window retains the original load or index generator and selects
+          # just the element consumed by this prefix iteration.
+          own = coords[-len(e.type.shape):]
+          indices = tuple(broadcast_coordinate(extent, coord) for coord, extent in zip(own, e.type.shape))
+          return I.Expr(typ, "element_at", (e, *indices))
+        return replace(e, type=typ, args=tuple(scalarize(a) for a in e.args))
 
       destination = consumer.destination
       offset = destination.offset
@@ -117,7 +115,7 @@ def fuse_loop_consumers(ir, context):
         offset = I.binary("add", offset, I.binary("mul", coord, stride))
       sink = replace(
         consumer,
-        destination=replace(destination, shape=(), strides=(), offset=offset),
+        destination=replace(destination, shape=(), strides=(), offset=offset, region=None),
         value=scalarize(consumer.value),
         mask=scalarize(consumer.mask) if consumer.mask is not None else None,
       )
@@ -143,9 +141,10 @@ def fuse_loop_consumers(ir, context):
         seen.add(e.data.storage)
         # Fold/scan input expressions retain whole-view provenance.
         source = e.data
-        if source.region is not None:
+        if source.region is not None and source.region.root_offset is not None:
           source = replace(
-            source, shape=source.region.root_shape, strides=source.region.root_strides, offset=I.literal(0)
+            source, shape=source.region.root_shape, strides=source.region.root_strides,
+            offset=source.region.root_offset, region=None,
           )
         if any(
           v.op == "local" and v.data in induction_names
@@ -154,7 +153,7 @@ def fuse_loop_consumers(ir, context):
         ):
           guard = None
           break
-        guard = I.binary("and", guard, I.Expr(I.ScalarType("bool"), "view_disjoint", data=(source, destination)))
+        guard = I.binary("and", guard, I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(source, destination)))
       if guard is None:
         index += 1
         continue

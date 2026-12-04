@@ -13,16 +13,9 @@ from torch.utils._python_dispatch import _disable_current_modes
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from ._replay import _Ref, _StorageOrigin
+from ._torch_effects import effects
 from .ir import Event, TensorKind, TensorUse
 from .torch import _storage_identity
-
-
-# These aliases preserve the input storage offset. An operation taking an
-# absolute storage offset must be recorded at its new binding instead.
-_RELATIVE_VIEW_OPERATORS = frozenset({
-    'aten::alias', 'aten::detach', 'aten::reshape', 'aten::view',
-    'aten::_reshape_alias', 'aten::_unsafe_view',
-})
 
 
 class MetadataRepeatUnsupported(ValueError):
@@ -167,8 +160,7 @@ class MetadataInvocation:
           or identity in self.entering_aliases):
         continue
       schema = producers.get(tensor.producer_event)
-      if (schema is None or schema.name not in _RELATIVE_VIEW_OPERATORS
-          or schema.overload_name not in {'', 'default'}):
+      if schema is None or not effects(schema).relocatable:
         raise MetadataRepeatUnsupported('metadata invocation has a non-relative layer state view')
       metadata = tensor.metadata
       shift = shifts[tensor.storage_id]

@@ -22,18 +22,18 @@ def test_indexed_attention_in_grid(compiler, monkeypatch):
 
   @T.template
   def kernel(
-    Q: T.Tensor((5, 8), dtype="float32"),
-    K: T.Tensor((7, 8), (16, 2), "float32"),
-    V: T.Tensor((7, 5), (10, 2), "float32"),
-    Idx: T.Tensor((9,), dtype="int64"),
-    C: T.Tensor((5, 5), dtype="float32", access="output"),
+    Q: T.Tensor((5, 8), dtype=T.float32),
+    K: T.Tensor((7, 8), (16, 2), T.float32),
+    V: T.Tensor((7, 5), (10, 2), T.float32),
+    Idx: T.Tensor((9,), dtype=T.int64),
+    C: T.Tensor((5, 5), dtype=T.float32, access="output"),
   ):
     selected_k = T.workspace((9, 8))
     selected_v = T.workspace((9, 5))
     row = T.expand_dims(T.load(Idx), 1)
     T.store(selected_k, T.gather(K, (row, T.indices((9, 8), axis=1))))
     T.store(selected_v, T.gather(V, (row, T.indices((9, 5), axis=1))))
-    for tile in T.grid(3, parallel="require"):
+    for tile in T.grid(3):
       T.library.scaled_dot_product_attention(
         Q[tile * 2 : tile * 2 + 2, :],
         selected_k,
@@ -66,10 +66,10 @@ def test_attention_default_bfloat16_probabilities(compiler):
 
   @T.template
   def kernel(
-    Q: T.Tensor((2, 16), dtype="bfloat16"),
-    K: T.Tensor((9, 16), dtype="bfloat16"),
-    V: T.Tensor((9, 7), dtype="bfloat16"),
-    C: T.Tensor((2, 7), dtype="float32", access="output"),
+    Q: T.Tensor((2, 16), dtype=T.bfloat16),
+    K: T.Tensor((9, 16), dtype=T.bfloat16),
+    V: T.Tensor((9, 7), dtype=T.bfloat16),
+    C: T.Tensor((2, 7), dtype=T.float32, access="output"),
   ):
     T.library.scaled_dot_product_attention(Q, K, V, C, block_k=8, accuracy="strict", implementation="amx")
 
@@ -88,10 +88,10 @@ def test_attention_dynamic_empty_axes(compiler):
 
   @T.template
   def kernel(
-    Q: T.Tensor((rows, 8), dtype="float32"),
-    K: T.Tensor((keys, 8), dtype="float32"),
-    V: T.Tensor((keys, 5), dtype="float32"),
-    C: T.Tensor((rows, 5), dtype="float32", access="output"),
+    Q: T.Tensor((rows, 8), dtype=T.float32),
+    K: T.Tensor((keys, 8), dtype=T.float32),
+    V: T.Tensor((keys, 5), dtype=T.float32),
+    C: T.Tensor((rows, 5), dtype=T.float32, access="output"),
   ):
     T.library.scaled_dot_product_attention(Q, K, V, C, block_k=4, accuracy="strict", implementation="vector")
 

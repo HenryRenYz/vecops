@@ -25,12 +25,12 @@ def _template(kind, implementation):
     A: T.Tensor((M, K), (K, 1), ad),
     B: T.Tensor((K, N), (1, K), bd),
     D: T.Tensor((N,), dtype=acc),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    a = T.pack(T.cast(T.load(A, dtype="float32") * 2 + 1, ad), side="A")
-    b = T.pack(T.cast(T.load(B, dtype="float32") * 2 + 1, bd), side="B")
-    value = T.dot((a, b), C, acc=T.load(D), implementation=implementation)
-    T.store(C, T.cast(value, "float32") * 0.5 + 1)
+    a = T.pack(T.cast(T.load(A, dtype=T.float32) * 2 + 1, ad), side="A")
+    b = T.pack(T.cast(T.load(B, dtype=T.float32) * 2 + 1, bd), side="B")
+    value = T.dot(a, b, acc=T.load(D), implementation=implementation)
+    T.store(C, T.cast(value, T.float32) * 0.5 + 1)
 
   return kernel
 

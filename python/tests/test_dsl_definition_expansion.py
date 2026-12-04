@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Definition expansion preserves ownership, query scope, and DAG sharing."""
 
+import vecops.language as T
 import pytest
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import expand_definitions
@@ -9,7 +10,7 @@ from vecops.language._debug.interpreter import Interpreter
 
 
 def local(name):
-  return I.Expr(I.ScalarType("int64"), "local", data=name)
+  return I.Expr(I.ScalarType(T.int64), "local", data=name)
 
 
 def test_empty_and_unrelated_definitions_preserve_reader_identity():
@@ -17,7 +18,7 @@ def test_empty_and_unrelated_definitions_preserve_reader_identity():
   root = I.Expr(value.type, "add", (value, I.literal(1)))
   assert expand_definitions(root, {}) is root
   assert expand_definitions(root, {"other": I.literal(7)}) is root
-  view = I.View("A", "int64", (), (), I.literal(0))
+  view = I.View("A", T.int64, (), (), I.literal(0))
   read = I.Expr(value.type, "load", data=view)
   assert expand_definitions(read, {"other": I.literal(7)}) is read
 
@@ -70,7 +71,7 @@ def test_same_node_under_different_exclusions_has_distinct_results():
 
 def test_data_owned_geometry_is_not_an_argument_substitution_edge():
   extent = local("n")
-  view = I.View("A", "int64", (extent,), (I.literal(1),), I.literal(0))
-  value = I.Expr(I.TileType("int64", (extent,)), "load", data=view)
+  view = I.View("A", T.int64, (extent,), (I.literal(1),), I.literal(0))
+  value = I.Expr(I.TileType(T.int64, (extent,)), "load", data=view)
   assert expand_definitions(value, {"n": I.literal(8)}) is value
   assert value.data.shape[0] is extent

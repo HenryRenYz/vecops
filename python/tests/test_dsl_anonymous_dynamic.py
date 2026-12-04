@@ -16,7 +16,7 @@ def _tensor_factory(AT, BT, CT, PT):
   @T.template
   def kernel(A: AT, B: BT, C: CT, P: PT):
     T.pack(T.load(A), P, side="A", format="dense")
-    T.store(C, T.dot((A, B), C))
+    T.store(C, T.dot(A, B))
 
   return kernel
 
@@ -26,10 +26,10 @@ def anonymous_template():
   # decorator frame or the body closure: only TensorTypes cross the factory.
   M, N, K, PS = (T.dynamic(lower=1) for _ in range(4))
   return _tensor_factory(
-    T.Tensor((M, K), (K, 1), "float32"),
-    T.Tensor((K, N), (N, 1), "float32"),
-    T.Tensor((M, N), (N, 1), "float32", access="output"),
-    T.Tensor((PS,), (1,), "float32", access="output"),
+    T.Tensor((M, K), (K, 1), T.float32),
+    T.Tensor((K, N), (N, 1), T.float32),
+    T.Tensor((M, N), (N, 1), T.float32, access="output"),
+    T.Tensor((PS,), (1,), T.float32, access="output"),
   )
 
 
@@ -46,7 +46,8 @@ def test_anonymous_factory_codegen_preserves_each_runtime_dimension():
   # materialized when an outlined private helper actually captures them.
   assert all(f"{name}.data()" in source for name in ("A", "B", "C", "P"))
   assert "pack_size<float, 0>(" + entry["A.size(0)"] + ", " + entry["A.size(1)"] + ")" in source
-  assert "checked_shape({" + entry["P.size(0)"] + "})" in source
+  packed_guard = next(line for line in source.splitlines() if "packed_storage_valid<1>(P.data()" in line)
+  assert "{" + entry["P.size(0)"] + "}" in packed_guard
   assert len(entry.values()) == len(set(entry.values()))
   # The shared resolver also checks exactly one raw or typed metadata read.
   assert all(parameter_snapshot_name(source, expression) == local for expression, local in entry.items())
@@ -105,7 +106,8 @@ def test_anonymous_dense_strides_and_dtype_cross_tensor_factory_boundary():
   first, second = _anonymous_dense_copy(), _anonymous_dense_copy()
   assert first.ir.canonical() == second.ir.canonical()
   definition, values, _ = _build_definition(first.ir, ())
-  assert tuple(values.values()) == (vecops.float32,)
+  assert not values
+  assert first.ir.annotations["A"].dtype is T.float32
   definition._native()  # Derived dense strides cannot contain anonymous symbols.
   source = CPUBackend().lower(first.ir, (), target="Scalar").source
   parameter_snapshot_name(source, "A.size(1)")
@@ -113,7 +115,7 @@ def test_anonymous_dense_strides_and_dtype_cross_tensor_factory_boundary():
 
 def test_generated_annotation_names_do_not_shadow_explicit_specializations():
   dimensions = (T.dynamic(), T.Dynamic(name="__dsl_dynamic_0"))
-  template = _dense_copy_factory(T.Tensor(dimensions, dtype="float32"), T.Tensor(dimensions, dtype="float32"))
+  template = _dense_copy_factory(T.Tensor(dimensions, dtype=T.float32), T.Tensor(dimensions, dtype=T.float32))
   first, second = template.ir.annotations["A"].shape
   assert first.name != second.name
   assert first.name == "__dsl_dynamic_0_1"

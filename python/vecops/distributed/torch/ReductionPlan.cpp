@@ -33,6 +33,8 @@ at::ScalarType reduction_type(const Specification& specification) {
   case at::kShort:
   case at::kInt:
   case at::kLong:
+  case at::kHalf:
+  case at::kBFloat16:
   case at::kFloat:
   case at::kDouble:
     return dtype;
@@ -222,20 +224,6 @@ ReductionPlan::~ReductionPlan() = default;
 
 bool ReductionPlan::has_data() const noexcept { return state_->count != 0; }
 bool ReductionPlan::uses_float32_sum() const noexcept { return state_->fp32_sum; }
-
-bool ReductionPlan::owner_payload_qualified() const noexcept {
-  const auto& state=*state_;
-  const auto& context=*state.context;
-  if (!context.remote || !context.progress->dedicated()) return true;
-  for (const auto& [chunk,actions]:state.transfers) {
-    const auto count=std::min(state.chunk_elements,state.count-chunk*state.chunk_elements);
-    for (const auto& action:actions)
-      if (!context.remote->graph_payload_qualified({action.peer,static_cast<size_t>(count)*state.item_bytes,
-            action.send ? PayloadDirection::send : PayloadDirection::receive,PayloadBacking::compute_staging}))
-        return false;
-  }
-  return true;
-}
 
 std::optional<ChunkedReductionRoute> ReductionPlan::resident_route() const {
   if (!has_data()) return {};

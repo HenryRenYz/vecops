@@ -11,7 +11,6 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ... import ir as I
-from ...dtypes import ELEMENT_BYTES
 from ...ir.traversal import nodes
 from ...operations import Trait
 from ...passes.manager import register_pass
@@ -46,7 +45,7 @@ def make_alignment_collector(kernel):
       type(view) is not I.View or view.owned or not view.shape
       or len(view.shape) != len(view.strides)
       or scope.abi.get(view.storage) != view.dtype
-      or view.dtype not in ELEMENT_BYTES or store.mask is not None
+      or store.mask is not None
       or store.vector_extent is not None
     ):
       return None
@@ -66,7 +65,7 @@ def make_alignment_collector(kernel):
       end = I.binary("add", end, I.binary("mul", distance, stride))
     # Positive bounded strides need not be affine (N * runtime_pitch).
     # The triangle/typed-overflow proof suffices; each summand is nonnegative.
-    safe_end = scope.safe(I.binary("mul", end, I.literal(ELEMENT_BYTES[view.dtype])))
+    safe_end = scope.safe(I.binary("mul", end, I.literal(view.dtype.itemsize)))
     return counts[-1][0] if safe_end else None
 
   def observe(statement, scope):
@@ -137,7 +136,7 @@ def select_aligned_stores(prepared, proofs, environment):
       members.append(proof)
     if len(members) != len(region.effects):
       continue
-    size = ELEMENT_BYTES[region.dtype]
+    size = region.dtype.itemsize
     if min(proof.minimum_columns for proof in members) * size < 8 * (target.vector_bits // 8):
       continue
     if any(

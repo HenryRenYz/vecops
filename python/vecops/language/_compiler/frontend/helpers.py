@@ -5,6 +5,7 @@
 import ast
 from dataclasses import dataclass, fields, replace
 
+from ... import _dtype as DT
 from .. import ir as I
 from ..operations import Trait
 from .control import helper_returns
@@ -21,12 +22,21 @@ class ValueFunction:
 
   parameters: tuple
   result: I.Expr
+  streaming: "ValueFunction | None" = None
+  row_destination: "ValueFunction | None" = None
+  streaming_rows: tuple = ()
+  reads_destination: bool = False
 
   @property
-  def streaming_selection(self):
+  def streaming_pointwise(self):
     from ..analysis.projection import streaming_selection_supported
 
-    return streaming_selection_supported(self.result, self.parameters[0].type.dtype, staged=True)
+    helper = self if self.streaming is None else self.streaming
+    return streaming_selection_supported(helper.result, helper.parameters[0].type.dtype, staged=True, arithmetic=True)
+
+  @property
+  def streaming_destination(self):
+    return self.reads_destination
 
   def bind(self, arguments):
     if len(arguments) != len(self.parameters):
@@ -166,7 +176,7 @@ class HelperFrontend:
     parent.statements.extend(context["prefix"])
     parent.statements.append(I.ExitRegion(context["name"], region, outlined=not body.inline))
     parent.statements.append(
-      I.Assert(I.Expr(I.ScalarType("bool"), "local", data=flag), "T.func reached end without returning")
+      I.Assert(I.Expr(I.ScalarType(DT.bool_), "local", data=flag), "T.func reached end without returning")
     )
     return context["result"]
 
@@ -344,16 +354,15 @@ def expand_helper(
 
 def expand_register_helper(function, descriptors, *, catalog, prefix="register_library"):
   """Bind logical Vector inputs and stage a closed pure register program."""
-  from ..dtypes import dtype_name
   from ..ir.vector import RegisterProgram
 
   inputs = []
   for ordinal, descriptor in enumerate(descriptors):
-    dtype = dtype_name(descriptor.dtype)
+    dtype = descriptor.dtype
     extent = (
       I.literal(descriptor.N)
       if descriptor.N is not None
-      else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype, descriptor.pow))
+      else I.Expr(I.ScalarType(DT.int64), "lanes", data=(dtype, descriptor.pow))
     )
     typ = I.VectorType(dtype, (extent,), tag=I.VectorTag(N=descriptor.N, pow=descriptor.pow, basis_dtype=dtype))
     inputs.append(I.Expr(typ, "register_input", data=ordinal))

@@ -16,6 +16,7 @@ that native pair instructions are profitable on a particular CPU.
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...ir.traversal import walk_unique
 from ...ir.vector import VectorRegion
@@ -45,7 +46,7 @@ def prove_pointwise_layout(region, catalog):
   """
   if (
     not isinstance(region, VectorRegion)
-    or region.dtype != "float32"
+    or region.dtype != DT.float32
     or not region.shape
     or not region.full_chunks
     or region.single_chunk
@@ -61,8 +62,9 @@ def prove_pointwise_layout(region, catalog):
   store = effect.store
   if (
     store.mask is not None
+    or store.destination.memory_hints is not None
     or not store.destination.shape
-    or store.destination.dtype not in {"float16", "bfloat16"}
+    or store.destination.dtype not in {DT.float16, DT.bfloat16}
     or store.destination.owned
     or I.constant(store.destination.strides[-1]) != 1
     or any(operation.opaque or operation.type.mask for operation in region.operations)
@@ -98,7 +100,7 @@ def prove_pointwise_layout(region, catalog):
         continue
       if (
         not isinstance(value.type, I.TileType)
-        or value.type.dtype != "float32"
+        or value.type.dtype != DT.float32
         or value.type.mask
         or catalog.has(value, forbidden & ~Trait.UNSTABLE_EXTENT)
       ):
@@ -107,7 +109,8 @@ def prove_pointwise_layout(region, catalog):
         view = value.data
         if (
           value.args
-          or view.dtype not in {"float16", "bfloat16"}
+          or view.memory_hints is not None
+          or view.dtype not in {DT.float16, DT.bfloat16}
           or view.owned
           or not view.shape
           or len(view.shape) > len(region.shape)

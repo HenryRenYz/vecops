@@ -42,8 +42,8 @@ def test_source_windows_preserve_singletons_and_original_read_identity(extent, s
   from vecops.language._compiler.ir.traversal import walk_unique
 
   shape = (_scalar("dm"), I.literal(1))
-  view = I.View("Prior", "float32", shape, (I.literal(stride), I.literal(1)), I.literal(51))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("Prior", T.float32, shape, (I.literal(stride), I.literal(1)), I.literal(51))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   expression = I.binary("add", load, load)
   result, statements = expand_helper(_broadcast_window, (expression, 4, 0, 3, 1), catalog=snapshot(), prefix="window")
   assert {id(v) for v in I.loads_unique(result)} == {id(load)}
@@ -61,9 +61,9 @@ def test_source_windows_preserve_singletons_and_original_read_identity(extent, s
 @pytest.mark.parametrize("dm,dn", [(1, 1), (1, 9), (9, 1), (9, 9), (0, 0)])
 def test_source_packed_window_does_not_rewrite_physical_abi_origins(dm, dn):
   shape = (_scalar("dm"), _scalar("dn"))
-  view = I.View("Packed", "float32", (I.literal(4096),), (I.literal(1),), I.literal(0))
+  view = I.View("Packed", T.float32, (I.literal(4096),), (I.literal(1),), I.literal(0))
   packed = I.PackedView(view, (I.literal(32), I.literal(32)), "A", "sme", (I.literal(2), I.literal(4)))
-  value = I.Expr(I.TileType("float32", shape), "packed_load", data=packed)
+  value = I.Expr(I.TileType(T.float32, shape), "packed_load", data=packed)
   result, statements = expand_helper(
     _broadcast_window,
     (value, 3 if dm else 0, 5 if dn else 0, 2 if dm else 0, 3 if dn else 0),
@@ -80,7 +80,7 @@ def test_source_packed_window_does_not_rewrite_physical_abi_origins(dm, dn):
 
 
 def _scalar(name):
-  return I.Expr(I.ScalarType("int64"), "symbol", data=name)
+  return I.Expr(I.ScalarType(T.int64), "symbol", data=name)
 
 
 def _evaluate(value, variables):
@@ -138,17 +138,17 @@ def _dense_template(level):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="float32"),
-    B: T.Tensor((K, N), dtype="float32"),
-    D: T.Tensor((DM, DN), (D0, D1), "float32"),
-    C: T.Tensor((M, N), (C0, C1), "float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.float32),
+    B: T.Tensor((K, N), dtype=T.float32),
+    D: T.Tensor((DM, DN), (D0, D1), T.float32),
+    C: T.Tensor((M, N), (C0, C1), T.float32, access="output"),
   ):
     product = (
-      T.library.matmul((T.load(A), T.load(B)), C, acc=T.load(D), packing="none", swap=False, BK=3)
+      T.matmul(T.load(A), T.load(B), acc=T.load(D), packing="none", BK=3)
       if level == "blocked"
-      else T.library.matmul((T.load(A), T.load(B)), C, acc=T.load(D), packing="none", swap=False)
+      else T.matmul(T.load(A), T.load(B), acc=T.load(D), packing="none")
       if level == "matmul"
-      else T.dot((T.load(A), T.load(B)), C, acc=T.load(D))
+      else T.dot(T.load(A), T.load(B), acc=T.load(D))
     )
     T.store(C, T.max(product * 0.5 + 0.125, 0))
 

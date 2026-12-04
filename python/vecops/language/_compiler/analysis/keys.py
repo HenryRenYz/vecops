@@ -9,6 +9,7 @@ not inferred from repr(). Floating literal keys preserve their exact bits.
 
 import struct
 
+from ..._dtype import DType
 from .. import ir as I
 
 
@@ -22,7 +23,7 @@ class ExpressionKeys:
   def data(self, value):
     if isinstance(value, float):
       return float, struct.pack("!d", value)
-    if value is None or isinstance(value, (str, bytes, int, bool)):
+    if value is None or isinstance(value, (str, bytes, int, bool, DType)):
       return type(value), value
     if isinstance(value, tuple):
       return tuple(self.data(item) for item in value)

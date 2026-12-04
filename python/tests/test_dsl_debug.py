@@ -102,8 +102,7 @@ def test_memory_lifetimes_and_interpreter(tmp_path):
     cache_dir=tmp_path / "cache",
     build_dir=tmp_path / "build",
   )
-  # Keep a real scratch owner: default private-store forwarding can eliminate
-  # this round trip, in which case a zero instrumented peak is correct.
+  # Keep a real scratch owner so both replays observe the reserved site.
   kernel = T.compile(
     scratch_kernel,
     out_idx=-1,
@@ -116,7 +115,8 @@ def test_memory_lifetimes_and_interpreter(tmp_path):
   np.testing.assert_array_equal(kernel.interpret(a), (a + 1) * 2)
   result = kernel.profile(a, repeat=2, warmup=1, memory=True, trace=True, mode="native")
   assert result.memory_events
-  assert result.memory_summary["instrumented_peak_bytes"] >= 31 * 4
+  assert result.memory_summary["workspace_allocated_bytes"] >= 2 * 31 * 4
+  assert result.memory_summary["instrumented_peak_bytes"] == 0
   assert result.memory_summary["live_bytes_at_end"] == 0
   assert any(e["cat"] == "native" for e in result.events)
   assert not result.memory_summary["dropped"]
@@ -260,14 +260,8 @@ def test_deterministic_ir_and_failed_pass_report():
     assert first.get_ir(stage) == second.get_ir(stage)
 
 
-def test_torch_bridge_inherits_quiet_output_and_build_observer(tmp_path, capfd, monkeypatch):
+def test_torch_bridge_keeps_operator_build_observer_scoped_to_kernels(tmp_path, capfd):
   import torch
-
-  # Earlier Torch tests may have populated the process-wide bridge cache with
-  # the same schema-shaped DSO. Keep this observer assertion about a cold
-  # build deterministic instead of requiring a "Torch bridges" event on a
-  # legitimate cache hit.
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_DIR", str(tmp_path / "torch-bridges"))
 
   @T.template
   def kernel(A: T.Tensor((4,), dtype=T.float32), C: T.Tensor((4,), dtype=T.float32)):
@@ -286,4 +280,4 @@ def test_torch_bridge_inherits_quiet_output_and_build_observer(tmp_path, capfd, 
   output = capfd.readouterr()
   assert not output.out and not output.err
   phases = {event["phase"].split(":", 1)[0] for event in compiler.build_events}
-  assert phases == {"Torch bridges", "kernels"}
+  assert phases == {"kernels"}

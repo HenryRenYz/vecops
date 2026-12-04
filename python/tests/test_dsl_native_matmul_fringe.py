@@ -26,11 +26,11 @@ def _nodes(block):
 def test_amx_fringe_retains_four_accumulator_body_and_one_owner(m, n):
   @T.template
   def kernel(
-    A: T.Tensor((m // 16, 2, 16, 32), dtype="bfloat16"),
-    B: T.Tensor((n // 16, 2, 16, 32), dtype="bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m // 16, 2, 16, 32), dtype=T.bfloat16),
+    B: T.Tensor((n // 16, 2, 16, 32), dtype=T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    _tiles(A, B, C, initial=False, kr=32, paired_fringe=True)
+    _tiles(A, B, C, initial=False, kr=32)
 
   nodes = list(_nodes(lower(kernel.ir).body))
   owners = [node for node in nodes if isinstance(node, I.HardwareRegion)]
@@ -78,7 +78,7 @@ def template(family, dtype="bf16"):
     Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), cd),
     C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), cd, access="output"),
   ):
-    product = T.dot((A, B), C, acc=T.load(Prior), implementation=family)
+    product = T.dot(A, B, acc=T.load(Prior), implementation=family)
     if dtype == "bf16":
       T.store(C, product * 2 + T.indices((m, n), axis=0) + T.indices((m, n), axis=1))
     else:
@@ -94,7 +94,6 @@ def native(request, tmp_path_factory):
   return T.compile(
     template(family, request.param),
     compiler=make_compiler(jobs=2, cache_dir=root / "cache", build_dir=root / "build"),
-    pass_options={"cpu_matmul_native_schedule": "paired-fringe"},
   ), request.param
 
 
@@ -121,41 +120,6 @@ def test_native_fringe_odd_k_seed_alias_and_epilogue(native, m, n, k):
   np.testing.assert_array_equal(backing[:, [0, -1]], poison)
 
 
-@pytest.mark.parametrize("family,rows", [("amx", True), ("amx", False), ("sme", True), ("sme", False)])
-def test_dual_fringe_shares_one_operand_load_per_k_group(family, rows):
-  from vecops.language import amx, sme
-  from vecops.language._library.amx_matmul import _tile_pair
-  from vecops.language._library.sme_matmul import _grouped_tile_pair
-
-  if family == "amx":
-
-    @T.template
-    def kernel(
-      A: T.Tensor((2, 2, 16, 32), dtype="bfloat16"),
-      B: T.Tensor((2, 2, 16, 32), dtype="bfloat16"),
-      C: T.Tensor((32, 32), dtype="float32", access="output"),
-    ):
-      with amx.region(((16, 64),) * 8):
-        _tile_pair(A, B, C, 0, 0, rows=rows, initial=False, kr=32)
-  else:
-
-    @T.template
-    def kernel(
-      A: T.Tensor((2, 2, 32), dtype="float32"),
-      B: T.Tensor((2, 2, 32), dtype="float32"),
-      C: T.Tensor((32, 32), dtype="float32", access="output"),
-    ):
-      with sme.region():
-        _grouped_tile_pair(A, B, C, 0, 0, 16, rows=rows, initial=False, group=1, groups=2, raw_a=False, raw_b=False)
-
-  nodes = list(_nodes(lower(kernel.ir).body))
-  calls = [n for n in nodes if isinstance(n, I.ArchitectureCall)]
-  op = "amx.tdp" if family == "amx" else "sme.mopa"
-  assert sum(c.operation == op for c in calls) == 2
-  loads = [c for c in calls if c.operation in {"amx.load", "sme.load"}]
-  assert len(loads) == 3
-
-
 @pytest.mark.parametrize("family", ["amx", "sme"])
 @pytest.mark.parametrize("paired,expected", [(False, 6), (True, 9)])
 def test_default_bulk_keeps_previous_architecture_expansion(family, paired, expected):
@@ -166,18 +130,18 @@ def test_default_bulk_keeps_previous_architecture_expansion(family, paired, expe
 
     @T.template
     def kernel(
-      A: T.Tensor((2, 2, 16, 32), dtype="bfloat16"),
-      B: T.Tensor((2, 2, 16, 32), dtype="bfloat16"),
-      C: T.Tensor((32, 32), dtype="float32", access="output"),
+      A: T.Tensor((2, 2, 16, 32), dtype=T.bfloat16),
+      B: T.Tensor((2, 2, 16, 32), dtype=T.bfloat16),
+      C: T.Tensor((32, 32), dtype=T.float32, access="output"),
     ):
-      _tiles_2x2(A, B, C, initial=False, kr=32, paired_fringe=paired)
+      _tiles_2x2(A, B, C, initial=False, kr=32)
   else:
 
     @T.template
     def kernel(
-      A: T.Tensor((2, 2, 32), dtype="float32"),
-      B: T.Tensor((2, 2, 32), dtype="float32"),
-      C: T.Tensor((32, 32), dtype="float32", access="output"),
+      A: T.Tensor((2, 2, 32), dtype=T.float32),
+      B: T.Tensor((2, 2, 32), dtype=T.float32),
+      C: T.Tensor((32, 32), dtype=T.float32, access="output"),
     ):
       _grouped_tiles_2x2(
         A, B, C, initial=False, group=1, groups=2, raw_a=False, raw_b=False, acc_dtype="float32", paired_fringe=paired
@@ -185,19 +149,5 @@ def test_default_bulk_keeps_previous_architecture_expansion(family, paired, expe
 
   calls = [n for n in _nodes(lower(kernel.ir).body) if isinstance(n, I.ArchitectureCall)]
   assert sum(c.operation == ("amx.tdp" if family == "amx" else "sme.mopa") for c in calls) == (
-    4 if family == "sme" and not paired else expected
+    6 if family == "amx" else expected if paired else 4
   )
-
-
-@pytest.mark.parametrize("family", ["amx", "sme"])
-def test_explicit_paired_fringe_recipe_routes_to_native_leaf(family):
-  from vecops.language._compiler.backends.cpu.backend import CPUBackend
-
-  artifact = CPUBackend().lower(
-    template(family, "bf16").ir,
-    (),
-    target="AVX512" if family == "amx" else "SME",
-    options={"cpu_matmul_native_schedule": "paired-fringe"},
-  )
-  calls = [n for n in _nodes(artifact.kernel.body) if isinstance(n, I.ArchitectureCall)]
-  assert any(c.operation == ("amx.tdp" if family == "amx" else "sme.mopa") for c in calls)

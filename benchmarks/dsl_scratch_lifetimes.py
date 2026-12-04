@@ -31,17 +31,17 @@ def declaration(width):
 
   @T.template
   def scratch(
-    A: T.Tensor((N, width), (S0, S1), "float32"),
-    C: T.Tensor((N, width), dtype="float32", access="output"),
-    D: T.Tensor((N, width), dtype="float32", access="output"),
+    A: T.Tensor((N, width), (S0, S1), T.float32),
+    C: T.Tensor((N, width), dtype=T.float32, access="output"),
+    D: T.Tensor((N, width), dtype=T.float32, access="output"),
   ):
     for row in T.serial(N, unroll=1):
-      first = T.alloc((width,), dtype="float32")
+      first = T.alloc((width,), dtype=T.float32)
       T.store(first, T.load(A[row, :]) + 1)
       T.store(C[row, :], T.load(first) * 2)
     T.compiler_fence()
     for row in T.serial(N, unroll=1):
-      second = T.alloc((width,), dtype="float32")
+      second = T.alloc((width,), dtype=T.float32)
       T.store(second, T.load(A[row, :]) - 1)
       T.store(D[row, :], T.load(second) * 3)
 

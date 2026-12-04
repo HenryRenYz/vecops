@@ -43,6 +43,19 @@ function(_vecops_get_sme_matmul_leaf_library
             endif()
         endforeach()
         add_library(${_LEAF_TARGET} STATIC ${_LEAF_SOURCES})
+        # A new CMake project is generated per miss. Scope the launcher to
+        # these small, shared TUs so ordinary user kernels retain their own
+        # compiler/attestation path.
+        if(UNIX AND DEFINED ENV{VECOPS_CACHE_DIR} AND NOT "$ENV{VECOPS_CACHE_DIR}" STREQUAL "")
+            find_program(_VECOPS_LEAF_PYTHON NAMES python3)
+            if(_VECOPS_LEAF_PYTHON)
+                set_property(TARGET ${_LEAF_TARGET} PROPERTY CXX_COMPILER_LAUNCHER
+                    ${CMAKE_CXX_COMPILER_LAUNCHER}
+                    "${_VECOPS_LEAF_PYTHON}"
+                    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VecopsSMELeafCache.py"
+                    "$ENV{VECOPS_CACHE_DIR}/sme-leaf-objects-v1")
+            endif()
+        endif()
         target_compile_features(${_LEAF_TARGET} PRIVATE cxx_std_20)
         set_target_properties(${_LEAF_TARGET} PROPERTIES
             POSITION_INDEPENDENT_CODE ON

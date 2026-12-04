@@ -84,7 +84,7 @@ def test_constant_divisor_helpers_signed_boundaries(shape_checker, slot, divisor
 ])
 def test_metadata_codegen_uses_actual_architecture_not_cost_profile(target, cost_target, specialized):
   @T.template
-  def kernel(C: T.Tensor((2, 2), dtype="int64", access="output"), value: int):
+  def kernel(C: T.Tensor((2, 2), dtype=T.int64, access="output"), value: int):
     T.store(C, value // 32)
 
   source = CPUBackend().lower(kernel.ir, (), target=target, options={"cpu_cost_target": cost_target}).source
@@ -96,8 +96,8 @@ def test_metadata_codegen_uses_actual_architecture_not_cost_profile(target, cost
 @pytest.mark.parametrize("svl", [None, 16, 32, 64, 256])
 def test_derived_divisors_keep_runtime_form_without_recipe_rewrite(svl):
   @T.template
-  def kernel(C: T.Tensor((2,), dtype="int64", access="output"), value: int):
-    width = T.sme.streaming_lanes("float32")
+  def kernel(C: T.Tensor((2,), dtype=T.int64, access="output"), value: int):
+    width = T.sme.streaming_lanes(T.float32)
     divisor = (2 * width) // 2
     T.store(C, value // divisor)
 
@@ -108,8 +108,8 @@ def test_derived_divisors_keep_runtime_form_without_recipe_rewrite(svl):
 
 def test_divisor_specialization_does_not_follow_mutated_width():
   @T.template
-  def kernel(C: T.Tensor((2,), dtype="int64", access="output"), value: int, change: bool):
-    width = T.sme.streaming_lanes("float32")
+  def kernel(C: T.Tensor((2,), dtype=T.int64, access="output"), value: int, change: bool):
+    width = T.sme.streaming_lanes(T.float32)
     if change:
       width = 7
     T.store(C, value // width)

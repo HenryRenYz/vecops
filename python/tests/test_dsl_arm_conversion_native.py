@@ -42,7 +42,7 @@ def _transpose_kernel(source_dtype, destination_dtype):
     A: T.Tensor((M, N), (AS0, AS1), source_dtype),
     C: T.Tensor((N, M), (CS0, CS1), destination_dtype, access="output"),
   ):
-    T.transpose_copy(A, C, compute_dtype="float32")
+    T.transpose_copy(A, C, compute_dtype=T.float32)
 
   return kernel
 
@@ -54,19 +54,19 @@ def _unsigned_indexed_kernel(dtype):
   @T.template
   def kernel(
     A: T.Tensor((N,), (AS,), dtype),
-    Indices: T.Tensor((N,), dtype="int64"),
-    Values: T.Tensor((N,), (VS,), dtype="float32"),
-    Loaded: T.Tensor((N,), (LS,), dtype="float32", access="output"),
-    Gathered: T.Tensor((N,), (GS,), dtype="float32", access="output"),
+    Indices: T.Tensor((N,), dtype=T.int64),
+    Values: T.Tensor((N,), (VS,), dtype=T.float32),
+    Loaded: T.Tensor((N,), (LS,), dtype=T.float32, access="output"),
+    Gathered: T.Tensor((N,), (GS,), dtype=T.float32, access="output"),
     Scattered: T.Tensor((N,), (DS,), dtype=dtype, access="inout"),
   ):
     indices = T.load(Indices)
     valid = (indices >= 0) & (indices < N)
 
     # Exercise converted masked load/store independently from indexed gather.
-    loaded = T.load(A, dtype="float32", mask=valid, other=0.0)
+    loaded = T.load(A, dtype=T.float32, mask=valid, other=0.0)
     T.store(Loaded, loaded, mask=valid)
-    gathered = T.gather(A, indices, dtype="float32", mask=valid, other=0.0)
+    gathered = T.gather(A, indices, dtype=T.float32, mask=valid, other=0.0)
     T.store(Gathered, gathered, mask=valid)
 
     # The selected values are exact integers in float32 and all within the
@@ -79,10 +79,10 @@ def _unsigned_indexed_kernel(dtype):
 
 @T.template
 def _low_precision_and_unsigned_print_kernel(
-  BF16: T.Tensor((3,), dtype="bfloat16"),
-  U16: T.Tensor((3,), dtype="uint16"),
-  U32: T.Tensor((3,), dtype="uint32"),
-  U64: T.Tensor((3,), dtype="uint64"),
+  BF16: T.Tensor((3,), dtype=T.bfloat16),
+  U16: T.Tensor((3,), dtype=T.uint16),
+  U32: T.Tensor((3,), dtype=T.uint32),
+  U64: T.Tensor((3,), dtype=T.uint64),
 ):
   T.print(T.load(BF16), flush=True)
   T.print(T.load(U16), flush=True)

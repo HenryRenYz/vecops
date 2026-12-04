@@ -45,7 +45,7 @@ def _native_template(dtype):
     # the following matmul must not reload this captured read after the write.
     T.store(C, T.cast(captured, acc))
     a = T.cast(T.cast(captured, acc) * 0.5 + 0.125, dtype)
-    value = T.dot((a, T.load(B)), C, acc=T.load(C))
+    value = T.dot(a, T.load(B), acc=T.load(C))
     T.store(C, T.max(value * 0.5 + 0.125, 0))
 
   return kernel

@@ -167,7 +167,7 @@ def test_softmax_accuracy_propagates_to_exp_and_reciprocal(rank, accuracy, unrol
   shape = (37,) if rank == 1 else (2, 37)
 
   @T.template
-  def kernel(A: T.Tensor(shape, dtype="float32"), C: T.Tensor(shape, dtype="float32", access="output")):
+  def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
     T.store(C, T.softmax(T.load(A), accuracy=accuracy, unroll=unroll))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SVE")
@@ -179,16 +179,17 @@ def test_softmax_accuracy_propagates_to_exp_and_reciprocal(rank, accuracy, unrol
   assert reductions
   assert {region.unroll for region in reductions} == {unroll}
   assert f"vecops::vec::opt::math::{accuracy}" in source
-  assert "vecops::vec::exp_neg" in source
+  assert "vecops::vec::exp" in source
+  assert "vecops::vec::opt::assume(vecops::vec::fp::nonpositive_or_nan)" in source
   assert not any(node.op == "fma" for node in expressions)
   if accuracy == "strict":
     divisions = [
       node
       for node in expressions
-      if node.op == "div" and isinstance(node.type, I.ScalarType) and node.type.dtype == "float32"
+      if node.op == "div" and isinstance(node.type, I.ScalarType) and node.type.dtype == T.float32
     ]
     assert any(
-      node.args[0].type.dtype == "float32" and node.args[0].op == "cast" and I.constant(node.args[0].args[0]) == 1
+      node.args[0].type.dtype == T.float32 and node.args[0].op == "cast" and I.constant(node.args[0].args[0]) == 1
       for node in divisions
     )
     assert not any(node.op == "rcp" for node in expressions)
@@ -203,14 +204,14 @@ def test_softmax_accuracy_propagates_to_exp_and_reciprocal(rank, accuracy, unrol
 @pytest.mark.parametrize("control", ["none", "where", "and", "or", "where-condition", "shared"])
 def test_reuse_distinguishes_vector_select_from_scalar_control(control):
   """A vector select is pure; a scalar branch may skip its reduction."""
-  view = I.View("A", "float32", (I.literal(137),), (I.literal(1),), I.literal(0))
-  x = I.Expr(I.TileType("float32", view.shape), "load", data=view)
+  view = I.View("A", T.float32, (I.literal(137),), (I.literal(1),), I.literal(0))
+  x = I.Expr(I.TileType(T.float32, view.shape), "load", data=view)
   exponential = I.Expr(x.type, "exp_neg", (x,), "estimate")
   # This pure vector select must not disable reuse of the reduction input.
-  source = I.Expr(x.type, "where", (I.binary("gt", x, I.literal(-80)), exponential, I.literal(0, "float32")))
-  reduction = I.Expr(I.ScalarType("float32"), "reduce_add", (source,), 2)
-  flag = I.Expr(I.ScalarType("bool"), "raw", data="enabled")
-  zero = I.literal(0, "float32")
+  source = I.Expr(x.type, "where", (I.binary("gt", x, I.literal(-80)), exponential, I.literal(0, T.float32)))
+  reduction = I.Expr(I.ScalarType(T.float32), "reduce_add", (source,), 2)
+  flag = I.Expr(I.ScalarType(T.bool_), "raw", data="enabled")
+  zero = I.literal(0, T.float32)
   value = reduction
   if control in {"where", "shared"}:
     value = I.Expr(reduction.type, "where", (flag, reduction, zero))
@@ -219,8 +220,8 @@ def test_reuse_distinguishes_vector_select_from_scalar_control(control):
   elif control in {"and", "or"}:
     value = I.binary(control, flag, I.binary("gt", reduction, zero))
   elif control == "where-condition":
-    value = I.Expr(reduction.type, "where", (I.binary("gt", reduction, zero), I.literal(1, "float32"), zero))
-  output = I.View("C", "float32", view.shape, view.strides, view.offset, writable=True)
+    value = I.Expr(reduction.type, "where", (I.binary("gt", reduction, zero), I.literal(1, T.float32), zero))
+  output = I.View("C", T.float32, view.shape, view.strides, view.offset, writable=True)
   ir = I.KernelIR(I.Block([I.Assign("statistic", value), I.Store(output, source)]), {}, {})
   context = SimpleNamespace(environment=freeze({}, target="SVE"))
   result = plan_computation_reuse(ir, context)
@@ -232,7 +233,7 @@ def test_float64_estimate_softmax_retains_native_exp(rank):
   shape = (37,) if rank == 1 else (2, 37)
 
   @T.template
-  def kernel(A: T.Tensor(shape, dtype="float64"), C: T.Tensor(shape, dtype="float64", access="output")):
+  def kernel(A: T.Tensor(shape, dtype=T.float64), C: T.Tensor(shape, dtype=T.float64, access="output")):
     T.store(C, T.softmax(T.load(A), accuracy="estimate"))
 
   source = CPUBackend().lower(kernel.ir, (), target="SVE").source
@@ -240,31 +241,53 @@ def test_float64_estimate_softmax_retains_native_exp(rank):
   assert "vecops::vec::opt::math::estimate" in source
 
 
-def test_estimate_exponential_native_special_values(tmp_path):
+@pytest.mark.parametrize("base", ["exp", "exp2"])
+def test_estimate_exponential_native_special_values(tmp_path, base):
   """Native Estimate retains NaNs and the vec output-flush contract."""
   shape = (137,)
+  operation = getattr(T, f"{base}_neg")
 
   @T.template
-  def kernel(A: T.Tensor(shape, dtype="float32"), C: T.Tensor(shape, dtype="float32", access="output")):
-    T.store(C, T.exp_neg(T.load(A), accuracy="estimate"))
+  def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
+    T.store(C, operation(T.load(A), accuracy="estimate"))
 
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
   inputs = np.resize(
-    np.array([float("-inf"), -100, -81, -80.00001, -80, -79.99999, -10, -1, -0.0, 0, float("nan")], np.float32),
+    np.array([float("-inf"), -200, -100, -81, -80.00001, -80, -79.99999, -10, -1, -0.0, 0, float("nan")], np.float32),
     shape,
   )
   output = np.empty_like(inputs)
   compiled(inputs, output)
-  expected = np.exp(inputs.astype(np.float64)).astype(np.float32)
+  expected = getattr(np, base)(inputs.astype(np.float64)).astype(np.float32)
   expected[expected < np.finfo(np.float32).tiny] = 0
   np.testing.assert_allclose(output, expected, rtol=0.006, atol=0, equal_nan=True)
-  np.testing.assert_array_equal(output[inputs < -90], 0)
+  np.testing.assert_array_equal(output[inputs < -150], 0)
   assert np.isnan(output[np.isnan(inputs)]).all()
   source = compiled.generated_source
-  assert "vecops::vec::exp_neg" in source
+  assert f"vecops::vec::{base}" in source
+  assert "vecops::vec::opt::assume(vecops::vec::fp::nonpositive_or_nan)" in source
   assert "std::exp" not in source
   assert "std::array<vecops::vec::Vec" not in source
+
+
+@pytest.mark.parametrize("wordwise", [False, True])
+def test_nonpositive_exponential_checks_only_logical_tail_lanes(tmp_path, wordwise):
+  """A zero-filled load tail becomes positive after adding the scalar bias."""
+  shape = (37,)
+
+  @T.template
+  def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
+    T.store(C, T.exp_neg(T.load(A) + 1))
+
+  compiler = make_compiler(jobs=2, cflags=("-UNDEBUG",), cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_wordwise_math": wordwise})
+  source = np.full(shape, -2, dtype=np.float32)
+  source[-1] = np.nan
+  output = np.empty_like(source)
+  compiled(source, output)
+  np.testing.assert_allclose(output, np.exp(source + 1), rtol=2e-7, atol=0, equal_nan=True)
+  assert "vecops::vec::fp::nonpositive_or_nan" in compiled.generated_source
 
 
 @pytest.mark.parametrize("operation", ["rsqrt", "rcp", "exp", "exp_neg", "exp2", "exp2_neg", "log", "log2"])
@@ -280,7 +303,8 @@ def test_scalar_math_uses_native_math_tier(operation, dtype, accuracy):
     T.store(C, inverse)
 
   source = CPUBackend().lower(kernel.ir, (), target="SVE").source
-  assert f"vecops::vec::{operation}" in source
+  assert f"vecops::vec::{operation.removesuffix('_neg')}" in source
+  assert ("vecops::vec::fp::nonpositive_or_nan" in source) == operation.endswith("_neg")
   assert f"vecops::vec::opt::math::{accuracy}" in source
   assert "std::sqrt" not in source
 

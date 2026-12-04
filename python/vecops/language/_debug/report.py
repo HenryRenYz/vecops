@@ -31,6 +31,10 @@ class DebugInfo:
     self._validate_cache = lambda: True
 
   def get_source(self, kind="kernel"):
+    if kind != "python" and kind not in self._session.sources:
+      ensure = getattr(self.owner, "_ensure_compiler_details", None)
+      if ensure is not None:
+        ensure()
     if kind not in self._session.sources and self.children:
       return {child.name: child.get_source(kind) for child in self.children}
     if kind not in self._session.sources and kind in ("adapter", "spec"):
@@ -46,6 +50,10 @@ class DebugInfo:
     return self._session.sources.get(kind, Unavailable(f"{kind} source has not been generated"))
 
   def get_ir(self, stage="kernel"):
+    if stage not in self._session.stages:
+      ensure = getattr(self.owner, "_ensure_compiler_details", None)
+      if ensure is not None:
+        ensure(ir=True)
     if stage not in self._session.stages and self.children:
       return {child.name: child.get_ir(stage) for child in self.children}
     return self._session.stages.get(stage, Unavailable(f"{stage} IR was not produced for this kernel"))
@@ -53,12 +61,20 @@ class DebugInfo:
   def get_pass_report(self):
     import copy
 
+    cached = self._cache.get("lowering_hit", False)
+    if not cached and not self._session.passes:
+      ensure = getattr(self.owner, "_ensure_compiler_details", None)
+      if ensure is not None:
+        ensure(ir=True)
     return (
-      *tuple(copy.deepcopy(p) for p in self._session.passes),
+      *(() if cached else tuple(copy.deepcopy(p) for p in self._session.passes)),
       *(dict(p, kernel=child.name) for child in self.children for p in child.get_pass_report()),
     )
 
   def explain(self, topic=None):
+    ensure = getattr(self.owner, "_ensure_compiler_details", None)
+    if ensure is not None and not self._session.stages:
+      ensure(ir=True)
     messages = (*self._session.messages, *self.diagnostics)
     import copy
 
@@ -276,7 +292,6 @@ def lower(template, *, target="generic", out_idx=None, pipeline=None, pass_optio
         "_debug_session": session,
         "debug_prints": session.options.prints,
         "max_print_elements": session.options.max_print_elements,
-        "debug_memory": session.options.memory or session.options.timeline,
         "debug_timeline": session.options.timeline,
       }
       artifact = CPUBackend().lower(

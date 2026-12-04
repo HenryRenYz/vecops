@@ -23,15 +23,15 @@ def test_grouped_gemv_math_and_cache_continuation(compiler, column, wide, blocke
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="float32"),
-    B: T.Tensor((k, n), (1, k), "float32"),
+    A: T.Tensor((m, k), dtype=T.float32),
+    B: T.Tensor((k, n), (1, k), T.float32),
     D: T.Tensor((m, n), dtype=dtype),
     C: T.Tensor((m, n), dtype=dtype, access="output"),
   ):
     if blocked:
-      value = T.library.matmul((A, B), C, acc=T.load(D), BM=16, BN=16, BK=32, implementation="vector")
+      value = T.matmul(A, B, acc=T.load(D), BM=16, BN=16, BK=32, implementation="vector")
     else:
-      value = T.dot((A, B), C, acc=T.load(D), implementation="vector")
+      value = T.dot(A, B, acc=T.load(D), implementation="vector")
     value = T.cast(value, dtype)
     T.store(C, value / (1 + T.exp(-value)))
 

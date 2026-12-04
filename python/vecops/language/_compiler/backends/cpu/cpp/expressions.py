@@ -6,12 +6,17 @@ from __future__ import annotations
 
 import math
 
+from ..... import _dtype as DT
 from .... import ir as I
 from ....operations import Trait
 from ..capabilities import CPP_TYPES
+from .pointwise import basic_options, scalar_call
 
 
 class ExpressionsEmitter:
+  def math_options(self, implementation, accuracy):
+    return basic_options(implementation, accuracy)
+
   def checked_shape(self, dimensions):
     """Use value-based rank checks where outlined list iteration was measured.
 
@@ -28,14 +33,14 @@ class ExpressionsEmitter:
     metadata = (
       getattr(self, "hardware_scope", None) is not None
       and not getattr(self, "streaming_selection_scope", False)
-      and dtype.startswith(("int", "uint"))
+      and dtype.is_integer
       and source_dtype is not None
-      and source_dtype.startswith(("int", "uint"))
+      and source_dtype.is_integer
     )
     # Instruction indices use native integer casts. Numeric scalar casts
     # inside selection helpers retain public saturation/rounding semantics,
     # just like their ordinary vector counterparts.
-    if dtype == source_dtype or dtype == "bool" or metadata:
+    if dtype == source_dtype or dtype == DT.bool_ or metadata:
       return f"static_cast<{CPP_TYPES[dtype]}>({expression})"
     return f"vecops::convert<{CPP_TYPES[dtype]}>({expression})"
 
@@ -99,11 +104,11 @@ class ExpressionsEmitter:
       return f"(vecops::platform::cache_info().l3_present ? {text} : 0)" if value.data == "L3" else text
     if value.op == "bitreinterpret":
       source = value.args[0]
-      return f"std::bit_cast<{CPP_TYPES[value.type.dtype]}>(static_cast<{CPP_TYPES[source.type.dtype]}>({self.scalar(source)}))"
+      return f"vecops::bitcast<{CPP_TYPES[value.type.dtype]}>(static_cast<{CPP_TYPES[source.type.dtype]}>({self.scalar(source)}))"
     if value.op == "checked_shape":
       return self.checked_shape(", ".join(self.scalar(v) for v in value.args))
     if value.op == "worker_capacity":
-      return "dsl_workspace.parallelism()"
+      return "dsl_entry_worker_capacity"
     if value.op == "view_disjoint":
       return f"!({self.overlap(*value.data)})"
     if value.op == "view_nonoverlap":
@@ -111,6 +116,8 @@ class ExpressionsEmitter:
       shape = ", ".join(self.scalar(n) for n in view.shape)
       strides = ", ".join(self.scalar(s) for s in view.strides)
       return f"vecops_dsl::grid_layout_safe<{len(view.shape)}>({{{shape}}}, {{{strides}}})"
+    if value.op == "packed_storage_valid":
+      return self.packed_storage_valid(value)
     if self.environment.operations.get(value).family == "atomic":
       return self.atomic_scalar(value)
     if self.environment.operations.has(value, Trait.MASK_REDUCTION):
@@ -144,6 +151,10 @@ class ExpressionsEmitter:
         if not value.type.weak:
           return f"static_cast<{CPP_TYPES[value.type.dtype]}>({text})"
         return text
+      if value.data == -(1 << 63):
+        return "std::numeric_limits<std::int64_t>::min()"
+      if (1 << 63) <= value.data < (1 << 64):
+        return f"std::uint64_t{{{value.data}ULL}}"
       return f"std::int64_t{{{value.data}}}"
     if value.op == "raw":
       # Exact entry-descriptor reads only. Do not pattern-match arbitrary raw
@@ -189,6 +200,13 @@ class ExpressionsEmitter:
         else self.scalar_select(left, lambda: "true", selected, value.type.dtype)
       )
     arguments = [self.scalar(a) for a in value.args]
+    if (
+      getattr(self, "describing_scratch", False)
+      and value.op in {"add", "sub", "mul"}
+      and value.type.dtype == DT.int64
+      and all(argument.type.dtype.is_signed_integer for argument in value.args)
+    ):
+      return f"vecops_dsl::scratch_{value.op}({', '.join(arguments)})"
     if getattr(self, "hardware_scope", None) is not None:
       # Instruction-region validation proves these strictly positive divisors.
       # The ordinary floor/remainder helpers may throw or outline; metadata
@@ -204,21 +222,26 @@ class ExpressionsEmitter:
       if value.op in {"min", "max"} and self.hardware_scope[0] == "sme":
         return f"vecops::vec::sme::{value.op}_value<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
     implementation = self.environment.implementations.get(value.op)
+    definition = self.environment.operations.get(value)
+    if definition.pointwise is not None:
+      if implementation.vector_name is None:
+        raise TypeError(f"no CPU scalar implementation registered for {value.op}")
+      return scalar_call(definition, implementation, value, arguments)
     if self.environment.operations.has(value, Trait.ELEMENTWISE) and value.op != "cast":
       # Small-float scalar operators have competing conversion overloads.
       # Computation uses float, matching the IR scalar promotion; explicit
       # casts/stores are the rounding boundaries, not accidental C++ overloads.
       arguments = [
-        f"static_cast<float>({text})" if arg.type.dtype in {"float16", "bfloat16"} else text
+        f"static_cast<float>({text})" if arg.type.dtype in {DT.float16, DT.bfloat16} else text
         for arg, text in zip(value.args, arguments)
       ]
     if implementation.scalar_kind == "infix":
       expr = f"({arguments[0]} {implementation.scalar_spelling} {arguments[1]})"
-      if value.op == "div" and value.type.dtype.startswith("float"):
+      if value.op == "div" and (value.type.dtype.is_floating and value.type.dtype is not DT.bfloat16):
         expr = f"(static_cast<{CPP_TYPES[value.type.dtype]}>({arguments[0]}) / {arguments[1]})"
       return expr
     if implementation.scalar_kind == "std_binary":
-      if value.op in {"min", "max"} and value.type.dtype.startswith(("int", "uint")):
+      if value.op in {"min", "max"} and value.type.dtype.is_integer:
         return f"vecops_dsl::{value.op}_value<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
       return f"std::{value.op}<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
     if value.op == "broadcast_dim":
@@ -234,12 +257,23 @@ class ExpressionsEmitter:
       if (
         value.op in {"floordiv", "mod", "ceildiv"}
         and arm
-        and value.type.dtype in {"int32", "int64"}
+        and value.type.dtype in {DT.int32, DT.int64}
         and type(divisor) is int
-        and 0 < divisor <= (1 << (int(value.type.dtype[3:]) - 1)) - 1
+        and 0 < divisor <= value.type.dtype.integer_max
       ):
         return f"static_cast<{cpp}>(vecops_dsl::{value.op}_positive<{divisor}>(static_cast<{cpp}>({arguments[0]})))"
       return f"static_cast<{cpp}>(vecops_dsl::{value.op}({', '.join(f'static_cast<{cpp}>({a})' for a in arguments)}))"
+    if value.op == "convert_policy":
+      source = CPP_TYPES[value.args[0].type.dtype]
+      target = CPP_TYPES[value.type.dtype]
+      if value.data.wrap:
+        return f"vecops::wrap_convert<{target}>({arguments[0]})"
+      to, from_ = f"vecops::vec::FixedTag<{target}, 1>", f"vecops::vec::FixedTag<{source}, 1>"
+      options = self.conversion_options(value.data)
+      return (
+        f"vecops::vec::get({to}{{}}, vecops::vec::convert({to}{{}}, {from_}{{}}, "
+        f"vecops::vec::fill({from_}{{}}, static_cast<{source}>({arguments[0]})){options}), 0)"
+      )
     if value.op == "cast":
       return self.scalar_convert(value.type.dtype, arguments[0], value.args[0].type.dtype)
     if implementation.scalar_kind == "prefix":
@@ -258,10 +292,10 @@ class ExpressionsEmitter:
       # introduced, including the sizeless SVE representation.
       cpp = CPP_TYPES[value.type.dtype]
       tag = f"vecops::vec::ScalableTag<{cpp}, 0>"
-      tier = value.data or "strict"
-      option = f", vecops::vec::opt::math::{tier}" if implementation.wordwise_math else ""
+      operation = implementation.vector_name
+      options = "".join(f", {option}" for option in self.math_options(implementation, value.data))
       return (
-        f"vecops::vec::get({tag}{{}}, vecops::vec::{value.op}({tag}{{}}, "
-        f"vecops::vec::fill({tag}{{}}, static_cast<{cpp}>({arguments[0]})){option}), 0)"
+        f"vecops::vec::get({tag}{{}}, vecops::vec::{operation}({tag}{{}}, "
+        f"vecops::vec::fill({tag}{{}}, static_cast<{cpp}>({arguments[0]})){options}), 0)"
       )
     raise TypeError(f"no scalar lowering for {value.op}")

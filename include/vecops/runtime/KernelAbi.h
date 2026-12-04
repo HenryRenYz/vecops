@@ -134,6 +134,9 @@ typedef int32_t (*VecopsWorkspaceFn)(const VecopsCall*, VecopsWorkspaceRequireme
 /** @brief Callback that synchronously executes a validated call frame. */
 typedef int32_t (*VecopsRunFn)(const VecopsCall*, VecopsError*);
 
+/** The artifact can use the optional execution-context workspace replay slot. */
+#define VECOPS_KERNEL_WORKSPACE_REPLAY_V1 UINT64_C(1)
+
 /**
  * @brief Immutable v1 artifact descriptor returned from the query symbol.
  *
@@ -163,7 +166,7 @@ typedef struct VecopsKernelDescriptorV1 {
   VecopsWorkspaceFn workspace;
   /** Required synchronous execution callback. */
   VecopsRunFn run;
-  /** Reserved artifact flags; v1 consumers require unknown bits to be zero. */
+  /** Optional artifact capabilities. */
   uint64_t flags;
 } VecopsKernelDescriptorV1;
 

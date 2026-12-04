@@ -15,16 +15,15 @@ from test_dsl_sme_family_owners import _assert_packing_owner, _owners
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
-from vecops.language._compiler.dtypes import ELEMENT_BYTES
 
 
 def test_integer_metadata_memo_retains_live_identities_and_leaves_floating_dags_alone():
   from vecops.language._compiler import ir as I
   from vecops.language._compiler.analysis.affine import canonical_integer
 
-  symbol = I.Expr(I.ScalarType("int64"), "raw", data="metadata_pitch")
-  extent = I.Expr(I.ScalarType("int64"), "streaming_lanes", data="uint32")
-  unchanged = I.Expr(I.ScalarType("int64"), "floordiv", (symbol, extent))
+  symbol = I.Expr(I.ScalarType(T.int64), "raw", data="metadata_pitch")
+  extent = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.uint32)
+  unchanged = I.Expr(I.ScalarType(T.int64), "floordiv", (symbol, extent))
   assert canonical_integer(unchanged) is unchanged
   expression = I.binary("add", I.binary("mul", symbol, I.literal(3)), symbol)
   memo = {}
@@ -32,7 +31,7 @@ def test_integer_metadata_memo_retains_live_identities_and_leaves_floating_dags_
   assert canonical_integer(expression, _memo=memo) is result
   assert memo[id(expression)][0] is expression
   assert canonical_integer(result, _memo=memo) is result
-  floating = I.Expr(I.ScalarType("float32"), "add", (I.literal(1.0), I.literal(2.0)))
+  floating = I.Expr(I.ScalarType(T.float32), "add", (I.literal(1.0), I.literal(2.0)))
   assert canonical_integer(floating) is floating
 
 
@@ -70,10 +69,10 @@ def test_sme_fringe_uses_storage_width_without_runtime_alignment_dispatch(dtype)
   from vecops.language._library.sme_packing import pack_fringe
 
   def raw(name):
-    return I.Expr(I.ScalarType("int64"), "raw", data=name)
+    return I.Expr(I.ScalarType(T.int64), "raw", data=name)
 
-  source = I.View("source", dtype, (raw("M"), raw("K")), (raw("pitch"), I.literal(1)), I.literal(0))
-  destination = I.View("output", dtype, (raw("groups"), raw("elements")), (raw("elements"), I.literal(1)), I.literal(0))
+  source = I.View("source", T.DType(dtype), (raw("M"), raw("K")), (raw("pitch"), I.literal(1)), I.literal(0))
+  destination = I.View("output", T.DType(dtype), (raw("groups"), raw("elements")), (raw("elements"), I.literal(1)), I.literal(0))
   _, statements = expand_helper(
     pack_fringe,
     (source, destination),
@@ -92,10 +91,10 @@ def test_sme_fringe_uses_storage_width_without_runtime_alignment_dispatch(dtype)
 @pytest.mark.parametrize("operation", ["load", "store"])
 def test_sme_bit_memory_rejects_numeric_word_dtype(operation):
   @T.template
-  def kernel(A: T.Tensor((4,), dtype="float32"), O: T.Tensor((4,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((4,), dtype=T.float32), O: T.Tensor((4,), dtype=T.float32, access="output")):
     with T.sme.region():
       if operation == "load":
-        T.sme.load_bits(A, dtype="float32")
+        T.sme.load_bits(A, dtype=T.float32)
       else:
         value = T.sme.load(A)
         T.sme.store_bits(value, O)
@@ -115,15 +114,15 @@ def test_sme_raw_packing_recipe_matches_independent_bits_and_address_model(dtype
   from vecops.language._library.sme_packing import pack_raw
 
   def raw(name):
-    return I.Expr(I.ScalarType("int64"), "raw", data="sme_packing." + name)
+    return I.Expr(I.ScalarType(T.int64), "raw", data="sme_packing." + name)
 
-  source = I.View("sme_packing_input", dtype, (raw("m"), raw("k")), (raw("pitch"), I.literal(1)), I.literal(0))
-  size = ELEMENT_BYTES[dtype]
+  source = I.View("sme_packing_input", T.DType(dtype), (raw("m"), raw("k")), (raw("pitch"), I.literal(1)), I.literal(0))
+  size = T.DType(dtype).itemsize
   word_size = 8 if size == 8 else 4
   quantum = word_size // size
 
   def output_view(spatial, reduction):
-    width = I.Expr(I.ScalarType("int64"), "streaming_lanes", data=f"uint{word_size * 8}")
+    width = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=f"uint{word_size * 8}")
     panel = I.binary("mul", I.literal(2), width)
     rows = I.binary(
       "add", I.binary("floordiv", spatial, panel), I.binary("ne", I.binary("mod", spatial, panel), I.literal(0))
@@ -224,9 +223,9 @@ def test_native_sme_bit_memory_partial_words_and_zero_padding(dtype, tmp_path):
   state = get_vector_state()
   if state.sme_bytes is None:
     pytest.skip("actual SME target required")
-  size = ELEMENT_BYTES[dtype]
+  size = T.DType(dtype).itemsize
   word = "uint64" if size == 8 else "uint32"
-  quantum, capacity = ELEMENT_BYTES[word] // size, state.sme_bytes // size
+  quantum, capacity = T.DType(word).itemsize // size, state.sme_bytes // size
   count, output_count = T.dynamic(lower=0), T.dynamic(lower=0)
 
   @T.template
@@ -260,14 +259,14 @@ def test_native_sme_storage_view_aliases_packed_word_rows(dtype, tmp_path):
   if state.sme_bytes is None:
     pytest.skip("actual SME target required")
   width = state.sme_bytes // 4
-  ratio = 4 // ELEMENT_BYTES[dtype]
+  ratio = 4 // T.DType(dtype).itemsize
 
   @T.template
   def kernel(
     A: T.Tensor((2 * width, 1), dtype=dtype), O: T.Tensor((1, 2 * width * ratio), dtype=dtype, access="output")
   ):
     with T.sme.region():
-      pack_fringe(A, O, origin=0, k_origin=0, width=T.sme.streaming_lanes("uint32"), active_k=1, spatial=A.shape[0])
+      pack_fringe(A, O, origin=0, k_origin=0, width=T.sme.streaming_lanes(T.uint32), active_k=1, spatial=A.shape[0])
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -358,7 +357,7 @@ def test_sme_packing_arm_cross_codegen(dtype, svl, tmp_path):
     pytest.skip("set VECOPS_TEST_ARM_CROSS_CLANG/SYSROOT for real FA64 codegen")
   root = Path(__file__).resolve().parents[2]
   source = CPUBackend().lower(packing_template(dtype).ir, (), target="SME").source
-  element = CPP_TYPES[dtype]
+  element = CPP_TYPES[T.DType(dtype)]
   wrapper = (
     '#include "vecops/Kernel.h"\n'
     "namespace vecops::spec { inline constexpr auto Parallelism=vecops::meta::cint<1>; }\n"
@@ -406,7 +405,7 @@ def test_sme_packing_arm_cross_codegen(dtype, svl, tmp_path):
     # packed words vertically. They need no second ping-pong pair ZA2/3.
     storage = {"uint8": ("b", "b"), "float16": ("h", "h"), "float64": ("d", "d")}[dtype]
     assert re.search(rf"^\s*ld1{storage[0]}\s+.*\bza\d+h\.{storage[1]}", body, re.MULTILINE)
-    word = "d" if ELEMENT_BYTES[dtype] == 8 else "s"
+    word = "d" if T.DType(dtype).itemsize == 8 else "s"
     assert re.search(rf"\bza\d+v\.{word}\b", body)
   assert not re.search(r"^\s*\w*mopa\b", code, re.MULTILINE)
   assert_no_vec_mask_arrays(source)

@@ -5,10 +5,10 @@
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ...._library.registers import transpose_dwords_512, transpose_registers
 from ....dsl import Vector
 from ... import ir as I
-from ...dtypes import ELEMENT_BYTES
 from ...frontend.helpers import expand_register_helper
 from ...ir.traversal import nodes, walk_unique
 from ...ir.vector import RegisterProgram
@@ -27,13 +27,19 @@ def register_transpose(rows, columns, element_bytes, *, dtype=None):
 
 
 def x86_dword_transpose():
-  return expand_register_helper(transpose_dwords_512, (Vector("uint32", N=16),) * 16, catalog=snapshot())
+  return expand_register_helper(transpose_dwords_512, (Vector(DT.uint32, N=16),) * 16, catalog=snapshot())
 
 
 @dataclass(frozen=True)
 class CPURegisterPlan:
   program: RegisterProgram
   tags: object
+
+
+def register_element_dtype(typ):
+  if typ.dtype != DT.bool_:
+    return typ.dtype
+  return (typ.tag.basis_dtype or DT.uint8) if isinstance(typ, I.VectorType) else DT.uint8
 
 
 def closed_register_program(value, catalog, limit):
@@ -52,16 +58,23 @@ def closed_register_program(value, catalog, limit):
     if id(expression) in active or not isinstance(expression.type, I.TileType) or len(expression.type.shape) != 1:
       return False
     extent = I.constant(expression.type.shape[0])
+    dtype = register_element_dtype(expression.type)
     if (
       type(extent) is not int
       or extent <= 0
       or extent & (extent - 1)
-      or extent * ELEMENT_BYTES[expression.type.dtype] > limit
+      or extent * dtype.itemsize > limit
     ):
       return False
     active.add(id(expression))
-    if catalog.get(expression).family == "register_geometry":
-      if any(not visit(argument) for argument in expression.args):
+    family = catalog.get(expression).family
+    if family in {"register_geometry", "register_update"}:
+      operands = expression.args[:1] if family == "register_update" else expression.args
+      if (expression.type.mask or expression.type.dtype == DT.bool_) and any(
+        register_element_dtype(argument.type) != dtype for argument in operands
+      ):
+        return False
+      if any(not visit(argument) for argument in operands):
         return False
     else:
       if any(
@@ -77,7 +90,7 @@ def closed_register_program(value, catalog, limit):
     operations.append(expression)
     return True
 
-  if catalog.get(value).family != "register_geometry" or not visit(value):
+  if catalog.get(value).family not in {"register_geometry", "register_update"} or not visit(value):
     return None
   return RegisterProgram(tuple(inputs), tuple(operations), (value,))
 
@@ -116,7 +129,7 @@ def plan_register_programs(prepared, context):
       not candidate
       or store
       and (statement.mask is not None or len(statement.destination.shape) != 1)
-      or catalog.get(value).family != "register_geometry"
+      or catalog.get(value).family not in {"register_geometry", "register_update"}
       or store
       and not prefix
       and not I.same_expr(statement.destination.shape[0], statement.value.type.shape[0])
@@ -128,13 +141,21 @@ def plan_register_programs(prepared, context):
       tags = {}
       for expression in operations:
         extent = I.constant(expression.type.shape[0])
-        dtype = expression.type.dtype
-        byte_count = extent * ELEMENT_BYTES[dtype]
+        dtype = register_element_dtype(expression.type)
+        byte_count = extent * dtype.itemsize
         if target.isa in {"sve", "sme"} and state is not None and state.sve_bytes is not None and byte_count > 16:
           power = byte_count.bit_length() - state.sve_bytes.bit_length()
           tags[id(expression)] = I.VectorTag(pow=power, basis_dtype=dtype)
-        else:
+        elif (
+          target.architecture == "x86" and isinstance(expression.type, I.VectorType)
+          and expression.type.tag.N == extent
+        ):
+          # Fixed placement verifies the original register contract, including
+          # the basis retained across reinterpretation. Emission already uses
+          # the element dtype for the physical FixedTag.
           tags[id(expression)] = expression.type.tag
+        else:
+          tags[id(expression)] = I.VectorTag(N=extent, basis_dtype=dtype)
       if target.isa in {"sve", "sme"}:
         supported = True
         for expression in operations:
@@ -142,7 +163,7 @@ def plan_register_programs(prepared, context):
             domain_value = expression if domain == -1 else expression.args[domain]
             descriptor = tags[id(domain_value)]
             if (
-              descriptor.N is None and (16 // ELEMENT_BYTES[domain_value.type.dtype]) >> max(0, 1 - descriptor.pow) == 0
+              descriptor.N is None and (16 // register_element_dtype(domain_value.type).itemsize) >> max(0, 1 - descriptor.pow) == 0
             ):
               supported = False
         if not supported:
@@ -160,7 +181,9 @@ def plan_register_programs(prepared, context):
     if not isinstance(group, I.ElementwiseGroup) or len(group.stores) < 2:
       continue
     members = [plans.get(id(store)) for store in group.stores]
-    if any(plan is None for plan in members):
+    if any(plan is None for plan in members) or any(
+      node.op == "set" for plan in members for node in plan.program.operations
+    ):
       continue
     if any(
       not I.same_expr(store.destination.shape[0], group.stores[0].destination.shape[0]) for store in group.stores[1:]

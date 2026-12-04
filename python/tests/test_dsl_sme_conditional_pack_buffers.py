@@ -30,11 +30,11 @@ def _declaration(dtype, side):
 
   @T.template
   def kernel(
-    X: T.Tensor(shape, strides, "float32"),
+    X: T.Tensor(shape, strides, T.float32),
     Cached: T.Tensor(shape, strides, dtype),
-    History: T.Tensor(shape, strides, "float32"),
+    History: T.Tensor(shape, strides, T.float32),
     P: T.Tensor((PS,), dtype=dtype, access="output"),
-    Probe: T.Tensor((1,), dtype="int32", access="output"),
+    Probe: T.Tensor((1,), dtype=T.int32, access="output"),
     *,
     UseCache: bool = False,
     UseHistory: bool = False,

@@ -42,12 +42,12 @@ def caches(artifact):
 def test_reload_cost_across_helper_calls(columns, expensive, materialized):
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, columns), dtype="float32"),
-    C: T.Tensor((17, columns), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, columns), dtype=T.float32),
+    C: T.Tensor((17, columns), dtype=T.float32, access="output"),
   ):
     a = expensive_tail(T.load(A)) if expensive else affine(T.load(A))
-    T.dot((a, B), C, implementation="vector")
+    T.store(C, T.dot(a, B, implementation="vector"))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
   assert_source_algorithms_lowered(artifact.backend_ir)
@@ -72,11 +72,11 @@ def test_reload_cost_across_helper_calls(columns, expensive, materialized):
 def test_expensive_packed_b_tail_is_materialized_before_cache_traversal():
   @T.template
   def kernel(
-    A: T.Tensor((4096, 33), dtype="float32"),
-    B: T.Tensor((33, 65), dtype="float32"),
-    C: T.Tensor((4096, 65), dtype="float32", access="output"),
+    A: T.Tensor((4096, 33), dtype=T.float32),
+    B: T.Tensor((33, 65), dtype=T.float32),
+    C: T.Tensor((4096, 65), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((A, expensive_tail(T.load(B))), C, packing="B", BM=16, BN=32)
+    T.store(C, T.matmul(A, expensive_tail(T.load(B)), packing="B", BM=16, BN=32))
 
   artifact = plans(kernel)
   assert any(statement.destination.storage.endswith("_1_input_cache") for statement in caches(artifact))
@@ -91,11 +91,11 @@ def test_dynamic_reload_cost_remains_runtime_predicate():
 
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, N), dtype="float32"),
-    C: T.Tensor((17, N), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, N), dtype=T.float32),
+    C: T.Tensor((17, N), dtype=T.float32, access="output"),
   ):
-    T.dot((expensive_tail(T.load(A)), B), C)
+    T.store(C, T.dot(expensive_tail(T.load(A)), B))
 
   artifact = plans(kernel)
   assert caches(artifact)
@@ -114,13 +114,13 @@ def test_dynamic_reload_cost_remains_runtime_predicate():
 def test_load_conversion_participates_in_recompute_cost():
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, 4096), dtype="bfloat16"),
-    C: T.Tensor((17, 4096), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, 4096), dtype=T.bfloat16),
+    C: T.Tensor((17, 4096), dtype=T.float32, access="output"),
   ):
     # Exercise the vector recomputation policy. Matrix-instruction recipes
     # materialize the conversion once in their mandatory physical packing.
-    T.dot((T.load(A, dtype="bfloat16"), B), C, implementation="vector")
+    T.store(C, T.dot(T.load(A, dtype=T.bfloat16), B, implementation="vector"))
 
   artifact = plans(kernel)
   assert [statement.destination.storage.rsplit("_", 3)[-3] for statement in caches(artifact)] == ["0"]
@@ -130,12 +130,12 @@ def test_load_conversion_participates_in_recompute_cost():
 def test_layernorm_statistics_not_recomputed_in_dot_operand():
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, 65), dtype="float32"),
-    C: T.Tensor((17, 65), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, 65), dtype=T.float32),
+    C: T.Tensor((17, 65), dtype=T.float32, access="output"),
   ):
     a = affine(T.library.layernorm(T.load(A)))
-    T.library.matmul((a, B), C, packing="A")
+    T.store(C, T.matmul(a, B, packing="A"))
 
   artifact = plans(kernel, "never")
   assert_source_algorithms_lowered(artifact.backend_ir)
@@ -150,11 +150,11 @@ def test_dynamic_packing_bypass_uses_gemv_recompute_policy():
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="float32"),
-    B: T.Tensor((K, N), dtype="float32"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.float32),
+    B: T.Tensor((K, N), dtype=T.float32),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((expensive_tail(T.load(A)), expensive_tail(T.load(B))), C)
+    T.store(C, T.matmul(expensive_tail(T.load(A)), expensive_tail(T.load(B))))
 
   artifact = plans(kernel)
   original = lower(kernel.ir)

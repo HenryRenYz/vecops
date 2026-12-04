@@ -19,15 +19,15 @@ def compiler(tmp_path_factory):
 
 @pytest.mark.parametrize("dtype", ["float32", "float16"])
 def test_scalarized_vector_load_and_snapshot(compiler, dtype):
-  descriptor = T.Vector("float32", N=1)
+  descriptor = T.Vector(T.float32, N=1)
 
   @T.template
   def kernel(
     A: T.Tensor((17,), dtype=dtype, access="inout"),
-    C: T.Tensor((17,), dtype="float32", access="output"),
+    C: T.Tensor((17,), dtype=T.float32, access="output"),
   ):
     for i in T.serial(17, unroll=2):
-      x = T.load(A[i : i + 1], dtype="float32", vector=descriptor)
+      x = T.load(A[i : i + 1], dtype=T.float32, vector=descriptor)
       T.store(A[i : i + 1], x + 2)
       T.store(C[i : i + 1], x * 3)
 
@@ -41,10 +41,10 @@ def test_scalarized_vector_load_and_snapshot(compiler, dtype):
 
 
 def test_masked_one_lane_does_not_read_inactive(compiler):
-  descriptor = T.Vector("float32", N=1)
+  descriptor = T.Vector(T.float32, N=1)
 
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="float32"), C: T.Tensor((1,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((1,), dtype=T.float32, access="output")):
     T.store(C, T.load(A, vector=descriptor, mask=False, other=7.0))
 
   compiled = T.compile(kernel, compiler=compiler)

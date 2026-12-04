@@ -23,11 +23,11 @@ from vecops.language._compiler.passes.manager import PassContext
 )
 def test_unit_axis_canonicalization_keeps_the_original_historical_read(before, after):
   shape = tuple(I.literal(x) for x in before)
-  view = I.View("A", "float32", shape, tuple(I.literal(1) for _ in shape), I.literal(0))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("A", T.float32, shape, tuple(I.literal(1) for _ in shape), I.literal(0))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   target = tuple(I.literal(x) for x in after)
-  reshaped = I.Expr(I.TileType("float32", target), "value_transform", (load,), ("reshape", ()))
-  output = I.View("C", "float32", target, tuple(I.literal(1) for _ in target), I.literal(0))
+  reshaped = I.Expr(I.TileType(T.float32, target), "value_transform", (load,), ("reshape", ()))
+  output = I.View("C", T.float32, target, tuple(I.literal(1) for _ in target), I.literal(0))
   kernel = I.KernelIR(I.Block([I.BindTile(load), I.Store(output, reshaped)]), {}, {})
   assert fold_value_transforms(kernel, PassContext("kernel")).changed
   result = kernel.body.statements[-1].value
@@ -36,14 +36,14 @@ def test_unit_axis_canonicalization_keeps_the_original_historical_read(before, a
 
 
 def test_equal_looking_distinct_read_dimensions_are_not_equated():
-  scalar = I.View("metadata", "int64", (), (), I.literal(0))
-  first = I.Expr(I.ScalarType("int64"), "load", data=scalar)
+  scalar = I.View("metadata", T.int64, (), (), I.literal(0))
+  first = I.Expr(I.ScalarType(T.int64), "load", data=scalar)
   second = I.Expr(first.type, "load", data=scalar)
   shape = (I.literal(1), first)
-  view = I.View("A", "float32", shape, (first, I.literal(1)), I.literal(0))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
-  reshape = I.Expr(I.TileType("float32", (second,)), "value_transform", (load,), ("reshape", ()))
-  output = I.View("C", "float32", (second,), (I.literal(1),), I.literal(0))
+  view = I.View("A", T.float32, shape, (first, I.literal(1)), I.literal(0))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
+  reshape = I.Expr(I.TileType(T.float32, (second,)), "value_transform", (load,), ("reshape", ()))
+  output = I.View("C", T.float32, (second,), (I.literal(1),), I.literal(0))
   kernel = I.KernelIR(I.Block([I.BindTile(load), I.Store(output, reshape)]), {}, {})
   fold_value_transforms(kernel, PassContext("kernel"))
   assert kernel.body.statements[-1].value.op == "value_transform"
@@ -57,14 +57,14 @@ def test_native_singleton_reshape_preserves_alias_history_and_conversion(tmp_pat
 
   @T.template
   def program(
-    A: T.Tensor((1, 1, N), (257 * stride, 257 * stride, stride), dtype="float32"),
-    C: T.Tensor((1, N), dtype="float32", access="output"),
-    D: T.Tensor((1, N), dtype="float32", access="output"),
+    A: T.Tensor((1, 1, N), (257 * stride, 257 * stride, stride), dtype=T.float32),
+    C: T.Tensor((1, N), dtype=T.float32, access="output"),
+    D: T.Tensor((1, N), dtype=T.float32, access="output"),
   ):
     old = T.load(A)
     flat = T.reshape(old, (1, N))
     T.store(C, flat + 10)
-    T.store(D, T.cast(T.cast(flat, "float16"), "float32"))
+    T.store(D, T.cast(T.cast(flat, T.float16), T.float32))
 
   compiler = make_compiler(cache_dir=tmp_path / "cache", build_dir=tmp_path / "build", jobs=2)
   compiled = T.compile(program, compiler=compiler)

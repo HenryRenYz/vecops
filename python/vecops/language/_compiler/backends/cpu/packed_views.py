@@ -10,8 +10,8 @@ validation belongs to the caller and must precede these physical views.
 
 from dataclasses import replace
 
+from .... import _dtype as DT
 from ... import ir as I
-from ...dtypes import ELEMENT_BYTES
 
 
 def aligned_packed_view(operand, family, acc_dtype, streaming_bytes=None):
@@ -28,13 +28,13 @@ def aligned_packed_view(operand, family, acc_dtype, streaming_bytes=None):
   if not sliced or value.op != "packed_load" or value.data.format not in {family, "auto"}:
     return None
   packed = value.data
-  if packed.origins or acc_dtype == "int64":
+  if packed.origins or acc_dtype == DT.int64:
     return None
-  width = ELEMENT_BYTES[operand.type.dtype]
+  width = operand.type.dtype.itemsize
   if family == "amx":
     span, quantum = 16, 64 // width
   elif family == "sme" and streaming_bytes:
-    span, quantum = 2 * streaming_bytes // ELEMENT_BYTES[acc_dtype], ELEMENT_BYTES[acc_dtype] // width
+    span, quantum = 2 * streaming_bytes // acc_dtype.itemsize, acc_dtype.itemsize // width
   else:
     return None
   spatial_axis, k_axis = (0, 1) if packed.side == "A" else (1, 0)

@@ -30,13 +30,13 @@ def const_decode_template(packed, *, svl_bytes, explicit_strides=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), (k, 1) if explicit_strides else None, "float16"),
-    B: T.Tensor((k, n), (n, 1) if explicit_strides else None, "float16"),
-    P: T.Tensor((packed_size,), dtype="float16", access="output"),
-    C: T.Tensor((m, n), (n, 1) if explicit_strides else None, "float32", access="output"),
+    A: T.Tensor((m, k), (k, 1) if explicit_strides else None, T.float16),
+    B: T.Tensor((k, n), (n, 1) if explicit_strides else None, T.float16),
+    P: T.Tensor((packed_size,), dtype=T.float16, access="output"),
+    C: T.Tensor((m, n), (n, 1) if explicit_strides else None, T.float32, access="output"),
   ):
     a = T.pack(A, P, side="A", format="sme") if packed else T.load(A)
-    T.store(C, T.dot((a, T.load(B)), C, implementation="sme"))
+    T.store(C, T.dot(a, T.load(B), implementation="sme"))
 
   return kernel, packed_size
 

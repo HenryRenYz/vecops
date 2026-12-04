@@ -224,9 +224,10 @@ class MetadataRegionProjection:
       return
     from types import SimpleNamespace
     from .. import _schema_bridge
-    signature = _schema_bridge._bridge_signature_identity(registration)
-    schema = torch._C.parse_schema(signature.replace('vecops_signature(',
-        f'{registration.library}::{registration.name}(', 1))
+    signature = _schema_bridge._torch_schema(
+        registration.name, registration.kernel_def, return_outputs=registration.return_outputs,
+        spec_order=registration.spec_order)
+    schema = torch._C.parse_schema(f'{registration.library}::{signature}')
     function = SimpleNamespace(_schema=schema, tags=(), _region_unresolved=True)
     event = self.parent.events[-1]
     if event.kind != 'operator' or event.name != schema.name:

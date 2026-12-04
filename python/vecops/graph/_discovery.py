@@ -37,9 +37,7 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   from vecops import _precompile
 
   collector = _precompile._active_collector
-  if (
-    collector is None or not collector.discover_graph_artifacts or os.environ.get("VECOPS_GRAPH_POINTWISE", "1") == "0"
-  ):
+  if collector is None or not collector.discover_graph_artifacts:
     return function(*args, **kwargs)
 
   import torch
@@ -50,7 +48,8 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   from vecops._arm_vector_state import get_vector_state
 
   from . import _int_scalar
-  from ._pointwise_plan import _explicit_output, select_kernel
+  from ._pointwise_plan import select_kernel
+  from ._torch_effects import effects
 
   parallelism = int(os.environ.get("VECOPS_NUM_THREADS", torch.get_num_threads()))
   vector_token = get_vector_state().env_token
@@ -104,9 +103,7 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
 
   with _compiler_bookkeeping():
     for schema, arguments, output in candidates:
-      inplace = schema.name in {"aten::add_", "aten::sub_", "aten::mul_", "aten::div_", "aten::copy_", "aten::fill_"}
-      if not (inplace or _explicit_output(schema, arguments) is not None
-              or borrow_outputs) and storage(output) in escapes:
+      if not (borrow_outputs or effects(schema).mutations) and storage(output) in escapes:
         continue
       selected = select_kernel(schema, arguments, output, metadata, parallelism, vector_token,
                                storage=storage)
@@ -115,7 +112,7 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
         compiled(tensor_meta(a), tensor_meta(b), tensor_meta(target), alpha)
         collector.graph_kernels[id(compiled)] = compiled
 
-    if include_grid_seed and os.environ.get("VECOPS_GRAPH_INTEGER_SCALARS", "1") != "0":
+    if include_grid_seed:
       compiled = _int_scalar.kernel((1,), (1,), (1,), (1,), parallelism, vector_token)
       seed = TensorMeta((1,), dtype="int64")
       compiled(seed, seed, seed, 0)
@@ -146,7 +143,7 @@ def discover_recorded_requests(capture, *, borrow_outputs=False, include_grid_se
     for compiled,a,b,target,alpha in selection[0].values():
       compiled(tensor_meta(a),tensor_meta(b),tensor_meta(target),alpha)
       collector.graph_kernels[id(compiled)]=compiled
-    if include_grid_seed and os.environ.get('VECOPS_GRAPH_INTEGER_SCALARS','1')!='0':
+    if include_grid_seed:
       compiled=_int_scalar.kernel((1,),(1,),(1,),(1,),workers,vector)
       seed=TensorMeta((1,),dtype='int64');compiled(seed,seed,seed,0)
       collector.graph_kernels[id(compiled)]=compiled

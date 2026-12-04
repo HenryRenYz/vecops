@@ -200,8 +200,10 @@ class Runtime:
         raise ValueError('multiple allocation domains contain the preferred pool; select an arena')
       domain = domains[0].id if domains else preferred_pool
       if domain not in self._automatic_pools:
-        self._automatic_pools[domain] = Pool(self.create_arena(domain, view=view,
-            grow_by_bytes=0, retain_idle_bytes=0, remappable=False))
+        # Eager reductions often cycle several large output Storage objects.
+        # Retain the working set until trim or a competing runtime admission.
+        self._automatic_pools[domain] = Pool(self.create_arena(
+            domain, view=view, retain_idle_bytes=1 << 30, remappable=False))
       return self._automatic_pools[domain]
 
   def import_tensor(self, tensor, *, symbol: str, pool: str | None = None, read_only=False, view=None):
@@ -314,7 +316,8 @@ class Pool:
 
   Dropping the final Tensor storage owner returns its page-aligned allocation to
   the C++ arena. Exported native aliases and in-flight completion tokens retain
-  the physical block independently. ``trim`` returns whole idle growth chunks.
+  their ranges independently. ``trim`` discards eligible idle pages while active
+  ranges retain their addresses.
   """
   def __init__(self, arena):
     if not isinstance(arena, native.MemoryArena):

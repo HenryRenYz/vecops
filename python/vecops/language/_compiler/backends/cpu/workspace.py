@@ -1,107 +1,203 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Opt-in replay storage for top-level, immutable-metadata CPU scratch sites.
-
-Keep loop/branch/ISA allocations invocation-local. Their placement and lifetime
-need a separate proof: requesting a live workspace site twice is invalid, and
-payload-dependent topology is not covered by the runtime replay fingerprint.
-"""
+"""Classify replayable scratch without changing lexical storage identity."""
 
 import re
+from dataclasses import replace
 
+from .... import _dtype as DT
 from ... import ir as I
-from ...ir.traversal import nodes
+from ...analysis.affine import expand_definitions, interval_endpoint, metadata_reference, positive_extent
+from ...analysis.effects import ValueEffects
+from ...analysis.facts import ValueFacts
+from ...ir.traversal import nodes, walk_unique
 from ...operations import Trait
-from ...passes.manager import PassResult, register_pass
 
 
-@register_pass("cpu-promote-workspace-scratch", stage="cpu-memory", before="cpu-plan-transpose")
-def promote_workspace_scratch(prepared, context):
-  """Reuse existing WorkspaceContext authority; default emission is unchanged."""
-  enabled = context.options.get("cpu_workspace_scratch", False)
-  if type(enabled) is not bool:
-    raise TypeError("cpu_workspace_scratch must be bool")
-  if not enabled:
-    return PassResult(prepared, changed=False)
-  kernel = prepared.vectors.kernel
-  catalog = context.environment.operations
-  # A later update invalidates the original declaration even when the extent
-  # currently appears metadata-derived. Replay keys do not include payloads.
-  mutable = {s.target for s in nodes(kernel.body) if isinstance(s, I.Assign) and not s.declare}
-  mutable.update(s.target for s in nodes(kernel.body) if isinstance(s, I.For))
-  definitions = {}
-  referenced = {
-    view.storage
-    for s in kernel.body.statements
-    if not isinstance(s, I.Allocate)
-    for view in nodes(s)
-    if isinstance(view, I.View)
-  }
+def team_capacity(statement):
+  capacity = I.Expr(I.ScalarType(DT.int64), "worker_capacity")
+  workers = I.constant(statement.workers)
+  if type(workers) is int and workers > 0:
+    return I.binary("min", capacity, I.literal(workers))
+  return capacity
 
-  def metadata_raw(value):
-    match = re.fullmatch(r"([A-Za-z_]\w*)\.(size|stride)\((\d+)\)", value)
-    if not match:
-      return False
-    annotation = kernel.parameters.get(match[1])
-    return hasattr(annotation, "shape") and int(match[3]) < len(annotation.shape)
 
-  def metadata_uncached(value, seen=frozenset()):
-    if not isinstance(value, I.Expr) or not isinstance(value.type, I.ScalarType):
-      return False
-    if value.op == "literal":
-      return True
-    if value.op == "raw":
-      return isinstance(value.data, str) and metadata_raw(value.data)
-    if value.op in {"symbol", "local", "frozen"}:
-      name = value.data
-      definition = kernel.bindings.get(name, definitions.get(name))
-      return name not in mutable and name not in seen and definition is not None and metadata(definition, seen | {name})
-    if value.op == "worker_capacity":
-      return True
-    definition = catalog.get(value)
-    if definition.effects != "none" or catalog.has(
-      value, Trait.MEMORY_READ | Trait.REDUCTION | Trait.STATE_REFERENCE | Trait.UNSTABLE_EXTENT
+class ScratchGeometry:
+  """Capacity proof shared by declared, materialized and historical views."""
+
+  def __init__(self, kernel, catalog):
+    self.kernel = kernel
+    self.catalog = catalog
+    self.effects = ValueEffects(catalog, ValueFacts.from_kernel(kernel))
+    self.definitions, self.ranges, self.memo = {}, {}, {}
+    mutable, scopes = set(), []
+
+    def add_range(name, lower, upper):
+      previous = self.ranges.get(name)
+      if previous is not None:
+        if all(I.same_expr(a, b) for a, b in zip(previous, (lower, upper))):
+          return
+        lower = I.binary("min", previous[0], lower)
+        upper = I.binary("max", previous[1], upper)
+      self.ranges[name] = lower, upper
+
+    for statement in nodes(kernel.body, skip=(I.Expr, I.View)):
+      if isinstance(statement, I.Assign):
+        if not statement.declare or statement.target in self.definitions:
+          mutable.add(statement.target)
+        else:
+          self.definitions[statement.target] = statement.value
+      elif isinstance(statement, (I.Grid, I.For, I.Team)):
+        scopes.append(statement)
+    for name in mutable:
+      self.definitions.pop(name, None)
+    for statement in scopes:
+      if isinstance(statement, I.Grid):
+        for name, extent in zip(statement.targets, statement.extents, strict=True):
+          add_range(name, I.literal(0), I.binary("sub", extent, I.literal(1)))
+      elif isinstance(statement, I.Team):
+        capacity = team_capacity(statement)
+        add_range(("raw", f"{statement.name}.worker_id()"), I.literal(0), I.binary("sub", capacity, I.literal(1)))
+        add_range(("raw", f"{statement.name}.worker_count()"), I.literal(1), capacity)
+      else:
+        increment = expand_definitions(statement.step, self.definitions)
+        step = I.constant(increment)
+        if positive_extent(increment, catalog):
+          add_range(statement.target, statement.start, I.binary("sub", statement.stop, I.literal(1)))
+        elif type(step) is int and step < 0:
+          add_range(statement.target, I.binary("add", statement.stop, I.literal(1)), statement.start)
+    self.ranges = {
+      name: tuple(expand_definitions(edge, self.definitions) for edge in endpoints)
+      for name, endpoints in self.ranges.items()
+      if name not in mutable
+    }
+
+  def metadata(self, value, *, scalar_arguments=False):
+    for expression in walk_unique(value):
+      kind = expression.type
+      if not isinstance(kind, I.ScalarType) or (not kind.dtype.is_integer and kind.dtype != DT.bool_):
+        return False
+      if expression.op in {"literal", "worker_capacity", "lanes", "streaming_lanes", "cache_bytes"}:
+        continue
+      if expression.op in {"local", "frozen"}:
+        return False
+      if expression.op == "symbol":
+        binding = self.kernel.bindings.get(expression.data)
+        if binding is None or binding.op != "raw" or not self.metadata(binding):
+          return False
+        continue
+      if expression.op == "raw":
+        if scalar_arguments and self.kernel.parameters.get(expression.data) == kind.dtype:
+          continue
+        match = isinstance(expression.data, str) and re.fullmatch(
+          r"([A-Za-z_]\w*)\.(size|stride)\((\d+)\)", expression.data
+        )
+        annotation = self.kernel.parameters.get(match[1]) if match else None
+        if not (hasattr(annotation, "shape") and int(match[3]) < len(annotation.shape)):
+          return False
+        continue
+      if (
+        not expression.args
+        or self.catalog.get(expression).effects != "none"
+        or self.catalog.has(
+          expression, Trait.MEMORY_READ | Trait.REDUCTION | Trait.STATE_REFERENCE | Trait.UNSTABLE_EXTENT
+        )
+        or self.effects.owned_expressions(expression) != ()
+      ):
+        return False
+    return True
+
+  def dependencies(self, value):
+    # An inner bound may depend on an outer induction variable. Freeze only
+    # the variables reached by this view, in their original lexical order.
+    def references(value):
+      return {
+        name
+        for expression in nodes(value)
+        if isinstance(expression, I.Expr) and (name := metadata_reference(expression)) in self.ranges
+      }
+
+    names = references(value)
+    pending = list(names)
+    while pending:
+      name = pending.pop()
+      extra = references(self.ranges[name]) - names
+      names.update(extra)
+      pending.extend(extra)
+    return {name: bounds for name, bounds in self.ranges.items() if name in names}
+
+  def entry_shape(self, shape, *, scalar_arguments=False):
+    values = tuple(expand_definitions(extent, self.definitions) for extent in shape)
+    return values if all(self.metadata(extent, scalar_arguments=scalar_arguments) for extent in values) else None
+
+  def branch_guard(self, condition):
+    """Use only total metadata tests when describing unexecuted branches."""
+    condition = expand_definitions(condition, self.definitions)
+    if self.metadata(condition) and all(
+      value.op in {"literal", "raw", "symbol", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not"}
+      for value in walk_unique(condition)
     ):
-      return False
-    # Pure scalar arithmetic is eligible only when every leaf has been traced
-    # to literals, validated tensor metadata, or the replay-keyed worker count.
-    return bool(value.args) and all(metadata(argument, seen) for argument in value.args)
+      return condition
+    return None
 
-  memo, active = {}, set()
-
-  def metadata(value, seen=frozenset()):
-    # Per-allocation memoization preserves definition-cycle context without
-    # expanding a shared scalar DAG as a tree. Dominating definitions change
-    # between sites, so no proof result is retained across allocations.
-    key = id(value), seen
-    if key in memo:
-      return memo[key]
-    if id(value) in active:
-      return False
-    active.add(id(value))
-    try:
-      result = metadata_uncached(value, seen)
-    finally:
-      active.remove(id(value))
-    memo[key] = result
+  def upper(self, original):
+    if original in self.memo:
+      return self.memo[original]
+    value = expand_definitions(original, self.definitions)
+    result = self._upper(value)
+    self.memo[original] = result
     return result
 
-  changed = 0
-  statements = []
-  for statement in kernel.body.statements:
-    if isinstance(statement, I.Assign) and statement.declare and statement.target not in mutable:
-      definitions[statement.target] = statement.value
-    if isinstance(statement, I.Allocate):
-      memo.clear()
+  def _upper(self, value):
+    if self.metadata(value):
+      return I.binary("max", I.literal(0), value)
+    if value.op == "packing_size":
+      upper = tuple(self._upper(arg) for arg in value.args)
+      if all(arg is not None for arg in upper):
+        return replace(value, args=upper)
+    ranges = self.dependencies(value)
+    if ranges:
+      upper = interval_endpoint(value, ranges, upper=True)
+      if upper is not None and self.metadata(upper):
+        return I.binary("max", I.literal(0), upper)
+    # Payload values may have an explicit ceiling independent of the
+    # payload itself. Both selected arms must be bounded before reserving.
+    args = value.args[1:] if value.op == "where" else value.args
     if (
-      isinstance(statement, I.Allocate)
-      and statement.view.storage in referenced
-      and all(metadata(v) for v in statement.view.shape)
+      value.op in {"add", "min", "max", "where"}
+      and value.type.dtype == DT.int64
+      and all(arg.type.dtype == DT.int64 for arg in args)
     ):
-      statement = I.WorkspaceAllocate(statement.view)
-      changed += 1
-    statements.append(statement)
-  if changed:
-    kernel.body.statements = statements
-    kernel.diagnostics.append(f"promoted {changed} top-level metadata scratch site(s) to replay workspace")
-  return PassResult(prepared, changed=bool(changed))
+      parts = tuple(part for arg in args if (part := self._upper(arg)) is not None)
+      if value.op == "min" and parts:
+        return parts[0] if len(parts) == 1 else I.binary("min", *parts)
+      if len(parts) == len(args) == 2:
+        return I.binary("add" if value.op == "add" else "max", *parts)
+    facts = self.effects.facts.infer(value)
+    if facts is not None and 0 <= facts.upper < (1 << 63) - 1 and facts.lower >= 0:
+      return I.literal(facts.upper)
+    return None
+
+  def capacity(self, shape, *, origin=None):
+    capacity = tuple(self.upper(extent) for extent in shape)
+    if all(extent is not None for extent in capacity):
+      return capacity
+    # A clipped or transposed view cannot expose more elements per axis
+    # than its mapped root. Snapshot storage uses the same logical shape.
+    region = getattr(origin, "region", None)
+    if (
+      region is not None
+      and len(shape) == len(origin.shape) == len(region.axes)
+      and all(I.same_expr(a, b) for a, b in zip(shape, origin.shape))
+    ):
+      backing = tuple(
+        extent
+        if extent is not None
+        else self.upper(region.root_shape[axis])
+        if type(axis) is int and 0 <= axis < len(region.root_shape)
+        else None
+        for extent, axis in zip(capacity, region.axes)
+      )
+      if all(extent is not None for extent in backing):
+        return backing
+    return None

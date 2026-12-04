@@ -10,7 +10,7 @@ from typing import Any
 
 from ..._dtype import DType as SchemaDType
 from ..._dtype import framework_dtype
-from ..._operator import Operator
+from ..._operator import DeferredOperator, Operator
 from ..._schema import KernelDef
 from .._debug.report import InspectionMixin
 from ..template import TemplateFunction
@@ -36,11 +36,11 @@ class _CompiledCore:
       self.torch_wrapper = register_torch_operator(
         "vecops_language",
         f"k_{self.cache_digest[:24]}",
-        self.operator.native,
+        self.operator,
         self.definition._native(),
         compiler=self.operator.compiler,
         spec_order=self.specialization_order,
-        source=str(self.operator.source),
+        source=str(self.operator.source) if self.operator.source is not None else None,
       )
     return self.torch_wrapper
 
@@ -52,7 +52,8 @@ class CompiledKernel(InspectionMixin):
     self._core = core
     self.template = template
     self.kernel_def = core.definition
-    self.source = template.ir.source
+    if template.ir.source is not None:
+      self.source = template.ir.source
     self.out_idx = core.out_idx
     self.__signature__ = template.ir.signature
     self._explicit_torch_function = None
@@ -60,6 +61,25 @@ class CompiledKernel(InspectionMixin):
   @property
   def operator(self) -> Operator:
     return self._core.operator
+
+  def _ensure_compiler_details(self, *, ir=False):
+    operator = self._core.operator
+    if isinstance(operator, DeferredOperator):
+      operator.native
+      if ir:
+        operator.lowering.inspect(operator)
+        report_owner = operator.lowering.result
+        if self is not report_owner:
+          self.debug._session = report_owner.debug._session
+          self.debug.diagnostics = report_owner.debug.diagnostics
+
+  def __getattr__(self, name):
+    if name in ("source", "generated_source", "kernel_ir", "vector_ir", "backend_ir"):
+      self._ensure_compiler_details(ir=name.endswith("_ir"))
+      operator = self._core.operator
+      owner = operator.lowering.result if isinstance(operator, DeferredOperator) else self
+      return owner.__dict__.get(name)
+    raise AttributeError(name)
 
   def explicit_torch_function(self):
     """Return a graph-capture-friendly callable for explicit output calls.

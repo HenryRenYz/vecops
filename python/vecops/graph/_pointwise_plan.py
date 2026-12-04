@@ -2,15 +2,12 @@
 # SPDX-License-Identifier: MIT
 """One metadata-only pointwise selection rule for discovery and real binding."""
 
-import os
 from dataclasses import dataclass
 from typing import Any
 from weakref import ReferenceType
 
 from . import _int_scalar, _pointwise, _reduction
-
-_INPLACE = frozenset({"aten::add_", "aten::sub_", "aten::mul_", "aten::div_",
-                       "aten::copy_", "aten::fill_"})
+from ._torch_effects import EFFECTS_VERSION, effects
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,15 +27,7 @@ class DiscoveredSelection:
 
 
 def tape_policy(parallelism, vector_token, borrow_outputs):
-  return (parallelism, vector_token, borrow_outputs,
-          os.environ.get("VECOPS_GRAPH_SHORT_REDUCTION", "1"),
-          os.environ.get("VECOPS_GRAPH_INTEGER_SCALARS", "1"))
-
-
-def _explicit_output(schema, arguments):
-  if schema.name == "aten::add" and schema.overload_name == "out" and len(arguments) == 4:
-    return arguments[3]
-  return None
+  return (EFFECTS_VERSION, parallelism, vector_token, borrow_outputs)
 
 
 def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
@@ -58,8 +47,7 @@ def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
     if not isinstance(output, _Ref):
       continue
     schema = instruction.function._schema
-    explicit = _explicit_output(schema, instruction.arguments)
-    if schema.name not in _INPLACE and explicit is None and storage(output) in escaping:
+    if not effects(schema).mutations and storage(output) in escaping:
       continue
     selected = select_kernel(schema, instruction.arguments, output, metadata,
                              parallelism, vector_token, kernels=kernels, storage=storage)
@@ -74,18 +62,14 @@ def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
 def select_kernel(schema, arguments, result, metadata, parallelism, vector_token, *,
                   kernels=None, storage=None):
   """Select the existing source kernel without allocating or binding storage."""
-  explicit = _explicit_output(schema, arguments)
-  inplace = schema.name in _INPLACE or explicit is not None
-  reduction = (
-    _reduction.select(schema, arguments, result, metadata)
-    if os.environ.get("VECOPS_GRAPH_SHORT_REDUCTION", "1") != "0"
-    else None
-  )
-  integer = (
-    _int_scalar.select(schema, arguments, result, metadata)
-    if os.environ.get("VECOPS_GRAPH_INTEGER_SCALARS", "1") != "0"
-    else None
-  )
+  contract = effects(schema)
+  inplace = bool(contract.mutations)
+  if inplace and (len(contract.mutations) != 1
+      or arguments[contract.mutations[0]] != result):
+    return None
+  explicit = bool(contract.explicit_outputs)
+  reduction = _reduction.select(schema, arguments, result, metadata)
+  integer = _int_scalar.select(schema, arguments, result, metadata)
   selected = (
     (31, integer[0], integer[0], integer[1])
     if integer is not None
@@ -96,18 +80,20 @@ def select_kernel(schema, arguments, result, metadata, parallelism, vector_token
   if selected is None:
     return None
   code, a, b, alpha = selected
-  output = explicit if explicit is not None else arguments[0] if inplace else result
+  output = arguments[contract.mutations[0]] if inplace else result
   am, bm, om = metadata(a), metadata(b), metadata(output)
-  if explicit is not None:
+  if code == 23 and inplace and (storage is None or storage(output) == storage(b)):
+    # ATen snapshots the scalar before it overwrites an aliased destination.
+    return None
+  if explicit:
     # An out overload can resize its operand or compute in a different dtype
     # before converting to the destination. Bind only an independent fixed
     # destination with the same arithmetic dtype as both inputs.
-    if (explicit.id != result.id or storage is None
-        or storage(output) in {storage(a), storage(b)}
-        or (am.dtype, am.shape) != (om.dtype, om.shape)
-        or (bm.dtype, bm.shape) != (om.dtype, om.shape)):
+    if (storage is None or storage(output) in {storage(a), storage(b)}
+        or am.dtype != om.dtype or bm.dtype != om.dtype):
       return None
-  if any(m.device != "cpu" or (m.shape and m.shape[-1] != 1 and m.strides[-1] != 1) for m in (am, bm, om)):
+  if any(m.device != "cpu" or getattr(m, 'layout', 'torch.strided') != 'torch.strided'
+         or (m.shape and m.shape[-1] != 1 and m.strides[-1] != 1) for m in (am, bm, om)):
     return None
   if not (
     _pointwise.contiguous_layout(om.shape, om.strides)

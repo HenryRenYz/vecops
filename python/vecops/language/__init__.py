@@ -2,14 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Tile-style Python metaprogramming frontend for vecops kernels."""
 
-from . import amx, cost, library, passes, sme, sve
+from . import aes, amx, cost, library, passes, sme, sve
 from ._compiler.pipeline import load_builtin_passes as _load_builtin_passes
 from .compile import CompiledKernel, compile, compile_pending
 from .debug import DebugOptions, lower, stderr, stdout
 from .expr import (
   Any,
   Const,
-  DType,
   Dynamic,
   Predicate,
   any,
@@ -23,7 +22,7 @@ from .template import TemplateFunction, template
 from .types import Tensor, TensorType
 
 _load_builtin_passes()
-from .._dtype import DTYPE_CONSTANTS as _dtype_constants
+from ._dtype import DType, DTypeKind
 from .dsl import *
 from .dsl import __all__ as _dsl_exports
 
@@ -32,6 +31,7 @@ __all__ = [
   "CompiledKernel",
   "Const",
   "DType",
+  "DTypeKind",
   "DebugOptions",
   "Dynamic",
   "Predicate",
@@ -51,10 +51,8 @@ __all__ = [
   "stdout",
   "template",
 ]
-globals().update(_dtype_constants)
 __all__.extend(_dsl_exports)
-__all__.extend(_dtype_constants)
-from .library import layernorm, matmul, softmax, transpose_copy
+from .library import layernorm, softmax, transpose_copy
 
-__all__ += ["layernorm", "matmul", "softmax", "transpose_copy"]
-__all__ += ["amx", "cost", "library", "passes", "sme", "sve"]
+__all__ += ["layernorm", "softmax", "transpose_copy"]
+__all__ += ["aes", "amx", "cost", "library", "passes", "sme", "sve"]

@@ -17,15 +17,15 @@ from vecops.language._compiler.passes.manager import PassContext
 
 
 def local(name="enabled", dtype="bool"):
-  return I.Expr(I.ScalarType(dtype), "local", data=name)
+  return I.Expr(I.ScalarType(T.DType(dtype)), "local", data=name)
 
 
 def values():
   shape = (I.literal(8),)
-  source = I.View("A", "float32", shape, (I.literal(1),), I.literal(0), writable=False)
+  source = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0), writable=False)
   cache = replace(source, storage="cache", owned=True, writable=True)
   output = replace(source, storage="C", writable=True)
-  producer = I.Expr(I.TileType("float32", shape), "load", data=source)
+  producer = I.Expr(I.TileType(T.float32, shape), "load", data=source)
   return producer, cache, output
 
 
@@ -77,7 +77,7 @@ def test_owner_removal_waits_until_next_round_proves_no_cache_descriptor_remains
 def test_nested_value_consumers_share_rewrite_and_preserve_read_leaf(operation):
   producer, cache, _output = values()
   wrapper = cached(producer, cache)
-  typ = I.ScalarType("float32") if operation == "reduce_add" else producer.type
+  typ = I.ScalarType(T.float32) if operation == "reduce_add" else producer.type
   data = ("transpose", (0,)) if operation == "value_transform" else 2 if operation == "reduce_add" else None
   parent = I.Expr(typ, operation, (wrapper,), data)
   kernel = run([I.Assign("enabled", I.literal(False)), setup(producer, cache),
@@ -132,7 +132,7 @@ def test_loop_writes_kill_incoming_selector_fact():
 
 def test_false_selection_never_drops_trapping_or_state_producer():
   producer, cache, output = values()
-  trap = I.Expr(I.ScalarType("int64"), "floordiv", (I.literal(1), I.literal(0)))
+  trap = I.Expr(I.ScalarType(T.int64), "floordiv", (I.literal(1), I.literal(0)))
   producer = I.Expr(producer.type, "add", (producer, trap))
   wrapper = cached(producer, cache)
   kernel = run([I.Assign("enabled", I.literal(False)), setup(producer, cache), I.Store(output, wrapper)])
@@ -149,12 +149,12 @@ def test_false_selection_never_drops_trapping_or_state_producer():
 def test_unproven_or_non_total_selector_is_not_discarded(guard_kind):
   producer, cache, output = values()
   if guard_kind == "trap":
-    trap = I.Expr(I.ScalarType("int64"), "floordiv", (I.literal(1), I.literal(0)))
-    guard = I.Expr(I.ScalarType("bool"), "eq", (trap, I.literal(0)))
+    trap = I.Expr(I.ScalarType(T.int64), "floordiv", (I.literal(1), I.literal(0)))
+    guard = I.Expr(I.ScalarType(T.bool_), "eq", (trap, I.literal(0)))
   elif guard_kind == "read":
-    guard = I.Expr(I.ScalarType("bool"), "load", data=replace(cache, shape=(), strides=()))
+    guard = I.Expr(I.ScalarType(T.bool_), "load", data=replace(cache, shape=(), strides=()))
   elif guard_kind == "malformed_literal":
-    guard = I.Expr(I.ScalarType("bool"), "literal", (producer,), False)
+    guard = I.Expr(I.ScalarType(T.bool_), "literal", (producer,), False)
   else:
     guard = I.literal(0.0)
   wrapper = cached(producer, cache, guard)
@@ -169,7 +169,7 @@ def test_unknown_guard_subclass_cannot_hide_owned_read_behind_false_literal():
     hidden: object = None
 
   producer, cache, output = values()
-  guard = OwnedGuard(I.ScalarType("bool"), "literal", data=False, hidden=producer)
+  guard = OwnedGuard(I.ScalarType(T.bool_), "literal", data=False, hidden=producer)
   wrapper = cached(producer, cache, guard)
   kernel = run([I.Store(output, wrapper)], cleanup=False)
   assert kernel.body.statements[-1].value is wrapper
@@ -207,9 +207,9 @@ def test_unrewritable_owned_metadata_preserves_whole_allocation_predicate(predic
   prefix = [I.Assign("enabled", I.literal(False))]
   guard = local()
   if predicate == "not":
-    guard = I.Expr(I.ScalarType("bool"), "not", (guard,))
+    guard = I.Expr(I.ScalarType(T.bool_), "not", (guard,))
   elif predicate == "and":
-    guard = I.Expr(I.ScalarType("bool"), "and", (guard, local("choice")))
+    guard = I.Expr(I.ScalarType(T.bool_), "and", (guard, local("choice")))
   elif predicate == "alias":
     prefix.append(I.Assign("alias", guard))
     guard = local("alias")
@@ -266,8 +266,8 @@ def test_unknown_owned_container_preserves_prior_allocation_without_inspecting_p
 def test_pure_parent_with_opaque_metadata_cannot_delete_owned_cache(metadata_kind):
   producer, cache, output = values()
   wrapper = cached(producer, cache)
-  metadata = (I.Expr(I.ScalarType("int64"), "test.unknown") if metadata_kind == "unknown_operation"
-              else I.Expr(I.ScalarType("int64"), "raw", data="unmodeled + expression"))
+  metadata = (I.Expr(I.ScalarType(T.int64), "test.unknown") if metadata_kind == "unknown_operation"
+              else I.Expr(I.ScalarType(T.int64), "raw", data="unmodeled + expression"))
   base = snapshot()
   definitions = dict(base.definitions)
   definitions["test.parent"] = OpDef("test.parent", "test", effects="none")
@@ -301,7 +301,7 @@ def test_unknown_ir_subclass_does_not_execute_custom_field_access(kind):
         pytest.fail("facts must not inspect unknown Node ownership")
       return super().__getattribute__(name)
 
-  metadata = (UnknownExpr(I.ScalarType("bool"), "literal", data=False, hidden=producer) if kind == "guard"
+  metadata = (UnknownExpr(I.ScalarType(T.bool_), "literal", data=False, hidden=producer) if kind == "guard"
               else UnknownExpr(producer.type, "test.unknown", hidden=wrapper) if kind == "expression"
               else UnknownDescriptor(wrapper))
   base = snapshot()
@@ -342,7 +342,7 @@ def test_cache_owner_survives_false_fact_lost_before_consumer(barrier, iteration
 
   boundary = (
     I.BindTile(unknown) if barrier == "binding" else
-    I.Store(replace(output, offset=I.Expr(I.ScalarType("int64"), "test.unknown_address")), producer)
+    I.Store(replace(output, offset=I.Expr(I.ScalarType(T.int64), "test.unknown_address")), producer)
     if barrier == "store_address" else I.Control("continue") if barrier == "control" else
     UnknownStatement() if barrier == "unknown_statement" else
     I.For("i", I.literal(0), I.literal(2), I.literal(1), I.Block([I.BindTile(unknown)]))
@@ -358,14 +358,14 @@ def test_public_bounded_conversion_dot_has_no_dangling_cache_owner():
   M, N, K = T.dynamic(32, 32, 128), T.dynamic(32, 32, 128), T.dynamic()
 
   @T.template
-  def product(A: T.Tensor((M, K), dtype="float16"), B: T.Tensor((N, K), dtype="float16"),
-              C: T.Tensor((M, N), dtype="float32", access="output")):
+  def product(A: T.Tensor((M, K), dtype=T.float16), B: T.Tensor((N, K), dtype=T.float16),
+              C: T.Tensor((M, N), dtype=T.float32, access="output")):
     for row in T.serial(0, M, 32, unroll=1):
       for column in T.serial(0, N, 32, unroll=1):
         end_m, end_n = T.min(row + 32, M), T.min(column + 32, N)
-        a = T.cast(T.load(A[row:end_m, :]), "bfloat16")
-        b = T.transpose(T.cast(T.load(B[column:end_n, :]), "bfloat16"))
-        T.store(C[row:end_m, column:end_n], T.dot(a, b, acc_dtype="float32"))
+        a = T.cast(T.load(A[row:end_m, :]), T.bfloat16)
+        b = T.transpose(T.cast(T.load(B[column:end_n, :]), T.bfloat16))
+        T.store(C[row:end_m, column:end_n], T.dot(a, b, acc_dtype=T.float32))
 
   lowered = T.lower(product, target="Native")
   allocated = {node.view.storage for node in nodes(lowered.kernel_ir.body) if isinstance(node, I.Allocate)}

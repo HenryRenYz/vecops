@@ -92,7 +92,7 @@ def templates(row):
   BT=T.Tensor((Batch,K,N),(0,1,K),bd) if batched else T.Tensor((K,N),(1,K),bd)
   CT=T.Tensor((Batch,M,N),(M*N,N,1),cd,access='output') if batched else T.Tensor((M,N),(N,1),cd,access='output')
   DT=T.Tensor((Batch,DM,N),(0 if scenario.shared_prior else DM*N,N,1),dd,access='inout') if batched else T.Tensor((DM,N),dtype=dd,access='inout')
-  RT=T.Tensor((Batch,M,1),dtype='float32') if batched else T.Tensor((M,1),dtype='float32')
+  RT=T.Tensor((Batch,M,1),dtype=T.float32) if batched else T.Tensor((M,1),dtype=T.float32)
   APType=T.Tensor((PA,),dtype=na,access='inout')
   BPType=T.Tensor((PB,),dtype=nb,access='inout')
   ia,ib,out=case.input_pipeline_a,case.input_pipeline_b,case.output_pipeline
@@ -107,25 +107,24 @@ def templates(row):
   @T.func
   def input_a(A):
     if quant_a:
-      return T.cast(T.load(A,dtype='float32')*4+zp,na)
+      return T.cast(T.load(A,dtype=T.float32)*4+zp,na)
     return T.load(A,dtype=na)
 
   @T.func
   def input_b(B):
     if quant_b:
-      return T.cast(T.load(B,dtype='float32')*4,nb)
+      return T.cast(T.load(B,dtype=T.float32)*4,nb)
     return T.load(B,dtype=nb)
 
   @T.template
   def dsl(A:AT,B:BT,C:CT,D:DT,S:T.Tensor((1,1),dtype=acc),SC:T.Tensor((1,N),dtype=acc),
-          SQ:T.Tensor((1,N),dtype='float32'),RQ:RT,RD:RT,W:T.Tensor((1,N),dtype='float32'),
-          Z:T.Tensor((1,1),dtype='int32'),AP:APType,BP:BPType,repeat:T.int64):
-    workspace=T.workspace(C.shape,dtype=acc)
+          SQ:T.Tensor((1,N),dtype=T.float32),RQ:RT,RD:RT,W:T.Tensor((1,N),dtype=T.float32),
+          Z:T.Tensor((1,1),dtype=T.int32),AP:APType,BP:BPType,repeat:T.int64):
     for iteration in T.serial(repeat,unroll=1):
       raw_b=B[0] if batched else B
       if packed:
         if correction:
-          sidecar=T.alloc((raw_b.shape[1],),dtype='int32')
+          sidecar=T.alloc((raw_b.shape[1],),dtype=T.int32)
           T.library.pack_b_compensated(input_b(raw_b),BP,sidecar,zero_point=3,format=format_)
           destination=D[0] if batched else D
           T.store(destination,T.broadcast_to(T.load(sidecar),destination.shape))
@@ -133,18 +132,25 @@ def templates(row):
           T.pack(input_b(raw_b),BP,side='B',format=format_,dtype=nb)
       for call in T.serial(calls,unroll=1):
         a=input_a(A)
-        b=T.packed(BP,(raw_b.shape[0],raw_b.shape[1]),side='B',format=format_) if packed else input_b(raw_b)
+        b=T.packed_view(BP,(raw_b.shape[0],raw_b.shape[1]),side='B',format=format_) if packed else input_b(raw_b)
         initial=T.load(D,dtype=acc) if prior else None
         if batched:
-          result=T.library.batched_matmul((a,b),C,acc=initial,acc_dtype=acc,strategy='rows',workspace=workspace)
+          result=T.library.batched_matmul(
+            a,
+            b,
+            acc=initial,
+            acc_dtype=acc,
+            strategy='rows',
+            batch_size=C.shape[0],
+          )
         else:
-          result=T.library.matmul((a,b),C,acc=initial,acc_dtype=acc,workspace=workspace)
+          result=T.matmul(a, b, acc=initial, acc_dtype=acc)
         if out=='BiasRelu' or out=='Relu':
           result=T.max(result,0)
         elif out=='Dequantize':
-          result=T.cast(result,'float32')*0.125
+          result=T.cast(result,T.float32)*0.125
         elif out=='AsymmetricDequantize':
-          result=T.cast(result,'float32')*0.0625
+          result=T.cast(result,T.float32)*0.0625
         T.store(C,result)
         T.compiler_fence()
 
@@ -160,8 +166,8 @@ def templates(row):
 
   @T.template(source=ROOT/'benchmarks/dsl_matmul_supplemental_lifecycle_reference.cpp')
   def cpp(A:AT,B:BT,C:CT,D:DT,S:T.Tensor((1,1),dtype=acc),SC:T.Tensor((1,N),dtype=acc),
-          SQ:T.Tensor((1,N),dtype='float32'),RQ:RT,RD:RT,W:T.Tensor((1,N),dtype='float32'),
-          Z:T.Tensor((1,1),dtype='int32'),AP:APType,BP:BPType,repeat:T.int64):
+          SQ:T.Tensor((1,N),dtype=T.float32),RQ:RT,RD:RT,W:T.Tensor((1,N),dtype=T.float32),
+          Z:T.Tensor((1,1),dtype=T.int32),AP:APType,BP:BPType,repeat:T.int64):
     NativeA,NativeB,InputPipelineA,InputPipelineB,OutputPipeline,HasPrior,BroadcastPrior,SwapAB  # noqa: B018
     PackA,PackB,OnlinePack,OnlyPack,SharedB,ReferenceFamily,ReferencePolicy,ReferenceBoundInvocation  # noqa: B018
     ReferenceCompensatedPack,CallsPerPack  # noqa: B018
@@ -228,12 +234,12 @@ def main():
         statuses[row['registration_id']].update(state='frontend_failed',error=repr(error))
         print('FAILED',row['registration_id'],repr(error),flush=True)
       save_status()
-  audit={'registrations':rows,'dsl_pass_options':{},'dsl_workspace':'explicit T.workspace result storage declared once outside repeat/call loops',
+  audit={'registrations':rows,'dsl_pass_options':{},'dsl_workspace':'compiler-managed result storage',
     'cpp_workspace':'ExecutionSession and storage created once outside native repeat loop',
     'cpp_binding':'WeightReuse bound invocation outside repeat; Stateful Legacy operation binding on each call',
     'warmup':'CPP and DSL oracle invocations precede measure_pair; no additional warmup is inside the timed native kernel',
-    'setup_scope':'workspace/session setup occurs once per native invocation and is amortized by repeat; original GoogleBenchmark keeps setup outside its State loop',
-    'dsl_public_helper_output':'public matmul/batched_matmul with explicit workspace writes C before the harness final epilogue/store; this helper behavior is retained',
+    'setup_scope':'C++ session setup is amortized by repeat; DSL storage lifetime is compiler-managed',
+    'dsl_public_helper_output':'returning matmul/batched_matmul feeds the harness final epilogue and sole output store',
     'timed_unit':'one optional B pack followed by calls_per_pack matmul invocations',
     'failures':failures,'artifacts':[{'registration_id':row['registration_id'],
     'dsl_source':str(pair[0].source),'cpp_source':str(pair[1].source),

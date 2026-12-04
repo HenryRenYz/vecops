@@ -21,9 +21,9 @@ def test_team_barrier_reduce_and_atomics(compiler, monkeypatch):
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
 
   @T.template
-  def kernel(C: T.Tensor((4,), dtype="int64", access="output")):
-    shared = T.shared((4,), dtype="int64")
-    T.store(shared, T.full((4,), 0, dtype="int64"))
+  def kernel(C: T.Tensor((4,), dtype=T.int64, access="output")):
+    shared = T.shared((4,), dtype=T.int64)
+    T.store(shared, T.full((4,), 0, dtype=T.int64))
     with T.team(workers=4) as worker:
       shared[worker] = worker + 1
       T.barrier()
@@ -42,7 +42,7 @@ def test_parallel_atomics(compiler, monkeypatch):
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
 
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="int64", access="inout")):
+  def kernel(C: T.Tensor((1,), dtype=T.int64, access="inout")):
     with T.team(workers=4):
       for i in T.serial(31):
         T.atomic_add(C[0], 1)
@@ -57,7 +57,7 @@ def test_team_honors_call_budget(compiler, monkeypatch):
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
 
   @T.template
-  def kernel(C: T.Tensor((4,), dtype="int64", access="output")):
+  def kernel(C: T.Tensor((4,), dtype=T.int64, access="output")):
     with T.team(workers=4) as worker:
       C[worker] = T.worker_count()
 
@@ -86,7 +86,7 @@ def test_atomic_returns(compiler, dtype):
 
 def test_divergent_barrier_rejected(compiler):
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="int64", access="output")):
+  def kernel(C: T.Tensor((1,), dtype=T.int64, access="output")):
     with T.team(workers=4):
       if T.worker_id() == 0:
         T.barrier()
@@ -99,7 +99,7 @@ def test_team_failure_cancels_barrier(compiler, monkeypatch):
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
 
   @T.template
-  def kernel(C: T.Tensor((4,), dtype="int64", access="output")):
+  def kernel(C: T.Tensor((4,), dtype=T.int64, access="output")):
     with T.team(workers=4):
       assert T.worker_id() != 0, "worker failure"
       T.barrier()
@@ -113,12 +113,12 @@ def test_team_failure_cancels_barrier(compiler, monkeypatch):
 def test_raw_amx_tdp(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((2, 8), dtype="int8"),
-    B: T.Tensor((2, 8), dtype="int8"),
-    C: T.Tensor((2, 2), dtype="int32", access="output"),
+    A: T.Tensor((2, 8), dtype=T.int8),
+    B: T.Tensor((2, 8), dtype=T.int8),
+    C: T.Tensor((2, 2), dtype=T.int32, access="output"),
   ):
     with T.amx.region(((2, 8), (2, 8), (2, 8))):
-      acc = T.amx.zero(0, dtype="int32")
+      acc = T.amx.zero(0, dtype=T.int32)
       a = T.amx.load(1, A)
       b = T.amx.load(2, B)
       T.amx.tdp(acc, a, b)
@@ -137,8 +137,8 @@ def test_lookahead_prefetch_and_double_buffer(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((5, 19), dtype="float32"), C: T.Tensor((5, 19), dtype="float32")):
-      banks = T.double_buffer((19,), dtype="float32")
+    def kernel(A: T.Tensor((5, 19), dtype=T.float32), C: T.Tensor((5, 19), dtype=T.float32)):
+      banks = T.double_buffer((19,), dtype=T.float32)
       T.copy(A[0, :], banks[0, :])
       for i in T.pipelined(5, distance=1):
         if i + 1 < 5:
@@ -156,7 +156,7 @@ def test_pipeline_prefetch_tail(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((5, 19), dtype="float32"), C: T.Tensor((5, 19), dtype="float32")):
+    def kernel(A: T.Tensor((5, 19), dtype=T.float32), C: T.Tensor((5, 19), dtype=T.float32)):
       for i in T.pipelined(5):
         T.store(C[i, :], T.load(A[i, :]) + 1)
 
@@ -173,7 +173,7 @@ def test_automatic_double_buffer_alias_and_tail(compiler, rows):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((rows, 19), dtype="float32"), C: T.Tensor((rows, 19), dtype="float32")):
+    def kernel(A: T.Tensor((rows, 19), dtype=T.float32), C: T.Tensor((rows, 19), dtype=T.float32)):
       for i in T.pipelined(rows, buffering=True):
         T.store(C[i, :], T.load(A[i, :]) * 2 + 1)
 
@@ -189,7 +189,7 @@ def test_automatic_double_buffer_alias_and_tail(compiler, rows):
 
 def test_automatic_double_buffer_shifted_alias(compiler):
   @T.template
-  def kernel(A: T.Tensor((4, 19), dtype="float32"), C: T.Tensor((4, 19), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((4, 19), dtype=T.float32), C: T.Tensor((4, 19), dtype=T.float32, access="output")):
     for i in T.pipelined(4, buffering=True):
       T.store(C[i, :], T.load(A[i, :]) + 1)
 

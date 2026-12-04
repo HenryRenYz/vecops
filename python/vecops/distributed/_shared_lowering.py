@@ -97,7 +97,8 @@ def _artifact_hash(path):
   return _binary_hashes[receipt]
 
 
-def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses, ordinals, alias_nodes, reject):
+def _candidate(plan, ordinal, collective, recipe, page, prepared_endpoints, workspaces, uses, ordinals,
+               alias_nodes, reject):
   import torch
   from vecops import _schema_bridge
   from vecops.graph._pointwise import contiguous_layout
@@ -189,7 +190,9 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
         any(execution.tensors[x].escapes or x in plan.replacements for x in storage.tensors)):
       return reject('collective storage is not private and graph-owned')
 
-  start, _ = plan.deferred_publications.get(ordinal, (None, False))
+  start = plan.synchronous_publications.get(ordinal)
+  if pair := plan.graph_action_phases.get(ordinal):
+    _, start=pair
   src_uses = [(n,u) for n,u in uses[src] if n not in (start,ordinal)]
   dst_uses = [(n,u) for n,u in uses[dst] if n not in (start,ordinal)] if not borrowed else ()
   writers = [(n,u) for n,u in src_uses if u.access.writes]
@@ -211,14 +214,14 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
   # Opaque dispatch could fail without notifying the waiting peers.
   source_placement = [prepared_endpoints(ref) for ref in inputs]
   target_placement = [prepared_endpoints(ref) for ref in outputs]
-  interval, references, addresses = [], set(), [plan.prepared_cache[ordinal][0].abi_address]
+  interval, references, addresses = [], set(), [collective.abi_address]
   for index in range(first,last+1):
     if index == start:
       continue
     if index == ordinal:
       interval.append({'collective':kind})
       if borrowed:
-        lease = plan.prepared_cache[ordinal][0]
+        lease = collective
         consumer = lease.consumer
         workspace = workspaces(ordinal,lease)
         endpoints = [prepared_endpoints(item.arguments[1]),source_placement[0]]
@@ -255,7 +258,7 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
       addresses.append(prepared[0].abi_address)
       interval.append({'kernel':name,'route':list(prepared[0].native.route_modes)})
       continue
-    if prepared is None or registration is None or registration.library_path is None:
+    if prepared is None or registration is None or not registration.materialized:
       return reject('operator has no native plan in producer-consumer interval: '+name)
     addresses.append(prepared[0].abi_address)
     if index == first:
@@ -300,7 +303,7 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
         return ('torch.dtype',str(arg))
       raise ValueError('non-static native operand in shared-page candidate')
     try:
-      interval.append({'kernel':name,'bridge_binary':_artifact_hash(registration.library_path),
+      interval.append({'kernel':name,'bridge_binary':_artifact_hash(registration.adapter.artifact),
                        'workspace':workspace,
                        'arguments':[contract(arg,prepared[1][i] if i < len(prepared[1]) else None)
                                     for i,arg in enumerate(args)]})
@@ -316,11 +319,15 @@ def _candidate(plan, ordinal, recipe, page, prepared_endpoints, workspaces, uses
       entry['kernel_binary'] = _artifact_hash(path)
   except OSError:
     return reject('native artifact could not be identified')
+  copy_route = list(collective.native.route_modes)
+  if ordinal in plan.graph_action_phases:
+    active = plan.prepared_cache[ordinal][0]
+    copy_route = [row['data_action'] for row in active.graph_action_metadata]
   return _Candidate(operation,ordinal,first,last,src,dst,block_bytes,dtype,stripe_layout,tuple(sorted(references)),
       {'kind':kind,'operation':operation,'bytes':block_bytes,'dtype':dtype,
        'source_placement':source_placement,'target_placement':target_placement,
        'interval':interval,'stripe_layout':stripe_layout,
-       'copy_route':list(plan.prepared_cache[ordinal][0].native.route_modes)})
+       'copy_route':copy_route})
 
 
 def enabled():
@@ -551,6 +558,9 @@ def prepare(plan, placement, workspaces, eligible):
   for ordinal,instruction,name,handle in indexed:
     planner = planners.get(handle)
     prepared = plan.prepared_cache.get(ordinal)
+    collective = plan.shared_page_candidates.get(ordinal)
+    if collective is None and prepared is not None and ordinal not in plan.graph_action_phases:
+      collective=prepared[0]
     if planner is None:
       continue
     if name == _BORROWED:
@@ -564,14 +574,14 @@ def prepare(plan, placement, workspaces, eligible):
       continue
     group,native = groups[handle]
     reasons = []
-    candidate = (_candidate(plan,ordinal,recipe,native.payload_page,placement,workspaces,uses,
+    candidate = (_candidate(plan,ordinal,collective,recipe,native.payload_page,placement,workspaces,uses,
                             view_ordinals,alias_nodes,reasons.append)
-                 if prepared is not None else None)
+                 if collective is not None else None)
     row = None
     fence, fence_site = None, 0
     if candidate is not None and candidate.first > last and {candidate.source,candidate.target} <= eligible:
       for index,lease in barriers:
-        if index > candidate.last and lease.capacity_provider_id == prepared[0].capacity_provider_id:
+        if index > candidate.last and lease.capacity_provider_id == collective.capacity_provider_id:
           fence, fence_site = index, lease.logical_site
           break
       row = {**candidate.contract, 'payload_pool':native.payload_pool}
@@ -586,7 +596,7 @@ def prepare(plan, placement, workspaces, eligible):
       key = f'vecops/shared-lowering/{step}/'
       # Check the stable graph location without putting it into the empirical
       # route fingerprint, which is reusable across equivalent graph sites.
-      site = prepared[0].logical_site if prepared is not None else 0
+      site = collective.logical_site if collective is not None else 0
       planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'site':site,'candidate':row,'fence':fence_site}))
 
       peers = [json.loads(planner.store.get(key+str(rank))) for rank in range(planner.size)]

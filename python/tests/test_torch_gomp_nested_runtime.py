@@ -1,16 +1,15 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Exercise the generated Clang/GOMP adapter's nested and error paths."""
+"""Exercise the shared adapter’s packaged GOMP path's nested and error paths."""
 
 from __future__ import annotations
 
 import ctypes
-import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
-import vecops
 
 _PROBE = r"""
 namespace {
@@ -70,9 +69,14 @@ extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_test_gomp_nested(
     char* error_message, size_t error_capacity) {
   probe_gomp_calls.store(0, std::memory_order_relaxed);
   probe_real_gomp = reinterpret_cast<GompParallel>(gomp);
-  State state{0, nullptr, "nested_probe", {}, nullptr, nullptr, &counted_gomp,
-              reinterpret_cast<OmpInt>(get_max), reinterpret_cast<OmpInt>(get_num),
-              reinterpret_cast<OmpInt>(get_id), reinterpret_cast<OmpInt>(is_nested)};
+  Registration registration{};
+  registration.schema = "nested_probe";
+  registration.gomp = &counted_gomp;
+  registration.get_max = reinterpret_cast<OmpInt>(get_max);
+  registration.get_num = reinterpret_cast<OmpInt>(get_num);
+  registration.get_id = reinterpret_cast<OmpInt>(get_id);
+  registration.is_nested = reinterpret_cast<OmpInt>(is_nested);
+  State state{registration};
   ProbeContext context{&state, throw_from_inner != 0};
   VecopsError error{};
   error.struct_size = sizeof(error);
@@ -89,66 +93,38 @@ extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_test_gomp_nested(
 """
 
 
-def _compile_probe(
-  tmp_path: Path, torch, include_root: Path, torch_includes: tuple[Path, ...], torch_libraries: tuple[Path, ...], policy
-):
-  from vecops import _schema_bridge
+def _compile_probe(tmp_path, torch, includes, libraries):
+  from vecops import _torch_bridge_build as bridge
 
-  definition = vecops.KernelDef(
-    "probe::nested",
-    [vecops.TensorDef("input", [1], [1], dtype=vecops.float32)],
-  )._native()
-  source = _schema_bridge._generate_torch_source("probe", "nested", definition, parallel_backend="gomp") + _PROBE
   source_path = tmp_path / "torch_gomp_nested_probe.cpp"
   library_path = tmp_path / "torch_gomp_nested_probe.so"
-  source_path.write_text(source)
-  toolchain = policy.toolchain
-  env = toolchain.environment
+  source_path.write_text(bridge._SOURCE.read_text() + _PROBE)
+  compiler = shutil.which("clang++") or shutil.which("g++")
+  if compiler is None:
+    pytest.skip("requires a C++ compiler")
   command = [
-    str(toolchain.cxx_compiler),
-    *shlex.split(env.get("CXXFLAGS", "")),
-    "-std=c++20",
-    "-O2",
-    "-fPIC",
-    "-shared",
+    compiler, "-std=c++20", "-O2", "-fPIC", "-shared",
     f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
-    f"-I{include_root}",
+    f"-I{bridge._bridge_include_root()}", *(f"-I{path}" for path in includes),
+    str(source_path), "-o", str(library_path),
+    *(f"-L{path}" for path in libraries), *(f"-Wl,-rpath,{path}" for path in libraries),
+    "-ltorch_cpu", "-ltorch", "-lc10",
   ]
-  for include in torch_includes:
-    command.extend(("-isystem", str(include)))
-  command.extend((str(source_path), "-o", str(library_path)))
-  command.extend(shlex.split(env.get("LDFLAGS", "")))
-  command.extend(policy.link_options)
-  for library_dir in torch_libraries:
-    command.extend((f"-L{library_dir}", f"-Wl,-rpath,{library_dir}"))
-  command.extend(("-ltorch_cpu", "-ltorch", "-lc10"))
-  command.extend(policy.link_libraries)
-  completed = subprocess.run(command, capture_output=True, text=True, check=False)
-  assert completed.returncode == 0, "\n".join((" ".join(command), completed.stdout, completed.stderr))
+  subprocess.run(command, capture_output=True, text=True, check=True, timeout=1800)
   return library_path
 
 
-def test_generated_gomp_adapter_serializes_nested_parallelism_and_propagates_errors(tmp_path: Path, request):
+def test_shared_gomp_adapter_serializes_nested_parallelism_and_propagates_errors(tmp_path, request):
   torch = pytest.importorskip("torch")
-  from vecops import _schema_bridge
+  from vecops._installed_torch import torch_installation
+  from vecops import _torch_openmp as bridge
 
-  torch, include_root, torch_includes, torch_libraries, parallel_info, _native_library, _identity = (
-    _schema_bridge._torch_bridge_inputs()
-  )
-  if _schema_bridge._torch_openmp_runtime(torch_libraries, parallel_info) != "gomp":
-    pytest.skip("Torch does not use the packaged GNU OpenMP adapter")
-  compiler = vecops.Compiler(target="Native")
-  config = compiler._native_config()
-  policy = _schema_bridge._torch_bridge_build_policy(config, torch_libraries, parallel_info)
-  if policy.parallel_backend != "gomp":
-    pytest.skip("the selected Clang toolchain does not use the direct packaged-GOMP adapter")
-
-  runtime = policy.runtime_path
-  assert runtime is not None
+  includes, libraries, info, _ = torch_installation(torch)
+  if bridge._torch_openmp_runtime(libraries, info) != "gomp":
+    pytest.skip("Torch does not use packaged GNU OpenMP")
+  runtime = bridge._torch_gomp_library(libraries)
   previous_threads = torch.get_num_threads()
-  _schema_bridge._verify_gomp_runtime(runtime)
-  handle, symbols = _schema_bridge._verified_gomp_handles[str(runtime.resolve())]
-  assert handle is not None
+  handle, symbols = bridge._verify_gomp_runtime(runtime)
   omp_get_dynamic = handle.omp_get_dynamic
   omp_get_dynamic.argtypes = []
   omp_get_dynamic.restype = ctypes.c_int
@@ -168,7 +144,7 @@ def test_generated_gomp_adapter_serializes_nested_parallelism_and_propagates_err
   torch.set_num_threads(4)
   omp_set_dynamic(0)
 
-  library_path = _compile_probe(tmp_path, torch, include_root, torch_includes, torch_libraries, policy)
+  library_path = _compile_probe(tmp_path, torch, includes, libraries)
   probe_library = ctypes.CDLL(str(library_path), mode=ctypes.RTLD_LOCAL)
   probe = probe_library.vecops_test_gomp_nested
   probe.argtypes = [
@@ -180,16 +156,7 @@ def test_generated_gomp_adapter_serializes_nested_parallelism_and_propagates_err
     ctypes.c_size_t,
   ]
   probe.restype = ctypes.c_int32
-  function_table = [
-    ctypes.c_void_p(symbols[name])
-    for name in (
-      "GOMP_parallel",
-      "omp_get_max_threads",
-      "omp_get_num_threads",
-      "omp_get_thread_num",
-      "omp_in_parallel",
-    )
-  ]
+  function_table = [ctypes.c_void_p(address) for address in symbols]
 
   def invoke(throw_from_inner: bool):
     parallel_calls = ctypes.c_int()

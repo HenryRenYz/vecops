@@ -13,8 +13,8 @@ def test_captured_transpose_axes_are_normalized_like_literal_axes():
 
   @T.template
   def kernel(
-    A: T.Tensor((2, 3), dtype="float32"),
-    C: T.Tensor((3, 2), dtype="float32", access="output"),
+    A: T.Tensor((2, 3), dtype=T.float32),
+    C: T.Tensor((3, 2), dtype=T.float32, access="output"),
   ):
     T.copy(T.transpose(A, axes=axes), C)
 
@@ -27,8 +27,8 @@ def test_captured_reshape_shape_uses_scalar_normalization_for_each_extent():
 
   @T.template
   def kernel(
-    A: T.Tensor((2, 3), dtype="float32"),
-    C: T.Tensor((3, 2), dtype="float32", access="output"),
+    A: T.Tensor((2, 3), dtype=T.float32),
+    C: T.Tensor((3, 2), dtype=T.float32, access="output"),
   ):
     T.copy(T.reshape(A, shape), C)
 

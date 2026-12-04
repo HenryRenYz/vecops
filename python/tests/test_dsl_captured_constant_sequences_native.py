@@ -22,8 +22,8 @@ def test_native_captured_transpose_axes_and_tile_reshape(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((2, 3), dtype="float32"),
-    C: T.Tensor((3, 2), dtype="float32", access="output"),
+    A: T.Tensor((2, 3), dtype=T.float32),
+    C: T.Tensor((3, 2), dtype=T.float32, access="output"),
   ):
     transposed = T.load(T.transpose(A, axes=axes))
     reshaped = T.reshape(T.load(A), shape)

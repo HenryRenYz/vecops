@@ -16,7 +16,7 @@ GLOBAL_A = GLOBAL_B = T.Const(5)
 
 
 def template(dtype="float32", factor=2, enabled=True, *, explicit=False):
-  NativeA = NativeB = T.DType(dtype, name="PrimaryNative" if explicit else None)
+  NativeA = NativeB = T.DType(dtype)
   ScaleA = ScaleB = T.Const(factor, name="PrimaryScale" if explicit else None)
   EnabledA = EnabledB = T.Const(enabled, name="PrimaryEnabled" if explicit else None)
   N, S = T.dynamic(lower=0), T.dynamic()
@@ -43,7 +43,8 @@ def test_source_aliases_export_both_names_and_keep_shared_annotation_identity(ex
   a, c = (kernel.ir.annotations[name] for name in ("input", "output"))
   assert a.dtype is c.dtype
   assert a.shape[0] is c.shape[0]
-  assert a.dtype.name == ("PrimaryNative" if explicit else "NativeA")
+  assert a.dtype is T.float32
+  assert a.dtype.name == "float32"
   assert kernel.ir.canonical() == template(explicit=explicit).ir.canonical()
 
 
@@ -60,7 +61,7 @@ def test_source_aliases_support_globals_and_nested_immutable_names():
   pair = (value, (value,))
 
   @T.template(source=SOURCE)
-  def kernel(input: T.Tensor((1,), dtype="float32")):
+  def kernel(input: T.Tensor((1,), dtype=T.float32)):
     GLOBAL_A, GLOBAL_B, pair  # noqa: B018
 
   _, values, _ = _specialization_environment(kernel.ir)
@@ -72,7 +73,7 @@ def test_source_less_aliases_do_not_add_cpp_only_specialization_names():
   A = B = T.Const(2)
 
   @T.template
-  def kernel(input: T.Tensor((1,), dtype="float32"), output: T.Tensor((1,), dtype="float32", access="output")):
+  def kernel(input: T.Tensor((1,), dtype=T.float32), output: T.Tensor((1,), dtype=T.float32, access="output")):
     T.store(output, T.load(input) * A + B)
 
   assert {value.name for value in kernel.ir.captures if getattr(value, "name", None)} == {"A"}

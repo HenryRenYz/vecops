@@ -21,10 +21,10 @@ from vecops.language._compiler.environment import freeze
 
 def geometry():
   catalog = freeze(target="Scalar").operations
-  raw = I.Expr(I.ScalarType("int64"), "raw", data="A.size(0)")
-  kernel = I.KernelIR(I.Block(), {"A": T.Tensor((T.dynamic(lower=0),), dtype="float32"), "limit": T.int64}, {"N": raw})
-  shape = (I.Expr(I.ScalarType("int64"), "symbol", data="N"),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
+  raw = I.Expr(I.ScalarType(T.int64), "raw", data="A.size(0)")
+  kernel = I.KernelIR(I.Block(), {"A": T.Tensor((T.dynamic(lower=0),), dtype=T.float32), "limit": T.int64}, {"N": raw})
+  shape = (I.Expr(I.ScalarType(T.int64), "symbol", data="N"),)
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
   return kernel, catalog, EntryGeometry(kernel, catalog), view
 
 
@@ -33,11 +33,11 @@ def test_only_abi_geometry_and_pure_integer_derivations_are_invariant():
   assert plan.view(view)
   assert plan.scalar(I.binary("add", view.shape[0], I.literal(3)))
   for value in (
-    I.Expr(I.ScalarType("int64"), "raw", data="limit"),
-    I.Expr(I.ScalarType("int64"), "raw", data="arbitrary_cpp()"),
-    I.Expr(I.ScalarType("int64"), "local", data="iteration"),
-    I.Expr(I.ScalarType("int64"), "frozen", data="captured_iteration"),
-    I.Expr(I.ScalarType("int64"), "load", data=view),
+    I.Expr(I.ScalarType(T.int64), "raw", data="limit"),
+    I.Expr(I.ScalarType(T.int64), "raw", data="arbitrary_cpp()"),
+    I.Expr(I.ScalarType(T.int64), "local", data="iteration"),
+    I.Expr(I.ScalarType(T.int64), "frozen", data="captured_iteration"),
+    I.Expr(I.ScalarType(T.int64), "load", data=view),
     I.literal(1.5),
   ):
     assert not plan.scalar(value)
@@ -57,9 +57,9 @@ def test_unknown_metadata_is_not_executed_and_cycles_remain_ineligible():
     def __getattribute__(self, name):
       raise AssertionError("unknown view was inspected")
 
-  assert not plan.scalar(HiddenExpr(I.ScalarType("int64"), "literal", data=1))
+  assert not plan.scalar(HiddenExpr(I.ScalarType(T.int64), "literal", data=1))
   assert not plan.view(HiddenView(view.storage, view.dtype, view.shape, view.strides, view.offset))
-  cycle = I.Expr(I.ScalarType("int64"), "add", ())
+  cycle = I.Expr(I.ScalarType(T.int64), "add", ())
   object.__setattr__(cycle, "args", (cycle, I.literal(1)))
   assert not plan.scalar(cycle)
   value = I.literal(41)
@@ -88,7 +88,7 @@ def emitter():
 def test_replaced_bindings_cannot_reuse_an_old_or_already_cached_proof():
   result, view = emitter()
   assert "_ready" in result.invariant_alias_predicate(view, view, "predicate")
-  result.ir.bindings["N"] = I.Expr(I.ScalarType("int64"), "local", data="iteration")
+  result.ir.bindings["N"] = I.Expr(I.ScalarType(T.int64), "local", data="iteration")
   assert not result.prepared.entry_geometry.matches(result.ir, result.environment.operations)
   assert result.invariant_alias_predicate(view, view, "predicate") == "predicate"
 
@@ -125,7 +125,7 @@ def test_memory_stage_constructs_and_verifies_the_actual_entry_proof():
   N = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((N,), dtype="float32"), O: T.Tensor((N,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((N,), dtype=T.float32), O: T.Tensor((N,), dtype=T.float32, access="output")):
     for iteration in T.serial(2, unroll=1):
       T.store(O, T.load(A) + 1)
 
@@ -153,8 +153,8 @@ def native_predicate_kernels(tmp_path_factory):
 
     @T.template
     def kernel(
-      A: T.Tensor((M, N), (S, 1), dtype="float32"),
-      O: T.Tensor((M, N), dtype="float32", access="output"),
+      A: T.Tensor((M, N), (S, 1), dtype=T.float32),
+      O: T.Tensor((M, N), dtype=T.float32, access="output"),
       repeat: T.int64,
       enabled: T.int64,
     ):

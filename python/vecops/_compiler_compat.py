@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SINK_OPTION = "-mllvm=-simplifycfg-sink-common=false"
+_VERSION_TIMEOUT = 30
+_PROBE_TIMEOUT = 45
 _PROBE = """#include <arm_sve.h>
 void repro(bool cond, char* p) {
   if (cond) *reinterpret_cast<svint16_t*>(p) = svdup_s16(0);
@@ -95,7 +97,7 @@ def _probe_flags_uncached(compiler, tool, environment, directory, path, timings)
 
   with _measure(timings, "version_seconds"):
     version = subprocess.run([str(tool), "--version"], capture_output=True, text=True,
-                             timeout=5, check=True, env=environment, cwd=compiler.definition_cwd).stdout
+                             timeout=_VERSION_TIMEOUT, check=True, env=environment, cwd=compiler.definition_cwd).stdout
   # A private wrapper may remain unchanged when its underlying Clang changes.
   # Attest the driver's reported installed binary as well as wrapper content.
   match = re.search(r"^InstalledDir:\s*(.+)$", version, re.MULTILINE)
@@ -122,13 +124,13 @@ def _probe_flags_uncached(compiler, tool, environment, directory, path, timings)
       command = [str(tool), *shlex.split(environment.get("CXXFLAGS", "")), *compiler.cflags, *diagnostics, "-O3", "-march=armv8-a+sve", "-msve-vector-bits=scalable",
                  "-c", str(source), "-o", str(Path(temporary) / "probe.o")]
       with _measure(timings, "compile_seconds"):
-        base = subprocess.run(command, capture_output=True, text=True, timeout=15,
+        base = subprocess.run(command, capture_output=True, text=True, timeout=_PROBE_TIMEOUT,
                               env=environment, cwd=compiler.definition_cwd)
       flags = ()
       fixed = None
       if base.returncode and "Invalid size request on a scalable vector" in base.stderr:
         with _measure(timings, "compile_seconds"):
-          fixed = subprocess.run([*command, SINK_OPTION], capture_output=True, text=True, timeout=15,
+          fixed = subprocess.run([*command, SINK_OPTION], capture_output=True, text=True, timeout=_PROBE_TIMEOUT,
                                  env=environment, cwd=compiler.definition_cwd)
         if fixed.returncode:
           raise RuntimeError("scalable-vector compiler compatibility probe still fails with common sinking disabled")

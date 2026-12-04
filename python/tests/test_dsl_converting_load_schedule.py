@@ -20,15 +20,15 @@ def converting_template(masked=False):
   stride = T.dynamic()
 
   @T.template
-  def kernel(A: T.Tensor((count,), (stride,), "int8"),
-             Valid: T.Tensor((count,), dtype="int8"),
-             C: T.Tensor((count,), dtype="uint32", access="output")):
+  def kernel(A: T.Tensor((count,), (stride,), T.int8),
+             Valid: T.Tensor((count,), dtype=T.int8),
+             C: T.Tensor((count,), dtype=T.uint32, access="output")):
     if masked:
       original = T.load(A, mask=T.load(Valid) != 0, other=-7)
     else:
       original = T.load(A)
-    widened = T.cast(original, "int32")
-    T.store(C, T.bitcast(widened, "uint32") + T.cast(3, "uint32"))
+    widened = T.cast(original, T.int32)
+    T.store(C, T.bitcast(widened, T.uint32) + T.cast(3, T.uint32))
 
   return kernel
 
@@ -41,7 +41,7 @@ def test_converting_schedule_has_no_separate_unused_byte_read(masked, full, shar
   store = next(s for s in nodes(artifact.kernel.body) if isinstance(s, I.Store) and s.destination.storage == "C")
   cast = next(e for e in walk_unique(store.value) if e.op == "cast" and e.args[0].op == "load")
   roots = (cast, cast.args[0]) if shared else (cast,)
-  region = lower_region(cast.type.shape, "int32", roots, manager=artifact.lowered.manager)
+  region = lower_region(cast.type.shape, T.int32, roots, manager=artifact.lowered.manager)
   emitter = CPUEmitter(artifact.backend_ir)
   tag = emitter.state_tag("int32", True, 0)
   emitter.full_vector = full

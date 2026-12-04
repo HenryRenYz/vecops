@@ -18,12 +18,12 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
       idx = T.load(Idx)
-      value = T.gather(A, idx, mask=idx >= 0, dtype="float32")
+      value = T.gather(A, idx, mask=idx >= 0, dtype=T.float32)
       T.scatter(C, T.arange(37), value + 1, unique=True)
 
     wrapper = "__kernel__(tensor::make_tensor(a,l37),tensor::make_tensor(idx,l37),tensor::make_tensor(c,l37));"
@@ -31,12 +31,12 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
-      for i in T.simd(37, vector=T.Vector("float32", N=16)):
-        x = T.gather(A, i, dtype="float32")
+      for i in T.simd(37, vector=T.Vector(T.float32, N=16)):
+        x = T.gather(A, i, dtype=T.float32)
         T.scatter(C, i, T.local_shuf(x, (3, 2, 1, 0)), unique=True)
       count = T.mask_count(T.load(A) > 3)
       C[0] = float(count)
@@ -46,11 +46,11 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
-      T.store(C, T.scan(T.load(A, dtype="float32")))
+      T.store(C, T.scan(T.load(A, dtype=T.float32)))
       for i in T.pipelined(37):
         C[i] = T.load(A[i]) + 1
 
@@ -63,28 +63,28 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
-      x = T.load(A, dtype="float32")
+      x = T.load(A, dtype=T.float32)
       values = T.reduce((x, x * x), reducer=reducer, unroll=7)
       C[0] = values[0]
       C[1] = values[1]
-      T.store(C[2:], T.scan(T.load(A[2:], dtype="float32")) * 3 + 1)
+      T.store(C[2:], T.scan(T.load(A[2:], dtype=T.float32)) * 3 + 1)
 
     wrapper = "__kernel__(tensor::make_tensor(a,l37),tensor::make_tensor(idx,l37),tensor::make_tensor(c,l37));"
   elif kind == "scalable":
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
       for i in T.simd(37):
-        T.scatter(C, i, T.gather(A, i, dtype="float32") + 1, unique=True)
-      x = T.local_shuf(T.load(A, dtype="float32"), (3, 2, 1, 0))
+        T.scatter(C, i, T.gather(A, i, dtype=T.float32) + 1, unique=True)
+      x = T.local_shuf(T.load(A, dtype=T.float32), (3, 2, 1, 0))
       T.store(C, x + 2)
 
     wrapper = "__kernel__(tensor::make_tensor(a,l37),tensor::make_tensor(idx,l37),tensor::make_tensor(c,l37));"
@@ -92,24 +92,24 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
       for i in T.pipelined(9, buffering=True):
-        T.store(C[i * 4 : i * 4 + 4], T.load(A[i * 4 : i * 4 + 4], dtype="float32") + 1)
+        T.store(C[i * 4 : i * 4 + 4], T.load(A[i * 4 : i * 4 + 4], dtype=T.float32) + 1)
 
     wrapper = "__kernel__(tensor::make_tensor(a,l37),tensor::make_tensor(idx,l37),tensor::make_tensor(c,l37));"
   elif kind == "widened":
-    descriptor = T.Vector("float32")
+    descriptor = T.Vector(T.float32)
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
-      x = T.cast(T.load(A, vector=descriptor), "int64")
+      x = T.cast(T.load(A, vector=descriptor), T.int64)
       for i in T.serial(3):
         x = x + 1
       T.store(C[: T.lanes(descriptor)], x)
@@ -119,9 +119,9 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((37,), dtype="float16"),
-      Idx: T.Tensor((37,), dtype="int64"),
-      C: T.Tensor((37,), dtype="float32", access="output"),
+      A: T.Tensor((37,), dtype=T.float16),
+      Idx: T.Tensor((37,), dtype=T.int64),
+      C: T.Tensor((37,), dtype=T.float32, access="output"),
     ):
       with T.team(4) as worker:
         sum_ = T.team_reduce(float(worker), op="add")
@@ -134,13 +134,13 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((6, 5), (10, 2), "float16"),
-      Idx: T.Tensor((7,), dtype="int64"),
-      C: T.Tensor((7, 5), dtype="float32", access="output"),
+      A: T.Tensor((6, 5), (10, 2), T.float16),
+      Idx: T.Tensor((7,), dtype=T.int64),
+      C: T.Tensor((7, 5), dtype=T.float32, access="output"),
     ):
       rows = T.expand_dims(T.load(Idx), 1)
       columns = T.indices((7, 5), axis=1)
-      x = T.gather(A, (rows, columns), mask=rows >= 0, dtype="float32")
+      x = T.gather(A, (rows, columns), mask=rows >= 0, dtype=T.float32)
       T.store(C, T.library.masked_softmax(x, rows >= 0))
 
     wrapper = """__kernel__(
@@ -150,10 +150,10 @@ def source(kind):
   elif kind == "workspace":
 
     @T.template
-    def kernel(A: T.Tensor((37,), dtype="float16"), C: T.Tensor((37,), dtype="float32", access="output")):
-      scratch = T.workspace((T.worker_capacity(), 37), dtype="float32")
+    def kernel(A: T.Tensor((37,), dtype=T.float16), C: T.Tensor((37,), dtype=T.float32, access="output")):
+      scratch = T.workspace((T.worker_capacity(), 37), dtype=T.float32)
       with T.team(4) as worker:
-        T.store(scratch[worker, :], T.library.stable_sigmoid(A, algorithm="polynomial"))
+        T.store(scratch[worker, :], T.library.sigmoid(A))
         T.barrier()
         if worker == 0:
           T.store(C, T.library.rmsnorm(scratch[worker, :]))
@@ -162,9 +162,9 @@ def source(kind):
   elif kind == "printing":
 
     @T.template
-    def kernel(A: T.Tensor((37,), dtype="float16"), C: T.Tensor((37,), dtype="float32", access="output")):
-      scratch = T.alloc((37,), dtype="float32")
-      T.store(scratch, T.load(A, dtype="float32"))
+    def kernel(A: T.Tensor((37,), dtype=T.float16), C: T.Tensor((37,), dtype=T.float32, access="output")):
+      scratch = T.alloc((37,), dtype=T.float32)
+      T.store(scratch, T.load(A, dtype=T.float32))
       T.print(T.load(A), T.load(A) > 1, buffer_size=64, truncation="[cut]", flush=True)
       T.store(C, T.load(scratch) + 1)
 
@@ -174,10 +174,10 @@ def source(kind):
 
     @T.template
     def kernel(
-      Q: T.Tensor((3, 8), dtype="float32"),
-      K: T.Tensor((13, 8), dtype="float32"),
-      V: T.Tensor((13, 5), dtype="float32"),
-      C: T.Tensor((3, 5), dtype="float32", access="output"),
+      Q: T.Tensor((3, 8), dtype=T.float32),
+      K: T.Tensor((13, 8), dtype=T.float32),
+      V: T.Tensor((13, 5), dtype=T.float32),
+      C: T.Tensor((3, 5), dtype=T.float32, access="output"),
     ):
       T.library.scaled_dot_product_attention(Q, K, V, C, causal=True, block_k=4, implementation="vector")
 
@@ -190,9 +190,9 @@ def source(kind):
 
     @T.template
     def kernel(
-      A: T.Tensor((4,), dtype="float32"),
-      B: T.Tensor((4,), dtype="float32"),
-      C: T.Tensor((4, 4), dtype="float32", access="output"),
+      A: T.Tensor((4,), dtype=T.float32),
+      B: T.Tensor((4,), dtype=T.float32),
+      C: T.Tensor((4, 4), dtype=T.float32, access="output"),
     ):
       with T.sme.region():
         T.sme.zero_za()

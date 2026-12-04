@@ -200,13 +200,13 @@ def load_template(*, masked=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((N,), (AS,), "float16"),
-    Valid: T.Tensor((N,), (MS,), "int8"),
-    C: T.Tensor((N,), (CS,), "float32", access="output"),
+    A: T.Tensor((N,), (AS,), T.float16),
+    Valid: T.Tensor((N,), (MS,), T.int8),
+    C: T.Tensor((N,), (CS,), T.float32, access="output"),
   ):
-    x = T.load(A, dtype="float32")
+    x = T.load(A, dtype=T.float32)
     if masked:
-      T.store(C, x + T.cast(0.0, "float32"), mask=T.load(Valid) != 0)
+      T.store(C, x + T.cast(0.0, T.float32), mask=T.load(Valid) != 0)
     else:
       T.store(C, x)
 

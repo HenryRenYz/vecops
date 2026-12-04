@@ -44,17 +44,9 @@ def compiler_cpus(allowed_cpus, *, configured=None):
   return sorted(cpus)
 
 
-def main(arguments):
-  route, *command = arguments
-  budget = json.loads(Path(route).read_text())
-  if budget['root'] is None:
-    return subprocess.call(command)
-  root, jobs = Path(budget['root']), int(budget['jobs'])
-  if jobs < 1 or not command or not root.is_dir():
+def acquire_slot(root, jobs):
+  if jobs < 1 or not root.is_dir():
     raise ValueError("invalid or expired vecops compiler budget")
-  allowed_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
-  cpus = compiler_cpus(allowed_cpus)
-  started = time.perf_counter_ns()
   descriptor = None
   while descriptor is None:
     for offset in range(jobs):
@@ -69,6 +61,21 @@ def main(arguments):
         break
     if descriptor is None:
       time.sleep(0.01)
+  return slot, descriptor
+
+
+def main(arguments):
+  route, *command = arguments
+  budget = json.loads(Path(route).read_text())
+  if budget['root'] is None:
+    return subprocess.call(command)
+  root, jobs = Path(budget['root']), int(budget['jobs'])
+  if not command:
+    raise ValueError("missing command in vecops compiler launcher")
+  allowed_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+  cpus = compiler_cpus(allowed_cpus)
+  started = time.perf_counter_ns()
+  slot, descriptor = acquire_slot(root, jobs)
   acquired = time.perf_counter_ns()
   assigned_cpu = cpus[slot % len(cpus)] if cpus is not None else None
   bound_cpus = child_cpus = child_pid = child_affinity_error = None

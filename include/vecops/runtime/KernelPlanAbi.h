@@ -6,9 +6,9 @@
  * The artifact and all external tensor owners outlive the prepared object.
  * prepare builds metadata and resources without executing tensor computation.
  * bind validates exact captured metadata and changes addresses/scalars without
- * allocation. replay submits one team. An embedding can instead enter once,
- * call run_lane on every real resident worker, then leave after all workers
- * finish; this composes several kernels without intermediate submissions.
+ * allocation. Replay invokes the kernel synchronously. Plans with resident
+ * entry points can instead enter once, run every lane, then leave after all
+ * workers finish. This composes kernels without intermediate submissions.
  */
 #ifndef VECOPS_RUNTIME_KERNEL_PLAN_ABI_H
 #define VECOPS_RUNTIME_KERNEL_PLAN_ABI_H
@@ -89,6 +89,7 @@ typedef struct VecopsPreparedKernelV1 {
   /** Expert graph entry: all metadata/optional-presence invariants are proven. */
   int32_t (*bind_prevalidated)(void*, const VecopsCall*, VecopsError*);
   int32_t (*replay)(void*, VecopsError*);
+  /** Optional resident entry points. A synchronous plan leaves all three null. */
   int32_t (*enter)(void*, VecopsError*);
   int32_t (*run_lane)(void*, const VecopsTeamContextV1*, VecopsError*);
   void (*leave)(void*, uint32_t successful);
@@ -125,7 +126,7 @@ typedef struct VecopsPreparedKernelV1 {
 typedef struct VecopsKernelPlanDescriptorV1 {
   uint32_t struct_size;
   uint32_t abi_major;
-  /** Nonzero only for the KernelBuilder source model. */
+  /** Nonzero when the source model supports metadata-only preparation. */
   uint32_t supported;
   uint32_t reserved;
   int32_t (*prepare)(const VecopsCall*, VecopsPreparedKernelV1*, VecopsError*);

@@ -32,13 +32,14 @@ def _template(dtype="bfloat16", output="float32", *, packed=True, column_major=F
     AP: T.Tensor((PSA,), dtype=dtype),
     BP: T.Tensor((PSB,), dtype=dtype),
   ):
-    a = T.packed(AP, (M, K), side="A", format="sme") if packed else T.load(A)
-    b = T.packed(BP, (K, N), side="B", format="sme") if packed else T.load(B)
-    result = T.dot((a, b), C, acc=T.load(D), implementation="sme")
+    a = T.packed_view(AP, (M, K), side="A", format="sme") if packed else T.load(A)
+    b = T.packed_view(BP, (K, N), side="B", format="sme") if packed else T.load(B)
+    result = T.dot(a, b, acc=T.load(D), implementation="sme")
     if pipeline == "relu":
-      T.store(C, T.max(result, 0))
+      result = T.max(result, 0)
     elif pipeline == "affine":
-      T.store(C, result * 0.5 + 1)
+      result = result * 0.5 + 1
+    T.store(C, result)
 
   return kernel
 
@@ -180,7 +181,7 @@ def _cross_wrapper(source, dtype, output, column_major):
         "vecops::meta::cint<1>,vecops::meta::Any{m}" if column_major else "vecops::meta::Any{n},vecops::meta::cint<1>"
       )
     lines.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[element]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(element)]}*>({pointer}),"
       f"vecops::tensor::make_shape({shape}),vecops::tensor::make_strides({stride}));"
     )
   lines.extend(("__kernel__(A,B,D,C,AP,BP);", "}"))

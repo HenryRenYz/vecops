@@ -20,7 +20,7 @@ def test_owned_allocation_shapes_share_one_parsing_path(operation, kind, capsys)
     return (19,)
 
   @T.template
-  def kernel(C: T.Tensor((19,), dtype="float32", access="output")):
+  def kernel(C: T.Tensor((19,), dtype=T.float32, access="output")):
     if kind == "scalar":
       banks = allocate(19, dtype="float32")
     elif kind == "literal":
@@ -46,7 +46,7 @@ def test_owned_allocation_duplicate_dtype_is_diagnosed_at_original_call(operatio
   allocate = getattr(T, operation)
 
   @T.template
-  def kernel(C: T.Tensor((19,), dtype="float32", access="output")):
+  def kernel(C: T.Tensor((19,), dtype=T.float32, access="output")):
     banks = allocate((19,), "float32", dtype="float32")
     T.store(banks, T.full(banks.shape, 1))
 
@@ -60,13 +60,13 @@ def test_owned_zero_offset_subview_preserves_surrounding_initializer(shape, pref
   from vecops.language._debug.interpreter import Interpreter
 
   @T.template
-  def kernel(C: T.Tensor(shape, dtype="int32", access="output")):
-    storage = T.alloc(shape, dtype="int32")
-    T.store(storage, T.full(shape, 7, dtype="int32"))
+  def kernel(C: T.Tensor(shape, dtype=T.int32, access="output")):
+    storage = T.alloc(shape, dtype=T.int32)
+    T.store(storage, T.full(shape, 7, dtype=T.int32))
     if len(shape) == 1:
-      T.store(storage[:prefix[0]], T.full(prefix, 11, dtype="int32"))
+      T.store(storage[:prefix[0]], T.full(prefix, 11, dtype=T.int32))
     else:
-      T.store(storage[:prefix[0], :prefix[1]], T.full(prefix, 11, dtype="int32"))
+      T.store(storage[:prefix[0], :prefix[1]], T.full(prefix, 11, dtype=T.int32))
     T.store(C, T.load(storage))
 
   ir = lower(kernel.ir)

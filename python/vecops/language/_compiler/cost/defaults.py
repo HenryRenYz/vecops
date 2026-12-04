@@ -64,7 +64,6 @@ DEFAULT = CostProfile(
     ("amx_cache_b_panel_divisor", 0),
     ("amx_cache_b_panel_max_m", 0),
     ("vector_register_budget", 24),
-    ("grid_worker_cycles", 8000),
     ("grid_single_cycles", 64),
   ),
 )

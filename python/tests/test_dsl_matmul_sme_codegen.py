@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Source matrix recipes are independent of private native schedulers."""
 
+import re
+
 import pytest
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, assert_source_algorithms_lowered
@@ -15,11 +17,11 @@ def test_matmul_codegen_architecture_is_independent_of_cost_overrides(target, co
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    T.dot((A, B), C)
+    T.store(C, T.dot(A, B))
 
   options = {"cpu_cost_target": cost_target}
   environment = freeze(options, target=target)
@@ -38,6 +40,27 @@ def test_frozen_codegen_target_participates_in_environment_identity():
   assert arm.fingerprint != x86.fingerprint
 
 
+def test_sme_narrows_a_contiguous_output_column_in_the_za_owner():
+  @T.template
+  def kernel(
+    A: T.Tensor((41, 17), dtype=T.float32),
+    BP: T.Tensor((2048,), dtype=T.float32),
+    C: T.Tensor((41, 35), (1, 53), T.bfloat16, access="output"),
+  ):
+    b = T.packed_view(BP, (17, 35), side="B", format="sme")
+    T.store(C, T.dot(A, b, implementation="sme"))
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="SME")
+  output_pointers = re.findall(r"auto\* const (\w+) = C\.data\(\);", artifact.source)
+  lines = artifact.source.splitlines()
+  assert any(
+    "vecops::vec::sme::read_ver<" in previous
+    and "vecops::vec::store_convert(" in current
+    and any(pointer in current for pointer in output_pointers)
+    for previous, current in zip(lines, lines[1:])
+  )
+
+
 @pytest.mark.parametrize("dtype,acc_dtype", (("bfloat16", "float32"), ("float16", "float32"), ("int8", "int32")))
 @pytest.mark.parametrize("column_major", (False, True))
 @pytest.mark.parametrize("step", (-53, 53))
@@ -51,7 +74,7 @@ def test_source_dot_seed_and_epilogue_support_signed_output_layout(dtype, acc_dt
     D: T.Tensor((1, 41), dtype=acc_dtype),
     C: T.Tensor((25, 41), stride, acc_dtype, access="output"),
   ):
-    value = T.dot((A, B), C, acc=T.load(D), implementation="sme")
+    value = T.dot(A, B, acc=T.load(D), implementation="sme")
     T.store(C, T.max(value, 0))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
@@ -72,9 +95,9 @@ def test_sme_packed_tail_is_checked_and_uses_named_registers(dtype, acc_dtype, k
     BP: T.Tensor((1024,), dtype=dtype),
     C: T.Tensor((2, 3), dtype=acc_dtype, access="output"),
   ):
-    a = T.packed(AP, (2, k), side="A", format="sme")
-    b = T.packed(BP, (k, 3), side="B", format="sme")
-    T.dot((a, b), C, acc_dtype=acc_dtype, implementation="vector")
+    a = T.packed_view(AP, (2, k), side="A", format="sme")
+    b = T.packed_view(BP, (k, 3), side="B", format="sme")
+    T.store(C, T.dot(a, b, acc_dtype=acc_dtype, implementation="vector"))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   assert "packed input buffer too small" in artifact.source

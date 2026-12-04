@@ -10,6 +10,7 @@ The costs are heuristic relative cycles, not instruction latency measurements.
 
 from dataclasses import dataclass
 
+from ..... import _dtype as DT
 from .... import ir as I
 from ....cost import CostQuery, estimate
 
@@ -29,8 +30,8 @@ class RegisterLayoutDecision:
 
 def conversion_query(operation, memory_dtype, implementation):
   """Describe a complete two-F32-word pair, not a masked tail or scalar fill."""
-  output = memory_dtype if operation == "store" else "float32"
-  input_dtype = "float32" if operation == "store" else memory_dtype
+  output = memory_dtype if operation == "store" else DT.float32
+  input_dtype = DT.float32 if operation == "store" else memory_dtype
   return CostQuery(
     operation,
     "memory",
@@ -50,7 +51,7 @@ def assess_register_layout(region, proof, model):
   by the same central DAG estimator as other CPU decisions.
   """
   store = region.effects[0].store
-  if store.destination.dtype != "float16" or any(load.data.dtype != "float16" for load in proof.loads):
+  if store.destination.dtype != DT.float16 or any(load.data.dtype != DT.float16 for load in proof.loads):
     return RegisterLayoutDecision(False, "unvalidated physical conversion dtype")
   varying = tuple(load for load in proof.loads if I.constant(load.data.shape[-1]) != 1)
   # The proof has already deduplicated DAG identities. Canonical CSE identifies
@@ -75,7 +76,7 @@ def assess_register_layout(region, proof, model):
       False, "unknown or compute-heavy pointwise DAG", count, words, pointwise_compute_cycles=compute
     )
   costs = {
-    (implementation, operation): model.lookup(conversion_query(operation, "float16", implementation))
+    (implementation, operation): model.lookup(conversion_query(operation, DT.float16, implementation))
     for implementation in ("sve-ordered-pair", "sve-packed-even-odd")
     for operation in ("load", "store")
   }

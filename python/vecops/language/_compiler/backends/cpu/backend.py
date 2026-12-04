@@ -5,6 +5,7 @@
 from dataclasses import replace
 from itertools import islice
 
+from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
 from ...environment import freeze
@@ -16,6 +17,7 @@ from ...passes.manager import registered_passes
 from ...pipeline import cpu_memory_pipeline, cpu_vector_pipeline, kernel_pipeline, load_builtin_passes
 from ..base import LoweredArtifact
 from .cpp.emitter import generate
+from .packing import resolve_packed_formats
 from .planning import prepare
 
 
@@ -44,7 +46,7 @@ def _compound_vector_owner(kernel, catalog):
     permutation |= catalog.has(node, Trait.REGISTER_TRANSFORM)
     narrow_arithmetic |= (
       type(node.type) is I.TileType
-      and node.type.dtype in {"float16", "bfloat16"}
+      and node.type.dtype in {DT.float16, DT.bfloat16}
       and catalog.get(node).family == "arithmetic"
       and node.op != "identity"
     )
@@ -89,7 +91,9 @@ class CPUBackend:
             strip(child)
 
       strip(frontend.body)
-    kernel = kernel_manager.run(frontend)
+    kernel = resolve_packed_formats(frontend, environment.codegen_target)
+    kernel = kernel_manager.run(kernel)
+    resolve_packed_formats(kernel, environment.codegen_target)
     if session is not None:
       session.stage("kernel", kernel)
     target_info = environment.codegen_target

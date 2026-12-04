@@ -183,6 +183,7 @@ class BuildSession:
     self._snapshot_lock = threading.RLock()
     self._thread_state = threading.local()
     self._executor = None
+    self._lowering_pool = None
     self._futures = []
     self._budget_root = None
     self.validation_events = []
@@ -300,6 +301,17 @@ class BuildSession:
       raise error
     return results
 
+  def lowering_pool(self):
+    from .language._compiler._lowering_pool import LoweringPool
+
+    with self._snapshot_lock:
+      if self._lowering_pool is None:
+        cpus = self.hash_cpus()
+        count = min(self.parallelism, 8, len(cpus) if cpus else self.parallelism)
+        budget = (self._budget_root, self.parallelism) if self._budget_root is not None else None
+        self._lowering_pool = LoweringPool(count, sorted(cpus) if cpus else None, budget)
+      return self._lowering_pool
+
   def __enter__(self):
     if current_build_session() is not None:
       raise RuntimeError("BuildSession contexts cannot be nested")
@@ -336,6 +348,8 @@ class BuildSession:
         from ._build_cost import save_observed_costs
         save_observed_costs(self.costs)
     finally:
+      if self._lowering_pool is not None:
+        self._lowering_pool.close()
       _current.reset(self._token)
       try:
         if self.report_path:

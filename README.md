@@ -252,13 +252,12 @@ data-dependent checks or persistent caching during that trace;
 `use_real_tensors=True` is available for models that cannot run with fake
 tensors.
 
-Compiled templates declare their Torch bridge lazily.
-`T.compile_pending(parallelism=N)` builds all pending bridges in a shared
-CMake graph; the first real call and `vecops.precompile()` also materialize
-them. These bridges are ordinary DSOs with CPU/Meta implementations and mutable
-output arguments. The Python callable returns the original outputs. They do
-not require
-`torch/extension.h`, pybind11, or `torch_python`.
+Compiled templates register their Torch operators lazily. The first Torch
+call, `T.compile_pending()`, or `vecops.precompile()` loads the shared
+adapter and registers the pending CPU and Meta implementations. A cache miss
+builds one adapter for the active Torch installation and C++ toolchain. Each
+schema declares its own mutable output arguments, and the Python callable
+returns the original outputs.
 
 ```sh
 python -m pip install '.[numpy,torch]'
@@ -279,5 +278,5 @@ kernel = scale(4, 1024, 1024, torch.float32)
 out = kernel(x)
 ```
 
-The generated bridge binds the specialization selected by `T.jit`; callers
+The shared Torch adapter binds the specialization selected by `T.jit`. Callers
 may pass explicit output tensors or omit them according to `out_idx`.

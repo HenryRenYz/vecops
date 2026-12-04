@@ -90,6 +90,13 @@ class Event:
   outputs: list[str] = field(default_factory=list)
   attributes: dict[str, Any] = field(default_factory=dict)
 
+  def payload_access(self, use: TensorUse) -> AccessKind:
+    """Resolve allocation separately from initializing the allocated bytes."""
+    if use.access != AccessKind.allocate:
+      return use.access
+    writes = self.attributes.get('writes_allocated_payload', self.kind == 'operator')
+    return AccessKind.write if writes else AccessKind.alias
+
 
 @dataclass
 class TensorValue:
@@ -250,7 +257,6 @@ class ExecutionGraph:
     omitted. The summary covers state placement and must be frozen
     independently of the full execution trace.
     """
-    from vecops.planner.core import _metadata_only_event
     keep = {key for key,storage in self.storages.items() if storage.external or storage.persistent}
     keep.update(self.tensors[key].storage_id for loop in self.loops for sample in loop.samples
                 for key in (*sample.input_tensors,*sample.output_tensors))
@@ -271,9 +277,8 @@ class ExecutionGraph:
       outputs = [key for key in event.outputs if key in tensors]
       if not uses and not outputs and event.id not in anchors:
         continue
-      # Removing an untracked output may otherwise turn a payload operator
-      # into an apparent view. Preserve the original alias/metadata decision.
-      attributes = {'state_summary_metadata_only': _metadata_only_event(self,event)}
+      attributes = {key: event.attributes[key] for key in ('writes_allocated_payload',)
+                    if key in event.attributes}
       events.append(replace(event,uses=uses,outputs=outputs,attributes=attributes))
     return replace(self,events=events,tensors=tensors,storages=storages,
         inputs=[x for x in self.inputs if x in tensors],outputs=[x for x in self.outputs if x in tensors],

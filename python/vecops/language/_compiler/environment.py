@@ -12,6 +12,7 @@ from .backends.cpu.cost import CPUTarget, build_model, resolve_target
 from .backends.cpu.implementations import snapshot as implementation_snapshot
 from .cost.profiles import fingerprint as profile_fingerprint
 from .operations import snapshot
+from .operations.registry import registry_transaction
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,9 @@ def freeze(options=None, *, target="generic"):
     selected = replace(selected, vector_bits=vector_state.sve_bytes * 8)
   overrides = options.get("cost_profiles", ())
   overrides = (overrides,) if isinstance(overrides, str) else tuple(overrides)
-  operations = snapshot()
-  implementations = implementation_snapshot()
+  with registry_transaction():
+    operations = snapshot()
+    implementations = implementation_snapshot()
   costs = build_model(operations, selected, overrides)
   key = (operations.fingerprint, implementations.fingerprint, costs.profiles, selected, vector_state, codegen_target)
   with _lock:
@@ -92,5 +94,8 @@ def registry_fingerprint():
   load_builtin_passes()
 
   callbacks = tuple((p.name, p.stage, p.before, p.after, callable_identity(p.callback)) for p in registered_passes())
-  folds = tuple((op.name, callable_identity(op.fold)) for op in snapshot().definitions.values() if op.fold is not None)
-  return (snapshot().fingerprint, implementation_snapshot().fingerprint, profile_fingerprint(), callbacks, folds)
+  with registry_transaction():
+    operations = snapshot()
+    implementations = implementation_snapshot()
+  folds = tuple((op.name, callable_identity(op.fold)) for op in operations.definitions.values() if op.fold is not None)
+  return (operations.fingerprint, implementations.fingerprint, profile_fingerprint(), callbacks, folds)

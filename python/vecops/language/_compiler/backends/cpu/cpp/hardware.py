@@ -4,10 +4,13 @@
 
 import json
 from dataclasses import replace
+from itertools import groupby
 
+from ..... import _dtype as DT
 from .... import ir as I
-from ....dtypes import ELEMENT_BYTES
+from ....analysis.facts import ValueFacts
 from ....ir.traversal import nodes, walk_unique
+from .geometry import GeometryEmission
 from .hardware_sme import SMEInstructionEmitter
 
 
@@ -31,7 +34,7 @@ class HardwareEmitter(SMEInstructionEmitter):
       definition = self.hardware_geometry_definitions.get(value.data)
       if definition is not None:
         return self.immutable_owner_geometry(definition, (*seen, value.data), budget - 1)
-    if value.type.dtype in {"int32", "int64"} and (
+    if value.type.dtype in {DT.int32, DT.int64} and (
       value.op == "mul"
       and any(type(I.constant(v)) is int for v in value.args)
       or value.op == "floordiv"
@@ -137,14 +140,31 @@ class HardwareEmitter(SMEInstructionEmitter):
     guard = "HAS_SME_FA64" if kind == "sme" else "HAS_AMX_TILE"
     self.line(f"#if defined({guard})")
     plan = self.prepared.hardware[id(region)]
-    for condition, message in plan.checks:
-      self.line(f"if (!({self.scalar(condition)})) throw std::invalid_argument({json.dumps(message)});")
+    self.opening("/* hardware preflight */")
+    checked = GeometryEmission(self, [value for active, condition, _ in plan.checks for value in (active, condition)],
+                               ValueFacts(plan.bindings))
+    self.line(f"// {len(checked.dag.nodes)} unique geometry expressions")
+    checked.share_total()
+    for _, group in groupby(plan.checks, key=lambda check: checked.dag.number(check[0])):
+      checks = tuple(group)
+      active = checks[0][0]
+      guarded = I.constant(active) is not True
+      if guarded:
+        self.opening(f"if ({checked.emit(active)})")
+      available = dict(checked.available) if guarded else checked.available
+      for _, condition, message in checks:
+        predicate = checked.emit(condition, available)
+        self.line(f"if (!({predicate})) throw std::invalid_argument({json.dumps(message)});")
+      if guarded:
+        self.close()
     for view, active in plan.layouts:
       self.opening(f"if ({self.scalar(active)})")
       self.line(
         f"vecops_dsl::check_writable<{len(view.shape)}>({{{', '.join(self.scalar(v) for v in view.shape)}}}, {{{', '.join(self.scalar(v) for v in view.strides)}}});"
       )
       self.close()
+    self.close()
+    self.lines[-1] += " /* end hardware preflight */"
     for view in plan.writes:
       root = self.storage_views.get(view.storage)
       if root is not None:
@@ -160,7 +180,7 @@ class HardwareEmitter(SMEInstructionEmitter):
       for statement in statements:
         if isinstance(statement, I.Store):
           plan = self.prepared.transposes.get(id(statement))
-          if plan is None or not plan.sme or len(statement.destination.shape) != 2:
+          if plan is None or not plan.sme or plan.shape_guards or len(statement.destination.shape) != 2:
             raise TypeError("SME region only admits simple whole-view transposes")
           self.check_store(statement)
           loads = tuple(I.loads(statement.value))
@@ -252,6 +272,6 @@ class HardwareEmitter(SMEInstructionEmitter):
           args = (
             ""
             if statement.view is None
-            else f"{self.pointer(statement.view)}, ({self.scalar(statement.view.strides[0])}) * {ELEMENT_BYTES[statement.view.dtype]}"
+            else f"{self.pointer(statement.view)}, ({self.scalar(statement.view.strides[0])}) * {statement.view.dtype.itemsize}"
           )
           self.line(f"vecops::vec::amx::{op}<{statement.tile}>({args});")

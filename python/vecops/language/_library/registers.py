@@ -9,7 +9,7 @@ The compiler supplies geometry, not the permutation algorithm.
 
 from .. import dsl as T
 
-_UNSIGNED_BITS = ("uint8", "uint16", "uint32", "uint64")
+_UNSIGNED_BITS = (T.uint8, T.uint16, T.uint32, T.uint64)
 
 
 @T.func
@@ -34,7 +34,7 @@ def pack_interleave(values):
   if len(values) == 2:
     return (pair,)
   other = T.interleave(values[2], values[3])
-  words = T.interleave(T.bitcast(pair, "uint16"), T.bitcast(other, "uint16"))
+  words = T.interleave(T.bitcast(pair, T.uint16), T.bitcast(other, T.uint16))
   return (T.bitcast(words, values[0].dtype),)
 
 
@@ -42,7 +42,7 @@ def pack_interleave(values):
 def _transpose_square(values):
   lanes = values[0].shape[0]
   dtype = values[0].dtype
-  element_bytes = T.itemsize(dtype)
+  element_bytes = dtype.itemsize
   if lanes == 1:
     return values
   if lanes * element_bytes == 16:
@@ -108,11 +108,11 @@ def transpose_dwords_512(values):
   values = ()
   for start in T.unroll(0, 16, 4):
     for offset in T.unroll(2):
-      a = T.bitcast(first[start + offset], "uint64")
-      b = T.bitcast(first[start + offset + 2], "uint64")
+      a = T.bitcast(first[start + offset], T.uint64)
+      b = T.bitcast(first[start + offset + 2], T.uint64)
       values = values + (
-        T.bitcast(T.local_interleave_lower(a, b), "uint32"),
-        T.bitcast(T.local_interleave_upper(a, b), "uint32"),
+        T.bitcast(T.local_interleave_lower(a, b), T.uint32),
+        T.bitcast(T.local_interleave_upper(a, b), T.uint32),
       )
   span = 4
   for stage in T.unroll(2):

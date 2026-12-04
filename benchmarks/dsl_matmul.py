@@ -104,18 +104,18 @@ def templates(m, n, k, mode, kind, pipeline, level, b_layout="col"):
   ):
     for _iteration in T.serial(repeat, unroll=1):
       if input_scale == 2:
-        a = T.cast(T.load(A, dtype="float32") * 2 + 1, na)
-        b = T.cast(T.load(B, dtype="float32") * 2 + 1, nb)
+        a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, na)
+        b = T.cast(T.load(B, dtype=T.float32) * 2 + 1, nb)
       else:
         a = T.load(A, dtype=na)
         b = T.load(B, dtype=nb)
       prior = T.load(D) if prologue != 0 else None
       if level == "dot":
-        value = T.dot((a, b), C, acc=prior)
+        value = T.dot(a, b, acc=prior)
       else:
-        value = T.library.matmul((a, b), C, acc=prior)
+        value = T.matmul(a, b, acc=prior)
       if epilogue != 0:
-        value = T.cast(value, "float32")
+        value = T.cast(value, T.float32)
         if epilogue == 1:
           value = T.max(value, 0)
         elif epilogue == 2:
@@ -124,7 +124,7 @@ def templates(m, n, k, mode, kind, pipeline, level, b_layout="col"):
           value = value * 0.5
         else:
           value = value / (1 + T.exp(-value))
-        T.store(C, value)
+      T.store(C, value)
       T.compiler_fence()
 
   NativeA, NativeB = T.DType(getattr(vecops, na)), T.DType(getattr(vecops, nb))

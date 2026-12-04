@@ -8,6 +8,34 @@ this is scheduling composition, not algebraic expression fusion.
 """
 from functools import lru_cache
 
+from ._torch_effects import constant_initializer, effects, schema_key
+
+
+_BINARY = {
+    ('aten::' + name + suffix, overload): opcode
+    for name, opcode in (('add', 1), ('sub', 2), ('mul', 3), ('div', 4), ('true_divide', 4))
+    for suffix, overloads in (('', ('Tensor', 'Scalar', 'out', 'Scalar_out')),
+                              ('_', ('Tensor', 'Scalar')))
+    for overload in overloads
+}
+_UNARY = {
+    ('aten::' + name, overload): opcode
+    for name, overload, opcode in (
+        ('relu', '', 5), ('relu_', '', 5), ('relu', 'out', 5),
+        ('neg', '', 6), ('neg_', '', 6), ('neg', 'out', 6),
+        ('pow', 'Tensor_Scalar', 21), ('pow_', 'Scalar', 21), ('pow', 'Tensor_Scalar_out', 21),
+        ('sqrt', '', 22), ('sqrt_', '', 22), ('sqrt', 'out', 22),
+    )
+}
+_COPY = {('aten::' + name, overload) for name, overload in (
+    ('_to_copy', ''), ('clone', ''), ('contiguous', ''),
+    ('_to_copy', 'out'), ('clone', 'out'),
+    ('to', 'dtype'), ('to', 'device'), ('to', 'dtype_layout'),
+)}
+_COPY_FROM = {('aten::copy_', ''), ('aten::copy_', 'Tensor'), ('aten::copy', ''), ('aten::copy', 'out')}
+_FILL_SCALAR = {('aten::fill_', 'Scalar'), ('aten::fill', 'Scalar'), ('aten::fill', 'Scalar_out')}
+_FILL_TENSOR = {('aten::fill_', 'Tensor'), ('aten::fill', 'Tensor'), ('aten::fill', 'Tensor_out')}
+
 
 def contiguous_layout(shape, strides):
   expected = 1
@@ -73,7 +101,7 @@ def _factory(operation, a_shape, a_strides, a_dtype, b_shape, b_strides, b_dtype
 
 def select(schema, arguments, result, metadata):
   """Return (opcode, lhs-ref, rhs-ref, alpha) or None for unsupported semantics."""
-  name, overload = schema.name, schema.overload_name
+  key = schema_key(schema)
   floating = {'torch.float32', 'torch.bfloat16', 'torch.float16'}
   def broadcast_bool(ref):
     if not hasattr(ref, 'id'):
@@ -86,53 +114,54 @@ def select(schema, arguments, result, metadata):
     m = metadata(ref)
     return m.dtype in floating or (
         m.dtype == 'torch.float64' and not m.shape and metadata(result).dtype == 'torch.float32')
-  if name == 'aten::fill_' and len(arguments) == 2 and type(arguments[1]) in (int, float):
+  fill = constant_initializer(schema, arguments)
+  fill_shape = result
+  if key in _FILL_SCALAR:
+    fill, fill_shape = arguments[1], arguments[0]
+  elif key == ('aten::zero_', ''):
+    fill, fill_shape = 0, arguments[0]
+  if type(fill) in (int, float):
     # The scalar ABI is FP64. Avoid double rounding of large integer fills
     # whose direct int64->float32 conversion differs from int64->FP64->FP32.
-    if type(arguments[1]) is int and abs(arguments[1]) > (1 << 53):
+    if type(fill) is int and abs(fill) > (1 << 53):
       return None
-    return 20, arguments[0], arguments[0], float(arguments[1])
-  if name == 'aten::pow' and overload == 'Tensor_Scalar' and arguments[1] == 2:
-    return 21, arguments[0], arguments[0], 0.
-  if name == 'aten::sqrt' and not metadata(arguments[0]).shape:
-    return 22, arguments[0], arguments[0], 0.
-  if name == 'aten::copy_':
+    return 20, fill_shape, fill_shape, float(fill)
+  if key in _FILL_TENSOR:
+    a, b = arguments[:2]
+    if hasattr(b, 'id') and not metadata(b).shape and metadata(b).dtype in floating:
+      return 23, a, b, 0.
+    return None
+  if key in _COPY_FROM:
     a = arguments[1]
     if hasattr(a, 'id') and (operand(a) or broadcast_bool(a)):
       return 0, a, a, 0.
     return None
-  if name in {'aten::add_', 'aten::sub_', 'aten::mul_', 'aten::div_'}:
-    name = name[:-1]
-  if name in {'aten::_to_copy', 'aten::clone', 'aten::contiguous'} or (
-      name == 'aten::to' and overload in {'dtype', 'device', 'dtype_layout'}):
+  if key in _COPY:
     a = arguments[0]
-    # Only plain floating conversions/copies. Layout/device/pinning semantics
-    # are guarded by capture and by the output metadata below.
-    if (operand(a) or broadcast_bool(a)) and a.id != result.id:
+    contract = effects(schema)
+    pinned = 'pin_memory' in contract.options and arguments[contract.options.index('pin_memory')]
+    if not pinned and (operand(a) or broadcast_bool(a)) and a.id != result.id:
       return 0, a, a, 0.
-  if name in {'aten::relu', 'aten::neg'}:
+  if opcode := _UNARY.get(key):
     a = arguments[0]
-    if metadata(a).dtype in floating:
-      return (5 if name == 'aten::relu' else 6), a, a, 0.
-  binary = overload in {'Tensor', 'Scalar'} or (name == 'aten::add' and overload == 'out')
-  if name in {'aten::add', 'aten::sub', 'aten::mul', 'aten::div'} and binary:
+    m = metadata(a)
+    if (m.dtype in floating and (opcode != 21 or arguments[1] == 2)
+        and (opcode != 22 or not m.shape)):
+      return opcode, a, a, 0.
+  if code := _BINARY.get(key):
     a, b = arguments[:2]
     if not hasattr(a, 'id') or not (operand(a) or
-                                  (name == 'aten::mul' and broadcast_bool(a))):
+                                  (code == 3 and broadcast_bool(a))):
       return None
-    code = {'aten::add': 1, 'aten::sub': 2, 'aten::mul': 3, 'aten::div': 4}[name]
+    alpha = arguments[2] if code in (1, 2) else 1.
+    if type(alpha) not in (int, float):
+      return None
     if hasattr(b, 'id'):
-      if not (operand(b) or (name == 'aten::mul' and broadcast_bool(b))):
-        return None
-      alpha = arguments[2] if len(arguments) > 2 else 1.
-      if type(alpha) not in (int, float):
+      if not (operand(b) or (code == 3 and broadcast_bool(b))):
         return None
       return code, a, b, float(alpha)
-    if type(b) in (int, float):
-      alpha = arguments[2] if len(arguments) > 2 else 1.
-      if type(alpha) not in (int, float):
-        return None
-      # Scalar addition/subtraction can absorb alpha without changing an
-      # intermediate Tensor rounding boundary.
-      return code + 10, a, a, float(b * alpha if code in (1, 2) else b)
+    # Wrapped scalars are converted to the arithmetic dtype before applying
+    # alpha. This single-scalar kernel cannot encode both operands.
+    if type(b) in (int, float) and alpha == 1 and (type(b) is float or abs(b) <= (1 << 53)):
+      return code + 10, a, a, float(b)
   return None

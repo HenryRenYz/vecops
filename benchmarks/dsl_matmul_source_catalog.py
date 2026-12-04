@@ -13,7 +13,7 @@ records serial versus shared-B folding; it is not a native T.grid claim.
 "raw" describes the supplied input layout, not a ban on the public C++
 operator's internal automatic packing. In particular, unbounded Dynamic SME
 inputs may be packed by the C++ reference inside the timed call. Native T.dot
-prepares instruction-required layouts; T.library.matmul additionally selects
+prepares instruction-required layouts; T.matmul additionally selects
 cache phases and optional dense caches. Raw dot versus public Matmul ratios
 therefore need separate algorithm/path interpretation.
 
@@ -190,18 +190,18 @@ def source_templates(scenario, *, blocks=(None, None, None)):
     BT = T.Tensor((Batch, K, N), (0 if scenario.shared_b else K * N, *bstride), bd)
     CT = T.Tensor((Batch, M, N), (M * N, *cstride), cd, access="output")
     DT = T.Tensor((Batch, DM, N), (0 if scenario.shared_prior else DM * N, N, 1), dd)
-    RT = T.Tensor((Batch, M, 1), (0 if scenario.shared_a else M, 1, 1), "float32")
+    RT = T.Tensor((Batch, M, 1), (0 if scenario.shared_a else M, 1, 1), T.float32)
   else:
     AT, BT, CT = (
       T.Tensor((M, K), astride, ad),
       T.Tensor((K, N), bstride, bd),
       T.Tensor((M, N), cstride, cd, access="output"),
     )
-    DT, RT = T.Tensor((DM, N), dtype=dd), T.Tensor((M, 1), dtype="float32")
+    DT, RT = T.Tensor((DM, N), dtype=dd), T.Tensor((M, 1), dtype=T.float32)
   APT, BPT = T.Tensor((PSA,), dtype=na, access="inout"), T.Tensor((PSB,), dtype=nb, access="inout")
   pa, pb, online = scenario.pack_a, scenario.pack_b, scenario.online
   batched, flatten, flat_prior = scenario.batched, scenario.flatten_batch, scenario.shared_prior
-  level, swap, prior = scenario.level, T.Const(scenario.swap), scenario.has_prior
+  level, prior = scenario.level, scenario.has_prior
   # Original benchmark vectors remain mutable even when passed to tensor::input.
   # Preserve the DSL's read-only prior and give only the C++ adapter the source
   # benchmark's pointer qualification. Ordinary compute only reads this prior;
@@ -233,15 +233,15 @@ def source_templates(scenario, *, blocks=(None, None, None)):
   @T.func
   def input_a(A, RQ, Z):
     if ia == "RuntimePerRowAsymmetricQuantize":
-      return T.cast(T.load(A, dtype="float32") * T.load(RQ) + T.load(Z, dtype="float32"), na)
+      return T.cast(T.load(A, dtype=T.float32) * T.load(RQ) + T.load(Z, dtype=T.float32), na)
     elif qa:
-      return T.cast(T.load(A, dtype="float32") * 4 + azp, na)
+      return T.cast(T.load(A, dtype=T.float32) * 4 + azp, na)
     return T.load(A, dtype=na)
 
   @T.func
   def input_b(B):
     if qb:
-      return T.cast(T.load(B, dtype="float32") * 4 + bzp, nb)
+      return T.cast(T.load(B, dtype=T.float32) * 4 + bzp, nb)
     return T.load(B, dtype=nb)
 
   @T.func
@@ -252,7 +252,7 @@ def source_templates(scenario, *, blocks=(None, None, None)):
       matrix_b = B[0] if batched else B
       if compensated_pack:
         destination = D[0] if batched else D
-        sidecar = T.alloc((matrix_b.shape[1],), dtype="int32")
+        sidecar = T.alloc((matrix_b.shape[1],), dtype=T.int32)
         zero_point = T.element_at(T.load(Z), (0, 0)) if ia == "RuntimePerRowAsymmetricQuantize" else 3
         T.library.pack_b_compensated(input_b(matrix_b), BP, sidecar, zero_point=zero_point, format=format_)
         T.store(destination, T.broadcast_to(T.load(sidecar), destination.shape))
@@ -261,15 +261,15 @@ def source_templates(scenario, *, blocks=(None, None, None)):
 
   @T.func
   def compute(A, B, C, D, S, SC, SQ, RQ, RD, W, Z, AP, BP):
-    a = T.packed(AP, (A.shape[0], A.shape[1]), side="A", format=format_) if pa else input_a(A, RQ, Z)
-    b = T.packed(BP, (B.shape[0], B.shape[1]), side="B", format=format_) if pb else input_b(B)
+    a = T.packed_view(AP, (A.shape[0], A.shape[1]), side="A", format=format_) if pa else input_a(A, RQ, Z)
+    b = T.packed_view(BP, (B.shape[0], B.shape[1]), side="B", format=format_) if pb else input_b(B)
     initial = T.load(D, dtype=acc) if prior else None
     if level == "dot":
-      result = T.dot((a, b), C, acc=initial, acc_dtype=acc)
+      result = T.dot(a, b, acc=initial, acc_dtype=acc)
     else:
-      result = T.library.matmul((a, b), C, acc=initial, acc_dtype=acc, swap=swap, BM=BM, BN=BN, BK=BK)
+      result = T.matmul(a, b, acc=initial, acc_dtype=acc, BM=BM, BN=BN, BK=BK)
     if float_epilogue:
-      result = T.cast(result, "float32")
+      result = T.cast(result, T.float32)
     if relu_epilogue:
       result = T.max(result, 0)
     if out == "Sigmoid":
@@ -293,7 +293,7 @@ def source_templates(scenario, *, blocks=(None, None, None)):
     elif column_epilogue:
       result = result * T.load(SQ)
       if out == "BiasPerColumnRequantizeU8":
-        result = result + T.load(Z, dtype="float32")
+        result = result + T.load(Z, dtype=T.float32)
     elif out == "RuntimePerRowColumnDequantize":
       result = result * T.load(RD) * T.load(W)
     T.store(C, result)
@@ -307,11 +307,11 @@ def source_templates(scenario, *, blocks=(None, None, None)):
       D: DT,
       S: T.Tensor((1, 1), dtype=acc),
       SC: T.Tensor((1, N), dtype=acc),
-      SQ: T.Tensor((1, N), dtype="float32"),
+      SQ: T.Tensor((1, N), dtype=T.float32),
       RQ: RT,
       RD: RT,
-      W: T.Tensor((1, N), dtype="float32"),
-      Z: T.Tensor((1, 1), dtype="int32"),
+      W: T.Tensor((1, N), dtype=T.float32),
+      Z: T.Tensor((1, 1), dtype=T.int32),
       AP: APT,
       BP: BPT,
       repeat: int,
@@ -354,11 +354,11 @@ def source_templates(scenario, *, blocks=(None, None, None)):
       D: CPPDT,
       S: T.Tensor((1, 1), dtype=acc),
       SC: T.Tensor((1, N), dtype=acc),
-      SQ: T.Tensor((1, N), dtype="float32"),
+      SQ: T.Tensor((1, N), dtype=T.float32),
       RQ: RT,
       RD: RT,
-      W: T.Tensor((1, N), dtype="float32"),
-      Z: T.Tensor((1, 1), dtype="int32"),
+      W: T.Tensor((1, N), dtype=T.float32),
+      Z: T.Tensor((1, 1), dtype=T.int32),
       AP: APT,
       BP: BPT,
       repeat: int,
@@ -713,9 +713,11 @@ def main(argv=None):
             key = scenario.compilation_key
             if key not in cache:
               pair, packing = source_templates(scenario)
+              dsl_options = options if scenario.swap else {**options, "cpu_matmul_orientation": "none"}
               pairs = [
                 tuple(
-                  T.compile(t, compiler=compiler, pass_options=options if i == 0 else None) for i, t in enumerate(pair)
+                  T.compile(t, compiler=compiler, pass_options=dsl_options if i == 0 else None)
+                  for i, t in enumerate(pair)
                 )
               ]
               if packing:

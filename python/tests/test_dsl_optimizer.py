@@ -21,7 +21,7 @@ def kernel(statements):
 
 
 def view(name="C"):
-  return I.View(name, "int64", (), (), I.literal(0))
+  return I.View(name, T.int64, (), (), I.literal(0))
 
 
 def test_explicit_repeated_invocations_and_option_analysis_isolation():
@@ -134,7 +134,7 @@ def test_nested_stage_groups_preserve_analyses_inside_their_scope():
 def test_cleanup_prunes_dead_arms_without_evaluating_invalid_arithmetic():
   from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
 
-  invalid = I.Expr(I.ScalarType("int64"), "floordiv", (I.literal(1), I.literal(0)))
+  invalid = I.Expr(I.ScalarType(T.int64), "floordiv", (I.literal(1), I.literal(0)))
   ir = kernel(
     [
       I.If(
@@ -154,9 +154,9 @@ def test_cleanup_prunes_dead_arms_without_evaluating_invalid_arithmetic():
 def test_cleanup_preserves_float_rounding_and_signed_zero_operations():
   from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
 
-  value = I.Expr(I.ScalarType("float32"), "raw", data="x")
-  expression = I.Expr(value.type, "add", (value, I.literal(0.0, "float32")))
-  ir = kernel([I.Store(I.View("C", "float32", (), (), I.literal(0)), expression)])
+  value = I.Expr(I.ScalarType(T.float32), "raw", data="x")
+  expression = I.Expr(value.type, "add", (value, I.literal(0.0, T.float32)))
+  ir = kernel([I.Store(I.View("C", T.float32, (), (), I.literal(0)), expression)])
   simplify_ir(ir, context())
   assert ir.body.statements[0].value is expression
 
@@ -164,9 +164,9 @@ def test_cleanup_preserves_float_rounding_and_signed_zero_operations():
 def test_dce_keeps_history_and_traps_but_removes_unused_provenance():
   from vecops.language._compiler.passes.kernel.cleanup import dead_code_elimination
 
-  old = I.Expr(I.ScalarType("int64"), "load", data=view("A"))
-  unused = I.Expr(I.ScalarType("int64"), "load", data=view("B"))
-  trap = I.Expr(I.ScalarType("int64"), "checked_shape", (I.literal(-1),))
+  old = I.Expr(I.ScalarType(T.int64), "load", data=view("A"))
+  unused = I.Expr(I.ScalarType(T.int64), "load", data=view("B"))
+  trap = I.Expr(I.ScalarType(T.int64), "checked_shape", (I.literal(-1),))
   ir = kernel(
     [
       I.BindTile(old),
@@ -185,7 +185,7 @@ def test_dce_keeps_history_and_traps_but_removes_unused_provenance():
 
 def test_unknown_operation_is_not_discardable_or_speculatable():
   effects = ValueEffects(snapshot())
-  value = I.Expr(I.ScalarType("int64"), "optimizer-unknown")
+  value = I.Expr(I.ScalarType(T.int64), "optimizer-unknown")
   assert not effects.discardable(value)
   assert not effects.speculatable(value)
   with pytest.raises(ValueError, match="nontrapping"):
@@ -201,8 +201,8 @@ def test_unknown_operation_is_not_discardable_or_speculatable():
 def test_licm_moves_total_metadata_but_keeps_reads_checks_and_carried_values():
   from vecops.language._compiler.passes.kernel.motion import loop_invariant_code_motion
 
-  n = I.Expr(I.ScalarType("int32"), "raw", data="n")
-  invariant = I.Expr(I.ScalarType("int64"), "mul", (n, I.literal(2)))
+  n = I.Expr(I.ScalarType(T.int32), "raw", data="n")
+  invariant = I.Expr(I.ScalarType(T.int64), "mul", (n, I.literal(2)))
   i = I.Expr(n.type, "local", data="i")
   loop = I.For(
     "i",
@@ -227,9 +227,9 @@ def test_licm_moves_total_metadata_but_keeps_reads_checks_and_carried_values():
 def test_unswitch_does_not_drop_trapping_loop_bounds():
   from vecops.language._compiler.passes.kernel.motion import loop_unswitching
 
-  flag = I.Expr(I.ScalarType("bool"), "raw", data="flag")
+  flag = I.Expr(I.ScalarType(T.bool_), "raw", data="flag")
   branch = I.If(flag, I.Block([I.Store(view(), I.literal(1))]), I.Block())
-  stop = I.Expr(I.ScalarType("int64"), "checked_shape", (I.literal(-1),))
+  stop = I.Expr(I.ScalarType(T.int64), "checked_shape", (I.literal(-1),))
   ir = kernel([I.For("i", I.literal(0), stop, I.literal(1), I.Block([branch]))])
   assert not loop_unswitching(ir, context("kernel-loop")).changed
   ir.body.statements[0] = I.For("i", I.literal(0), I.literal(3), I.literal(1), I.Block([branch]))
@@ -240,22 +240,22 @@ def test_unswitch_does_not_drop_trapping_loop_bounds():
 def test_verifier_rejects_bad_state_and_vector_dependencies():
   from vecops.language._compiler.ir import vector as V
 
-  state = I.TileState("state", I.TileType("float32", (I.literal(4),)))
-  invalid = I.Expr(I.TileType("float64", state.type.shape), "fill", (I.literal(0),))
+  state = I.TileState("state", I.TileType(T.float32, (I.literal(4),)))
+  invalid = I.Expr(I.TileType(T.float64, state.type.shape), "fill", (I.literal(0),))
   with pytest.raises(IRVerificationError, match="dtype"):
     verify_kernel(kernel([I.DeclareState(state, invalid)]))
-  typ = I.VectorType("float32", state.type.shape)
+  typ = I.VectorType(T.float32, state.type.shape)
   value = I.Expr(typ, "fill", (I.literal(0),))
-  region = V.VectorRegion(state.type.shape, "float32", 1, (value,), [V.VectorOp(0, value, (0,), typ)], (0,))
+  region = V.VectorRegion(state.type.shape, T.float32, 1, (value,), [V.VectorOp(0, value, (0,), typ)], (0,))
   with pytest.raises(IRVerificationError, match="precede"):
     verify_vector(region)
-  invalid_index = I.Expr(I.TileType("int64", (I.literal(5),)), "arange", (I.literal(0),), 1)
+  invalid_index = I.Expr(I.TileType(T.int64, (I.literal(5),)), "arange", (I.literal(0),), 1)
   with pytest.raises(IRVerificationError, match="axis"):
     verify_kernel(kernel([I.Store(view(), invalid_index)]))
 
 
 def test_terminal_verifier_separates_lazy_capture_history_from_execution():
-  product = I.Expr(I.TileType("int64", (I.literal(1),)), "dot")
+  product = I.Expr(I.TileType(T.int64, (I.literal(1),)), "dot")
   bound = I.BindTile(product)
   original = kernel([bound])
   assert verify_kernel(original, terminal=True) is original
@@ -264,7 +264,7 @@ def test_terminal_verifier_separates_lazy_capture_history_from_execution():
   # legal merely because the ownership walk first encounters its lazy binding.
   with pytest.raises(IRVerificationError, match="unlowered dot"):
     verify_kernel(kernel([bound, I.Store(view(), product)]), terminal=True)
-  invalid = I.Expr(I.TileType("int64", (I.literal(1),)), "arange", (I.literal(0),), 1)
+  invalid = I.Expr(I.TileType(T.int64, (I.literal(1),)), "arange", (I.literal(0),), 1)
   with pytest.raises(IRVerificationError, match="axis"):
     verify_kernel(kernel([I.BindTile(invalid)]), terminal=True)
 
@@ -282,7 +282,7 @@ def test_default_pipeline_exposes_repeated_cleanup_and_explicit_empty_is_empty()
 def test_integer_range_analysis_does_not_assume_overflow_is_impossible(dtype):
   from vecops.language._compiler.analysis.facts import IntegerFacts, ValueFacts
 
-  x = I.Expr(I.ScalarType(dtype), "raw", data="x")
+  x = I.Expr(I.ScalarType(T.DType(dtype)), "raw", data="x")
   one = I.Expr(x.type, "literal", data=1)
   result = ValueFacts().infer(I.Expr(x.type, "add", (x, one)))
   assert result is None
@@ -302,18 +302,18 @@ def test_effects_include_immediate_owned_metadata_expressions(payload):
   definitions["optimizer-owned"] = OpDef("optimizer-owned", "metadata", may_trap=False, speculatable=True)
   catalog = OperationCatalog(definitions, "optimizer-owned-effects")
   if payload == "load":
-    value = I.Expr(I.ScalarType("int64"), "load", data=view("A"))
+    value = I.Expr(I.ScalarType(T.int64), "load", data=view("A"))
   elif payload == "trap":
-    value = I.Expr(I.ScalarType("int64"), "broadcast_dim", (I.literal(2), I.literal(3)))
+    value = I.Expr(I.ScalarType(T.int64), "broadcast_dim", (I.literal(2), I.literal(3)))
   elif payload == "state":
-    value = I.Expr(I.ScalarType("int64"), "state_ref", data="state")
+    value = I.Expr(I.ScalarType(T.int64), "state_ref", data="state")
   else:
-    value = I.Expr(I.ScalarType("int64"), "optimizer-unknown")
-  wrapped = I.Expr(I.ScalarType("int64"), "optimizer-owned", data={"metadata": (value,)})
+    value = I.Expr(I.ScalarType(T.int64), "optimizer-unknown")
+  wrapped = I.Expr(I.ScalarType(T.int64), "optimizer-owned", data={"metadata": (value,)})
   effects = ValueEffects(catalog)
   assert not effects.discardable(wrapped)
   assert not effects.speculatable(wrapped)
-  shaped = I.Expr(I.TileType("int64", (value,)), "fill", (I.literal(0),))
+  shaped = I.Expr(I.TileType(T.int64, (value,)), "fill", (I.literal(0),))
   assert not effects.discardable(shaped), "type-owned evaluation must retain its effects too"
 
 
@@ -344,14 +344,14 @@ def test_owned_statement_metadata_is_an_effect_barrier_for_dce(payload):
     "row-map": I.RowMap(I.literal(0), I.Block([store]), I.literal(7)),
     "unknown-node": UnknownMetadata(I.literal(7)),
     "descriptor-subclass": ExtendedView("C", "int64", (), (), I.literal(0), body=I.Block([store])),
-    "state-subclass": ExtendedState("carry", I.TileType("int64", (I.literal(4),)), body=I.Block([store])),
+    "state-subclass": ExtendedState("carry", I.TileType(T.int64, (I.literal(4),)), body=I.Block([store])),
   }[payload]
   definition = OpDef("optimizer-owned-statement", "metadata", may_trap=False, speculatable=True)
   register_operation(definition)
   try:
     # Internal extension metadata is legal IR; no existing builtin miscompile
     # is asserted. The pure wrapper cannot hide an owned statement's effects.
-    wrapped = I.Expr(I.ScalarType("int64"), definition.name, data=data)
+    wrapped = I.Expr(I.ScalarType(T.int64), definition.name, data=data)
     ir = verify_kernel(kernel([I.Assign("unused", wrapped)]))
     ctx = context()
     effects = ValueEffects(ctx.environment.operations)
@@ -377,15 +377,15 @@ def test_owned_value_descriptors_keep_precise_effect_dependencies(descriptor):
   extent = I.literal(4)
   fold = AxisFold((extent,), 0, ("sum",), 2)
   data = {
-    "scalar": I.ScalarType("int64"),
-    "tile": I.TileType("int64", (extent,)),
-    "vector": I.VectorType("int64", (extent,)),
+    "scalar": I.ScalarType(T.int64),
+    "tile": I.TileType(T.int64, (extent,)),
+    "vector": I.VectorType(T.int64, (extent,)),
     "tag": I.VectorTag(N=4),
-    "view": I.View("A", "int64", (extent,), (I.literal(1),), I.literal(0)),
+    "view": I.View("A", T.int64, (extent,), (I.literal(1),), I.literal(0)),
     "region": I.ViewRegion((extent,), (I.literal(1),), (I.literal(0),), (extent,), (1,), (0,), (False,)),
     "packed": I.PackedView(view("A"), (extent,), "a", "dense"),
     "dot": I.DotOptions(),
-    "tile-state": I.TileState("carry", I.TileType("int64", (extent,))),
+    "tile-state": I.TileState("carry", I.TileType(T.int64, (extent,))),
     "domain": IterationDomain((extent,)),
     "schedule": LoopSchedule(),
     "reducer": ReductionSpec("sum", "int64"),
@@ -395,7 +395,7 @@ def test_owned_value_descriptors_keep_precise_effect_dependencies(descriptor):
   definitions = dict(snapshot().definitions)
   definitions["optimizer-value-descriptor"] = OpDef("optimizer-value-descriptor", "metadata", may_trap=False, speculatable=True)
   catalog = OperationCatalog(definitions, "optimizer-value-descriptors")
-  wrapped = I.Expr(I.ScalarType("int64"), "optimizer-value-descriptor", data=data)
+  wrapped = I.Expr(I.ScalarType(T.int64), "optimizer-value-descriptor", data=data)
   effects = ValueEffects(catalog)
   assert effects.owned_expressions(wrapped) is not None
   assert effects.discardable(wrapped)
@@ -410,8 +410,8 @@ def test_owned_value_descriptors_keep_precise_effect_dependencies(descriptor):
 
 @pytest.mark.parametrize("shape_trap", [False, True])
 def test_tile_state_descriptor_preserves_state_read_and_shape_effects(shape_trap):
-  extent = I.Expr(I.ScalarType("int64"), "broadcast_dim", (I.literal(2), I.literal(3))) if shape_trap else I.literal(4)
-  typ = I.TileType("int64", (extent,))
+  extent = I.Expr(I.ScalarType(T.int64), "broadcast_dim", (I.literal(2), I.literal(3))) if shape_trap else I.literal(4)
+  typ = I.TileType(T.int64, (extent,))
   state = I.TileState("carry", typ)
   read = I.Expr(typ, "state_ref", data=state)
   effects = ValueEffects(snapshot())
@@ -421,14 +421,14 @@ def test_tile_state_descriptor_preserves_state_read_and_shape_effects(shape_trap
   if shape_trap:
     # Even a pure scalar shell must retain a shape check owned by the state
     # descriptor. Merely allowing its class does not mark all contents pure.
-    shell = I.Expr(I.ScalarType("int64"), "identity", (I.literal(7),), data=state)
+    shell = I.Expr(I.ScalarType(T.int64), "identity", (I.literal(7),), data=state)
     assert not effects.discardable(shell)
     assert not effects.speculatable(shell)
 
 
 @pytest.mark.parametrize("kind", ["data", "args", "container"])
 def test_owned_metadata_and_expression_cycles_are_conservatively_unsafe(kind):
-  value = I.Expr(I.ScalarType("int64"), "identity", (I.literal(1),))
+  value = I.Expr(I.ScalarType(T.int64), "identity", (I.literal(1),))
   if kind == "container":
     data = []
     data.append(data)
@@ -469,7 +469,7 @@ def test_owned_metadata_diamonds_are_memoized_without_transitive_expression_scan
 
 @pytest.mark.parametrize("divisor", [128, 256, 511])
 def test_narrow_typed_division_cannot_claim_positive_divisor_after_narrowing(divisor):
-  expression = I.Expr(I.ScalarType("int8"), "floordiv", (I.literal(-128, "int8"), I.literal(divisor)))
+  expression = I.Expr(I.ScalarType(T.int8), "floordiv", (I.literal(-128, T.int8), I.literal(divisor)))
   assert not ValueEffects(snapshot()).speculatable(expression)
 
 
@@ -481,7 +481,7 @@ def test_validated_dynamic_extents_share_range_and_alignment_facts():
   N = T.dynamic(lower=0, upper=4096, alignment=16)
 
   @T.template
-  def example(A: T.Tensor((N,), dtype="float32"), C: T.Tensor((1,), dtype="int64", access="output")):
+  def example(A: T.Tensor((N,), dtype=T.float32), C: T.Tensor((1,), dtype=T.int64, access="output")):
     T.store(C[0], N % 16)
 
   ir = lower(example.ir)
@@ -491,7 +491,7 @@ def test_validated_dynamic_extents_share_range_and_alignment_facts():
   assert propagate_value_facts(ir, context()).changed
   assert I.constant(ir.body.statements[-1].value) == 0
   # The same algebraic conclusion cannot discard an actual memory read.
-  read = I.Expr(I.ScalarType("int64"), "load", data=view("A"))
+  read = I.Expr(I.ScalarType(T.int64), "load", data=view("A"))
   expression = I.Expr(read.type, "mod", (read, I.literal(1)))
   ir = kernel([I.Store(view(), expression)])
   assert not propagate_value_facts(ir, context()).changed
@@ -512,14 +512,14 @@ def test_expression_keys_preserve_float_payloads_and_shared_shape_dags():
   size = I.literal(1)
   for _ in range(60):
     size = I.Expr(size.type, "add", (size, size))
-  keys.type(I.TileType("float32", (size,)))
+  keys.type(I.TileType(T.float32, (size,)))
   assert len(keys.metadata) == 61
 
 
 def test_integer_motion_does_not_introduce_overflow_on_an_empty_path():
   from vecops.language._compiler.passes.kernel.motion import loop_invariant_code_motion
 
-  n = I.Expr(I.ScalarType("int64"), "raw", data="n")
+  n = I.Expr(I.ScalarType(T.int64), "raw", data="n")
   overflowing = I.Expr(n.type, "mul", (n, I.literal(2)))
   loop = I.For("i", I.literal(0), I.literal(0), I.literal(1), I.Block([I.Assign("value", overflowing)]))
   ir = kernel([loop])
@@ -531,7 +531,7 @@ def test_integer_motion_does_not_introduce_overflow_on_an_empty_path():
 def test_licm_keeps_per_iteration_scalar_reinitialization():
   from vecops.language._compiler.passes.kernel.motion import loop_invariant_code_motion
 
-  x = I.Expr(I.ScalarType("int64"), "local", data="x")
+  x = I.Expr(I.ScalarType(T.int64), "local", data="x")
   loop = I.For(
     "i",
     I.literal(0),
@@ -556,7 +556,7 @@ def test_native_licm_reinitializes_mutated_loop_local_on_each_iteration(tmp_path
   from dsl_test_utils import make_compiler
 
   @T.template
-  def example(C: T.Tensor((3,), dtype="int64", access="output"), seed: int):
+  def example(C: T.Tensor((3,), dtype=T.int64, access="output"), seed: int):
     for row in T.serial(3, unroll=1):
       value = seed
       value = value + 1
@@ -597,12 +597,12 @@ def test_native_scalar_broadcast_projection_keeps_dynamic_singleton_and_capture(
 
   @T.template
   def example(
-    A: T.Tensor((rows, 1), (stride0, stride1), "float64", access="inout"),
-    C: T.Tensor((17,), dtype="float32", access="output"),
+    A: T.Tensor((rows, 1), (stride0, stride1), T.float64, access="inout"),
+    C: T.Tensor((17,), dtype=T.float32, access="output"),
   ):
-    initial = T.broadcast_to(T.cast(T.load(A), "float32"), (17, 1))
+    initial = T.broadcast_to(T.cast(T.load(A), T.float32), (17, 1))
     if historical:
-      T.store(A, T.full(A.shape, 99, dtype="float64"))
+      T.store(A, T.full(A.shape, 99, dtype=T.float64))
     for row in T.serial(17, unroll=1):
       T.store(C[row], T.element_at(initial, (row, 0)))
 
@@ -620,7 +620,7 @@ def test_native_scalar_broadcast_projection_keeps_dynamic_singleton_and_capture(
 def test_cse_does_not_equate_reads_across_mutable_scalar_versions():
   from vecops.language._compiler.passes.kernel.canonicalize import expression_cse
 
-  typ = I.ScalarType("int64")
+  typ = I.ScalarType(T.int64)
   first = I.Expr(typ, "add", (I.Expr(typ, "local", data="x"), I.literal(1)))
   second = I.Expr(typ, "add", (I.Expr(typ, "local", data="x"), I.literal(1)))
   ir = kernel(
@@ -652,7 +652,7 @@ def test_effect_proofs_survive_rewriting_and_object_collection():
   # identity-keyed proof owns its subject for the whole analysis lifetime.
   assert reference() is not None
   for ordinal in range(64):
-    unknown = I.Expr(I.ScalarType("int64"), "unknown-effect-probe", data=ordinal)
+    unknown = I.Expr(I.ScalarType(T.int64), "unknown-effect-probe", data=ordinal)
     assert not effects.discardable(unknown)
     assert not effects.speculatable(unknown)
   del effects
@@ -665,7 +665,7 @@ def test_cleanup_identity_requires_distinct_read_effects_to_be_discardable(same_
   from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
 
   source = view("A")
-  original = I.Expr(I.ScalarType("int64"), "load", data=source)
+  original = I.Expr(I.ScalarType(T.int64), "load", data=source)
   current = original if same_capture else I.Expr(original.type, "load", data=source)
   value = I.Expr(original.type, "min", (original, current))
   ir = kernel([I.BindTile(original), I.Store(source, I.literal(0)), I.Store(view("C"), value)])
@@ -683,8 +683,8 @@ def test_dead_private_store_requires_exact_overwrite_and_no_observer(barrier):
 
   from vecops.language._compiler.passes.kernel.cleanup import dead_store_elimination
 
-  owned = I.View("temporary", "int64", (I.literal(4),), (I.literal(1),), I.literal(0), owned=True)
-  zero = I.Expr(I.TileType("int64", owned.shape), "fill", (I.literal(0),))
+  owned = I.View("temporary", T.int64, (I.literal(4),), (I.literal(1),), I.literal(0), owned=True)
+  zero = I.Expr(I.TileType(T.int64, owned.shape), "fill", (I.literal(0),))
   one = I.Expr(zero.type, "fill", (I.literal(1),))
   initial = I.Store(owned, zero)
   final = I.Store(owned, one)
@@ -711,7 +711,7 @@ def test_native_cleanup_preserves_index_coordinate_maps(tmp_path, mode, shape):
   from dsl_test_utils import make_compiler
 
   @T.template
-  def coordinates(C: T.Tensor(shape, dtype="int64", access="output")):
+  def coordinates(C: T.Tensor(shape, dtype=T.int64, access="output")):
     indices = T.indices((3, 5), axis=1)
     if mode == "row":
       T.store(C, indices[1, :])
@@ -734,7 +734,7 @@ def test_dce_removes_dead_pure_updates_with_their_declaration(nested):
 
   update = I.Assign("temporary", I.literal(64), declare=False)
   body = I.Block([update])
-  statement = I.If(I.Expr(I.ScalarType("bool"), "raw", data="mode"), body, I.Block([])) if nested else update
+  statement = I.If(I.Expr(I.ScalarType(T.bool_), "raw", data="mode"), body, I.Block([])) if nested else update
   ir = kernel([I.Assign("temporary", I.literal(0)), statement])
   result = dead_code_elimination(ir, context())
   assert result.changed
@@ -746,10 +746,10 @@ def test_dce_removes_dead_pure_updates_with_their_declaration(nested):
 def test_dce_keeps_declaration_required_by_unread_trapping_update():
   from vecops.language._compiler.passes.kernel.cleanup import dead_code_elimination
 
-  denominator = I.Expr(I.ScalarType("int64"), "raw", data="denominator")
+  denominator = I.Expr(I.ScalarType(T.int64), "raw", data="denominator")
   update = I.Assign("temporary", I.binary("floordiv", I.literal(1), denominator), declare=False)
   declaration = I.Assign("temporary", I.literal(0))
-  ir = kernel([declaration, I.If(I.Expr(I.ScalarType("bool"), "raw", data="mode"), I.Block([update]), I.Block([]))])
+  ir = kernel([declaration, I.If(I.Expr(I.ScalarType(T.bool_), "raw", data="mode"), I.Block([update]), I.Block([]))])
   result = dead_code_elimination(ir, context())
   assert not result.changed and ir.body.statements[0] is declaration
   assert ir.body.statements[1].body.statements == [update]

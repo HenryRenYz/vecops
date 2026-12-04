@@ -19,12 +19,12 @@ def compiler(tmp_path_factory):
 
 @pytest.mark.parametrize("fixed", [True, False])
 def test_explicit_simd(compiler, fixed):
-  descriptor = T.Vector("float32", N=16) if fixed else T.Vector("float32")
+  descriptor = T.Vector(T.float32, N=16) if fixed else T.Vector(T.float32)
 
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((37,), dtype="float32"), C: T.Tensor((37,), dtype="float32")):
+    def kernel(A: T.Tensor((37,), dtype=T.float32), C: T.Tensor((37,), dtype=T.float32)):
       for index in T.simd(37, vector=descriptor):
         T.scatter(C, index, T.gather(A, index) * 2 + 1, unique=True)
 
@@ -38,8 +38,8 @@ def test_local_layout(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((3, 37), dtype="float32"), C: T.Tensor((3, 37), dtype="float32")):
-      for i, j in T.parallel(3, 37, layout=T.ExecutionLayout((0, 1), vector_axis=1, vector=T.Vector("float32", N=16))):
+    def kernel(A: T.Tensor((3, 37), dtype=T.float32), C: T.Tensor((3, 37), dtype=T.float32)):
+      for i, j in T.parallel(3, 37, layout=T.ExecutionLayout((0, 1), vector_axis=1, vector=T.Vector(T.float32, N=16))):
         T.scatter(C[i, :], j, T.gather(A[i, :], j) + i, unique=True)
 
     return kernel
@@ -61,7 +61,7 @@ def test_general_tuple_reducer(compiler, axis):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((3, 7), dtype="float32"), C: T.Tensor(output_shape, dtype="int64")):
+    def kernel(A: T.Tensor((3, 7), dtype=T.float32), C: T.Tensor(output_shape, dtype=T.int64)):
       x = T.load(A)
       idx = T.broadcast_to(T.arange(7), (3, 7))
       pair = T.reduce((x, idx), reducer=argmax, axis=axis)
@@ -82,9 +82,9 @@ def test_tuple_scan(compiler):
 
   @T.template
   def kernel(
-    A: T.Tensor((3, 7), dtype="float32"),
-    C: T.Tensor((3, 7), dtype="float32", access="output"),
-    Index: T.Tensor((3, 7), dtype="int64", access="output"),
+    A: T.Tensor((3, 7), dtype=T.float32),
+    C: T.Tensor((3, 7), dtype=T.float32, access="output"),
+    Index: T.Tensor((3, 7), dtype=T.int64, access="output"),
   ):
     values = T.load(A), T.broadcast_to(T.arange(7), (3, 7))
     result = T.scan(values, reducer=sum_last, axis=1, exclusive=True)
@@ -107,9 +107,9 @@ def test_general_fold_empty_identity(compiler, extent):
 
   @T.template
   def kernel(
-    A: T.Tensor((extent,), dtype="float32"),
-    C: T.Tensor((1,), dtype="float32", access="output"),
-    Prefix: T.Tensor((extent,), dtype="float32", access="output"),
+    A: T.Tensor((extent,), dtype=T.float32),
+    C: T.Tensor((1,), dtype=T.float32, access="output"),
+    Prefix: T.Tensor((extent,), dtype=T.float32, access="output"),
   ):
     C[0] = T.reduce(T.load(A), reducer=sum_)
     T.store(Prefix, T.scan(T.load(A), reducer=sum_, reverse=True))
@@ -125,11 +125,11 @@ def test_invalid_fold_inputs():
   from vecops.language._compiler.frontend.parser import lower
 
   @T.template
-  def empty(A: T.Tensor((7,), dtype="float32")):
+  def empty(A: T.Tensor((7,), dtype=T.float32)):
     T.reduce(())
 
   @T.template
-  def predicate(A: T.Tensor((7,), dtype="float32")):
+  def predicate(A: T.Tensor((7,), dtype=T.float32)):
     T.reduce(T.load(A) > 0)
 
   with pytest.raises(TypeError, match="cannot be empty"):
@@ -142,7 +142,7 @@ def test_invalid_vector_axis():
   from vecops.language._compiler.frontend.parser import lower
 
   @T.template
-  def kernel(A: T.Tensor((7,), dtype="float32")):
+  def kernel(A: T.Tensor((7,), dtype=T.float32)):
     for i in T.parallel(7, layout=T.ExecutionLayout(vector_axis=1)):
       pass
 
@@ -155,7 +155,7 @@ def test_scan(compiler, exclusive, reverse):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((3, 7), dtype="float32"), C: T.Tensor((3, 7), dtype="float32")):
+    def kernel(A: T.Tensor((3, 7), dtype=T.float32), C: T.Tensor((3, 7), dtype=T.float32)):
       T.store(C, T.scan(T.load(A), axis=1, exclusive=exclusive, reverse=reverse))
 
     return kernel

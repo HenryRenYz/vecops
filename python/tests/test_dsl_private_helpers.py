@@ -129,8 +129,8 @@ def test_dynamic_strided_alias_and_scratch_owner_keep_call_time_values(compiler)
   @T.jit(compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((n,), (source_stride,), dtype="float32", access="inout"),
-               C: T.Tensor((n,), (output_stride,), dtype="float32", access="output"), *, bias: int):
+    def kernel(A: T.Tensor((n,), (source_stride,), dtype=T.float32, access="inout"),
+               C: T.Tensor((n,), (output_stride,), dtype=T.float32, access="output"), *, bias: int):
       for _ in T.serial(2):
         result = helper(T.load(A), C, bias)
         assert result > bias
@@ -165,7 +165,7 @@ def test_staged_helper_specialization_is_local_and_preserves_captured_identity()
   original = capture(inner.function)
   private = capture(inner.function, inline=False)
   overrides = {original.identity: private}
-  argument = I.Expr(I.ScalarType("int64"), "raw", data="input")
+  argument = I.Expr(I.ScalarType(T.int64), "raw", data="input")
 
   def expand(policy=None):
     return expand_helper(outer, (argument,), catalog=snapshot(), prefix="specialized", helper_overrides=policy)

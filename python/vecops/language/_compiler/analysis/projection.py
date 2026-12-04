@@ -9,6 +9,7 @@ masked and arithmetic values deliberately keep ordinary vector legalization.
 
 from dataclasses import replace
 
+from ... import _dtype as DT
 from .. import ir as I
 
 
@@ -34,17 +35,15 @@ def broadcast_coordinate(extent, coordinate):
     return I.literal(0)
   if known is not None:
     return coordinate
-  return I.Expr(I.ScalarType("int64"), "where", (I.binary("eq", extent, I.literal(1)), I.literal(0), coordinate))
+  return I.Expr(I.ScalarType(DT.int64), "where", (I.binary("eq", extent, I.literal(1)), I.literal(0), coordinate))
 
 
-def streaming_selection_supported(value, basis_dtype, *, staged=False):
-  """A closed selection/conversion DAG fitting one native compute word.
+def streaming_selection_supported(value, basis_dtype, *, staged=False, arithmetic=False):
+  """A closed DAG fitting one native compute word in an SME FA64 owner.
 
-  Memory reads, state, shape changes and arithmetic remain on the ordinary
-  pointwise path. In particular this does not move floating arithmetic or
-  exceptional math into a different architectural floating-point mode.
+  Compiler-planned writeback may use the native FP32 pointwise operations.
+  Explicit selection helpers keep their more restrictive public contract.
   """
-  from ..dtypes import ELEMENT_BYTES
   from ..ir.traversal import walk_unique
 
   allowed = {
@@ -75,27 +74,110 @@ def streaming_selection_supported(value, basis_dtype, *, staged=False):
   }
   if staged:
     allowed.add("region_argument")
+  fp32 = {"abs", "neg", "add", "sub", "mul", "div", "fma", "exp_neg"} if arithmetic else set()
   return all(
-    node.op in allowed
+    (
+      node.op in allowed
+      or node.op in fp32 and isinstance(node.type, I.TileType) and node.type.dtype == DT.float32
+      and (node.op != "exp_neg" or node.data == "fast")
+    )
     and (
       not isinstance(node.type, I.TileType)
       or node.type.mask
-      or ELEMENT_BYTES[node.type.dtype] <= ELEMENT_BYTES[basis_dtype]
+      or node.type.dtype.itemsize <= basis_dtype.itemsize
     )
     for node in walk_unique(value)
   )
 
 
-def pointwise_row_projection(value, boundary, reference, row, column, extent, catalog):
-  """Project a pointwise caller DAG onto a logical/register row without new reads.
+def row_window_source(value):
+  """A source that can keep its identity and indexing under a row window."""
+  return value.op == "load" or (
+    value.op == "value_transform" and value.data[0] in
+    {"row", "slice", "expand_dims", "squeeze", "broadcast_to", "transpose", "reshape"}
+  )
 
-  Shape-changing/stateful boundaries are deliberately rejected. Loads retain
-  their original identity behind ordinary value windows, so the standard alias
-  planner still resolves historical captures. A singleton axis broadcasts
+
+def pointwise_matrix_projection(value, boundary, reference, row, column, extent, catalog, *, axis=1, operands=None):
+  """Project a pointwise caller DAG onto a matrix axis without new reads.
+
+  Independent shape transforms and loads retain their original coordinates and
+  identities behind ordinary value windows, so the standard alias planner
+  still resolves historical captures. A singleton axis broadcasts
   from zero; it must not advance with the destination's induction variables.
   """
   from ..operations import Trait
 
+  memo = {}
+  coordinates = (row, column)
+  output_width = boundary.type.shape[axis]
+
+  def visit(value):
+    if value is boundary:
+      return reference
+    if operands is not None and id(value) in operands:
+      return operands[id(value)]
+    if isinstance(value.type, I.ScalarType):
+      return value
+    if id(value) in memo:
+      return memo[id(value)]
+    shape = value.type.shape
+    if not 1 <= len(shape) <= 2:
+      raise TypeError("pointwise matrix projection requires rank-one/two operands")
+    matrix_axis = axis + len(shape) - 2
+    singleton = matrix_axis < 0 or (
+      I.constant(shape[matrix_axis]) == 1 and I.constant(output_width) != 1
+    )
+    # A one-element output axis still has the writeback's live prefix.
+    # Treating its result as a broadcast singleton changes that prefix.
+    width = I.literal(1) if singleton else extent
+    typ = (
+      I.VectorType(value.type.dtype, (width,), value.type.mask, reference.type.tag)
+      if isinstance(reference.type, I.VectorType)
+      else I.TileType(value.type.dtype, (width,), value.type.mask)
+    )
+    if row_window_source(value):
+      source = value
+      kept_axis = max(0, matrix_axis)
+      if (matrix_axis >= 0 and I.constant(shape[kept_axis]) is None
+          and not I.same_extent(shape[kept_axis], output_width)):
+        # Broadcast before taking the window. A zero origin alone would still
+        # load several lanes from a dynamically singleton source.
+        shape = (*shape[:kept_axis], output_width, *shape[kept_axis + 1:])
+        broadcast_type = I.TileType(value.type.dtype, shape, value.type.mask)
+        source = I.Expr(broadcast_type, "value_transform", (value,), ("broadcast_to", None))
+      starts = tuple(broadcast_coordinate(size, c) for size, c in zip(shape, coordinates[-len(shape):]))
+      result = I.Expr(typ, "value_transform", (source, *starts), ("slice", (kept_axis,)))
+    elif value.op == "arange":
+      # An index along the fixed axis becomes uniform within the vector.
+      index_axis = value.data if value.data is not None else len(shape) - 1
+      coordinate = coordinates[-len(shape):][index_axis]
+      coordinate = broadcast_coordinate(shape[index_axis], coordinate)
+      start = I.binary("add", value.args[0], coordinate)
+      uniform = I.Expr(typ, "fill", (start,))
+      if index_axis != matrix_axis or I.constant(shape[index_axis]) == 1:
+        result = uniform
+      else:
+        result = I.Expr(typ, "arange", (start,), 0)
+        if I.constant(shape[index_axis]) is None and not I.same_extent(shape[index_axis], output_width):
+          singleton = I.binary("eq", shape[index_axis], I.literal(1))
+          result = I.Expr(typ, "where", (singleton, uniform, result))
+    elif catalog.has(value, Trait.ELEMENTWISE):
+      result = replace(value, type=typ, args=tuple(visit(a) for a in value.args))
+    else:
+      raise TypeError("non-pointwise projection boundary")
+    memo[id(value)] = result
+    return result
+
+  return visit(value)
+
+
+def pointwise_scalar_projection(value, boundary, reference, coordinates):
+  """Project a scalar epilogue without inventing a new memory read.
+
+  The caller proves the broadcast and output geometry. Return None for
+  operations without an established scalar lowering at this boundary.
+  """
   memo = {}
 
   def visit(value):
@@ -103,38 +185,22 @@ def pointwise_row_projection(value, boundary, reference, row, column, extent, ca
       return reference
     if isinstance(value.type, I.ScalarType):
       return value
-    if id(value) in memo:
-      return memo[id(value)]
+    if value in memo:
+      return memo[value]
     shape = value.type.shape
-    if not 1 <= len(shape) <= 2:
-      raise TypeError("pointwise row projection requires rank-one/two operands")
-    width = I.literal(1) if I.constant(shape[-1]) == 1 else extent
-    typ = (
-      I.VectorType(value.type.dtype, (width,), value.type.mask, reference.type.tag)
-      if isinstance(reference.type, I.VectorType)
-      else I.TileType(value.type.dtype, (width,), value.type.mask)
-    )
-    if catalog.has(value, Trait.MEMORY_READ):
-      if value.op != "load":
-        raise TypeError("opaque memory projection is unsupported")
-      starts = ((I.literal(0) if I.constant(shape[0]) == 1 else row),) if len(shape) == 2 else ()
-      starts += (I.literal(0) if I.constant(shape[-1]) == 1 else column,)
-      result = I.Expr(typ, "value_transform", (value, *starts), ("slice", (len(shape) - 1,)))
-    elif value.op == "arange":
-      # A matrix epilogue's row projection changes both rank and origin.
-      # Index generators need an explicit coordinate map; retagging a rank-2
-      # column index as rank-1 leaves an invalid axis, and a row index must
-      # become a broadcast scalar rather than an iota over columns.
-      axis = value.data if value.data is not None else len(shape) - 1
-      coordinate = column if axis == len(shape) - 1 else row
-      coordinate = broadcast_coordinate(shape[axis], coordinate)
-      start = I.binary("add", value.args[0], coordinate)
-      result = I.Expr(typ, "arange", (start,), 0) if axis == len(shape) - 1 else I.Expr(typ, "fill", (start,))
-    elif catalog.has(value, Trait.ELEMENTWISE):
-      result = replace(value, type=typ, args=tuple(visit(a) for a in value.args))
+    if not 1 <= len(shape) <= len(coordinates):
+      return None
+    typ = I.ScalarType(DT.bool_ if value.type.mask else value.type.dtype)
+    if row_window_source(value) or value.op == "arange":
+      own = coordinates[-len(shape):]
+      indices = tuple(broadcast_coordinate(extent, coordinate) for extent, coordinate in zip(shape, own))
+      result = I.Expr(typ, "element_at", (value, *indices))
+    elif value.op in {"add", "sub", "mul", "div", "neg", "min", "max", "cast", "fma"}:
+      args = tuple(visit(arg) for arg in value.args)
+      result = None if None in args else replace(value, type=typ, args=args)
     else:
-      raise TypeError("non-pointwise projection boundary")
-    memo[id(value)] = result
+      result = None
+    memo[value] = result
     return result
 
   return visit(value)

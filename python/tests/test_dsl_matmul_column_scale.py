@@ -45,10 +45,10 @@ def transform_template(pipeline, axis, swap):
 
   @T.template(source=Path(__file__).with_name("dsl_matmul_column_scale_reference.cpp"))
   def kernel(
-    A: T.Tensor((M, N), (A0, A1), "float32"),
+    A: T.Tensor((M, N), (A0, A1), T.float32),
     C: T.Tensor((M, N), (C0, C1), output, access="output"),
-    Scale: T.Tensor((1, N), dtype="float32"),
-    Zero: T.Tensor((1, 1), dtype="int32"),
+    Scale: T.Tensor((1, N), dtype=T.float32),
+    Zero: T.Tensor((1, 1), dtype=T.int32),
   ):
     Axis, SwapCoordinates, OutputPipeline  # noqa: B018
     NativeA, NativeB, InputPipelineA, InputPipelineB, HasPrior, BroadcastPrior, SwapAB  # noqa: B018

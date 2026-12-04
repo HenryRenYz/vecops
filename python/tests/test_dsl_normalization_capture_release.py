@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays, assert_snapshot_selected_loads, make_compiler
 from test_dsl_normalization_streaming import reference, streaming_guard
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -84,10 +84,6 @@ def test_private_read_captures_do_not_select_snapshots_in_disjoint_rows(kind):
   assert "vecops::vec::load_convert" in fast
   assert "vecops::vec::store_convert" in fast
   assert_no_vec_mask_arrays(lowered.source)
-  old = CPUBackend().lower(template.ir, (), target="SVE", options={"row_normalization_release_captures": False})
-  old_fast, _ = streamed_sources(old.source)
-  assert "dsl_c_alias_" in old_fast
-  assert "dsl_c_snapshot_" in old_fast
 
 
 @pytest.mark.parametrize("boundary", ("write_before", "scalar", "other_after", "external"))
@@ -99,9 +95,9 @@ def test_effects_or_other_read_consumers_keep_capture_protection(boundary):
     assert guard is None
   else:
     assert guard is not None
-    fast, _ = streamed_sources(lowered.source)
-    assert "dsl_c_alias_" in fast
-    assert "dsl_c_snapshot_" in fast
+    fast, fallback = streamed_sources(lowered.source)
+    assert "dsl_c_alias_" not in fast
+    assert "dsl_c_snapshot_" in fallback
   assert "dsl_c_alias_" in lowered.source
   assert "dsl_c_snapshot_" in lowered.source
   assert_no_vec_mask_arrays(lowered.source)
@@ -113,27 +109,41 @@ def test_statistics_and_epilogue_read_the_capture_saved_before_a_write(kind, tar
   lowered = CPUBackend().lower(capture_template(kind, "write_before").ir, (), target=target)
   assert streaming_guard(lowered.kernel) is None
   source = lowered.source
-  snapshot = re.search(r"Buffer<float> (dsl_c_snapshot_\d+);", source).group(1)
+  snapshot = re.search(r"auto (dsl_c_snapshot_\d+) = vecops_dsl::scratch<float>", source).group(1)
   alias = re.search(r"const bool (dsl_c_alias_\d+) =", source).group(1)
   row = source.index("for (vecops::nint_t dsl_o_map_1_row")
   statistics, stop = source_block(source, row)
   loads = [line for line in statistics.splitlines() if "load_convert" in line]
-  assert loads and all(snapshot + ".data()" in load and alias + " ?" in load for load in loads)
+  assert_snapshot_selected_loads(source[:row], loads, alias, snapshot)
   # The epilogue may renew its alias snapshot before writing C. Its renewal
   # must read the already-preserved value, not the overwritten ABI tensor.
-  renewal = source.index("const bool dsl_c_alias_", stop)
-  renewed_snapshot = re.search(r"Buffer<float> (dsl_c_snapshot_\d+);", source[renewal:]).group(1)
-  renewal_body, _ = source_block(source, source.index("if (dsl_c_alias_", renewal))
-  assert snapshot + ".data()" in renewal_body and alias + " ?" in renewal_body
-  epilogue = source[source.rindex("vecops_dsl::check_writable<2>") :]
-  assert renewed_snapshot + ".data()" in epilogue
+  renewal = re.search(r"const bool (dsl_c_alias_\d+) = ([^\n]+);", source[stop:])
+  renewed_alias = renewal.group(1)
+  assert f"({alias}) ||" in renewal.group(2)
+  renewal = stop + renewal.end()
+  copy = source.index("if (", renewal)
+  copy_header = source[copy : source.index("\n", copy)]
+  if f"!({alias})" in copy_header:
+    renewed_snapshot = snapshot
+  else:
+    renewed_snapshot = re.search(
+      r"auto (dsl_c_snapshot_\d+) = vecops_dsl::scratch<float>", source[renewal:copy]
+    ).group(1)
+  renewal_body, _ = source_block(source, copy)
+  renewal_loads = [line for line in renewal_body.splitlines() if "load_convert" in line]
+  assert_snapshot_selected_loads(source[:copy], renewal_loads, alias, snapshot)
+  epilogue_start = source.rindex("vecops_dsl::check_writable<2>")
+  epilogue_loads = [
+    line for line in source[epilogue_start:].splitlines() if "load_convert" in line and "A.data()" in line
+  ]
+  assert_snapshot_selected_loads(source[:epilogue_start], epilogue_loads, renewed_alias, renewed_snapshot)
   assert_no_vec_mask_arrays(source)
 
 
 @pytest.mark.parametrize("kind", ("moments", "strict"))
 def test_effect_free_materialized_statistics_keep_direct_sliced_loads(kind):
   lowered = CPUBackend().lower(
-    capture_template(kind).ir, (), target="SVE", options={"row_normalization_streaming": False}
+    capture_template(kind).ir, (), target="SVE", options={"row_map_streaming": False}
   )
   transforms = [
     node for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr) and node.op == "value_transform"

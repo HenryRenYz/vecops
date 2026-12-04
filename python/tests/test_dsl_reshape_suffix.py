@@ -16,13 +16,13 @@ from vecops.language._compiler.environment import freeze
 
 
 def scalar(op, data=None, args=()):
-  return I.Expr(I.ScalarType("int64"), op, args, data)
+  return I.Expr(I.ScalarType(T.int64), op, args, data)
 
 
 def geometry(statements=()):
   raw = scalar("raw", "A.size(2)")
   kernel = I.KernelIR(
-    I.Block(list(statements)), {"A": T.Tensor((2, 3, T.dynamic(lower=0)), dtype="float32")}, {"K": raw}
+    I.Block(list(statements)), {"A": T.Tensor((2, 3, T.dynamic(lower=0)), dtype=T.float32)}, {"K": raw}
   )
   return kernel, freeze(target="Scalar").operations
 
@@ -56,7 +56,7 @@ def test_unsafe_or_differently_typed_geometry_does_not_become_an_entry_extent(ki
   elif kind == "cycle":
     statements[0] = I.Assign("saved", scalar("frozen", "saved"), declare=True)
   else:
-    statements[0] = I.Assign("saved", I.Expr(I.ScalarType("int32"), "literal", data=3), declare=True)
+    statements[0] = I.Assign("saved", I.Expr(I.ScalarType(T.int32), "literal", data=3), declare=True)
   kernel, catalog = geometry(statements)
   plan = EntryExtents(kernel, catalog)
   assert plan.key(scalar("frozen", "saved")) is None
@@ -71,7 +71,7 @@ def test_unknown_geometry_nodes_and_recursive_operands_remain_ineligible():
     def __getattribute__(self, name):
       raise AssertionError("unknown geometry inspected")
 
-  assert plan.key(Hidden(I.ScalarType("int64"), "literal", data=1)) is None
+  assert plan.key(Hidden(I.ScalarType(T.int64), "literal", data=1)) is None
   cyclic = scalar("add", args=(I.literal(1),))
   object.__setattr__(cyclic, "args", (cyclic, I.literal(1)))
   assert plan.key(cyclic) is None
@@ -85,8 +85,8 @@ def projected_template(kind):
 
   @T.template
   def kernel(
-    A: T.Tensor((batch, rows, columns), (s0, s1, s2), "float32", access="inout"),
-    O: T.Tensor((batch * rows, columns), (o0, o1), dtype="float32", access="output"),
+    A: T.Tensor((batch, rows, columns), (s0, s1, s2), T.float32, access="inout"),
+    O: T.Tensor((batch * rows, columns), (o0, o1), dtype=T.float32, access="output"),
   ):
     original = T.load(A)
     if kind == "mask":
@@ -127,10 +127,10 @@ def test_projection_is_a_verified_memory_plan_and_keeps_original_subjects():
 
 def test_no_projection_certificate_for_physical_vectors_or_changed_suffix():
   kernel, catalog = geometry()
-  source = I.Expr(I.TileType("float32", (I.literal(2), I.literal(3), I.literal(5))), "fill", (I.literal(1.0),))
+  source = I.Expr(I.TileType(T.float32, (I.literal(2), I.literal(3), I.literal(5))), "fill", (I.literal(1.0),))
   for typ in (
-    I.TileType("float32", (I.literal(5), I.literal(6))),
-    I.VectorType("float32", (I.literal(6), I.literal(5)), tag="physical"),
+    I.TileType(T.float32, (I.literal(5), I.literal(6))),
+    I.VectorType(T.float32, (I.literal(6), I.literal(5)), tag="physical"),
   ):
     value = I.Expr(typ, "value_transform", (source,), ("reshape", ()))
     candidate = replace(kernel, body=I.Block([I.Assign("v", value, declare=True)]))
@@ -186,8 +186,8 @@ def test_vector_axis_crossing_the_changed_prefix_keeps_scalar_legalization():
 
   @T.template
   def kernel(
-    A: T.Tensor((batch, rows, columns), dtype="float32", access="inout"),
-    O: T.Tensor((columns, batch * rows), dtype="float32", access="output"),
+    A: T.Tensor((batch, rows, columns), dtype=T.float32, access="inout"),
+    O: T.Tensor((columns, batch * rows), dtype=T.float32, access="output"),
   ):
     old = T.load(A)
     T.store(A, -7)
@@ -217,8 +217,8 @@ def test_native_split_prefix_keeps_negative_strides_and_historical_values(tmp_pa
 
   @T.template
   def kernel(
-    A: T.Tensor((batch * rows, columns), (s0, s1), "float32", access="inout"),
-    O: T.Tensor((batch, rows, columns), (o0, o1, o2), "float32", access="output"),
+    A: T.Tensor((batch * rows, columns), (s0, s1), T.float32, access="inout"),
+    O: T.Tensor((batch, rows, columns), (o0, o1, o2), T.float32, access="output"),
   ):
     original = T.load(A) + 3
     T.store(A, -7)

@@ -68,21 +68,20 @@ def main():
     if args.sigmoid:
       for dtype in args.dtype:
         for accuracy in args.accuracy:
-          for algorithm in ("exp", "polynomial"):
-            DType, Mode, Algorithm = T.DType(dtype), accuracy, algorithm
-            Shape = (4096,)
+          DType, Mode = T.DType(dtype), accuracy
+          Shape = (4096,)
 
-            @T.template
-            def sigmoid(A: T.Tensor(Shape, dtype=DType), G: T.Tensor((4096,), dtype=DType),
-                        B: T.Tensor((4096,), dtype=DType),
-                        C: T.Tensor(Shape, dtype=DType, access="output"), repeat: int):
-              for i in T.serial(repeat, unroll=1):
-                T.store(C, T.library.stable_sigmoid(T.load(A), accuracy=Mode, algorithm=Algorithm))
-                T.compiler_fence()
+          @T.template
+          def sigmoid(A: T.Tensor(Shape, dtype=DType), G: T.Tensor((4096,), dtype=DType),
+                      B: T.Tensor((4096,), dtype=DType),
+                      C: T.Tensor(Shape, dtype=DType, access="output"), repeat: int):
+            for i in T.serial(repeat, unroll=1):
+              T.store(C, T.library.sigmoid(T.load(A), accuracy=Mode))
+              T.compiler_fence()
 
-            kernel = T.compile(sigmoid, compiler=compiler)
-            case = Case("sigmoid", Shape, dtype, "Const", "none", accuracy, algorithm)
-            records.append({"case": asdict(case), "scope": "elementwise", "source": kernel.generated_source})
+          kernel = T.compile(sigmoid, compiler=compiler)
+          case = Case("sigmoid", Shape, dtype, "Const", "none", accuracy, "n/a")
+          records.append({"case": asdict(case), "scope": "elementwise", "source": kernel.generated_source})
     if not records:
       parser.error("no original benchmark cases selected")
     args.emit.write_text(json.dumps({"root": str(root), "records": records}))

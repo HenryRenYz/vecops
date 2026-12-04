@@ -2,11 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Shape-only transforms and axis coordinates, independent of execution layout."""
 
-from dataclasses import replace
-
+from ... import _dtype as DT
 from ...dsl import Vector
 from .. import ir as I
-from ..dtypes import dtype_name
+from ..analysis.view_footprints import reindex_bounded_view
 
 
 class ShapesFrontend:
@@ -28,20 +27,20 @@ class ShapesFrontend:
       if "active" in kwargs:
         self.error(node, "active prefix requires an explicit Vector descriptor")
       shape = self.shape(descriptor, node)
-      dtype = dtype_name("float32" if explicit_dtype is None else explicit_dtype)
+      dtype = DT.DType(DT.float32 if explicit_dtype is None else explicit_dtype)
       return I.Expr(I.TileType(dtype, shape), "fill", (value,))
-    dtype = dtype_name(descriptor.dtype)
-    if dtype == "bool":
+    dtype = descriptor.dtype
+    if dtype == DT.bool_:
       self.error(node, "vector fills require a numeric Vector descriptor")
-    if explicit_dtype is not None and dtype_name(explicit_dtype) != dtype:
+    if explicit_dtype is not None and DT.DType(explicit_dtype) != dtype:
       self.error(node, "fill dtype conflicts with its Vector descriptor")
     extent = (
       I.literal(descriptor.N)
       if descriptor.N is not None
-      else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype, descriptor.pow))
+      else I.Expr(I.ScalarType(DT.int64), "lanes", data=(dtype, descriptor.pow))
     )
     active = self.value(kwargs.get("active", extent), node)
-    if not isinstance(active.type, I.ScalarType) or "int" not in active.type.dtype:
+    if not isinstance(active.type, I.ScalarType) or not active.type.dtype.is_integer:
       self.error(node, "vector fill active prefix must be a scalar integer")
     valid = I.binary("and", I.binary("ge", active, I.literal(0)), I.binary("le", active, extent))
     if I.constant(valid) is False:
@@ -51,32 +50,36 @@ class ShapesFrontend:
     return I.Expr(typ, "fill", (value,))
 
   def shape_operation(self, operation, args, kwargs, node):
-    if operation == "as_vector":
+    if operation in {"as_vector", "as_mask"}:
       if len(args) != 2 or not isinstance(args[1], Vector):
-        self.error(node, "as_vector expects a rank-one value and Vector descriptor")
+        self.error(node, f"{operation} expects a rank-one value and Vector descriptor")
       value, descriptor = args
       value = self.matrix_operand(value, node, allow_scalar=True)
+      mask = operation == "as_mask"
       if (
         not isinstance(value.type, I.TileType)
         or len(value.type.shape) != 1
-        or value.type.mask
-        or value.type.dtype == "bool"
+        or mask != (value.type.mask or value.type.dtype == DT.bool_)
       ):
-        self.error(node, "as_vector expects a numeric rank-one value")
-      dtype = dtype_name(descriptor.dtype)
-      if dtype == "bool":
-        self.error(node, "as_vector requires a numeric Vector descriptor")
+        self.error(node, f"{operation} expects a rank-one {'predicate' if mask else 'numeric value'}")
+      dtype = descriptor.dtype
+      if dtype == DT.bool_:
+        self.error(node, f"{operation} requires a numeric Vector descriptor")
       extent = (
         I.literal(descriptor.N)
         if descriptor.N is not None
-        else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype, descriptor.pow))
+        else I.Expr(I.ScalarType(DT.int64), "lanes", data=(dtype, descriptor.pow))
       )
       shape = (I.binary("min", value.type.shape[0], extent),)
       if not I.same_expr(shape[0], value.type.shape[0]):
-        value = I.Expr(I.TileType(value.type.dtype, shape), "value_transform", (value, I.literal(0)), ("slice", (0,)))
-      if value.type.dtype != dtype:
+        value = I.Expr(
+          I.TileType(value.type.dtype, shape, mask), "value_transform", (value, I.literal(0)), ("slice", (0,))
+        )
+      if not mask and value.type.dtype != dtype:
         value = I.Expr(I.TileType(dtype, shape), "cast", (value,))
-      typ = I.VectorType(dtype, shape, tag=I.VectorTag(descriptor.N, descriptor.pow, basis_dtype=dtype))
+      typ = I.VectorType(
+        DT.bool_ if mask else dtype, shape, mask, I.VectorTag(descriptor.N, descriptor.pow, basis_dtype=dtype)
+      )
       return I.Expr(typ, "identity", (value,))
     if operation == "indices":
       if len(args) != 1:
@@ -86,10 +89,10 @@ class ShapesFrontend:
       if not shape or type(axis) is not int or not -len(shape) <= axis < len(shape):
         self.error(node, "indices axis must be a compile-time in-range integer")
       for extent in shape:
-        if not isinstance(extent.type, I.ScalarType) or "int" not in extent.type.dtype:
+        if not isinstance(extent.type, I.ScalarType) or not extent.type.dtype.is_integer:
           self.error(node, "indices extents must be scalar integers")
         self.block.statements.append(I.Assert(I.binary("ge", extent, I.literal(0)), "negative index extent"))
-      return I.Expr(I.TileType("int64", shape), "arange", (I.literal(0),), axis % len(shape))
+      return I.Expr(I.TileType(DT.int64, shape), "arange", (I.literal(0),), axis % len(shape))
     if operation not in {"expand_dims", "squeeze"}:
       return NotImplemented
     if not 1 <= len(args) <= 2 or len(args) == 2 and "axis" in kwargs:
@@ -114,8 +117,8 @@ class ShapesFrontend:
         if operation == "expand_dims"
         else value.strides[:axis] + value.strides[axis + 1 :]
       )
-      return replace(value, shape=output, strides=strides, region=None)
+      return reindex_bounded_view(value, output, strides)
     value = self.retain_register_transform(value)
     if not output:
-      return I.Expr(I.ScalarType("bool" if value.type.mask else value.type.dtype), "element_at", (value, I.literal(0)))
+      return I.Expr(I.ScalarType(DT.bool_ if value.type.mask else value.type.dtype), "element_at", (value, I.literal(0)))
     return I.Expr(I.TileType(value.type.dtype, output, value.type.mask), "value_transform", (value,), (operation, axis))

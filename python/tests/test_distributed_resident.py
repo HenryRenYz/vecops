@@ -9,7 +9,7 @@ import pytest
 
 def _worker(rank, size, store, provider):
   os.environ.update(VECOPS_THREAD_POOL=provider, VECOPS_NUM_THREADS='2',
-                    VECOPS_TORCH_RESIDENT_TEAM='1', VECOPS_COMM_CONFIG=store+'.toml',
+                    VECOPS_COMM_CONFIG=store+'.toml',
                     OMP_WAIT_POLICY='PASSIVE', GOMP_SPINCOUNT='0')
   if lists := os.environ.get('VECOPS_TEST_CPU_LISTS'):
     import json
@@ -152,8 +152,8 @@ def _worker(rank, size, store, provider):
             self.a, self.b = torch.empty(size, count), torch.empty(size, count)
 
           def forward(self, x):
-            vd.consume_all_gather(x+1, self.a, operation._schema.name, specs, owners=(pack,))
-            vd.consume_all_gather(x+3, self.b, operation._schema.name, specs, owners=(pack,))
+            vd.consume_all_gather(x+1, self.a, operation._schema.name, specs, owners=(pack,), read_passes=1)
+            vd.consume_all_gather(x+3, self.b, operation._schema.name, specs, owners=(pack,), read_passes=1)
             return self.a+self.b
 
         borrowed = GraphCapture('resident-borrowed-consumers')
@@ -231,7 +231,7 @@ def _worker(rank, size, store, provider):
 
 
 @pytest.mark.parametrize('size', [1, 3])
-@pytest.mark.parametrize('provider', ['native', 'torch'])
+@pytest.mark.parametrize('provider', ['native', 'torch-resident'])
 def test_resident_collectives(size, provider, tmp_path):
   import torch.multiprocessing as mp
   from vecops.distributed._build import load

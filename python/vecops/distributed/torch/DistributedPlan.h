@@ -54,6 +54,7 @@ struct DistributedContext final : ProgressSource {
     std::atomic<uint64_t> caller_attempts{0}, caller_contentions{0}, caller_contended_acquire_ns{0};
     std::atomic<uint64_t> owner_attempts{0}, owner_failures{0}, owner_contention_ns{0};
     std::atomic<uint64_t> owner_acquisitions{0}, owner_deferrals{0}, owner_lock_held_ns{0};
+    std::atomic<uint64_t> owner_no_progress_skips{0};
     std::atomic<bool> cpu_copy_running{false};
     std::atomic<uint64_t> owner_visits_during_copy{0}, owner_mpi_ready_during_copy{0};
     std::atomic<uint64_t> owner_sdma_ready_during_copy{0};
@@ -98,12 +99,18 @@ struct DistributedContext final : ProgressSource {
   void deactivate_graph_effects(const GraphRemoteProgress&) noexcept;
   void attach_progress();
   void detach_progress();
+  void abort_transfer() noexcept;
 
 private:
   // Once a compute caller is waiting for the readiness lock, the owner yields
   // this DAG visit. Provider progress sources remain independently runnable.
   std::atomic<unsigned> waiting_compute_{0};
   std::atomic<bool> eager_pending_{false};
+  std::atomic<uint64_t> eager_change_epoch_{0};
+  uint64_t owner_eager_epoch_=0;
+  uint64_t owner_source_epoch_=0;
+  unsigned owner_retry_interval_=0;
+  unsigned owner_skip_turns_=0;
   static constexpr unsigned admission_closed = 1u << (sizeof(unsigned) * 8 - 1);
   std::atomic<unsigned> graph_admission_{0};
   std::mutex graph_effects_mutex_;
@@ -159,6 +166,7 @@ public:
     void bind_direct_source(const SharedWorkspaceRange&,void*);
     bool has_direct_source() const noexcept;
     bool stages_operand(bool output,std::size_t operand) const noexcept;
+    bool direct_layout_output(std::size_t operand) const noexcept;
     std::vector<LayoutEffect> layout_effects(bool pack) const;
     void close() noexcept;
     const std::vector<RankTransferEffect>& rank_effects() const noexcept;
@@ -173,14 +181,21 @@ public:
   DistributedPlan(std::shared_ptr<DistributedContext>, const Specification&, std::string kind,
                   std::vector<int64_t> counts, bool borrow = false);
   ~DistributedPlan();
-  std::shared_ptr<Invocation> start(void* const* outputs, const void* const* inputs);
+  std::shared_ptr<Invocation> start(void* const* outputs, const void* const* inputs,
+                                    bool outputs_use_default_cpu_storage = false);
   void finish(Invocation&);
-  void execute(void* const* outputs, const void* const* inputs);
+  void execute(void* const* outputs, const void* const* inputs,
+               bool outputs_use_default_cpu_storage = false);
   const TransferPlan& route() const noexcept;
   bool supports_graph_transfer() const noexcept;
-  bool owner_payload_qualified() const noexcept;
   std::unique_ptr<GraphTransfer> prepare_graph_transfer(uint32_t,VecopsByteCopyLaneFnV1,
                                                        VecopsByteLayoutCopyLaneFnV1) const;
+  /** Prepare a host-local transfer for the same graph executor as a mixed
+   * operation. The communicator's eager/resident collective remains intact. */
+  static bool supports_local_graph_transfer(const Specification&) noexcept;
+  static std::unique_ptr<GraphTransfer> prepare_local_graph_transfer(
+      std::shared_ptr<DistributedContext>,const Specification&,uint32_t,
+      VecopsByteCopyLaneFnV1,VecopsByteLayoutCopyLaneFnV1);
   void consume(const void* const* inputs,
                const std::function<void(const void* const*,size_t)>& consumer);
 

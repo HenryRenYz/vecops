@@ -1,36 +1,37 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Template compilation orchestration, independent of runtime argument adaptation."""
+"""Declare kernels and materialize source through one lowering pipeline."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from ... import _C
+from ..._cache_lock import file_lock
 from ..._compiler import Compiler
-from ..._operator import Operator
+from ..._identity import compiler_identity, digest, implementation_identity, include_roots, source_inputs
+from ..._operator import DeferredOperator, Operator
+from .._debug.options import DebugOptions
+from .._debug.report import DebugInfo, lower
+from .._debug.session import DebugSession
 from .._runtime.binding import _normalize_out_idx
 from .._runtime.kernel import CompiledKernel, _CompiledCore
 from ..template import TemplateFunction
 from .backends.cpu.source import _build_definition
-from .cache import _compile_cache, _compile_lock, _compiler_key, _compiler_policy_key, _source_identity
+from .cache import _compile_cache, _compile_lock, _compiler_key, _compiler_policy_key, _recipe_id, _source_identity
+from .environment import registry_fingerprint
+from .passes.manager import registered_passes
 
 
 def _strict_dsl_compiler(compiler: Compiler) -> Compiler:
-  """Keep distinct DSL mul/add rounding, without changing source-C++ policy.
-
-  Some ARM compilers contract separate inlined SVE intrinsic calls under their
-  default FP policy. Source spelling alone therefore cannot implement the IR's
-  explicit distinction between ``mul``/``add`` and ``fma``. The target option
-  disables only implicit contraction; explicit FMA intrinsics remain fused.
-  Append it after user options and isolate it in a copy of the frozen compiler,
-  preserving shared build events while retaining independent artifact identity.
-  """
+  """Disable implicit contraction for DSL arithmetic, preserving explicit FMA."""
   result = copy(compiler)
   result.environment = dict(compiler.environment)
   result.cflags = (*compiler.cflags, "-ffp-contract=off")
@@ -38,129 +39,290 @@ def _strict_dsl_compiler(compiler: Compiler) -> Compiler:
   return result
 
 
-def _sme_grid_compiler(compiler: Compiler, artifact) -> Compiler:
-  """Compatibility hook retained for benchmark planners; snapshot owns policy."""
-  return compiler.snapshot()
+class Lowering:
+  """One frozen source declaration; runtime requests share it across shapes."""
+
+  def __init__(self, template, compiler, indices, pipeline, options, debug):
+    self.template = template
+    self.compiler = compiler
+    self.indices = indices
+    self.pipeline = pipeline
+    self.options = dict(options or {})
+    self.debug = debug
+    self.implementation = implementation_identity()
+    self.registry = registry_fingerprint()
+    self.policy = _compiler_key(compiler)
+    self.shareable = (pipeline is None and not options and debug is None
+                      and all(p.callback.__module__.startswith("vecops.") for p in registered_passes()))
+    self.semantic_key = digest((template.ir.canonical(), indices, self.implementation, self.registry,
+                                compiler.target, compiler.vector_state.env_token, pipeline, self.options, debug))
+    self.build_identity = None
+    self.declaration_key = None
+    self.directory = None
+    self.result = None
+
+  def identify(self):
+    if self.directory is None:
+      from .backends.cpu.target import compiler_target
+
+      self.build_identity = compiler_identity(self.compiler)
+      self.target = compiler_target(self.compiler, self.build_identity)
+      key = digest(("dsl-lowering-v1", self.semantic_key, self.target))
+      self.declaration_key = digest((key, self.build_identity, str(self.compiler.cache_dir)))
+      self.directory = self.compiler.cache_dir.parent / "dsl-sources" / key
+
+  def inputs(self):
+    self.identify()
+    return (self.template.ir, self.indices, self.target, self.pipeline,
+            {**self.options, "_vector_state": self.compiler.vector_state},
+            self.debug or DebugOptions(), self.template.debug._session.sources.get("python"), self.registry)
+
+  def _cached(self):
+    if not self.shareable:
+      return None
+    try:
+      record = json.loads((self.directory / "sources.json").read_text())
+      files = tuple(self.directory / name for name, _ in record)
+      if any(path.parent != self.directory or hashlib.sha256(path.read_bytes()).hexdigest() != sha
+             for path, (_, sha) in zip(files, record)):
+        return None
+      return files if files and files[0].name == "kernel.cpp" else None
+    except (OSError, ValueError, TypeError):
+      return None
+
+  def _publish(self, artifact):
+    files = (("kernel.cpp", artifact.source), *artifact.translation_units)
+    names = [name for name, _ in files]
+    if len(names) != len(set(names)) or any(Path(name).name != name or not name.endswith(".cpp") for name in names):
+      raise ValueError("lowering must emit distinct, relative C++ translation-unit names")
+    if self.registry != registry_fingerprint() or self.policy != _compiler_key(self.compiler):
+      raise RuntimeError("lowering inputs changed while generating C++")
+    if implementation_identity() != self.implementation:
+      raise RuntimeError("the DSL implementation changed while generating C++")
+    directory = self.directory if self.shareable else self.directory / digest(files)
+    directory.mkdir(parents=True, exist_ok=True)
+    with file_lock(directory / ".lock"):
+      cached = self._cached()
+      if cached is not None:
+        if tuple((path.name, path.read_text()) for path in cached) != files:
+          raise RuntimeError("equivalent DSL requests generated different C++ sources")
+        return cached
+      record = []
+      with tempfile.TemporaryDirectory(dir=directory) as staging:
+        staging = Path(staging)
+        for name, content in files:
+          data = content.encode()
+          (staging / name).write_bytes(data)
+          record.append((name, hashlib.sha256(data).hexdigest()))
+        (staging / "sources.json").write_text(json.dumps(record))
+        for name in (*names, "sources.json"):
+          os.replace(staging / name, directory / name)
+    return tuple(directory / name for name in names)
+
+  def bind(self, operator, *, cached=None, output=None):
+    if not cached:
+      artifact, session, _ = output
+      cached_files = self._publish(artifact)
+    else:
+      cached_files = cached
+      session = DebugSession(self.debug or DebugOptions())
+      session.sources.update(self.template.debug._session.sources)
+      session.sources["kernel"] = cached[0].read_text()
+    ir = replace(self.template.ir, source=cached_files[0], translation_units=cached_files[1:])
+    identity = _source_identity(ir)
+    native_operator = Operator(
+      ir.source, operator.kernel_def, self.compiler, recipe_id=_recipe_id(ir, identity),
+      dependencies=ir.dependencies, translation_units=ir.translation_units, build_identity=self.build_identity,
+    )
+    previous = self.result.debug
+    debug = DebugInfo(session, name=ir.name, compiler=self.compiler,
+                      cache={**previous._cache, "lowering_hit": cached is not None,
+                             "source_path": str(ir.source), "source_identity": identity,
+                             "build_identity": self.build_identity})
+    debug.owner = self.result
+    debug._validate_cache = previous._validate_cache
+    if output and artifact.kernel is not None:
+      self._set_ir(artifact, debug)
+    previous.__dict__.update(debug.__dict__)
+    self.result.source = ir.source
+    self.result.generated_source = session.sources["kernel"]
+    self.template.debug = previous
+    operator._resolved = native_operator
+
+  def prepare(self, operator):
+    prepare_lowerings((operator,), parallelism=1)
+
+  def _set_ir(self, artifact, debug):
+    debug.diagnostics = tuple(artifact.kernel.diagnostics)
+    self.result.kernel_ir = artifact.kernel
+    self.result.vector_ir = artifact.lowered
+    self.result.backend_ir = artifact.backend_ir
+
+  def inspect(self, operator):
+    from ._worker import lower as lower_source
+
+    with operator._lock:
+      if "kernel_ir" not in self.result.__dict__:
+        artifact, session, _ = lower_source(self.inputs())
+        if artifact.source != self.result.generated_source:
+          raise RuntimeError("inspected DSL source differs from the materialized declaration")
+        debug = self.result.debug
+        debug._session = session
+        self._set_ir(artifact, debug)
+
+
+def prepare_lowerings(operators, *, parallelism, cache_only=False):
+  """Resolve declarations before passing a mixed source batch to CMake."""
+  from ..._build_session import build_frontier, current_build_session
+  from ._worker import lower as lower_source
+
+  pending = tuple(dict.fromkeys(op for op in operators if isinstance(op, DeferredOperator)))
+  if not pending:
+    return ()
+  waiting = []
+  with build_frontier("lowering-cache-lookup", validate=False, declarations=len(pending)):
+    for op in pending:
+      with op._lock:
+        if op._resolved is not None:
+          continue
+        op.lowering.identify()
+        hit = op.lowering._cached()
+        if hit is not None:
+          op.lowering.bind(op, cached=hit)
+        elif op.compiler.cache_mode == _C.ArtifactCacheMode.cache_only:
+          raise ImportError(f"cache-only DSL lowering artifact not found for {op.kernel_def.name}")
+        else:
+          waiting.append(op)
+  if cache_only or not waiting:
+    return tuple(waiting)
+
+  from ._lowering_pool import LoweringPool
+
+  session = current_build_session()
+  use_pool = parallelism > 1 and any(op.lowering.shareable for op in waiting)
+  pool = None
+  if use_pool:
+    pool = session.lowering_pool() if session is not None else LoweringPool(min(parallelism, 8))
+  with build_frontier("dsl-lowering", validate=False, declarations=len(waiting)):
+    try:
+      gate = BoundedSemaphore(parallelism) if use_pool else None
+      futures = {op: pool.submit(op.lowering.inputs(), gate)
+                 for op in waiting if pool is not None and op.lowering.shareable}
+      completed = []
+      failure = None
+      for op in waiting:
+        try:
+          output = futures[op].result() if op in futures else lower_source(op.lowering.inputs())
+        except Exception as error:
+          if hasattr(error, "add_note"):
+            error.add_note(f"while lowering DSL kernel {op.kernel_def.name}")
+          if failure is None:
+            failure = error
+          continue
+        completed.append((op, output))
+        if session is not None:
+          session.events.append({"kind": "dsl-lowering-kernel", "name": op.kernel_def.name,
+                                 "seconds": output[-1], "worker": op in futures})
+      if failure is not None:
+        raise failure
+      if session is not None:
+        session.checkpoint()
+      for op, output in completed:
+        with op._lock:
+          if op._resolved is None:
+            op.lowering.bind(op, output=output)
+    finally:
+      if pool is not None and session is None:
+        pool.close()
+  return ()
 
 
 def compile(
   template_function: TemplateFunction,
   *,
-  out_idx: int | list[int] | tuple[int, ...] | None = None,
+  out_idx=None,
   compiler: Compiler | None = None,
   pipeline=None,
   pass_options=None,
   debug=None,
+  _declare=False,
 ) -> CompiledKernel:
-  """Lower a TemplateFunction and reuse its immutable compiled-kernel core."""
+  """Declare a kernel, materializing explicit compiler requests on demand."""
   if not isinstance(template_function, TemplateFunction):
     raise TypeError("T.compile expects a T.template-decorated function")
   ir = template_function.ir
-  source_compiler = compiler or template_function.compiler or Compiler()
-  selected = source_compiler.snapshot()
-  if ir.source is None:
-    selected = _strict_dsl_compiler(selected)
+  original = compiler or template_function.compiler or Compiler()
+  selected = original.snapshot()
   indices = _normalize_out_idx(out_idx, tuple(ir.signature.parameters.values()))
-  generated_source = None
-  kernel_ir = None
-  vector_ir = None
-  backend_ir = None
-  from ..._identity import compiler_identity, implementation_identity, include_roots, source_inputs
-  from .._debug.report import DebugInfo, lower
+  is_dsl = ir.source is None
+  if is_dsl:
+    selected = _strict_dsl_compiler(selected)
+    lowering = Lowering(template_function, selected, indices, pipeline, pass_options, debug)
+    key = ("dsl", lowering.semantic_key, lowering.policy)
+    implementation = lowering.implementation
+  else:
+    identity = _source_identity(ir)
+    inputs = source_inputs(ir.source, include_roots(selected), (*ir.dependencies, *ir.translation_units),
+                           definition_cwd=selected.definition_cwd,
+                           inventory_excludes=selected._source_include_inventory_excludes)
+    build_identity = compiler_identity(selected)
+    key = (ir.canonical(), indices, identity, inputs, build_identity, _compiler_key(selected))
+    implementation = implementation_identity()
 
-  lowered = lower(
-    template_function,
-    target=selected.target,
-    out_idx=out_idx,
-    pipeline=pipeline,
-    pass_options={**dict(pass_options or {}), "_vector_state": selected.vector_state},
-    debug=debug,
-  )
-  if ir.source is None:
-    artifact = lowered.artifact
-    kernel_ir, vector_ir, generated_source = artifact.kernel, artifact.lowered, artifact.source
-    backend_ir = artifact.backend_ir
-    identity = hashlib.sha256(generated_source.encode()).hexdigest()
-    directory = selected.cache_dir.parent / "dsl-sources" / identity
-    source = directory / "kernel.cpp"
-    with _compile_lock:
-      if selected.cache_mode == _C.ArtifactCacheMode.cache_only:
-        if not source.is_file():
-          raise ImportError("cache-only DSL execution requires the precompiled dsl-sources artifact")
-      else:
-        directory.mkdir(parents=True, exist_ok=True)
-      if not source.exists():
-        descriptor, temporary = tempfile.mkstemp(prefix="kernel-", suffix=".cpp", dir=directory)
-        try:
-          with os.fdopen(descriptor, "w") as stream:
-            stream.write(generated_source)
-          os.replace(temporary, source)
-        finally:
-          Path(temporary).unlink(missing_ok=True)
-    ir = replace(ir, source=source)
-  source_identity = _source_identity(ir)
-  build_identity = compiler_identity(selected)
-  input_roots = include_roots(selected)
-  input_dependencies = (*ir.dependencies, *ir.translation_units)
-  input_snapshot = source_inputs(
-    ir.source,
-    input_roots,
-    input_dependencies,
-    definition_cwd=selected.definition_cwd,
-    inventory_excludes=selected._source_include_inventory_excludes,
-  )
-  key = (ir.canonical(), indices, source_identity, input_snapshot, build_identity, _compiler_key(selected))
-  digest = hashlib.sha256(repr(key).encode()).hexdigest()
   with _compile_lock:
-    core = _compile_cache.get(key)
-    cache_hit = core is not None
-    if core is None:
-      definition, values, order = _build_definition(ir, indices, runtime_parallelism=generated_source is not None)
-      recipe = ir.recipe_id or f"{ir.name}:{source_identity[:16]}"
-      recipe = f"language-v1:{recipe}:{source_identity[:16]}"
-      operation = Operator(
-        ir.source, definition, selected, recipe_id=recipe, dependencies=ir.dependencies,
-        translation_units=ir.translation_units, build_identity=build_identity
-      )
-      core = _CompiledCore(operation, definition, indices, values, order, digest)
-      _compile_cache[key] = core
-  result = CompiledKernel(core, template_function)
-  result.source = ir.source
-  result.generated_source = generated_source
-  result.kernel_ir = kernel_ir
-  result.vector_ir = vector_ir
-  result.backend_ir = backend_ir
-  result.debug = DebugInfo(
-    lowered.debug._session,
-    name=ir.name,
-    compiler=selected,
-    cache={
-      "core_hit": cache_hit,
-      "key": digest,
-      "source_identity": source_identity,
-      "build_identity": build_identity,
-      "source_path": str(ir.source),
-      "reason": "matching immutable core" if cache_hit else "new content/build identity",
-    },
-  )
-  result.debug.owner = result
-  result.debug.diagnostics = tuple(kernel_ir.diagnostics) if kernel_ir is not None else ()
-  implementation = implementation_identity()
-  configuration = _compiler_key(selected)
-  source_configuration = _compiler_policy_key(source_compiler)
-  result.debug._validate_cache = lambda: (
-    selected.is_environment_current()
-    and implementation_identity() == implementation
-    and _compiler_key(selected) == configuration
-    and _compiler_policy_key(source_compiler) == source_configuration
-    and source_inputs(
-      ir.source,
-      input_roots,
-      input_dependencies,
-      definition_cwd=selected.definition_cwd,
-      inventory_excludes=selected._source_include_inventory_excludes,
+    cacheable = not is_dsl or lowering.shareable
+    core = _compile_cache.get(key) if cacheable else None
+    hit = core is not None
+    if not hit:
+      definition, values, order = _build_definition(ir, indices, runtime_parallelism=is_dsl)
+      if is_dsl:
+        operation = DeferredOperator(selected, definition, lowering)
+      else:
+        operation = Operator(ir.source, definition, selected, recipe_id=_recipe_id(ir, identity),
+                             dependencies=ir.dependencies, translation_units=ir.translation_units,
+                             build_identity=build_identity)
+      core = _CompiledCore(operation, definition, indices, values, order, digest(key))
+      if cacheable:
+        _compile_cache[key] = core
+    if hit and is_dsl:
+      result = core.operator.lowering.result
+    else:
+      result = CompiledKernel(core, template_function)
+      if not is_dsl:
+        result.generated_source = result.kernel_ir = result.vector_ir = result.backend_ir = None
+      session = DebugSession(debug or DebugOptions()) if is_dsl else lower(template_function, debug=debug).debug._session
+      session.sources.update(template_function.debug._session.sources)
+      result.debug = DebugInfo(session, name=ir.name, compiler=selected,
+                              cache={"core_hit": hit, "lowering_hit": False, "key": core.cache_digest,
+                                     "source_path": str(ir.source) if ir.source else None})
+      if not is_dsl:
+        result.debug._cache.update(build_identity=build_identity, source_identity=identity)
+      result.debug.owner = result
+      if is_dsl:
+        lowering.result = result
+    policy = _compiler_policy_key(original)
+    result.debug._validate_cache = lambda: (
+      selected.is_environment_current()
+      and implementation_identity() == implementation
+      and _compiler_policy_key(original) == policy
+      and (registry_fingerprint() == lowering.registry if is_dsl else
+           source_inputs(ir.source, include_roots(selected), (*ir.dependencies, *ir.translation_units),
+                         definition_cwd=selected.definition_cwd,
+                         inventory_excludes=selected._source_include_inventory_excludes) == inputs)
     )
-    == input_snapshot
-  )
-  template_function.debug = result.debug
+    template_function.debug = result.debug
+  if is_dsl and not _declare:
+    from ..._precompile import is_precompiling
+
+    if not is_precompiling():
+      core.operator.native
+      if hit:
+        # The core owns source and IR, while this inspection records a cache hit
+        # without rewriting the previous caller's diagnostics.
+        report_owner = result
+        result = copy(report_owner)
+        result.debug = copy(report_owner.debug)
+        result.debug.owner = result
+        result.debug._cache = {**report_owner.debug._cache, "core_hit": True, "lowering_hit": True}
+        template_function.debug = result.debug
   return result

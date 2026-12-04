@@ -9,6 +9,8 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -50,7 +52,52 @@ public:
   }
 };
 
-class MpiTransport final : public RemoteTransport {
+using WireContract = std::array<std::uint64_t,2>;
+
+class TypedMpiRequest final : public RemoteRequest {
+  friend class MpiTransport;
+  const std::shared_ptr<ProgressExecutor> owner_;
+  const RemoteTransfer transfer_;
+  const std::shared_ptr<void> lifetime_;
+  const WireContract expected_;
+  WireContract received_{};
+  std::byte empty_discard_{};
+  std::unique_ptr<std::byte[]> discarded_;
+  std::unique_ptr<MpiBatch> header_, payload_;
+  std::weak_ptr<TypedMpiRequest> preceding_;
+  bool header_posted_ = false;
+  bool receive_checked_ = false;
+  std::atomic<bool> payload_posted_{false};
+
+public:
+  TypedMpiRequest(std::shared_ptr<ProgressExecutor> owner, RemoteTransfer transfer,
+                  std::uint64_t scalar_type, std::shared_ptr<void> lifetime)
+      : owner_(std::move(owner)), transfer_(transfer), lifetime_(std::move(lifetime)),
+        expected_{transfer.bytes,scalar_type} {}
+
+  bool ready() const noexcept override {
+    return payload_posted_.load(std::memory_order_acquire) && payload_->ready() && header_->ready();
+  }
+  bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept override {
+    while (!ready() && std::chrono::steady_clock::now()<deadline) {
+      if (owner_->on_owner()) owner_->progress_once();
+      else std::this_thread::yield();
+    }
+    return ready();
+  }
+  void check() const override {
+    if (!ready())
+      throw std::logic_error("MPI point-to-point contract checked before completion");
+    if (transfer_.destination && received_!=expected_) {
+      throw std::runtime_error("VecOps MPI point-to-point dtype or size mismatch from peer "+
+          std::to_string(transfer_.peer)+" tag "+std::to_string(transfer_.tag)+
+          ": expected "+std::to_string(expected_[0])+" bytes (type "+std::to_string(expected_[1])+
+          "), received "+std::to_string(received_[0])+" bytes (type "+std::to_string(received_[1])+")");
+    }
+  }
+};
+
+class MpiTransport final : public RemoteTransport, private ProgressSource {
   const int rank_, context_;
   const bool trace_;
   const std::vector<int> hosts_;
@@ -59,8 +106,12 @@ class MpiTransport final : public RemoteTransport {
   const std::chrono::milliseconds timeout_;
   MpiProgress mpi_;
   MpiProgress messages_;
+  MpiProgress contracts_;
   std::mutex mutex_;
   std::deque<std::shared_ptr<MpiRequest>> pending_;
+  std::deque<std::shared_ptr<TypedMpiRequest>> typed_;
+  std::weak_ptr<TypedMpiRequest> discarding_;
+  std::atomic<bool> typed_pending_{false};
 
 public:
   MpiTransport(std::shared_ptr<ProgressExecutor> owner, std::vector<int> members,
@@ -68,34 +119,64 @@ public:
       : rank_(rank), context_(context), trace_(trace_enabled()), hosts_(std::move(hosts)),
         members_(std::move(members)), owner_(std::move(owner)), timeout_(timeout),
         mpi_(*owner_, members_, context, 64, std::max<size_t>(512, 32 * members_.size())),
-        messages_(*owner_, members_, context, 64, 512) {
+        messages_(*owner_, members_, context, 64, 512),
+        contracts_(*owner_, members_, context, 64, 512) {
     if (mpi_.rank() != rank_ || hosts_.size() != members_.size() ||
         std::any_of(hosts_.begin(), hosts_.end(), [](int host) { return host < 0; }))
       throw std::invalid_argument("invalid VecOps MPI group placement");
+    owner_->attach(*this);
   }
 
   ~MpiTransport() override {
     drain();
+    owner_->detach(*this);
   }
 
   int tag_upper_bound() const noexcept override { return mpi_.tag_upper_bound(); }
   Profile profile() const noexcept override {
-    const auto a=mpi_.profile(), b=messages_.profile();
-    return {a.post_calls+b.post_calls,a.post_ns+b.post_ns,a.poll_calls+b.poll_calls,
-            a.poll_ns+b.poll_ns,a.completions+b.completions};
+    const auto a=mpi_.profile(), b=messages_.profile(), c=contracts_.profile();
+    return {a.post_calls+b.post_calls+c.post_calls,a.post_ns+b.post_ns+c.post_ns,
+            a.poll_calls+b.poll_calls+c.poll_calls,a.poll_ns+b.poll_ns+c.poll_ns,
+            a.completions+b.completions+c.completions};
   }
   bool cross_host_peer(int peer) const noexcept {
     return peer>=0 && static_cast<size_t>(peer)<hosts_.size() && hosts_[peer]!=hosts_[rank_];
   }
 
-  bool graph_payload_qualified(const GraphPayload& payload) const noexcept override {
-    // MPI_BYTE specifies a contiguous range. It does not constrain MPI's
-    // payload protocol or certify that a registration failure cannot copy.
-    return payload.bytes==0 && cross_host_peer(payload.peer);
-  }
-
 private:
   enum class Channel { plan, user, consensus };
+
+  void check_descriptor(const RemoteTransfer& descriptor) const {
+    if (!cross_host_peer(descriptor.peer))
+      throw std::invalid_argument("VecOps MPI transport accepts only known cross-host peers");
+    if ((descriptor.source == nullptr) == (descriptor.destination == nullptr))
+      throw std::invalid_argument("VecOps MPI transfer requires precisely one operand");
+  }
+
+  static void append_transfers(const RemoteTransfer& descriptor, std::vector<MpiTransfer>& transfers) {
+    const auto* source = static_cast<const std::byte*>(descriptor.source);
+    auto* destination = static_cast<std::byte*>(descriptor.destination);
+    for (std::size_t first = 0;;) {
+      const auto count = std::min(descriptor.bytes-first,static_cast<std::size_t>(INT_MAX));
+      transfers.push_back({.peer=descriptor.peer,.tag=descriptor.tag,.bytes=count,
+                           .source=source ? source+first : nullptr,
+                           .destination=destination ? destination+first : nullptr});
+      first += count;
+      if (first==descriptor.bytes) break;
+    }
+  }
+
+  void trace_transfer(const RemoteTransfer& descriptor, Channel channel) const {
+    if (!trace_) return;
+    const size_t chunks = descriptor.bytes ? 1+(descriptor.bytes-1)/INT_MAX : 1;
+    std::fprintf(stderr, "[vecops-mpi] phase=queued context=%d channel=%s world_rank=%d world_peer=%d "
+                         "host=%d peer_host=%d io=%s tag=%d bytes=%zu requests=%zu\n",
+                 context_, channel==Channel::consensus ? "control" :
+                     channel==Channel::user ? "user" : "plan",
+                 members_[rank_], members_[descriptor.peer],
+                 hosts_[rank_], hosts_[descriptor.peer], descriptor.source ? "send" : "recv",
+                 descriptor.tag, descriptor.bytes, chunks);
+  }
 
   std::shared_ptr<RemoteRequest> submit(std::span<const RemoteTransfer> descriptors,
                                        std::shared_ptr<void> lifetime,
@@ -103,24 +184,8 @@ private:
     auto& engine = channel==Channel::user ? messages_ : mpi_;
     std::vector<MpiTransfer> transfers;
     for (const auto& d : descriptors) {
-      if (!cross_host_peer(d.peer))
-        throw std::invalid_argument("VecOps MPI transport accepts only known cross-host peers");
-      if ((d.source == nullptr) == (d.destination == nullptr))
-        throw std::invalid_argument("VecOps MPI transfer requires precisely one operand");
-      if (owner_->dedicated() && channel!=Channel::consensus && !graph_payload_qualified(d.payload()))
-        throw std::invalid_argument(d.source
-            ? "MPI provider does not qualify transfer-only send on the dedicated communication owner"
-            : "MPI provider does not qualify transfer-only receive on the dedicated communication owner");
-      for (std::size_t first = 0; first < d.bytes || (d.bytes == 0 && first == 0);) {
-        const auto count = std::min(d.bytes - first, static_cast<std::size_t>(INT_MAX));
-        const auto* from = static_cast<const std::byte*>(d.source);
-        auto* to = static_cast<std::byte*>(d.destination);
-        transfers.push_back({.peer=d.peer, .tag=d.tag, .bytes=count,
-                             .source=from ? from + first : nullptr,
-                             .destination=to ? to + first : nullptr});
-        if (!count) break;
-        first += count;
-      }
+      check_descriptor(d);
+      append_transfers(d,transfers);
     }
     auto request = std::make_shared<MpiRequest>(engine.prepare(transfers),std::move(lifetime));
     if (owner_visit) {
@@ -136,18 +201,7 @@ private:
       }
       if (!owner_->dedicated()) owner_->progress_once();
     }
-    if (trace_) {
-      for (const auto& descriptor : descriptors) {
-        const size_t chunks = descriptor.bytes ? 1 + (descriptor.bytes - 1) / INT_MAX : 1;
-        std::fprintf(stderr, "[vecops-mpi] phase=queued context=%d channel=%s world_rank=%d world_peer=%d "
-                             "host=%d peer_host=%d io=%s tag=%d bytes=%zu requests=%zu\n",
-                     context_, channel==Channel::consensus ? "control" :
-                         channel==Channel::user ? "user" : "plan",
-                     members_[rank_], members_[descriptor.peer],
-                     hosts_[rank_], hosts_[descriptor.peer], descriptor.source ? "send" : "recv",
-                     descriptor.tag, descriptor.bytes, chunks);
-      }
-    }
+    if (trace_) for (const auto& descriptor : descriptors) trace_transfer(descriptor,channel);
     return request;
   }
 
@@ -165,26 +219,207 @@ private:
     return false;
   }
 
+  std::unique_ptr<MpiBatch> prepare_user_payload(const RemoteTransfer& transfer) {
+    std::vector<MpiTransfer> transfers;
+    append_transfers(transfer,transfers);
+    return messages_.prepare(transfers);
+  }
+
+  void prepare_receive(TypedMpiRequest& request) {
+    auto transfer=request.transfer_;
+    if (request.received_!=request.expected_) {
+      const auto bytes=request.received_[0];
+      // MPI cannot deliver just part of an individual message. The
+      // exceptional drain is bounded in memory and one at a time per group.
+      constexpr std::uint64_t max_rejected_bytes=64u<<20;
+      if (bytes>max_rejected_bytes) {
+        std::fprintf(stderr,"VecOps MPI cannot safely drain a rejected point-to-point payload "
+                            "from peer %d tag %d (%llu bytes)\n",
+                     transfer.peer,transfer.tag,static_cast<unsigned long long>(bytes));
+        abort();
+      }
+      transfer.bytes=static_cast<std::size_t>(bytes);
+      // Drain the peer's exact payload, including rendezvous sends. No MPI
+      // truncation is required and user storage remains completely untouched.
+      if (transfer.bytes) {
+        request.discarded_=std::make_unique_for_overwrite<std::byte[]>(transfer.bytes);
+        transfer.destination=request.discarded_.get();
+      } else {
+        transfer.destination=&request.empty_discard_;
+      }
+      request.payload_=prepare_user_payload(transfer);
+    }
+    request.receive_checked_=true;
+  }
+
+  void retire_typed() {
+    std::erase_if(typed_,[](const auto& request) {
+      if (!request->ready()) return false;
+      request->discarded_.reset();
+      return true;
+    });
+  }
+
+  ProgressResult advance(std::size_t budget) noexcept override {
+    if (!typed_pending_.load(std::memory_order_acquire)) return {};
+    std::unique_lock lock(mutex_,std::try_to_lock);
+    if (!lock.owns_lock()) return {false,true};
+    bool progressed=false;
+    bool headers_open=true, payloads_open=true;
+    try {
+      retire_typed();
+      for (const auto& request : typed_) {
+        if (!budget) break;
+        if (!request->header_posted_ && headers_open) {
+          headers_open=contracts_.try_submit(*request->header_);
+          if (headers_open) {
+            request->header_posted_=true;
+            progressed=true;
+            --budget;
+          }
+        }
+        if (!budget || !payloads_open || !request->header_posted_ ||
+            request->payload_posted_.load(std::memory_order_relaxed))
+          continue;
+        // A later contract on the same directional stream can complete
+        // first. Posting data by remote readiness alone would swap messages.
+        if (const auto prior=request->preceding_.lock();
+            prior && !prior->payload_posted_.load(std::memory_order_relaxed))
+          continue;
+        if (request->transfer_.destination && !request->receive_checked_) {
+          if (!request->header_->ready()) continue;
+          if (request->received_!=request->expected_) {
+            if (const auto other=discarding_.lock(); other && !other->ready()) continue;
+            discarding_=request;
+          }
+          prepare_receive(*request);
+        }
+        payloads_open=messages_.try_submit(*request->payload_);
+        if (payloads_open) {
+          request->payload_posted_.store(true,std::memory_order_release);
+          progressed=true;
+          --budget;
+        }
+      }
+    } catch (const std::exception& error) {
+      std::fprintf(stderr,"VecOps MPI point-to-point progress: %s\n",error.what());
+      abort();
+    }
+    typed_pending_.store(!typed_.empty(),std::memory_order_release);
+    return {progressed,!typed_.empty()};
+  }
+
 public:
-  bool agree(std::span<const int> representatives, int tag, bool value) override {
-    const uint8_t vote=value;
-    std::vector<uint8_t> votes(representatives.size(),1);
+  bool agree(std::span<const int> representatives, int tag, bool value,uint64_t signature) override {
+    using Vote=std::array<uint64_t,2>;
+    const Vote vote{signature,value};
+    std::vector<Vote> votes(representatives.size(),vote);
     std::vector<RemoteTransfer> transfers;
     for (size_t i=0;i<representatives.size();++i) {
       const auto peer=representatives[i];
       if (peer==rank_) continue;
-      transfers.push_back({peer,tag,1,nullptr,&votes[i]});
-      transfers.push_back({peer,tag,1,&vote,nullptr});
+      transfers.push_back({peer,tag,sizeof(Vote),nullptr,&votes[i]});
+      transfers.push_back({peer,tag,sizeof(Vote),&vote,nullptr});
     }
     auto request=submit(transfers,{},Channel::consensus,false);
     if (!request->wait_until(std::chrono::steady_clock::now()+timeout_)) abort();
-    return vote && std::all_of(votes.begin(),votes.end(),[](uint8_t received) {return received==1;});
+    return value && std::all_of(votes.begin(),votes.end(),[&](const Vote& received) {return received==vote;});
   }
 
   std::shared_ptr<RemoteRequest> start(std::span<const RemoteTransfer> descriptors,
-                                      std::shared_ptr<void> lifetime,
-                                      bool user_message) override {
-    return submit(descriptors,std::move(lifetime),user_message ? Channel::user : Channel::plan,false);
+                                      std::shared_ptr<void> lifetime) override {
+    return submit(descriptors,std::move(lifetime),Channel::plan,false);
+  }
+
+  bool agree_user_endpoints(std::span<const UserEndpoint> endpoints, int tag,
+                            bool graph_payloads) override {
+    using Record = std::array<std::uint64_t,4>;
+    using Roster = std::array<std::uint64_t,2>;
+    std::vector<std::vector<Record>> expected(members_.size()), incoming(members_.size());
+    bool valid=true;
+    for (const auto& edge : endpoints) {
+      if (!cross_host_peer(edge.peer) || edge.tag<0 || edge.tag>tag_upper_bound() || !edge.scalar_type) {
+        valid=false;
+        continue;
+      }
+      expected[edge.peer].push_back({static_cast<std::uint64_t>(edge.tag),edge.bytes,
+                                    edge.scalar_type,edge.sending});
+    }
+    std::vector<Roster> outgoing(members_.size()), offered(members_.size());
+    std::vector<RemoteTransfer> exchanges;
+    const auto deadline=std::chrono::steady_clock::now()+timeout_;
+    const auto run=[&] {
+      if (exchanges.empty()) return;
+      auto request=submit(exchanges,{},Channel::consensus,false);
+      if (!request->wait_until(deadline)) abort();
+      exchanges.clear();
+    };
+    for (int peer=0; peer<static_cast<int>(members_.size()); ++peer) {
+      if (!cross_host_peer(peer)) continue;
+      outgoing[peer]={expected[peer].size(),graph_payloads};
+      exchanges.push_back({peer,tag,sizeof(Roster),&outgoing[peer],nullptr});
+      exchanges.push_back({peer,tag,sizeof(Roster),nullptr,&offered[peer]});
+    }
+    run();
+    for (int peer=0; peer<static_cast<int>(members_.size()); ++peer) {
+      if (!cross_host_peer(peer)) continue;
+      valid &= offered[peer][1]==graph_payloads;
+      if (offered[peer][0]>INT_MAX/sizeof(Record)) abort();
+      incoming[peer].resize(offered[peer][0]);
+      if (!expected[peer].empty())
+        exchanges.push_back({peer,tag,expected[peer].size()*sizeof(Record),expected[peer].data(),nullptr});
+      if (!incoming[peer].empty())
+        exchanges.push_back({peer,tag,incoming[peer].size()*sizeof(Record),nullptr,incoming[peer].data()});
+    }
+    run();
+    for (std::size_t peer=0;peer<expected.size();++peer) {
+      for (auto& record : expected[peer]) record[3]^=1;
+      std::sort(expected[peer].begin(),expected[peer].end());
+      std::sort(incoming[peer].begin(),incoming[peer].end());
+      valid &= expected[peer]==incoming[peer];
+    }
+    return valid;
+  }
+
+  std::shared_ptr<RemoteRequest> start_user(const RemoteTransfer& transfer,
+      std::uint64_t scalar_type, std::shared_ptr<void> lifetime) override {
+    check_descriptor(transfer);
+    if (!owner_->dedicated() && !owner_->on_owner())
+      throw std::logic_error("caller-driven MPI requires the initialization thread");
+    if (!scalar_type)
+      throw std::invalid_argument("MPI point-to-point requires a scalar type");
+    auto request=std::make_shared<TypedMpiRequest>(owner_,transfer,scalar_type,std::move(lifetime));
+    const MpiTransfer header{transfer.peer,transfer.tag,sizeof(WireContract),
+        transfer.source ? &request->expected_ : nullptr,transfer.destination ? &request->received_ : nullptr};
+    request->header_=contracts_.prepare(std::span(&header,1));
+    request->payload_=prepare_user_payload(transfer);
+    {
+      std::lock_guard lock(mutex_);
+      for (auto it=typed_.rbegin();it!=typed_.rend();++it) {
+        const auto& previous=(*it)->transfer_;
+        if (previous.peer==transfer.peer && previous.tag==transfer.tag &&
+            bool(previous.source)==bool(transfer.source)) {
+          request->preceding_=*it;
+          break;
+        }
+      }
+      typed_.push_back(request);
+      typed_pending_.store(true,std::memory_order_release);
+    }
+    trace_transfer(transfer,Channel::user);
+    owner_->notify();
+    if (!owner_->dedicated()) {
+      // The first visit feeds the two private queues, then the engines
+      // issue their MPI calls. The send can advance during caller compute.
+      owner_->progress_once();
+      owner_->progress_once();
+    }
+    return request;
+  }
+
+  std::shared_ptr<RemoteRequest> start_prepared_user(
+      const RemoteTransfer& transfer, std::shared_ptr<void> lifetime) override {
+    return submit(std::span(&transfer,1),std::move(lifetime),Channel::user,false);
   }
 
   std::shared_ptr<RemoteRequest> try_start(const RemoteTransfer& transfer) override {
@@ -192,11 +427,19 @@ public:
   }
 
   void drain() override {
-    std::lock_guard lock(mutex_);
     const auto deadline = std::chrono::steady_clock::now() + timeout_;
-    for (auto& request : pending_)
+    for (;;) {
+      std::shared_ptr<RemoteRequest> request;
+      {
+        std::lock_guard lock(mutex_);
+        std::erase_if(pending_,[](const auto& active) {return active->ready();});
+        retire_typed();
+        if (!pending_.empty()) request=pending_.front();
+        else if (!typed_.empty()) request=typed_.front();
+        else break;
+      }
       if (!request->wait_until(deadline)) mpi_.abort();
-    pending_.clear();
+    }
   }
 
   [[noreturn]] void abort() override { mpi_.abort(); }

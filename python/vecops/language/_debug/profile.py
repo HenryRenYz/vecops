@@ -49,7 +49,7 @@ class ProfileResult:
       "live_bytes_at_end": sum(live.values()),
       "workspace_allocated_bytes": sum(e.get("bytes", 0) * e.get("replicas", 1) for e in self.allocations),
       "dropped": sum(e.get("dropped", 0) for e in self.allocations),
-      "coverage": "instrumented DSL scratch lifetimes and workspace allocation sites, not all process mallocs",
+      "coverage": "workspace request bytes include prebound replay sites",
     }
 
   def export_trace(self, path):

@@ -112,9 +112,9 @@ def _template(ad, bd, acc, format_, sides):
     a = T.pack(A, side="A", format=format_) if pack_a else T.load(A)
     b = T.pack(B, side="B", format=format_) if pack_b else T.load(B)
     if with_acc:
-      T.dot((a, b), C, acc=T.load(D), implementation="sme")
+      T.store(C, T.dot(a, b, acc=T.load(D), implementation="sme"))
     else:
-      T.dot((a, b), C, implementation="sme")
+      T.store(C, T.dot(a, b, implementation="sme"))
 
   return kernel
 
@@ -214,13 +214,13 @@ def test_sme_fused_broadcast_prologue_epilogue_and_pipeline(compiler, mode):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    D: T.Tensor((1, N), dtype="float32"),
-    C: T.Tensor((M, N), (1, M), "float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    D: T.Tensor((1, N), dtype=T.float32),
+    C: T.Tensor((M, N), (1, M), T.float32, access="output"),
   ):
-    a = T.cast(T.load(A, dtype="float32") * 2 + 1, "bfloat16")
-    value = T.library.matmul((a, B), C, acc=T.load(D), implementation="sme", BM=32, BN=32, BK=16)
+    a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, T.bfloat16)
+    value = T.matmul(a, B, acc=T.load(D), implementation="sme", BM=32, BN=32, BK=16)
     T.store(C, T.max(value * 0.5 + 1, 0))
 
   compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_matmul_pipeline": mode})
@@ -243,12 +243,12 @@ def test_sme_runtime_cache_bypass_keeps_accumulator_and_epilogue(compiler, packi
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    D: T.Tensor((M, N), dtype="float32"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    D: T.Tensor((M, N), dtype=T.float32),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    value = T.library.matmul((A, B), C, acc=T.load(D), implementation="sme", packing=packing)
+    value = T.matmul(A, B, acc=T.load(D), implementation="sme", packing=packing)
     T.store(C, T.max(value * 0.5 + 1, 0))
 
   compiled = T.compile(kernel, compiler=compiler)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Implicit snapshot owners may end only after their final proven consumer."""
 
+import re
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -19,7 +20,7 @@ from vecops.language._compiler.environment import freeze
 
 
 def view(name):
-  return I.View(name, "float32", (I.literal(17),), (I.literal(1),), I.literal(0))
+  return I.View(name, T.float32, (I.literal(17),), (I.literal(1),), I.literal(0))
 
 
 def read(name="A"):
@@ -106,7 +107,7 @@ def test_metadata_reads_and_unknown_ownership_block_shortening():
   old = read()
   store = I.Store(view("C"), old)
   # Even a reference carried through owned type/data must count as another use.
-  metadata_user = I.Expr(I.ScalarType("int64"), "raw", data=(old,))
+  metadata_user = I.Expr(I.ScalarType(T.int64), "raw", data=(old,))
   _, result = plans([store, I.Assign("metadata", metadata_user)])
   assert not result
 
@@ -114,7 +115,7 @@ def test_metadata_reads_and_unknown_ownership_block_shortening():
     def __getattribute__(self, name):
       raise AssertionError("unknown ownership must not execute custom access")
 
-  unknown = I.Expr(I.ScalarType("int64"), "raw", data=Hidden())
+  unknown = I.Expr(I.ScalarType(T.int64), "raw", data=Hidden())
   _, result = plans([store, I.Assign("unknown", unknown)])
   assert not result
 
@@ -369,9 +370,9 @@ def template(kind):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, N), (S0, S1), "float32", access="inout"),
-    C: T.Tensor((M, N), (S0, S1), "float32", access="output"),
-    D: T.Tensor((M, N), (S0, S1), "float32", access="output"),
+    A: T.Tensor((M, N), (S0, S1), T.float32, access="inout"),
+    C: T.Tensor((M, N), (S0, S1), T.float32, access="output"),
+    D: T.Tensor((M, N), (S0, S1), T.float32, access="output"),
   ):
     if kind == "captured":
       original = T.load(A)
@@ -399,7 +400,7 @@ def test_public_independent_stores_gain_scopes_and_shared_history_keeps_owner():
   local = CPUBackend().lower(template("independent").ir, (), target="Scalar")
   assert local.backend_ir.storage.snapshot_scopes
   assert "/* consumer-local snapshot lifetime */" in local.source
-  assert "vecops_dsl::Buffer<float> dsl_c_snapshot_" in local.source
+  assert re.search(r"auto dsl_c_snapshot_\d+ = vecops_dsl::scratch<float>", local.source)
   shared = CPUBackend().lower(template("shared").ir, (), target="Scalar")
   assert not shared.backend_ir.storage.snapshot_scopes
   assert "/* consumer-local snapshot lifetime */" not in shared.source
@@ -482,8 +483,8 @@ def loop_capture_template(kind):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, N), dtype="float32", access="inout"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, N), dtype=T.float32, access="inout"),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
     repeat: int,
   ):
     captured = T.load(A)
@@ -503,7 +504,7 @@ def loop_capture_template(kind):
 def test_loop_capture_keeps_outer_snapshot_before_local_consumer_scope(kind):
   artifact = CPUBackend().lower(loop_capture_template(kind).ir, (), target="Scalar")
   marker = artifact.source.index("/* consumer-local snapshot lifetime */")
-  assert "vecops_dsl::Buffer<float> dsl_c_snapshot_" in artifact.source[:marker]
+  assert re.search(r"auto dsl_c_snapshot_\d+ = vecops_dsl::scratch<float>", artifact.source[:marker])
   assert "dsl_c_snapshot_" in artifact.source[marker:]
   assert artifact.backend_ir.storage.snapshot_scopes
 
@@ -551,3 +552,36 @@ def test_native_loop_capture_survives_all_repeated_overlapping_consumers(native_
         expected[4 + int(shifted) : 4 + int(shifted) + n] = (original + 2).reshape(-1)
         compiled.operator.native(a, c, 3, **compiled._core.specialization_values)
         np.testing.assert_array_equal(owner, expected, err_msg=f"{kind}/{enabled}/{width}/{shifted}/{poison}")
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_snapshot_alias_contiguous_saved_and_reverse_source(masked, tmp_path):
+  @T.template
+  def kernel(
+    A: T.Tensor((3, 65), (65, -1), T.float32),
+    D: T.Tensor((3, 65), dtype=T.float32, access="inout"),
+    C: T.Tensor((3, 65), dtype=T.float32, access="output"),
+  ):
+    if masked:
+      saved = T.load(A, mask=T.indices((3, 65), axis=1) % 3 != 0, other=-17)
+    else:
+      saved = T.load(A)
+    T.store(D, T.load(D) + 100)
+    T.store(C, saved + 1)
+
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  program = T.compile(kernel, compiler=compiler)
+  assert "snapshot_" in program.generated_source
+  assert "opt::strided(std::int64_t{1})" not in program.generated_source
+  for alias in (True, False, True):
+    base = np.arange(195, dtype=np.float32).reshape(3, 65)
+    a = base[:, ::-1]
+    d = base if alias else np.full_like(base, 95)
+    c = np.empty_like(a)
+    want = a + 1
+    if masked:
+      want[:, ::3] = -16
+    want_dest = d + 100
+    program(a, d, c)
+    np.testing.assert_array_equal(c, want)
+    np.testing.assert_array_equal(d, want_dest)

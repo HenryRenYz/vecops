@@ -35,7 +35,7 @@ def templates(s, k, mode, kind, side, transform):
   def dsl(A: T.Tensor(shape, strides, memory), O: T.Tensor((P,), dtype=native, access="output"), repeat: int):
     for iteration in T.serial(repeat, unroll=1):
       if transform:
-        value = T.load(A, dtype="float32") * 2 + 1
+        value = T.load(A, dtype=T.float32) * 2 + 1
       else:
         value = T.load(A)
       T.pack(value, O, side=side, format=format_, dtype=native)

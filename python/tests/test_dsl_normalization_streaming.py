@@ -95,7 +95,7 @@ def test_shared_effectful_or_layout_changing_consumers_keep_original_boundary(bo
 
 def test_streaming_pass_is_registered_and_independently_disabled():
   lowered = CPUBackend().lower(
-    streaming_template().ir, (), target="SVE", options={"row_normalization_streaming": False}
+    streaming_template().ir, (), target="SVE", options={"row_map_streaming": False}
   )
   assert streaming_guard(lowered.kernel) is None
   assert "stream-row-maps" in {spec.name for spec in registered_passes()}
@@ -159,7 +159,7 @@ def row_standardize_range(x, *, scale=1, unroll=2):
 @pytest.mark.parametrize("streaming", (False, True))
 def test_user_row_program_uses_the_same_generic_region_scheduler(streaming):
   @T.template
-  def kernel(A: T.Tensor((3, 37), dtype="float32"), C: T.Tensor((3, 37), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3, 37), dtype=T.float32), C: T.Tensor((3, 37), dtype=T.float32, access="output")):
     T.store(C, T.map_rows(row_standardize_range, T.load(A), scale=2))
 
   lowered = CPUBackend().lower(kernel.ir, (), target="SVE", options={"row_map_streaming": streaming})
@@ -180,7 +180,7 @@ def effectful_row(x):
 
 def test_effectful_row_program_is_rejected_at_its_source_site():
   @T.template
-  def kernel(A: T.Tensor((3, 37), dtype="float32"), C: T.Tensor((3, 37), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3, 37), dtype=T.float32), C: T.Tensor((3, 37), dtype=T.float32, access="output")):
     T.store(C, T.map_rows(effectful_row, T.load(A)))
 
   with pytest.raises(TypeError, match="pure straight-line"):

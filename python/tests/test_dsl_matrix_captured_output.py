@@ -37,10 +37,10 @@ def finish(value, row, column):
 def template(m, n, k, panel, seeded, epilogue):
   @T.template
   def kernel(
-    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), "float32"),
-    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), "float32"),
-    Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), "float32"),
-    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "float32", access="output"),
+    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), T.float32),
+    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), T.float32),
+    Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), T.float32),
+    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.float32, access="output"),
   ):
     _whole_k_matrix(
       (T.load(A) * 2 + 1, T.load(B) - 1),
@@ -140,10 +140,10 @@ def test_sme_whole_capture_removes_result_partial_only_on_safe_branch(panel, see
 
   @T.template
   def kernel(
-    A: T.Tensor((17, 19), dtype="bfloat16"),
-    B: T.Tensor((19, 35), dtype="bfloat16"),
-    Prior: T.Tensor((1, 35), dtype="float32"),
-    C: T.Tensor((17, 35), dtype="float32", access="output"),
+    A: T.Tensor((17, 19), dtype=T.bfloat16),
+    B: T.Tensor((19, 35), dtype=T.bfloat16),
+    Prior: T.Tensor((1, 35), dtype=T.float32),
+    C: T.Tensor((17, 35), dtype=T.float32, access="output"),
   ):
     _whole_k_matrix(
       (T.load(A), T.load(B)),

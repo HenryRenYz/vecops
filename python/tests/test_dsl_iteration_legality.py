@@ -20,7 +20,7 @@ def test_simd_scatter_proves_unique_induction_without_unchecked_hint(stride, per
   step = T.dynamic() if stride is None else stride
 
   @T.template
-  def kernel(A: T.Tensor((37,), dtype="float32"), C: T.Tensor((37,), (step,), "float32", access="output")):
+  def kernel(A: T.Tensor((37,), dtype=T.float32), C: T.Tensor((37,), (step,), T.float32, access="output")):
     for i in T.simd(37, unroll=1):
       indices = i % 3 if permuted else i
       T.scatter(C, indices, T.gather(A, i))
@@ -35,18 +35,18 @@ def test_simd_scatter_proves_unique_induction_without_unchecked_hint(stride, per
 
 def point(storage, target="i", stride=1):
   one, size = I.literal(1), I.literal(17)
-  index = I.Expr(I.ScalarType("int64"), "local", data=target)
+  index = I.Expr(I.ScalarType(T.int64), "local", data=target)
   region = I.ViewRegion((size,), (I.literal(stride),), (index,), (one,), (1,), (0,), (False,))
-  return I.View(storage, "float32", (), (), I.binary("mul", index, I.literal(stride)), region=region)
+  return I.View(storage, T.float32, (), (), I.binary("mul", index, I.literal(stride)), region=region)
 
 
 def loop(source, destination, target="i"):
-  read = I.Expr(I.ScalarType("float32"), "load", data=point(source, target))
+  read = I.Expr(I.ScalarType(T.float32), "load", data=point(source, target))
   return I.For(target, I.literal(0), I.literal(17), I.literal(1), I.Block([I.Store(point(destination, target), read)]))
 
 
 def test_layout_proof_and_alias_versioning():
-  view = I.View("A", "float32", (I.literal(17),), (I.literal(-2),), I.literal(0))
+  view = I.View("A", T.float32, (I.literal(17),), (I.literal(-2),), I.literal(0))
   assert nonoverlap_proven(view)
   assert not nonoverlap_proven(replace(view, strides=(I.literal(0),)))
   overlapping = replace(view, shape=(I.literal(3), I.literal(3)), strides=(I.literal(2), I.literal(1)))
@@ -59,7 +59,7 @@ def test_layout_proof_and_alias_versioning():
 def test_mutable_bound_and_barriers_refuse_fusion():
   left, right = loop("A", "B"), loop("B", "C", "j")
   left.body.statements.append(I.Assign("bound", I.literal(1), declare=False))
-  right = replace(right, stop=I.Expr(I.ScalarType("int64"), "local", data="bound"))
+  right = replace(right, stop=I.Expr(I.ScalarType(T.int64), "local", data="bound"))
   assert fusion_guard(left, right, current()) is None
   blocked = loop("A", "B")
   blocked.body.statements.append(I.Control("break"))
@@ -72,7 +72,7 @@ def test_ordered_recurrence_contract_and_live_memory_reductions():
     return a + b
 
   @T.template
-  def kernel(A: T.Tensor((17,), dtype="float32", access="inout"), C: T.Tensor((3,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((17,), dtype=T.float32, access="inout"), C: T.Tensor((3,), dtype=T.float32, access="output")):
     C[0] = T.reduce(T.load(A), reducer=sum_)
     C[1] = T.reduce_add(T.load(A))
     T.store(A, T.load(A) * 2)
@@ -91,7 +91,7 @@ def test_associative_scan_is_still_ordered():
     return a + b
 
   @T.template
-  def kernel(A: T.Tensor((17,), dtype="float32"), C: T.Tensor((17,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((17,), dtype=T.float32), C: T.Tensor((17,), dtype=T.float32, access="output")):
     T.store(C, T.scan(T.load(A), reducer=sum_) * 2)
 
   artifact = CPUBackend().lower(kernel.ir, ())

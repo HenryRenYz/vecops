@@ -89,27 +89,27 @@ def test_compile_policy_only_applies_to_generated_dsl(monkeypatch, tmp_path, gen
 
 
 def _pointwise(*, path, fma, output):
-  descriptor = T.Vector("float32", N=37)
+  descriptor = T.Vector(T.float32, N=37)
 
   @T.template
   def kernel(
-    A: T.Tensor((37,), dtype="float64"),
-    Scale: T.Tensor((37,), dtype="float32"),
-    Bias: T.Tensor((37,), dtype="float32"),
+    A: T.Tensor((37,), dtype=T.float64),
+    Scale: T.Tensor((37,), dtype=T.float32),
+    Bias: T.Tensor((37,), dtype=T.float32),
     C: T.Tensor((37,), dtype=output, access="output"),
   ):
     if path == "scalar":
       for i in T.serial(37, unroll=2):
-        x = T.load(A[i], dtype="float32")
+        x = T.load(A[i], dtype=T.float32)
         scale, bias = T.load(Scale[i]), T.load(Bias[i])
         C[i] = T.fma(x, scale, bias) if fma else x * scale + bias
     elif path == "vector":
-      x = T.load(A, dtype="float32", vector=descriptor)
+      x = T.load(A, dtype=T.float32, vector=descriptor)
       scale = T.load(Scale, vector=descriptor)
       bias = T.load(Bias, vector=descriptor)
       T.store(C, T.fma(x, scale, bias) if fma else x * scale + bias)
     else:
-      x, scale, bias = T.load(A, dtype="float32"), T.load(Scale), T.load(Bias)
+      x, scale, bias = T.load(A, dtype=T.float32), T.load(Scale), T.load(Bias)
       T.store(C, T.fma(x, scale, bias) if fma else x * scale + bias)
 
   return kernel

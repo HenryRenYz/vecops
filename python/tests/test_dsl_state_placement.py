@@ -94,7 +94,7 @@ def _wrapper(source, shape, dtype, output):
   tensors = []
   for name, pointer, element in (("A", "a", dtype), ("C", "c", output)):
     tensors.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[element]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(element)]}*>({pointer}),"
       f"vecops::tensor::make_shape({dimensions}),vecops::tensor::make_strides({pitches}));"
     )
   return "\n".join(

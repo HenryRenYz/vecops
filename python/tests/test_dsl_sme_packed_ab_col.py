@@ -33,21 +33,21 @@ def _template(*, shape=None, dtype="bfloat16", level="dot", implementation="auto
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (A0, A1), "float32"),
+    A: T.Tensor((M, K), (A0, A1), T.float32),
     AP: T.Tensor((PSA,), dtype=dtype),
     BP: T.Tensor((PSB,), dtype=dtype),
-    D: T.Tensor((DM, N), (D0, D1), "float32"),
-    C: T.Tensor((M, N), (C0, C1), "float32", access="output"),
-    Bias: T.Tensor((1, N), dtype="float32"),
+    D: T.Tensor((DM, N), (D0, D1), T.float32),
+    C: T.Tensor((M, N), (C0, C1), T.float32, access="output"),
+    Bias: T.Tensor((1, N), dtype=T.float32),
   ):
-    a = T.packed(AP, (M, K), side="A", format="auto")
-    b = T.packed(BP, (K, N), side="B", format="auto")
+    a = T.packed_view(AP, (M, K), side="A", format="auto")
+    b = T.packed_view(BP, (K, N), side="B", format="auto")
     product = (
-      T.library.matmul((a, b), C, acc=T.load(D), packing="none", swap=True, BK=3, implementation=implementation)
+      T.matmul(a, b, acc=T.load(D), packing="none", BK=3, implementation=implementation)
       if level == "blocked"
-      else T.library.matmul((a, b), C, acc=T.load(D), packing="none", swap=True, implementation=implementation)
+      else T.matmul(a, b, acc=T.load(D), packing="none", implementation=implementation)
       if level == "matmul"
-      else T.dot((a, b), C, acc=T.load(D), implementation=implementation)
+      else T.dot(a, b, acc=T.load(D), implementation=implementation)
     )
     T.store(C, T.max((product + T.load(Bias)) * 0.5 + 0.125, 0))
 
@@ -116,7 +116,7 @@ def _wrapper(source, *, shape=None):
     ("Bias", "biasp", "float32", f"vecops::meta::cint<1>,{n}", f"{n},vecops::meta::cint<1>"),
   ):
     lines.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[dtype]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(dtype)]}*>({pointer}),"
       f"vecops::tensor::make_shape({shape_}),vecops::tensor::make_strides({strides}));"
     )
   return "\n".join((*lines, "__kernel__(A,AP,BP,D,C,Bias);", "}"))
@@ -161,12 +161,12 @@ def _pack_template():
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (A0, A1), "float32"),
-    B: T.Tensor((K, N), (B0, B1), "bfloat16"),
-    AP: T.Tensor((PSA,), dtype="bfloat16", access="output"),
-    BP: T.Tensor((PSB,), dtype="bfloat16", access="output"),
+    A: T.Tensor((M, K), (A0, A1), T.float32),
+    B: T.Tensor((K, N), (B0, B1), T.bfloat16),
+    AP: T.Tensor((PSA,), dtype=T.bfloat16, access="output"),
+    BP: T.Tensor((PSB,), dtype=T.bfloat16, access="output"),
   ):
-    T.pack(T.cast(T.load(A) * 0.5 + 0.125, "bfloat16"), AP, side="A", format="auto")
+    T.pack(T.cast(T.load(A) * 0.5 + 0.125, T.bfloat16), AP, side="A", format="auto")
     T.pack(B, BP, side="B", format="auto")
 
   return kernel

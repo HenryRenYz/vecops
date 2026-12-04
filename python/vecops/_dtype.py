@@ -56,7 +56,6 @@ _DTYPES = {
 _NAMES = {name: dtype for name, (dtype, _) in _DTYPES.items()}
 _NAMES["bool_"] = bool_
 _BY_VALUE = {dtype: (name, size) for name, (dtype, size) in _DTYPES.items()}
-ELEMENT_BYTES = {name: size for name, (_, size) in _DTYPES.items()}
 DTYPE_CONSTANTS = MappingProxyType({"bool_" if name == "bool" else name: dtype for name, (dtype, _) in _DTYPES.items()})
 
 

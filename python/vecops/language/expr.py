@@ -9,7 +9,8 @@ import operator
 from typing import Any as TypingAny
 
 from .. import _C
-from .._dtype import is_dtype_name, normalize_dtype
+from .._dtype import is_dtype_name
+from ._dtype import DType
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -357,30 +358,6 @@ def _as_symbolic_int(value: TypingAny) -> SymbolicInt:
   raise TypeError(f"integer expression expected, got {type(value).__name__}")
 
 
-class DType:
-  """A normalized compile-time dtype value."""
-
-  __slots__ = ("name", "value")
-
-  def __init__(self, value: TypingAny, name: str | None = None) -> None:
-    self.value = normalize_dtype(value)
-    self.name = name
-
-  def bind_name(self, name: str) -> None:
-    if self.name is None:
-      self.name = name
-
-  def __vecops_dtype__(self) -> _C.DType:
-    """Expose the concrete dtype without coupling normalizers to the DSL."""
-    return self.value
-
-  def canonical(self):
-    return ("dtype", self.name, str(self.value))
-
-  def __repr__(self) -> str:
-    return f"DType({self.value!r}, name={self.name!r})"
-
-
 def dynamic(
   alignment: int | Const = 1,
   lower: int | Const = _INT64_MIN,
@@ -421,7 +398,7 @@ def normalize_value(value: TypingAny, *, name: str | None = None):
       name=name or value.name,
     )
   if isinstance(value, DType):
-    return DType(value.value, name or value.name)
+    return value
   if isinstance(value, IntExpr):
     return value
   if isinstance(value, bool):
@@ -435,13 +412,13 @@ def normalize_value(value: TypingAny, *, name: str | None = None):
   if isinstance(value, (list, dict, set, bytearray)):
     raise TypeError(f"T.jit does not support mutable argument type {type(value).__name__}")
   if isinstance(value, _C.DType):
-    return DType(value, name)
+    return DType(value)
   if is_dtype_name(value):
-    return DType(value, name)
+    return DType(value)
   module = getattr(value, "__module__", type(value).__module__).split(".", 1)[0]
   if module in {"torch", "numpy", "ml_dtypes"}:
     try:
-      return DType(value, name)
+      return DType(value)
     except TypeError:
       pass
   if isinstance(value, (str, bytes, float, enum.Enum)):
@@ -468,7 +445,6 @@ def cache_key(value: TypingAny):
 __all__ = [
   "Any",
   "Const",
-  "DType",
   "Dynamic",
   "IntExpr",
   "Predicate",

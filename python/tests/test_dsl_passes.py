@@ -54,14 +54,15 @@ def test_pass_registry_snapshot_order_and_analyses():
 def test_registered_builtin_stages_and_operation_major_vector_ir():
   names = [p.name for p in T.passes.registered_passes(stage="kernel")]
   assert {"fuse-reductions", "fuse-reduction-elementwise", "fuse-elementwise", "unroll-serial"} <= set(names)
-  view = I.View("A", "float16", (I.literal(257),), (I.literal(1),), I.literal(0))
-  x = I.Expr(I.TileType("float32", view.shape), "load", data=view)
+  view = I.View("A", T.float16, (I.literal(257),), (I.literal(1),), I.literal(0))
+  x = I.Expr(I.TileType(T.float32, view.shape), "load", data=view)
   expression = I.binary("add", I.binary("mul", x, x), I.literal(1))
-  region = lower_region(view.shape, "float32", (expression,), unroll=7)
+  region = lower_region(view.shape, T.float32, (expression,), unroll=7)
   assert [op.expression.op for op in region.operations] == ["load", "mul", "add"]
   assert [(c.operation, c.iteration) for c in region.copies] == [(op, i) for op in range(3) for i in range(7)]
   assert [(g.count, g.power) for g in region.groupings[2]] == [(4, 2), (2, 1), (1, 0)]
   assert region.pass_trace == [
+    "pair-vector-trig",
     "cpu-plan-full-chunks",
     "cpu-choose-vector-chunk",
     "unroll-vector-operations",
@@ -79,9 +80,9 @@ def test_max_power_groups_and_oversized_virtual_vector_split():
   assert [(g.count, g.power) for g in V.group_vectors(7, 2, 2)] == [(1, 2)] * 7
   groups = V.group_vectors(2, 9, 2)
   assert [(g.power, g.repeat) for g in groups] == [(2, 128)] * 2
-  typ = I.VectorType("float32", (I.literal(257),), tag=I.VectorTag(pow=2, basis_dtype="float32"))
-  view = I.View("A", "float32", typ.shape, (I.literal(1),), I.literal(0))
-  region = lower_region(typ.shape, "float32", (I.Expr(typ, "load", data=view),), unroll=7)
+  typ = I.VectorType(T.float32, (I.literal(257),), tag=I.VectorTag(pow=2, basis_dtype=T.float32))
+  view = I.View("A", T.float32, typ.shape, (I.literal(1),), I.literal(0))
+  region = lower_region(typ.shape, T.float32, (I.Expr(typ, "load", data=view),), unroll=7)
   assert region.base_power == 2
   assert [g.power for g in region.groupings[2]] == [4, 3, 2]
 
@@ -251,32 +252,32 @@ def test_expanding_load_narrowing_store_vector_groups(compiler):
 
 def test_cpu_policies_are_independent_of_explicit_vector_contracts():
   shape = (I.literal(257),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
   def expression(typ):
     return I.Expr(typ, "exp_neg", (I.Expr(typ, "load", data=view),), "strict")
   cpu = T.passes.PassManager(stage="vector", options={"backend": "cpu"})
-  auto = lower_region(shape, "float32", (expression(I.TileType("float32", shape)),), manager=cpu)
+  auto = lower_region(shape, T.float32, (expression(I.TileType(T.float32, shape)),), manager=cpu)
   assert auto.base_power == 1 and auto.unroll == 2 and auto.full_chunks
   assert auto.operations[-1].native_math_words
-  explicit = lower_region(shape, "float32", (expression(I.VectorType("float32", shape)),), manager=cpu)
+  explicit = lower_region(shape, T.float32, (expression(I.VectorType(T.float32, shape)),), manager=cpu)
   assert explicit.base_power == 0 and explicit.unroll == 2
   disabled = T.passes.PassManager(stage="vector", options={"backend": "cpu", "cpu_full_chunks": False,
                        "cpu_math_chunk_pow": 0, "cpu_wordwise_math": False})
-  plain = lower_region(shape, "float32", (expression(I.TileType("float32", shape)),), manager=disabled)
+  plain = lower_region(shape, T.float32, (expression(I.TileType(T.float32, shape)),), manager=disabled)
   assert plain.base_power == 0 and not plain.full_chunks
   assert not any(op.native_math_words for op in plain.operations)
   from vecops.language._compiler.lowering.tile_to_vector import lower_axis
-  axis = lower_axis(expression(I.TileType("float32", shape)), "float32", 0, "add", 2, manager=cpu)
+  axis = lower_axis(expression(I.TileType(T.float32, shape)), T.float32, 0, "add", 2, manager=cpu)
   assert axis.base_power == 0 and all(g.count == 1 for g in axis.groupings[0])
   from vecops.language._compiler.lowering.tile_to_vector import lower_reduction
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
-  reduction = I.Expr(I.ScalarType("float32"), "reduce_max", (load,), 2)
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
+  reduction = I.Expr(I.ScalarType(T.float32), "reduce_max", (load,), 2)
   assert lower_reduction((reduction,), manager=cpu).base_power == 1
   narrow = T.passes.PassManager(stage="vector", options={"backend": "cpu", "cpu_reduction_chunk_pow": 0})
   assert lower_reduction((reduction,), manager=narrow).base_power == 0
   for option in ({"cpu_full_chunks": 1}, {"cpu_math_chunk_pow": -1}, {"cpu_wordwise_math": 1}):
     with pytest.raises(ValueError, match="must be"):
-      lower_region(shape, "float32", (expression(I.TileType("float32", shape)),),
+      lower_region(shape, T.float32, (expression(I.TileType(T.float32, shape)),),
                    manager=T.passes.PassManager(stage="vector", options={"backend": "cpu", **option}))
 
 

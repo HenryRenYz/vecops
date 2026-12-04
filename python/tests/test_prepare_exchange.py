@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import vecops
-from vecops import _C
+from vecops import _C, _operator
 from vecops._precompile import CompileRequest
 from vecops import _prepare_exchange as exchange
 
@@ -44,7 +44,7 @@ def payload(requests,rank,parallelism,build_grant=None):
 
 
 def test_union_moves_uneven_shapes_to_equivalent_local_operator(monkeypatch):
-  monkeypatch.setattr(exchange,'_declarations',{10:declaration(),20:declaration()})
+  monkeypatch.setattr(_operator,'_declarations',{10:declaration(),20:declaration()})
   a,b=request(10,8),request(20,3)
   gathered=[payload([a],0,36),payload([b],1,36)]
   first,owners,parallel=exchange.exchange_requests([a],0,lambda _:gathered,36)
@@ -68,7 +68,7 @@ def test_union_retains_incompatible_or_unknown_owner(monkeypatch,difference):
   if difference=='schema':second.kernel_def=declaration('different').kernel_def
   registry={10:first,20:second}
   if difference=='private':registry.pop(20)
-  monkeypatch.setattr(exchange,'_declarations',registry)
+  monkeypatch.setattr(_operator,'_declarations',registry)
   a,b=request(10,8),request(20,8)
   threads=18 if difference=='parallelism'else 36
   gathered=[payload([a],0,36),payload([b],1,threads)]
@@ -80,7 +80,7 @@ def test_union_retains_incompatible_or_unknown_owner(monkeypatch,difference):
 
 
 def test_union_deduplicates_equal_shapes_across_all_ranks(monkeypatch):
-  monkeypatch.setattr(exchange,'_declarations',{h:declaration()for h in range(1,5)})
+  monkeypatch.setattr(_operator,'_declarations',{h:declaration()for h in range(1,5)})
   requests=[[request(h,8)]for h in range(1,5)]
   gathered=[payload(r,i,36)for i,r in enumerate(requests)]
   selected,owners,_=exchange.exchange_requests(requests[0],0,lambda _:gathered,36)
@@ -107,7 +107,7 @@ def test_parallel_owners_require_disjoint_grants_and_keep_operator_shapes_togeth
               20:declaration('copy'), 21:declaration('negate')}
   if eligible == 'compiler_override':
     registry[20].compiler.environment['VECOPS_BUILD_CPU_LIST'] = '1,2'
-  monkeypatch.setattr(exchange, '_declarations', registry)
+  monkeypatch.setattr(_operator, '_declarations', registry)
   requests = [[request(10,8), request(11,4)], [request(20,3), request(21,4)]]
   grants = [dict(cpus=[0,1],jobs=2), dict(cpus=[1,2] if eligible == 'overlap' else [2,3],jobs=2)]
   gathered = [payload(rows, rank, 36, grants[rank]) for rank, rows in enumerate(requests)]

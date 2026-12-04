@@ -15,9 +15,9 @@ from __future__ import annotations
 import math
 import struct
 
+from ... import _dtype as DT
 from .types import ScalarType, TileType
 
-FLOAT_DTYPES = frozenset(("float16", "bfloat16", "float32", "float64"))
 F32_MIN_SUBNORMAL = 2.0**-149
 F32_MAX = float.fromhex("0x1.fffffep127")
 
@@ -37,25 +37,25 @@ def floating_dtype(operands, *, shaped):
   if any(getattr(value.type, "mask", False) for value in operands):
     return None
   strong = [value.type.dtype for value in operands if not weak_literal(value)]
-  floating = set(strong) & FLOAT_DTYPES
+  floating = {dtype for dtype in strong if dtype.is_floating}
   if floating:
-    if "float64" in floating:
-      return "float64"
-    if "float32" in floating or floating == {"float16", "bfloat16"} or not shaped:
-      return "float32"
+    if DT.float64 in floating:
+      return DT.float64
+    if DT.float32 in floating or floating == {DT.float16, DT.bfloat16} or not shaped:
+      return DT.float32
     return next(iter(floating))
-  weak_floats = [value.data for value in operands if weak_literal(value) and value.type.dtype in FLOAT_DTYPES]
+  weak_floats = [value.data for value in operands if weak_literal(value) and value.type.dtype.is_floating]
   if not weak_floats:
     return None
   if not strong and not shaped:
     # Pure Python scalar expressions keep their existing double semantics.
     # The weak-literal rule applies when a typed value supplies a context.
-    return "float64"
+    return DT.float64
   for value in weak_floats:
     magnitude = abs(value)
     if math.isfinite(value) and magnitude != 0 and not F32_MIN_SUBNORMAL <= magnitude <= F32_MAX:
-      return "float64"
-  return "float32"
+      return DT.float64
+  return DT.float32
 
 
 def cast_operands(operands, dtype, expr, shaped_type, *, shaped=False):
@@ -80,9 +80,9 @@ def rounded_float(value, dtype):
   then round to F16/BF16. Do not replace that documented double-rounding chain
   with a direct double-to-half conversion.
   """
-  if dtype in {"float16", "bfloat16"}:
-    value = rounded_float(value, "float32")
-    if dtype == "float16":
+  if dtype in {DT.float16, DT.bfloat16}:
+    value = rounded_float(value, DT.float32)
+    if dtype == DT.float16:
       try:
         return struct.unpack("=e", struct.pack("=e", value))[0]
       except OverflowError:
@@ -92,7 +92,7 @@ def rounded_float(value, dtype):
     bits = struct.unpack("=I", struct.pack("=f", value))[0]
     bits = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) & 0xFFFF
     return struct.unpack("=f", struct.pack("=I", bits << 16))[0]
-  if dtype == "float32":
+  if dtype == DT.float32:
     try:
       return struct.unpack("=f", struct.pack("=f", value))[0]
     except OverflowError:

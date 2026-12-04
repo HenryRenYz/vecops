@@ -7,6 +7,7 @@ from dataclasses import replace
 
 from ... import ir as I
 from ...analysis.effects import ValueEffects, assigned_scalars
+from ...analysis.view_footprints import permute_view, reindex_bounded_view
 from ...ir.traversal import nodes, rewrite_expressions
 from ...operations import Trait
 from ..manager import PassResult, register_pass
@@ -49,9 +50,7 @@ def fold_value_transforms(ir, context):
     if value.op == "load" and not value.args and id(value) not in captured:
       view = value.data
       if kind == "transpose":
-        return I.Expr(
-          typ, "load", data=replace(view, shape=shape, strides=tuple(view.strides[a] for a in axes), region=None)
-        )
+        return I.Expr(typ, "load", data=permute_view(view, axes))
       if kind == "slice":
         offset = view.offset
         for start, stride in zip(starts, view.strides):
@@ -59,14 +58,14 @@ def fold_value_transforms(ir, context):
         return I.Expr(
           typ,
           "load",
-          data=replace(view, shape=shape, strides=tuple(view.strides[a] for a in axes), offset=offset, region=None),
+          data=reindex_bounded_view(view, shape, tuple(view.strides[a] for a in axes), offset=offset),
         )
       if kind == "expand_dims":
         strides = view.strides[:axes] + (I.literal(0),) + view.strides[axes:]
-        return I.Expr(typ, "load", data=replace(view, shape=shape, strides=strides, region=None))
+        return I.Expr(typ, "load", data=reindex_bounded_view(view, shape, strides))
       if kind == "squeeze":
         strides = view.strides[:axes] + view.strides[axes + 1 :]
-        return I.Expr(typ, "load", data=replace(view, shape=shape, strides=strides, region=None))
+        return I.Expr(typ, "load", data=reindex_bounded_view(view, shape, strides))
       if kind != "reshape":
         return I.Expr(typ, "value_transform", (value, *starts), (kind, axes))
       expected = I.literal(1)
@@ -78,7 +77,7 @@ def fold_value_transforms(ir, context):
         strides, expected = [None] * len(shape), I.literal(1)
         for a in reversed(range(len(shape))):
           strides[a], expected = expected, I.binary("mul", expected, shape[a])
-        return I.Expr(typ, "load", data=replace(view, shape=shape, strides=tuple(strides), region=None))
+        return I.Expr(typ, "load", data=reindex_bounded_view(view, shape, tuple(strides)))
     if value.op == "fill":
       return replace(value, type=typ)
     # Index generators depend on the coordinate system, not just their scalar

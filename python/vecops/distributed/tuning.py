@@ -194,8 +194,7 @@ def _local_performance_facts(runtime, threads):
   # cannot prove that it describes the complete team's configured placement.
   if not authoritative and len(grant)<threads:grant=[]
   return {'hardware':_hardware_identity(),'cpu_grant':grant,
-          'worker_binding':{'provider':os.environ.get('VECOPS_THREAD_POOL','native'),
-                            'torch_resident_team':os.environ.get('VECOPS_TORCH_RESIDENT_TEAM','0')}}
+          'worker_binding':{'provider':os.environ.get('VECOPS_THREAD_POOL','native')}}
 
 
 def _performance_context(live, facts):

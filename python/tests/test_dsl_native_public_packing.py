@@ -7,7 +7,7 @@ import os
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import matrix_test_target, make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
@@ -70,11 +70,33 @@ def packed_dot_template(dtype):
   @T.template
   def kernel(AP: T.Tensor((ca,), dtype=dtype), BP: T.Tensor((cb,), dtype=dtype),
              C: T.Tensor((m, n), dtype=acc_dtype, access="output"), K: T.int64):
-    a = T.packed(AP, (m, K), side="A", format="amx")
-    b = T.packed(BP, (K, n), side="B", format="amx")
-    T.dot((a, b), C, implementation="amx")
+    a = T.packed_view(AP, (m, K), side="A", format="amx")
+    b = T.packed_view(BP, (K, n), side="B", format="amx")
+    T.store(C, T.dot(a, b, implementation="amx"))
 
   return kernel
+
+
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_plain_packed_read_validates_capacity_and_stride(side, tmp_path):
+  size, stride = T.dynamic(lower=0), T.dynamic()
+
+  @T.template
+  def decode(P: T.Tensor((size,), (stride,), T.float32),
+             C: T.Tensor((3, 4), dtype=T.float32, access="output")):
+    T.store(C, T.packed_view(P, (3, 4), side=side, format="dense") + 1)
+
+  compiler = make_compiler(target="Native", jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(decode, compiler=compiler)
+  assert compiled.generated_source.count("packed_storage_valid<") >= 1
+  buffer = np.arange(24, dtype=np.float32)
+  out = np.empty((3, 4), dtype=np.float32)
+  compiled(buffer[:12], out)
+  expected = buffer[:12].reshape(3, 4) if side == "A" else buffer[:12].reshape(4, 3).T
+  np.testing.assert_array_equal(out, expected + 1)
+  for invalid in (buffer[:11], buffer[::2]):
+    with pytest.raises((ValueError, RuntimeError), match="packed input buffer too small or invalid storage layout"):
+      compiled(invalid, out)
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "bfloat16"])
@@ -106,9 +128,44 @@ def test_native_amx_terminal_scratch_ignores_poison(dtype, tmp_path):
     np.testing.assert_array_equal(bp.view(np.uint8), saved_b)
 
 
+@pytest.mark.parametrize("guarded", [False, True])
+def test_amx_packed_capture_across_team_preserves_read_version(guarded, tmp_path):
+  from dsl_test_utils import amx_available_for_test
+
+  if not amx_available_for_test():
+    pytest.skip("requires native AMX")
+  pytest.importorskip("ml_dtypes")
+
+  @T.template
+  def kernel(A: T.Tensor((16, 63), dtype=T.bfloat16), B: T.Tensor((1024,), dtype=T.bfloat16),
+             C: T.Tensor((16, 16), dtype=T.float32, access="output")):
+    if guarded:
+      assert T.view_disjoint(B, C)
+    captured = T.as_value(T.packed_view(B, (63, 16), side="B", format="amx"))
+    scratch = T.workspace((16, 16), dtype=T.float32)
+    with T.team(workers=1):
+      total = T.reduce_add(T.load(A[0, :], dtype=T.float32))
+      T.store(C, total)
+      T.store(scratch, T.dot(A, captured, implementation="amx"))
+      T.copy(scratch, C)
+
+  compiler = make_compiler(target="Native", jobs=1, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  assert ("packed_b_capacity" in compiled.generated_source) == guarded
+  dt = np.dtype("bfloat16")
+  p = np.full((2, 16, 32), np.nan, dtype=dt)
+  logical = np.arange(63 * 16, dtype=np.float32).reshape(63, 16) % 5
+  for k in range(63):
+    p[k // 32, k % 32 // 2, k % 2::2] = logical[k]
+  a = np.ones((16, 63), dtype=dt)
+  c = np.empty((16, 16), dtype=np.float32) if guarded else p[0].view(np.float32)
+  compiled(a, p.reshape(-1), c)
+  np.testing.assert_array_equal(c, a.astype(np.float32) @ logical)
+
+
 @pytest.mark.parametrize("side", ["A", "B"])
 def test_amx_public_packing_uses_native_panel_schedule(side):
-  source = CPUBackend().lower(template("uint8", side, "amx").ir, (), target="AVX512").source
+  source = CPUBackend().lower(template("uint8", side, "amx").ir, (), target=matrix_test_target("AVX512")).source
   assert "pack_offset" not in source.partition("void __kernel__")[2]
   assert "packed output buffer too small" in source
 

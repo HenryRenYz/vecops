@@ -9,10 +9,9 @@ from typing import Any
 
 from ....._dtype import Const as SchemaConst
 from ....._dtype import DType as SchemaDType
-from ....._dtype import normalize_dtype
 from ....._schema import KernelDef, TensorAccess, TensorDef, ValueDef
-from ....expr import Const, DType
-from ....template import TemplateIR, _CaptureAlias
+from ....expr import Const
+from ....template import TemplateIR, _CaptureAlias, _DTypeBinding
 from ....types import TensorType
 
 
@@ -29,9 +28,9 @@ def _specialization_environment(ir: TemplateIR):
     if isinstance(capture, Const):
       kind = SchemaConst
       value = int(capture.value)
-    elif isinstance(capture, DType):
+    elif isinstance(capture, _DTypeBinding):
       kind = SchemaDType
-      value = capture.value
+      value = capture.dtype.abi
     else:
       continue
     if name in kinds and (kinds[name] is not kind or values[name] != value):
@@ -41,19 +40,6 @@ def _specialization_environment(ir: TemplateIR):
     if name not in order:
       order.append(name)
   return kinds, values, tuple(order)
-
-
-def _lower_tensor_dtype(dtype: Any):
-  if isinstance(dtype, DType):
-    if not dtype.name:
-      raise ValueError("a dtype captured by a template annotation must have a name")
-    return dtype.name
-  if isinstance(dtype, str):
-    try:
-      return normalize_dtype(dtype)
-    except (TypeError, ValueError):
-      pass  # Non-dtype strings are explicit low-level schema symbols.
-  return dtype
 
 
 def _build_definition(ir: TemplateIR, out_idx: tuple[int, ...], *, runtime_parallelism=False):
@@ -82,13 +68,13 @@ def _build_definition(ir: TemplateIR, out_idx: tuple[int, ...], *, runtime_paral
           parameter.name,
           annotation.shape,
           annotation.concrete_strides,
-          dtype=_lower_tensor_dtype(annotation.dtype),
+          dtype=annotation.dtype.abi if annotation.dtype is not None else None,
           optional=optional,
           access=access,
         )
       )
     else:
-      dtype = annotation.value if isinstance(annotation, DType) else annotation
+      dtype = annotation.abi
       if parameter.default is inspect.Parameter.empty:
         parameters.append(ValueDef(parameter.name, dtype))
       else:

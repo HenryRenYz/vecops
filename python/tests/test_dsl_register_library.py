@@ -38,19 +38,19 @@ def test_library_512_dword_transpose():
 
 def test_register_bitcast_types_are_not_retagged():
   program = register_transpose(8, 16, 4, dtype="float32")
-  assert all(value.type.dtype == "float32" for value in program.inputs)
+  assert all(value.type.dtype == T.float32 for value in program.inputs)
   assert any(
-    value.op == "bitreinterpret" and value.type.dtype == "uint32" and value.args[0].type.dtype == "float32"
+    value.op == "bitreinterpret" and value.type.dtype == T.uint32 and value.args[0].type.dtype == T.float32
     for value in program.operations
   )
-  assert all(value.type.dtype == "float32" for value in program.outputs)
+  assert all(value.type.dtype == T.float32 for value in program.outputs)
 
 
 @pytest.mark.parametrize("shape", [(), (3, 7)])
 def test_equal_width_bitcast_retains_scalar_or_tile_geometry(shape):
   @T.template
-  def kernel(A: T.Tensor(shape, dtype="int32"), O: T.Tensor(shape, dtype="uint32", access="output")):
-    T.store(O, T.bitcast(T.load(A), "uint32"))
+  def kernel(A: T.Tensor(shape, dtype=T.int32), O: T.Tensor(shape, dtype=T.uint32, access="output")):
+    T.store(O, T.bitcast(T.load(A), T.uint32))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
   from vecops.language._compiler.ir.traversal import nodes
@@ -67,10 +67,10 @@ def test_sve_public_pack_placement_uses_actual_vl(vl):
   from vecops._arm_vector_state import VectorState
 
   @T.template
-  def kernel(A: T.Tensor((4, 16), dtype="uint8"), C: T.Tensor((64,), dtype="uint8", access="output")):
+  def kernel(A: T.Tensor((4, 16), dtype=T.uint8), C: T.Tensor((64,), dtype=T.uint8, access="output")):
     values = ()
     for row in T.unroll(4):
-      values = values + (T.load(A[row, :], vector=T.Vector("uint8", N=16)),)
+      values = values + (T.load(A[row, :], vector=T.Vector(T.uint8, N=16)),)
     T.store(C, T.library.pack_interleave(values)[0])
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME", options={"_vector_state": VectorState(vl, 64)})
@@ -100,7 +100,7 @@ def test_nonmatrix_kernels_do_not_prepare_matrix_packing_recipes(monkeypatch, re
   extent = 1 if reduce else 16
 
   @T.template
-  def kernel(A: T.Tensor((16,), dtype="float32"), C: T.Tensor((extent,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((16,), dtype=T.float32), C: T.Tensor((extent,), dtype=T.float32, access="output")):
     value = T.load(A) * 2 + 1
     if reduce:
       C[0] = T.reduce_add(value)
@@ -126,13 +126,13 @@ def test_products_stage_source_algorithms_without_native_packing_networks(monkey
 
   @T.template
   def kernel(
-    A: T.Tensor((size, size), dtype="float32"),
-    B: T.Tensor((size, size), dtype="float32"),
-    C: T.Tensor((size, size), dtype="float32", access="output"),
-    D: T.Tensor((size, size), dtype="float32", access="output"),
+    A: T.Tensor((size, size), dtype=T.float32),
+    B: T.Tensor((size, size), dtype=T.float32),
+    C: T.Tensor((size, size), dtype=T.float32, access="output"),
+    D: T.Tensor((size, size), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((T.load(A), T.load(B)), C, implementation="vector")
-    T.library.matmul((T.load(B), T.load(A)), D, implementation="vector")
+    T.store(C, T.matmul(T.load(A), T.load(B), implementation="vector"))
+    T.store(D, T.matmul(T.load(B), T.load(A), implementation="vector"))
 
   prepared = CPUBackend().lower(kernel.ir, (), target="AVX512").backend_ir
   assert_source_algorithms_lowered(prepared)
@@ -189,7 +189,7 @@ def _static_sum(n):
 
 def test_static_recursion_is_expanded_and_frozen(monkeypatch):
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="int64", access="output")):
+  def kernel(C: T.Tensor((1,), dtype=T.int64, access="output")):
     T.static_assert(_static_sum(8) == 36)
     C[0] = _static_sum(8)
 
@@ -202,7 +202,7 @@ def test_static_recursion_is_expanded_and_frozen(monkeypatch):
 
 def test_runtime_recursion_is_diagnosed():
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="int64", access="output"), n: int):
+  def kernel(C: T.Tensor((1,), dtype=T.int64, access="output"), n: int):
     C[0] = _static_sum(n)
 
   with pytest.raises(TypeError, match="recursive T.func calls require compile-time"):
@@ -219,14 +219,14 @@ def compiler(tmp_path_factory):
 def test_native_register_geometry(compiler, size):
   @T.template
   def kernel(
-    A: T.Tensor((size,), dtype="float32"),
-    B: T.Tensor((size,), dtype="float32"),
-    C: T.Tensor((size,), dtype="float32", access="output"),
+    A: T.Tensor((size,), dtype=T.float32),
+    B: T.Tensor((size,), dtype=T.float32),
+    C: T.Tensor((size,), dtype=T.float32, access="output"),
   ):
-    a = T.load(A, vector=T.Vector("float32", N=size))
-    b = T.load(B, vector=T.Vector("float32", N=size))
-    bits = T.bitcast(a, "uint16")
-    restored = T.bitcast(bits, "float32")
+    a = T.load(A, vector=T.Vector(T.float32, N=size))
+    b = T.load(B, vector=T.Vector(T.float32, N=size))
+    bits = T.bitcast(a, T.uint16)
+    restored = T.bitcast(bits, T.float32)
     x = T.local_interleave_lower(restored, b)
     y = T.local_interleave_upper(restored, b)
     T.store(C, T.concat(T.upper_half(x), T.lower_half(y)))
@@ -250,7 +250,7 @@ def test_register_diagnostics():
   size = T.dynamic(lower=0)
 
   @T.template
-  def incomplete(A: T.Tensor((size,), dtype="float32"), C: T.Tensor((size,), dtype="float32", access="output")):
+  def incomplete(A: T.Tensor((size,), dtype=T.float32), C: T.Tensor((size,), dtype=T.float32, access="output")):
     T.store(C, T.local_interleave_lower(T.load(A), T.load(A)))
 
   with pytest.raises(TypeError, match="complete fixed extent"):
@@ -283,15 +283,15 @@ def shared_transpose_template(*, private=False, prefix=False):
   columns = T.dynamic(lower=0, upper=16) if prefix else 16
 
   @T.template
-  def kernel(A: T.Tensor((16, 16), dtype="uint32"),
-             C: T.Tensor((16, columns), dtype="uint32", access="output"), divisor: int = 1):
+  def kernel(A: T.Tensor((16, 16), dtype=T.uint32),
+             C: T.Tensor((16, columns), dtype=T.uint32, access="output"), divisor: int = 1):
     rows = ()
     for row in T.unroll(16):
       value = T.load(A[row, :]) // divisor if prefix else T.load(A[row, :])
-      rows = rows + (T.as_vector(value, T.Vector("uint32", N=16)),)
+      rows = rows + (T.as_vector(value, T.Vector(T.uint32, N=16)),)
     values = T.library.transpose_registers(rows)
     if private:
-      destination = T.alloc((16, 16), dtype="uint32")
+      destination = T.alloc((16, 16), dtype=T.uint32)
       for once in T.serial(1):
         for row in T.unroll(16):
           T.store(destination[row, :], values[row][:columns])
@@ -351,8 +351,8 @@ def test_native_shared_register_empty_prefix_skips_exceptional_inputs(tmp_path):
 
 def test_native_shared_register_duplicate_output_is_stored_twice(tmp_path):
   @T.template
-  def kernel(A: T.Tensor((16,), dtype="uint32"), C: T.Tensor((2, 16), dtype="uint32", access="output")):
-    word = T.load(A, vector=T.Vector("uint32", N=16))
+  def kernel(A: T.Tensor((16,), dtype=T.uint32), C: T.Tensor((2, 16), dtype=T.uint32, access="output")):
+    word = T.load(A, vector=T.Vector(T.uint32, N=16))
     value = T.local_interleave_lower(word, word)
     T.store(C[0, :], value)
     T.store(C[1, :], value)
@@ -374,7 +374,7 @@ def test_private_register_partition_proof_rejects_ambiguous_views(case, expected
 
   from vecops.language._compiler.backends.cpu.cpp.memory import MemoryEmitter
 
-  root = I.View("scratch", "uint32", (I.literal(16), I.literal(16)),
+  root = I.View("scratch", T.uint32, (I.literal(16), I.literal(16)),
                 (I.literal(16), I.literal(1)), I.literal(0), owned=True)
   region = I.ViewRegion(root.shape, root.strides, (I.literal(0), I.literal(0)),
                         (I.literal(1), I.literal(16)), (1, 1), (0, 1), (False, False))

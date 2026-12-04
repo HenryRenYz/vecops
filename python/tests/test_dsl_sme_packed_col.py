@@ -42,20 +42,20 @@ def _template(
     A: T.Tensor((M, K), (A0, A1), memory),
     B: T.Tensor((K, N), (1, K), dtype),
     BP: T.Tensor((PS,), dtype=dtype),
-    D: T.Tensor((M, N), (D0, D1), "float32"),
-    C: T.Tensor((M, N), (C0, C1), "float32", access="output"),
-    Bias: T.Tensor((1, N), dtype="float32"),
+    D: T.Tensor((M, N), (D0, D1), T.float32),
+    C: T.Tensor((M, N), (C0, C1), T.float32, access="output"),
+    Bias: T.Tensor((1, N), dtype=T.float32),
   ):
     a = T.cast(T.load(A) * 0.5 + 0.125, dtype) if transformed else T.load(A)
     if packing == "AB":
       a = T.pack(a, side="A", format=format_)
-    b = T.packed(BP, (K, N), side="B", format=format_) if packing != "none" else T.load(B)
+    b = T.packed_view(BP, (K, N), side="B", format=format_) if packing != "none" else T.load(B)
     value = (
-      T.library.matmul((a, b), C, acc=T.load(D), packing="none", swap=False, BK=3, implementation=implementation)
+      T.matmul(a, b, acc=T.load(D), packing="none", BK=3, implementation=implementation)
       if level == "blocked"
-      else T.library.matmul((a, b), C, acc=T.load(D), packing="none", swap=False, implementation=implementation)
+      else T.matmul(a, b, acc=T.load(D), packing="none", implementation=implementation)
       if level == "matmul"
-      else T.dot((a, b), C, acc=T.load(D), implementation=implementation)
+      else T.dot(a, b, acc=T.load(D), implementation=implementation)
     )
     T.store(C, T.max((value + T.load(Bias)) * 0.5 + 0.125, 0) if epilogue else value)
 
@@ -105,7 +105,7 @@ def _wrapper(source, dtype, *, shape=None, transformed=False):
     ("Bias", "biasp", "float32", f"vecops::meta::cint<1>,{N}", f"{N},vecops::meta::cint<1>"),
   ):
     lines.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[dtype_]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(dtype_)]}*>({pointer}),"
       f"vecops::tensor::make_shape({shape_}),vecops::tensor::make_strides({strides}));"
     )
   return "\n".join((*lines, "__kernel__(A,B,BP,D,C,Bias);", "}"))

@@ -23,47 +23,62 @@ def softmax_inverse(denominator, accuracy="strict"):
 
 
 @T.func
-def stable_sigmoid(x, *, accuracy="fast", algorithm="exp"):
-  """Clamped sigmoid composed from the native vec exponential.
+def sigmoid(x, *, accuracy="fast"):
+  """Stable sigmoid with one nonpositive exponential and one division.
 
-  Small-float inputs compute in float32; a surrounding cast controls storage.
-  Both algorithm spellings use native exp_neg; "polynomial" is a compatibility
-  alias. Clamp magnitude to 80, including infinite inputs.
+  Small-float inputs compute in float32 and a surrounding cast controls storage.
+  NaNs propagate, infinities map to 0 and 1, and both signed zeros map to 1/2.
+  The exponential uses the requested accuracy, including its subnormal behavior.
   """
-  T.static_assert(algorithm == "exp" or algorithm == "polynomial")
   x = T.as_value(x)
-  if x.dtype == "float16" or x.dtype == "bfloat16":
-    x = T.cast(x, "float32")
-  magnitude = T.min(T.abs(x), T.cast(80, x.dtype))
+  if x.dtype == T.float16 or x.dtype == T.bfloat16:
+    x = T.cast(x, T.float32)
   one = T.cast(1, x.dtype)
-  exponent = T.exp_neg(-magnitude, accuracy=accuracy)
-  denominator = one + exponent
-  return T.where(x >= 0, one / denominator, exponent / denominator)
+  exponent = T.exp_neg(-T.abs(x), accuracy=accuracy)
+  positive = one / (one + exponent)
+  return T.where(x >= 0, positive, exponent * positive)
 
 
 @T.func
-def silu(x, *, accuracy="fast", algorithm="exp"):
+def silu(x, *, accuracy="fast"):
+  """Multiply by stable sigmoid, including IEEE NaN for negative infinity."""
   x = T.as_value(x)
-  return x * stable_sigmoid(x, accuracy=accuracy, algorithm=algorithm)
+  return x * sigmoid(x, accuracy=accuracy)
+
+
+@T.func
+def _inverse_std(variance, x, axis, eps):
+  stabilized = variance + T.cast(eps, x.dtype)
+  if len(x.shape) == 1:
+    # A singleton tile preserves the vector value through row writeback.
+    return T.rsqrt(T.full((1,), stabilized, dtype=x.dtype))
+  return T.expand_dims(T.rsqrt(stabilized), axis)
 
 
 @T.func
 def layernorm_row(x, *, eps=1e-5, variance="centered", unroll=2):
   """One visible statistics/elementwise algorithm for every row schedule."""
-  count = x.shape[0]
+  return layernorm_axis(x, axis=0, eps=eps, variance=variance, unroll=unroll)
+
+
+@T.func
+def layernorm_axis(x, *, axis, eps, variance, unroll):
+  count = x.shape[axis]
   inv_count = T.cast(1, x.dtype) / count
+  mean = T.reduce_add(x, axis=axis, unroll=unroll) * inv_count
   if variance == "moments":
-    total = T.reduce_add(x, unroll=unroll)
-    total_squared = T.reduce_add(x * x, unroll=unroll)
-    mean = total * inv_count
+    total_squared = T.reduce_add(x * x, axis=axis, unroll=unroll)
     var = T.max(total_squared * inv_count - mean * mean, T.cast(0, x.dtype))
+    if len(x.shape) > 1:
+      mean = T.expand_dims(mean, axis)
+    centered = x - mean
   else:
     T.static_assert(variance == "centered")
-    mean = T.reduce_add(x, unroll=unroll) * inv_count
+    if len(x.shape) > 1:
+      mean = T.expand_dims(mean, axis)
     centered = x - mean
-    var = T.reduce_add(centered * centered, unroll=unroll) * inv_count
-  inv_std = T.rsqrt(var + T.cast(eps, x.dtype))
-  return (x - mean) * inv_std
+    var = T.reduce_add(centered * centered, axis=axis, unroll=unroll) * inv_count
+  return centered * _inverse_std(var, x, axis, eps)
 
 
 @T.func
@@ -78,8 +93,7 @@ def softmax_row(x, *, unroll=2, accuracy="strict"):
 @T.func
 def rmsnorm_row(x, *, eps=1e-5, unroll=2):
   variance = T.reduce_add(x * x, unroll=unroll) / T.cast(x.shape[0], x.dtype)
-  inverse = T.rsqrt(variance + T.cast(eps, x.dtype))
-  return x * inverse
+  return x * _inverse_std(variance, x, 0, eps)
 
 
 @T.func
@@ -95,16 +109,13 @@ def masked_softmax_row(scores, *, accuracy="fast", unroll=2):
 @T.func
 def rmsnorm(x, *, eps=1e-5, axis=-1, unroll=2):
   x = T.as_value(x)
-  if x.dtype == "float16" or x.dtype == "bfloat16":
-    x = T.cast(x, "float32")
+  if x.dtype == T.float16 or x.dtype == T.bfloat16:
+    x = T.cast(x, T.float32)
   if len(x.shape) == 2 and (axis == -1 or axis == 1):
     return T.map_rows(rmsnorm_row, x, eps=eps, unroll=unroll)
   count = x.shape[axis]
   variance = T.reduce_add(x * x, axis=axis, unroll=unroll) / count
-  inverse = T.rsqrt(variance + T.cast(eps, x.dtype))
-  if len(x.shape) > 1:
-    inverse = T.expand_dims(inverse, axis)
-  return x * inverse
+  return x * _inverse_std(variance, x, axis, eps)
 
 
 @T.func
@@ -115,8 +126,8 @@ def masked_softmax(x, mask=None, *, axis=-1, accuracy="fast", unroll=2):
   expression operands, so callers can fuse them before a dot or store.
   """
   x = T.as_value(x)
-  if x.dtype == "float16" or x.dtype == "bfloat16":
-    x = T.cast(x, "float32")
+  if x.dtype == T.float16 or x.dtype == T.bfloat16:
+    x = T.cast(x, T.float32)
   if mask is None:
     valid = True
   else:

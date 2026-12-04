@@ -155,9 +155,9 @@ function(_vecops_scalable_sink_compatibility TARGET_NAME MARCH)
         file(SHA256 "${CMAKE_CXX_COMPILER}" _WRAPPER_SHA)
         execute_process(COMMAND "${CMAKE_CXX_COMPILER}" --version
             OUTPUT_VARIABLE _COMPILER_VERSION ERROR_VARIABLE _VERSION_STDERR
-            RESULT_VARIABLE _VERSION_RESULT TIMEOUT 5)
+            RESULT_VARIABLE _VERSION_RESULT TIMEOUT 30)
         if(NOT "${_VERSION_RESULT}" STREQUAL "0")
-            message(FATAL_ERROR "Cannot attest scalable compiler: ${_VERSION_STDERR}")
+            message(FATAL_ERROR "Cannot attest scalable compiler (${_VERSION_RESULT}): ${_VERSION_STDERR}")
         endif()
         string(REGEX MATCH "InstalledDir: ([^\n\r]+)" _INSTALLED "${_COMPILER_VERSION}")
         set(_INSTALLED_SHA "")
@@ -182,16 +182,16 @@ function(_vecops_scalable_sink_compatibility TARGET_NAME MARCH)
             -fno-crash-diagnostics -O3 "-march=${MARCH}" -msve-vector-bits=scalable
             -c "${_DIRECTORY}/probe.cpp" -o "${_DIRECTORY}/probe.o")
         execute_process(COMMAND ${_COMMAND} RESULT_VARIABLE _BASE_RESULT
-            OUTPUT_VARIABLE _BASE_STDOUT ERROR_VARIABLE _BASE_STDERR TIMEOUT 15)
+            OUTPUT_VARIABLE _BASE_STDOUT ERROR_VARIABLE _BASE_STDERR TIMEOUT 45)
         set(_OPTION "")
         if(NOT "${_BASE_RESULT}" STREQUAL "0")
             if(_BASE_STDERR MATCHES "Invalid size request on a scalable vector")
                 set(_OPTION "-mllvm=-simplifycfg-sink-common=false")
                 execute_process(COMMAND ${_COMMAND} "${_OPTION}"
                     RESULT_VARIABLE _FIXED_RESULT OUTPUT_VARIABLE _FIXED_STDOUT
-                    ERROR_VARIABLE _FIXED_STDERR TIMEOUT 15)
+                    ERROR_VARIABLE _FIXED_STDERR TIMEOUT 45)
                 if(NOT "${_FIXED_RESULT}" STREQUAL "0")
-                    message(FATAL_ERROR "Scalable sinking compatibility probe still fails: ${_FIXED_STDERR}")
+                    message(FATAL_ERROR "Scalable sinking compatibility probe still fails (${_FIXED_RESULT}): ${_FIXED_STDERR}")
                 endif()
             else()
                 message(FATAL_ERROR "Scalable sinking probe failed (${_BASE_RESULT}): ${_BASE_STDERR}")

@@ -3,17 +3,23 @@
 """Archive ownership across actual wheel/editable/CMake path layouts; no Torch."""
 import builtins
 import importlib.util
+import os
 from pathlib import Path
+import sys
 
 import pytest
 
 
-def load_helper():
+def load_build():
   source = Path(__file__).resolve().parents[1]/'vecops/distributed/_build.py'
   spec = importlib.util.spec_from_file_location('_communication_archive_lookup_test', source)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
-  return module._resolve_memory_library
+  return module
+
+
+def load_helper():
+  return load_build()._resolve_memory_library
 
 
 def file(path, data=b'!<arch>\n'):
@@ -30,6 +36,28 @@ def test_archive_helper_imports_without_torch_or_vecops(monkeypatch):
     return original(name,*args,**kwargs)
   monkeypatch.setattr(builtins,'__import__',guarded)
   assert callable(load_helper())
+
+
+def test_compile_reports_the_first_failure_and_reaps_active_compilers(tmp_path):
+  pid_file = tmp_path / 'slow-compiler.pid'
+  tasks = {
+      'slow': [sys.executable, '-c',
+               'import os, sys, time; from pathlib import Path; '
+               'Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)',
+               str(pid_file)],
+      'failed': [sys.executable, '-c',
+                 'import sys, time; from pathlib import Path\n'
+                 'deadline = time.monotonic() + 5\n'
+                 'while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:\n'
+                 '    time.sleep(0.01)\n'
+                 'sys.exit("compiler diagnostic")',
+                 str(pid_file)],
+  }
+  with pytest.raises(RuntimeError, match='compilation failed for failed'):
+    load_build()._compile_objects(tasks, tmp_path, jobs=2, launcher=[], environment=None)
+  assert (tmp_path / 'failed-build.log').read_text() == 'compiler diagnostic\n'
+  with pytest.raises(ProcessLookupError):
+    os.kill(int(pid_file.read_text()), 0)
 
 
 def test_installed_wheel_uses_its_sdk_archive(tmp_path):

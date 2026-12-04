@@ -21,11 +21,11 @@ def broadcast_template(*, singleton, dynamic=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((k,), dtype="int8"),
-    B: T.Tensor((k,), dtype="uint8"),
-    C: T.Tensor(shape, strides, "int32", access="output"),
+    A: T.Tensor((k,), dtype=T.int8),
+    B: T.Tensor((k,), dtype=T.uint8),
+    C: T.Tensor(shape, strides, T.int32, access="output"),
   ):
-    grouped = T.widening_dot(T.load(A), T.load(B), dtype="int32")
+    grouped = T.widening_dot(T.load(A), T.load(B), dtype=T.int32)
     T.store(C, T.broadcast_to(grouped, shape))
 
   return kernel
@@ -49,12 +49,12 @@ def test_grouped_result_broadcasts_singleton_and_absent_vector_axis(compiler, si
 def sliced_template():
   @T.template
   def kernel(
-    A: T.Tensor((2, 16), dtype="int8"),
-    B: T.Tensor((32,), dtype="uint8"),
-    C: T.Tensor((3, 2), dtype="int32", access="output"),
+    A: T.Tensor((2, 16), dtype=T.int8),
+    B: T.Tensor((32,), dtype=T.uint8),
+    C: T.Tensor((3, 2), dtype=T.int32, access="output"),
   ):
     a = T.reshape(T.transpose(T.load(A)), (32,))
-    grouped = T.widening_dot(a, T.load(B), dtype="int32")
+    grouped = T.widening_dot(a, T.load(B), dtype=T.int32)
     T.store(C, T.transpose(T.reshape(grouped[1:7], (2, 3))))
 
   return kernel
@@ -76,13 +76,13 @@ def independent_lengths_template(*, reduce=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((ka,), dtype="uint8"),
-    B: T.Tensor((kb,), dtype="uint8"),
-    C: T.Tensor(output_shape, dtype="uint32", access="output"),
+    A: T.Tensor((ka,), dtype=T.uint8),
+    B: T.Tensor((kb,), dtype=T.uint8),
+    C: T.Tensor(output_shape, dtype=T.uint32, access="output"),
   ):
-    grouped = T.widening_dot(T.load(A), T.load(B), dtype="uint32")
+    grouped = T.widening_dot(T.load(A), T.load(B), dtype=T.uint32)
     if reduce:
-      T.store(C, T.full((1,), T.reduce_add(grouped), dtype="uint32"))
+      T.store(C, T.full((1,), T.reduce_add(grouped), dtype=T.uint32))
     else:
       T.store(C, grouped)
 
@@ -124,9 +124,9 @@ def test_bf16_runtime_singleton_group_broadcast(compiler, count):
 
   @T.template
   def kernel(
-    A: T.Tensor((k,), dtype="bfloat16"),
-    B: T.Tensor((k,), dtype="bfloat16"),
-    C: T.Tensor((19,), dtype="float32", access="output"),
+    A: T.Tensor((k,), dtype=T.bfloat16),
+    B: T.Tensor((k,), dtype=T.bfloat16),
+    C: T.Tensor((19,), dtype=T.float32, access="output"),
   ):
     T.store(C, T.broadcast_to(T.widening_dot(T.load(A), T.load(B)), (19,)))
 

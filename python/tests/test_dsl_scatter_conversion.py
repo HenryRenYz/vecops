@@ -6,12 +6,53 @@ import numpy as np
 import pytest
 import vecops.language as T
 from dsl_test_utils import make_compiler
+from vecops.language._compiler import ir as I
+from vecops.language._compiler.backends.cpu.backend import CPUBackend
+from vecops.language._compiler.ir.traversal import nodes
 
 
 @pytest.fixture(scope="module")
 def compiler(tmp_path_factory):
   root = tmp_path_factory.mktemp("scatter-conversion")
   return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
+
+
+def guarded_indirect_fill(explicit):
+  @T.func
+  def fill(Idx, C, i):
+    key = T.load(Idx[i])
+    if key >= 0 and key < C.shape[0]:
+      C[key] = 1
+
+  @T.template
+  def kernel(Idx: T.Tensor((12,), dtype=T.int64), C: T.Tensor((12,), dtype=T.int64, access="inout")):
+    if explicit:
+      for i in T.serial(12, unroll=3):
+        fill(Idx, C, i)
+    else:
+      for i in T.serial(12):
+        fill(Idx, C, i)
+
+  return kernel
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_guarded_indirect_fill_retains_order_and_explicit_unroll(compiler, explicit):
+  kernel = guarded_indirect_fill(explicit)
+  artifact = CPUBackend().lower(kernel.ir, (1,), target="Scalar")
+  assert [s.unroll for s in nodes(artifact.kernel.body) if isinstance(s, I.For)] == [3 if explicit else 1]
+  try_fill = T.compile(kernel, compiler=compiler)
+  original = np.array([6, -1, 3, 15, 6, -1, 7, 8, 9, 11, 3, 0], dtype=np.int64)
+  for alias in (False, True):
+    src = original.copy()
+    dst = src if alias else np.zeros_like(src)
+    keys = src.copy()
+    expected = keys if alias else dst.copy()
+    for i in range(len(keys)):
+      if 0 <= keys[i] < len(keys):
+        expected[keys[i]] = 1
+    try_fill.operator.native(src, dst, **try_fill._core.specialization_values)
+    np.testing.assert_array_equal(dst, expected)
 
 
 @pytest.mark.parametrize("source", ["float32", "int32"])
@@ -22,7 +63,7 @@ def test_scatter_default_conversion(compiler, source, destination, unique, strid
   @T.jit(compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((37,), dtype=source), Idx: T.Tensor((37,), dtype="int64"),
+    def kernel(A: T.Tensor((37,), dtype=source), Idx: T.Tensor((37,), dtype=T.int64),
                C: T.Tensor((41,), strides=(stride,), dtype=destination, access="inout")):
       indices = T.load(Idx)
       T.scatter(C, indices, T.load(A), mask=indices >= 0, unique=unique)
@@ -59,8 +100,8 @@ def test_scatter_alias_snapshot(compiler):
   @T.jit(compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((37,), dtype="int16", access="inout"),
-               Idx: T.Tensor((37,), dtype="int64")):
+    def kernel(A: T.Tensor((37,), dtype=T.int16, access="inout"),
+               Idx: T.Tensor((37,), dtype=T.int64)):
       indices = T.load(Idx)
       T.scatter(A, indices, T.load(A), mask=indices >= 0)
     return kernel
@@ -96,7 +137,11 @@ def test_public_float_integer_conversion_scalar_oracle(tmp_path, fast_math):
     flags.append(f"-msve-vector-bits={get_vector_state().sve_bytes * 8}")
   if fast_math:
     flags.append("-ffast-math")
-  command = cpp_compile_command(root / "tests/vec/conversion/fixtures/FloatIntegerSaturatingConversionProbe.cpp", executable, flags=flags)
+  fixtures = root / "tests/vec/conversion/fixtures"
+  command = cpp_compile_command(
+    fixtures / "FloatIntegerSaturatingConversionProbe.cpp", executable,
+    flags=[*flags, str(fixtures / "FloatIntegerSaturatingConversionFloat64.cpp")],
+  )
   build = subprocess.run(command, capture_output=True, text=True)
   assert build.returncode == 0, build.stderr
   run = subprocess.run([str(executable)], capture_output=True, text=True)

@@ -14,7 +14,7 @@ from vecops.language._compiler.backends.cpu.storage import branch_buffer_scopes
 
 
 def view():
-  return I.View("private", "float32", (I.literal(17),), (I.literal(1),), I.literal(0), owned=True)
+  return I.View("private", T.float32, (I.literal(17),), (I.literal(1),), I.literal(0), owned=True)
 
 
 def read(storage):
@@ -22,7 +22,7 @@ def read(storage):
 
 
 def condition():
-  return I.Expr(I.ScalarType("bool"), "local", data="condition")
+  return I.Expr(I.ScalarType(T.bool_), "local", data="condition")
 
 
 def use(storage):
@@ -53,7 +53,7 @@ def test_shared_view_identity_outside_branch_prevents_placement():
 def test_metadata_payload_outside_branch_prevents_placement():
   storage = view()
   body = branch([I.Allocate(storage), use(storage)])
-  proof = I.Expr(I.ScalarType("bool"), "view_nonoverlap", data=storage)
+  proof = I.Expr(I.ScalarType(T.bool_), "view_nonoverlap", data=storage)
   assert branch_buffer_scopes(I.Block([body, I.Assert(proof, "layout")])) == {}
 
 
@@ -77,10 +77,10 @@ def template():
   n = T.dynamic(lower=1)
 
   @T.template
-  def kernel(A: T.Tensor((n,), dtype="float32"), C: T.Tensor((n,), dtype="float32", access="output"), flag: int):
+  def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((n,), dtype=T.float32, access="output"), flag: int):
     old = T.load(A)
     if flag > 0:
-      scratch = T.alloc((n,), dtype="float32")
+      scratch = T.alloc((n,), dtype=T.float32)
       for _ in T.serial(3, unroll=1):
         T.store(scratch, old + 1)
       T.store(C, T.load(scratch))
@@ -95,10 +95,11 @@ def template():
 @pytest.mark.parametrize("enabled", (False, True))
 def test_explicit_buffer_declaration_is_branch_local_but_outside_serial_loop(enabled):
   artifact = CPUBackend().lower(template().ir, (), target="AVX512", options={"cpu_branch_local_buffers": enabled})
-  declarations = list(re.finditer(r"^( +)vecops_dsl::Buffer<float> (\w+);", artifact.source, re.MULTILINE))
+  execute = artifact.source[artifact.source.index("void __kernel__") :]
+  declarations = list(re.finditer(r"^( +)auto (\w+) = vecops_dsl::scratch<float>", execute, re.MULTILINE))
   explicit = next(item for item in declarations if "scratch" in item.group(2))
   assert len(explicit.group(1)) == (4 if enabled else 2)
-  assert explicit.start() < artifact.source.index("for (vecops::nint_t")
+  assert explicit.start() < execute.index("for (vecops::nint_t dsl_f_")
   snapshots = [item for item in declarations if "snapshot" in item.group(2)]
   assert snapshots and len(snapshots[0].group(1)) == 2
 
@@ -125,5 +126,5 @@ def test_container_metadata_outside_branch_prevents_placement(payload):
   storage = view()
   body = branch([I.Allocate(storage), use(storage)])
   data = {"owner": storage} if payload == "dict" else frozenset((storage,))
-  metadata = I.Expr(I.ScalarType("bool"), "ownership_metadata", data=data)
+  metadata = I.Expr(I.ScalarType(T.bool_), "ownership_metadata", data=data)
   assert branch_buffer_scopes(I.Block([body, I.Assign("proof", metadata)])) == {}

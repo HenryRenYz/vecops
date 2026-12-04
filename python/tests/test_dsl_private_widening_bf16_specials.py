@@ -15,13 +15,13 @@ def template():
 
   @T.func(inline=False)
   def grouped(a, b, c):
-    T.dot((a, b), c, implementation="vector")
+    T.store(c, T.dot(a, b, implementation="vector"))
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="bfloat16"),
-    B: T.Tensor((k, n), (1, k), "bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), dtype=T.bfloat16),
+    B: T.Tensor((k, n), (1, k), T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     grouped(A, B, C)
 

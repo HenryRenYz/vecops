@@ -9,6 +9,7 @@ neither a scan recurrence nor a resident-team barrier is an independent axis.
 
 from dataclasses import dataclass
 
+from ... import _dtype as DT
 from . import kernel as I
 from .state import UpdateState
 from .types import Node
@@ -36,7 +37,7 @@ class IterationDomain(Node):
 @dataclass(frozen=True)
 class ReductionSpec(Node):
   operation: str
-  dtype: str
+  dtype: DT.DType
   # Builtins retain their established SIMD grouping, not ordered left-fold
   # semantics. Custom combiners opt in explicitly before being recognized.
   ordering: str = "builtin"

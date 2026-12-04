@@ -5,6 +5,7 @@
 from .... import ir as I
 from ....ir.traversal import children
 from ..capabilities import CPP_TYPES
+from ..workspace import team_capacity
 
 
 def team_statements(block):
@@ -22,27 +23,44 @@ class CollectiveEmitter:
     self.line(f"const vecops::nint_t {requested} = {self.scalar(statement.workers)};")
     self.line(f'if ({requested}<0) throw std::invalid_argument("negative team worker count");')
     self.line(
-      f"const auto {budget} = std::max<vecops::nint_t>(1, std::min(dsl_grid_capacity, dsl_grid_requested>0 ? dsl_grid_requested : dsl_grid_capacity));"
+      f"const auto {budget} = dsl_grid_capacity;"
     )
     self.line(f"const auto {workers} = std::min({budget}, {requested}>0 ? {requested} : {budget});")
+    extent = team_capacity(statement)
     for collective in team_statements(statement.body):
       if isinstance(collective, I.TeamReduce):
-        self.line(f"vecops_dsl::Buffer<{CPP_TYPES[collective.value.type.dtype]}> {collective.target}_slots;")
-        self.line(f"{collective.target}_slots.resize({workers});")
+        dtype = collective.value.type.dtype
+        self.line(self.scratch_binding(
+          collective.target + "_slots", dtype, (extent,), slot=f"{statement.name}_reduce_{dtype}", shared=True
+        ))
+    callback_line = len(self.lines)
     self.opening(
-      f"vecops::execution::grid_team(dsl_grid_pool, {workers}, [&](vecops::execution::GridTeam {statement.name}) VECOPS_INLINE_LAMBDA"
+      f"vecops::execution::grid_team(dsl_grid_pool, {workers}, [{self.value_capture(statement)}]"
+      f"(vecops::execution::GridTeam {statement.name}) VECOPS_INLINE_LAMBDA"
     )
     old_buffers = self.buffer_declarations
     old_active, old_snapshots = self.active_loads, self.snapshots
     old_materialized = self.materialized
     old_reductions, old_chunks = self.reduction_materialized, self.chunk_cache
-    self.buffer_declarations, self.active_loads, self.snapshots, self.materialized = {}, {}, {}, {}
+    # Workers inherit read versions captured and protected before the team.
+    # Local declarations and later bindings belong to the worker body.
+    self.buffer_declarations, self.materialized = {}, {}
+    self.active_loads, self.snapshots = dict(old_active), dict(old_snapshots)
     self.reduction_materialized, self.chunk_cache = {}, {}
     insertion = len(self.lines)
     self.parallel_depth += 1
-    self.block(statement.body)
+    with self.worker_workspace_scope(statement, f"{statement.name}.worker_id()"):
+      self.block(statement.body)
     self.parallel_depth -= 1
     self.worker_buffers(insertion)
+    if self.environment.codegen_target.architecture == "arm" and len(self.lines) - insertion > 4096:
+      # A resident worker body is invoked at most once per worker. Keep its
+      # internal loops in one function instead of duplicating them in the
+      # serial and pool dispatch callers. Nested instruction owners retain
+      # their own ABI and inlining contracts.
+      self.lines[callback_line] = self.lines[callback_line].replace(
+        "VECOPS_INLINE_LAMBDA", "VECOPS_NOINLINE /* large resident worker */", 1
+      )
     self.buffer_declarations = old_buffers
     self.active_loads, self.snapshots, self.materialized = old_active, old_snapshots, old_materialized
     self.reduction_materialized, self.chunk_cache = old_reductions, old_chunks

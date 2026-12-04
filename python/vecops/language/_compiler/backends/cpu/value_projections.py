@@ -11,6 +11,7 @@ suffix; crossing a changed prefix remains ordinary scalar legalization.
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...ir.traversal import nodes
 from ...operations import Trait
@@ -39,7 +40,7 @@ class EntryExtents:
     self.memo = {}
 
   def key(self, value, active=None):
-    if type(value) is not I.Expr or type(value.type) is not I.ScalarType or value.type.dtype not in {"int64", "bool"}:
+    if type(value) is not I.Expr or type(value.type) is not I.ScalarType or value.type.dtype not in {DT.int64, DT.bool_}:
       return None
     if value in self.memo:
       return self.memo[value]
@@ -55,12 +56,12 @@ class EntryExtents:
         result = self.key(definition, active)
     elif value.op == "literal":
       if not value.args and (
-        (value.type.dtype == "int64" and type(value.data) is int and -(1 << 63) <= value.data < (1 << 63))
-        or (value.type.dtype == "bool" and type(value.data) is bool)
+        (value.type.dtype == DT.int64 and type(value.data) is int and -(1 << 63) <= value.data < (1 << 63))
+        or (value.type.dtype == DT.bool_ and type(value.data) is bool)
       ):
         result = (value.op, value.type.dtype, value.data)
     elif value.op == "raw":
-      if not value.args and value.type.dtype == "int64" and type(value.data) is str and value.data in self.entry.raw:
+      if not value.args and value.type.dtype == DT.int64 and type(value.data) is str and value.data in self.entry.raw:
         result = (value.op, value.type.dtype, value.data)
     elif (
       value.args

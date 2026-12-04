@@ -11,10 +11,6 @@
 
 #include "vecops/execution/WorkspaceContext.h"
 
-#if defined(_OPENMP)
-#  include <omp.h>
-#endif
-
 namespace {
 
 using namespace vecops;
@@ -465,12 +461,23 @@ TEST(WorkspaceContextTest, CAbiProviderRetainsContextAndArenaOwnership) {
   EXPECT_EQ(state.references, 1);
 }
 
-#if defined(_OPENMP)
-TEST(WorkspaceContextTest, ReplayCacheSeparatesAmbientParallelism) {
+TEST(WorkspaceContextTest, ReplayCacheSeparatesExecutionBudgets) {
   WorkspaceReplayCache cache{2};
+  VecopsThreadPoolV1 pool{};
+  pool.struct_size = sizeof(pool);
+  pool.abi_major = VECOPS_THREAD_POOL_ABI_MAJOR;
+  pool.max_parallelism = [](void*) -> std::uint32_t { return 2; };
+  pool.parallel_for = [](void*, std::uint32_t count, void* body_context, VecopsParallelTaskFn body,
+                         VecopsError*) -> std::int32_t {
+    for (std::uint32_t task = 0; task < count; ++task)
+      body(body_context, task, count);
+    return VECOPS_STATUS_OK;
+  };
+  VecopsExecutionContext context{};
+  context.struct_size = sizeof(context);
+  context.thread_pool = &pool;
   int traces = 0;
   int replays = 0;
-  const int previous_threads = omp_get_max_threads();
   auto run = [&] {
     cache.invoke(
       "parallel-kernel", [](auto&) {},
@@ -479,27 +486,26 @@ TEST(WorkspaceContextTest, ReplayCacheSeparatesAmbientParallelism) {
           ++traces;
         if (workspace.is_replaying())
           ++replays;
-        const nint_t workers = max_parallelism();
+        const nint_t workers = workspace.parallelism();
+        ASSERT_EQ(workers, context.requested_threads);
         auto phase = workspace.serial_scope("phase");
         auto slot =
           workspace.request("scratch", {.bytes = 64, .domain = BufferDomain::WorkerLocal, .replicas = workers});
         for (nint_t worker = 0; worker < workers; ++worker)
           EXPECT_NE(slot.replica(worker), nullptr);
-      });
+      }, &context);
   };
 
-  omp_set_num_threads(1);
+  context.requested_threads = 1;
   run();
   run();
-  omp_set_num_threads(2);
+  context.requested_threads = 2;
   run();
   run();
-  omp_set_num_threads(previous_threads);
 
   EXPECT_EQ(traces, 2);
   EXPECT_EQ(replays, 2);
 }
-#endif
 
 } // namespace
 

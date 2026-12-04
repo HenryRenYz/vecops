@@ -309,32 +309,10 @@ def run():
         return output, extra
 
     operands = source, destination, independent, increment, result
+    dist.all_gather_into_tensor(destination, source)
+    for peer, shard in enumerate(destination.view(size, extent)):
+        assert (shard == peer + 1).all()
     capture = GraphCapture('mixed-resident-gather')
-    if os.environ.get('VECOPS_TEST_EXPECT_UNQUALIFIED_MPI') == '1':
-        from vecops.graph._metadata import bind_metadata, metadata_mode
-
-        def reject(action):
-            try:
-                action()
-            except RuntimeError as error:
-                assert 'requires a qualified copy-free MPI owner' in str(error), error
-            else:
-                raise AssertionError('dedicated owner admitted an unqualified MPI payload')
-
-        with metadata_mode() as mode:
-            capture.capture_torch_metadata(function, *(mode.from_tensor(value) for value in operands))
-        bind_metadata(capture, operands)
-        reject(lambda: capture.compile_torch(native_operators=distributed.native_operators(),
-                                             native_pointwise=True, borrow_outputs=True))
-        reject(lambda: dist.all_gather_into_tensor(destination, source))
-        reject(lambda: GraphCapture('sampled-gather-reject').capture_torch(function, *operands))
-        edges = [(peer, (peer + 1) % size, 374, 4, torch.int32) for peer in range(size)]
-        reject(lambda: distributed.prepare_point_to_point_edges(edges, graph_payloads=True))
-        dist.barrier()
-        print(f'VECOPS_RESIDENT_UNQUALIFIED rank={rank}', flush=True)
-        dist.destroy_process_group()
-        session.finalize()
-        return
     capture.capture_torch(function, *operands)
     graph = capture.compile_torch(native_operators=distributed.native_operators(),
                                   native_pointwise=True, borrow_outputs=True)

@@ -75,8 +75,8 @@ def validate_replay_leases(execution, tape, functions):
     validate_p2p_leases(execution, phases, tape.output_leaves)
   if tensor_transfers:
     from ._transfer_leases import validate_tensor_transfers
-    from vecops.graph.torch import STATIC_VIEW_OPS
-    view_ops = {op for op in functions if op._schema.name in STATIC_VIEW_OPS}
+    from vecops.graph._torch_effects import effects
+    view_ops = {op for op in functions if (info := effects(op._schema)).view or info.may_copy}
     views = {op.event_id for op in tape.instructions if op.function in view_ops}
     phases = {op.event_id: (tensor_transfers[op.function], op)
               for op in tape.instructions if op.function in tensor_transfers}

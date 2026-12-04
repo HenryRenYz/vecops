@@ -13,7 +13,12 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import arm_cross_cxx_include_flags, assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import (
+  arm_cross_cxx_include_flags,
+  assert_no_vec_mask_arrays,
+  assert_snapshot_selected_loads,
+  make_compiler,
+)
 from test_dsl_arm_vector_state_native import PR_SME_SET_VL, PR_SVE_SET_VL
 from test_dsl_arm_vector_state_native import arm_vector_control as _arm_vector_control
 from test_dsl_transpose_sme_metadata import cross_wrapper
@@ -45,7 +50,7 @@ def template(*, pitch=64, types=("float32", "float16", "float32"), capture=False
     C: T.Tensor(output_shape, strides, types[1], access="output"),
   ):
     if batch:
-      for item in T.grid(count, parallel="require", schedule="static"):
+      for item in T.grid(count, schedule="static"):
         T.store(C[item], T.load(T.transpose(A[item]), dtype=types[2]), implementation="sme")
     else:
       value = T.load(T.transpose(A), dtype=types[2])
@@ -80,7 +85,7 @@ def test_static_half_output_is_named_bounded_independent_addresses(vl, svl, pitc
   artifact = lower(template(pitch=pitch), vl=vl, svl=svl)
   assert_static_pairs(artifact, "sme.read_ver", svl // 4, pitch)
   source = artifact.source
-  assert "/* overlapping operands */" in source and "/* unsupported strides: preserve gather/scatter */" in source
+  assert "/* overlapping operands */" in source and "/* general layout or broadcast */" in source
   assert_no_vec_mask_arrays(source)
 
 
@@ -161,8 +166,8 @@ def test_existing_owner_and_batch_use_local_origins(scope, batch):
   artifact = lower(kernel, vl=16, svl=64)
   code = artifact.source
   previous = lower(kernel, vl=16, svl=64, enabled=False).source
-  assert code.count(".with_resources(") == previous.count(".with_resources(") == (2 if batch else 1)
-  assert code.count("/* library instruction program */") == (2 if batch else 1)
+  assert code.count(".with_resources(") == previous.count(".with_resources(") == 1
+  assert code.count("/* library instruction program */") == 1
   assert_static_pairs(artifact, "sme.read_ver", 16, 64)
   assert "#define VECOPS_SVE_INLINE_MATH_SPECIALS 1" in code
   assert_no_vec_mask_arrays(code)
@@ -187,22 +192,26 @@ def test_historical_capture_declares_write_access_and_keeps_saved_read(pitch, en
 
   code = historical.source
   aliases = re.findall(r"const bool (dsl_c_alias_\d+) = ([^\n]+);", code)
-  snapshots = re.findall(r"Buffer<float> (dsl_c_snapshot_\d+);", code)
+  snapshots = re.findall(r"auto (dsl_c_snapshot_\d+) = vecops_dsl::scratch<float>", code)
   assert len(aliases) == len(snapshots) == 2
   saved_alias, saved_snapshot = aliases[0][0], snapshots[0]
   output_alias, output_snapshot = aliases[1][0], snapshots[1]
   write = code.index("std::int64_t{42}")
-  renewal = code.index("Buffer<float> " + output_snapshot)
-  assert code.index(saved_snapshot + ".resize(") < write < renewal
+  renewal = code.index(f"auto {output_snapshot} = vecops_dsl::scratch<float>")
+  assert code.index(saved_snapshot + ".require(") < write < renewal
   assert f"({saved_alias}) ||" in aliases[1][1], "historical reads must force the protected output branch"
 
   # Renewing the output's alias snapshot must read the pre-write capture,
   # not the tensor overwritten with 42. The SME fast branch is gated by
   # output_alias, whose expression above includes the historical alias.
-  copied = code[renewal : code.index(f"if ({output_alias}) /* overlapping operands */", renewal)]
+  protected_branch = code.index(f"if ({output_alias}) /* overlapping operands */", renewal)
+  copied = code[renewal:protected_branch]
   loads = [line for line in copied.splitlines() if "vecops::vec::load_convert(" in line]
-  assert loads and all(saved_snapshot + ".data()" in line and saved_alias + " ?" in line for line in loads)
-  assert output_snapshot + ".data()" in code[code.index("/* overlapping operands */", renewal) :]
+  assert_snapshot_selected_loads(code[:renewal], loads, saved_alias, saved_snapshot)
+  first_output_load = next(
+    line for line in code[protected_branch:].splitlines() if "vecops::vec::load_convert(" in line
+  )
+  assert_snapshot_selected_loads(code[:protected_branch], [first_output_load], output_alias, output_snapshot)
   assert_no_vec_mask_arrays(code)
 
 
@@ -494,7 +503,6 @@ def arm_control(tmp_path):
 
 @pytest.mark.skipif(os.uname().machine.lower() not in {"aarch64", "arm64"}, reason="actual ARM unequal state gate")
 def test_arm_native_const_half_workers_unequal_state_restore_and_stale_reject(tmp_path, arm_control, monkeypatch):
-  from vecops.language._compiler.cost.model import CostProfile
 
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
   assert vecops.cpu_thread_pool_capacity() >= 2, "exclusive worker allocation required"
@@ -506,7 +514,6 @@ def test_arm_native_const_half_workers_unequal_state_restore_and_stale_reject(tm
   compiler = make_compiler(jobs=4, output="quiet", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   options = {
     INPUT_OPTION: False,
-    "cost_profiles": (CostProfile("const-half-worker", policies=(("grid_worker_cycles", 0),)),),
   }
 
   def prepare(enabled):

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Central SVE estimates; new layout variants never alter ordinary costs."""
 
+from ..... import _dtype as DT
 from ....cost.model import CostProfile, CostRule, OperationCost
 
 SVE = CostProfile(
@@ -35,10 +36,10 @@ SVE = CostProfile(
         ),
       )
       for implementation, operation, input_dtype, dtype, throughput, latency, temporary in (
-        ("sve-ordered-pair", "load", "float16", "float32", 2, 6, 2),
-        ("sve-packed-even-odd", "load", "float16", "float32", 1, 6, 1),
-        ("sve-ordered-pair", "store", "float32", "float16", 1.5, 4, 2),
-        ("sve-packed-even-odd", "store", "float32", "float16", 1.5, 8, 1),
+        ("sve-ordered-pair", "load", DT.float16, DT.float32, 2, 6, 2),
+        ("sve-packed-even-odd", "load", DT.float16, DT.float32, 1, 6, 1),
+        ("sve-ordered-pair", "store", DT.float32, DT.float16, 1.5, 4, 2),
+        ("sve-packed-even-odd", "store", DT.float32, DT.float16, 1.5, 8, 1),
       )
     ),
   ),

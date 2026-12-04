@@ -35,8 +35,8 @@ def test_optional_tensor_is_hashable_without_hashing_symbolic_dimensions(symboli
 
 
 def test_equal_tensor_descriptors_have_equal_stable_hashes():
-  a = T.Tensor((2, 4), (4, 1), "float32")
-  b = T.Tensor((2, 4), (4, 1), "float32")
+  a = T.Tensor((2, 4), (4, 1), T.float32)
+  b = T.Tensor((2, 4), (4, 1), T.float32)
   assert a == b and hash(a) == hash(b)
   assert len({a, b}) == 1
   assert normalize_tensor_annotation(Union[a, b, None]).optional

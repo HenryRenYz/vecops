@@ -42,11 +42,11 @@ def capture_template(kind="direct", masked=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((N,), (AS,), "float32"),
-    Valid: T.Tensor((N,), (MS,), "int8"),
-    C: T.Tensor((N,), (CS,), "float16", access="output"),
-    D: T.Tensor((N,), (DS,), "float32", access="output"),
-    E: T.Tensor((N,), (ES,), "float32", access="output"),
+    A: T.Tensor((N,), (AS,), T.float32),
+    Valid: T.Tensor((N,), (MS,), T.int8),
+    C: T.Tensor((N,), (CS,), T.float16, access="output"),
+    D: T.Tensor((N,), (DS,), T.float32, access="output"),
+    E: T.Tensor((N,), (ES,), T.float32, access="output"),
     count: int,
     flag: bool,
   ):
@@ -70,7 +70,7 @@ def capture_template(kind="direct", masked=False):
     # This new read belongs after the store; it must not be merged with the
     # captured pre-store read merely because storage/dtype/layout are equal.
     after = T.load(A)
-    T.store(D, T.cast(T.cast(captured, "float16"), "float32"))
+    T.store(D, T.cast(T.cast(captured, T.float16), T.float32))
     T.store(E, after)
 
   return kernel
@@ -94,9 +94,9 @@ def test_captured_cast_retains_original_read_identity_and_fused_load_convert(kin
   d_reads = [read for read in I.loads_unique(d.value) if read.data.storage == "A"]
   assert c_reads and len(d_reads) == 1
   assert d_reads[0] is c_reads[id(d_reads[0])]
-  assert d_reads[0].type.dtype == d_reads[0].data.dtype == "float32"
+  assert d_reads[0].type.dtype == d_reads[0].data.dtype == T.float32
   assert d.value.op == "cast" and d.value.args[0].op == "cast"
-  assert d.value.args[0].type.dtype == "float16"
+  assert d.value.args[0].type.dtype == T.float16
   after_reads = [read for read in I.loads_unique(_stores(artifact.kernel, "E")[0].value) if read.data.storage == "A"]
   assert len(after_reads) == 1 and after_reads[0] is not d_reads[0]
   source = artifact.source
@@ -115,15 +115,15 @@ def test_captured_cast_retains_original_read_identity_and_fused_load_convert(kin
 
 def _synthetic_ir(*, captured, masked=False):
   extent = (I.literal(7),)
-  view = I.View("A", "float32", extent, (I.literal(1),), I.literal(0))
+  view = I.View("A", T.float32, extent, (I.literal(1),), I.literal(0))
   if masked:
     mv = replace(view, storage="Valid", dtype="int8")
-    mask = I.binary("ne", I.Expr(I.TileType("int8", extent), "load", data=mv), I.literal(0))
-    args = (mask, I.literal(-1.5, "float32"))
+    mask = I.binary("ne", I.Expr(I.TileType(T.int8, extent), "load", data=mv), I.literal(0))
+    args = (mask, I.literal(-1.5, T.float32))
   else:
     args = ()
-  read = I.Expr(I.TileType("float32", extent), "load", args, view)
-  cast = I.Expr(I.TileType("float16", extent), "cast", (read,))
+  read = I.Expr(I.TileType(T.float32, extent), "load", args, view)
+  cast = I.Expr(I.TileType(T.float16, extent), "cast", (read,))
   statements = [I.BindTile(read)] if captured else []
   statements += [
     I.Store(replace(view, storage="C", dtype="float16"), cast),
@@ -143,7 +143,7 @@ def test_canonicalization_preserves_only_captured_load_edges_and_shared_cast(cap
     assert first.op == "cast" and first.args[0] is read
     assert kernel.body.statements[0].value is read
   else:
-    assert first.op == "load" and first.type.dtype == "float16"
+    assert first.op == "load" and first.type.dtype == T.float16
     assert first.data.dtype == "float32" and first.args == read.args
 
 
@@ -155,7 +155,7 @@ def test_original_callback_observes_shared_masked_read_before_argument_clone():
     if before is original:
       observed.append((changed, before))
     if before.op == "literal" and before.data == -1.5:
-      return I.literal(-2.5, "float32")
+      return I.literal(-2.5, T.float32)
     return changed
 
   rewrite_expressions(kernel, rewrite, with_original=True)
@@ -204,15 +204,15 @@ def test_capture_discovery_visits_shared_binding_dag_union_once():
 def test_loop_carried_cast_state_retains_ordered_rounding_and_initial_read_capture():
   @T.template
   def kernel(
-    A: T.Tensor((17,), dtype="float32"),
-    C: T.Tensor((17,), dtype="float16", access="output"),
-    D: T.Tensor((17,), dtype="float32", access="output"),
+    A: T.Tensor((17,), dtype=T.float32),
+    C: T.Tensor((17,), dtype=T.float16, access="output"),
+    D: T.Tensor((17,), dtype=T.float32, access="output"),
     count: int,
   ):
     carried = T.load(A)
     for _ in T.serial(count, unroll=1):
       T.store(C, carried)
-      carried = T.cast(T.cast(carried, "float16"), "float32")
+      carried = T.cast(T.cast(carried, T.float16), T.float32)
     T.store(D, carried)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
@@ -222,9 +222,9 @@ def test_loop_carried_cast_state_retains_ordered_rounding_and_initial_read_captu
   initial_reads = [
     read for declaration in declarations for read in I.loads_unique(declaration.value) if read.data.storage == "A"
   ]
-  assert len(initial_reads) == 1 and initial_reads[0].type.dtype == "float32"
+  assert len(initial_reads) == 1 and initial_reads[0].type.dtype == T.float32
   assert any(
-    update.value.op == "cast" and update.value.args[0].op == "cast" and update.value.args[0].type.dtype == "float16"
+    update.value.op == "cast" and update.value.args[0].op == "cast" and update.value.args[0].type.dtype == T.float16
     for update in updates
   )
   assert "vecops::vec::convert(" in artifact.source
@@ -234,15 +234,15 @@ def test_loop_carried_cast_state_retains_ordered_rounding_and_initial_read_captu
 def _rounding_template(shared=False, masked=False):
   @T.template
   def kernel(
-    A: T.Tensor((2048,), dtype="float32"),
-    Valid: T.Tensor((2048,), dtype="int8"),
-    C: T.Tensor((2048,), dtype="float32", access="output"),
+    A: T.Tensor((2048,), dtype=T.float32),
+    Valid: T.Tensor((2048,), dtype=T.int8),
+    C: T.Tensor((2048,), dtype=T.float32, access="output"),
   ):
     if masked:
       captured = T.load(A, mask=T.load(Valid) != 0, other=-1.5)
     else:
       captured = T.load(A)
-    rounded = T.cast(T.cast(captured, "float16"), "float32")
+    rounded = T.cast(T.cast(captured, T.float16), T.float32)
     if shared:
       T.store(C, captured + rounded)
     else:

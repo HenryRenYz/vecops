@@ -8,8 +8,8 @@ Real target tests are still required for instruction spelling and performance.
 """
 
 import numpy as np
+import vecops.language as T
 from vecops.language._compiler import ir as I
-from vecops.language._compiler.dtypes import ELEMENT_BYTES
 from vecops.language._debug.interpreter import Interpreter
 
 
@@ -30,11 +30,11 @@ class PackingModel:
 
     def value(expression):
       if isinstance(expression, I.Expr) and expression.op == "streaming_lanes":
-        return svl // ELEMENT_BYTES[expression.data]
+        return svl // T.DType(expression.data).itemsize
       return scalar(expression)
 
     self.reference.value = value
-    self.word_dtype = np.dtype("uint64" if ELEMENT_BYTES[dtype] == 8 else "uint32")
+    self.word_dtype = np.dtype("uint64" if T.DType(dtype).itemsize == 8 else "uint32")
     self.width = svl // self.word_dtype.itemsize
     # Poison unused state: zero padding must come from explicit masked moves,
     # not from assuming ZA was initially zero or a previous panel was absent.
@@ -50,8 +50,8 @@ class PackingModel:
 
   def memory_slice(self, view):
     count = self.scalar(view.shape[0]) if view.shape else 1
-    offset = self.scalar(view.offset) * ELEMENT_BYTES[view.dtype]
-    end = offset + count * ELEMENT_BYTES[view.dtype]
+    offset = self.scalar(view.offset) * T.DType(view.dtype).itemsize
+    end = offset + count * T.DType(view.dtype).itemsize
     root = self.memory[view.storage]
     assert 0 <= offset <= end <= root.size, (view.storage, offset, end, root.size)
     return root[offset:end]
@@ -87,12 +87,12 @@ class PackingModel:
     vector = operation.vector
     index = self.scalar(operation.slice_index) if operation.slice_index is not None else None
     if index is not None:
-      bytes_ = ELEMENT_BYTES[operation.operands[0]] if kind == "sme.load_hor" else self.word_dtype.itemsize
+      bytes_ = operation.operands[0].itemsize if kind == "sme.load_hor" else self.word_dtype.itemsize
       assert 0 <= index < self.svl // bytes_
     self.trace.append((kind, operation.tile, index))
     if kind == "sme.mask":
       count = self.scalar(vector.extent)
-      assert 0 <= count <= self.svl // ELEMENT_BYTES[vector.dtype]
+      assert 0 <= count <= self.svl // T.DType(vector.dtype).itemsize
       self.masks[vector.name] = count
     elif kind in {"sme.load_hor", "sme.store_ver"}:
       memory = self.memory_slice(operation.view)

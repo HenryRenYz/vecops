@@ -12,6 +12,7 @@ expression keys, including transient views created during emission.
 from dataclasses import replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
 from ...operations import Trait
@@ -46,7 +47,7 @@ class EntryGeometry:
 
   def scalar(self, value, active=None):
     if (type(value) is not I.Expr or type(value.type) is not I.ScalarType
-        or value.type.dtype not in {"int64", "bool"}):
+        or value.type.dtype not in {DT.int64, DT.bool_}):
       return False
     if value in self.memo:
       return self.memo[value]

@@ -40,9 +40,9 @@ def test_hardware_matmul_plans_are_not_pointwise_regions_when_reprepared(target,
   def kernel(
     A: T.Tensor((1, 129), dtype=dtype),
     B: T.Tensor((129, 257), (1, 129), dtype),
-    C: T.Tensor((1, 257), dtype="float32", access="output"),
+    C: T.Tensor((1, 257), dtype=T.float32, access="output"),
   ):
-    T.dot((A, B), C)
+    T.store(C, T.dot(A, B))
 
   options = {"_vector_state": VectorState(32, 64)}
   if policy == "force":
@@ -80,22 +80,22 @@ def pointwise_template(
     B: T.Tensor((n,), (1,), coefficient),
     C: T.Tensor((rows, width), (T.dynamic(), output_inner), output, access="output"),
   ):
-    value = T.load(A, dtype="float32")
+    value = T.load(A, dtype=T.float32)
     if mode == "historical":
       T.store(A, 42)
     if mode == "rounding":
-      value = T.cast(T.cast(value, dtype="float16"), dtype="float32")
+      value = T.cast(T.cast(value, dtype=T.float16), dtype=T.float32)
     if mode == "index":
       value = value + T.arange(width)
     if mode == "masked":
-      value = T.load(A, dtype="float32", mask=T.arange(width) < width - 1, other=0)
+      value = T.load(A, dtype=T.float32, mask=T.arange(width) < width - 1, other=0)
     if mode == "state":
       for iteration in T.serial(2, unroll=1):
         value = value + 1
     if mode == "fma":
-      result = T.fma(value - 0.25, T.load(G, dtype="float32"), T.load(B, dtype="float32"))
+      result = T.fma(value - 0.25, T.load(G, dtype=T.float32), T.load(B, dtype=T.float32))
     else:
-      result = ((value - 0.25) * 0.5) * T.load(G, dtype="float32") + T.load(B, dtype="float32")
+      result = ((value - 0.25) * 0.5) * T.load(G, dtype=T.float32) + T.load(B, dtype=T.float32)
     T.store(C, result)
 
   return kernel
@@ -241,13 +241,13 @@ def test_materialized_snapshot_and_hardware_context_block_only_the_affected_regi
 def test_actual_library_affine_is_selected_without_changing_statistics_or_fma():
   @T.template
   def kernel(
-    A: T.Tensor((8, 4096), dtype="float16"),
-    G: T.Tensor((4096,), dtype="float16"),
-    B: T.Tensor((4096,), dtype="float16"),
-    C: T.Tensor((8, 4096), dtype="float16", access="output"),
+    A: T.Tensor((8, 4096), dtype=T.float16),
+    G: T.Tensor((4096,), dtype=T.float16),
+    B: T.Tensor((4096,), dtype=T.float16),
+    C: T.Tensor((8, 4096), dtype=T.float16, access="output"),
   ):
-    normalized = T.library.layernorm(T.load(A, dtype="float32"), variance="moments")
-    T.store(C, normalized * T.load(G, dtype="float32") + T.load(B, dtype="float32"))
+    normalized = T.library.layernorm(T.load(A, dtype=T.float32), variance="moments")
+    T.store(C, normalized * T.load(G, dtype=T.float32) + T.load(B, dtype=T.float32))
 
   artifact = lower(kernel)
   original = lower(kernel, enabled=False)
@@ -273,13 +273,13 @@ def restore_ordered_options(source):
 def test_uniform_loop_scalars_keep_evaluation_inside_the_original_iteration():
   @T.template
   def kernel(
-    A: T.Tensor((3, 129), dtype="float16"),
-    C: T.Tensor((3, 129), dtype="float16", access="output"),
+    A: T.Tensor((3, 129), dtype=T.float16),
+    C: T.Tensor((3, 129), dtype=T.float16, access="output"),
     count: int = 2,
   ):
     for iteration in T.serial(count, unroll=1):
-      scale = T.cast(iteration, "float32") + 0.25
-      T.store(C, T.load(A, dtype="float32") * scale)
+      scale = T.cast(iteration, T.float32) + 0.25
+      T.store(C, T.load(A, dtype=T.float32) * scale)
 
   original, artifact = lower(kernel, enabled=False), lower(kernel)
   assert MARKER in artifact.source
@@ -297,13 +297,13 @@ def library_template(storage, operation, affine):
     B: T.Tensor((N,), dtype=storage),
     C: T.Tensor((3, N), (T.dynamic(), 1), storage, access="output"),
   ):
-    value = T.load(A, dtype="float32")
+    value = T.load(A, dtype=T.float32)
     if operation == "softmax":
       result = T.library.softmax(value, accuracy="strict")
     else:
       result = T.library.layernorm(value, variance=operation)
     if affine:
-      result = result * T.load(G, dtype="float32") + T.load(B, dtype="float32")
+      result = result * T.load(G, dtype=T.float32) + T.load(B, dtype=T.float32)
     T.store(C, result)
 
   return kernel

@@ -4,6 +4,7 @@
 
 import pytest
 import vecops.language as T
+from dsl_test_utils import matrix_test_target
 from vecops.language._compiler.backends.cpu import recipes
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -11,14 +12,14 @@ from vecops.language._compiler.backends.cpu.backend import CPUBackend
 def template(*, m=1, n=8, k=64, tiled=True, implementation="auto", configured=False, packing="auto"):
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="bfloat16"),
-    B: T.Tensor((k, n), (1, k), "bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), dtype=T.bfloat16),
+    B: T.Tensor((k, n), (1, k), T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     if tiled:
-      T.matmul((A, B), C, implementation=implementation, BM=4 if configured else None, packing=packing)
+      T.store(C, T.matmul(A, B, implementation=implementation, BM=4 if configured else None, packing=packing))
     else:
-      T.dot((A, B), C, implementation=implementation)
+      T.store(C, T.dot(A, B, implementation=implementation))
 
   return kernel
 
@@ -32,7 +33,7 @@ def expanded(monkeypatch, kernel, target):
     return original(helper, *args, **kwargs)
 
   monkeypatch.setattr(recipes, "expand_helper", record)
-  artifact = CPUBackend().lower(kernel.ir, (), target=target)
+  artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target(target))
   return calls, artifact
 
 
@@ -61,10 +62,9 @@ def test_one_static_small_extent_prunes_native_with_dynamic_other_extent(monkeyp
   assert [name for name, _ in calls] == ["blocked_dot_into"]
 
 
-def test_fully_dynamic_shape_keeps_native_and_fallbacks(monkeypatch):
+def test_fully_dynamic_shape_expands_one_native_recipe(monkeypatch):
   calls, _ = expanded(monkeypatch, template(m=T.dynamic(lower=1), n=T.dynamic(lower=1)), "SME")
-  assert any(name == "blocked_matrix" for name, _ in calls)
-  assert sum(name == "blocked_dot_into" for name, _ in calls) == 2
+  assert [name for name, _ in calls] == ["blocked_matrix"]
 
 
 @pytest.mark.parametrize("packing", ("A", "none"))
@@ -79,30 +79,6 @@ def test_empty_and_long_reduction_keep_existing_wrapper(monkeypatch, m, n, k):
   assert [name for name, _ in calls] == ["blocked_dot_into"]
 
 
-@pytest.mark.parametrize(
-  "target,tiled,static_m",
-  (("AVX512", False, None), ("AVX512", True, None), ("AVX512", False, 32), ("SME", False, None)),
-)
-@pytest.mark.parametrize("outlined", (False, True))
-def test_unknown_spatial_amx_keeps_compact_fallback_with_either_outline(monkeypatch, target, tiled, static_m, outlined):
-  choices = []
-  original = recipes.expand_helper
-
-  def record(helper, *args, **kwargs):
-    if helper.function.__name__ in {"vector_dot_into", "blocked_dot_into"}:
-      choices.append(kwargs.get("keyword_arguments", {}).get("widening", True))
-    return original(helper, *args, **kwargs)
-
-  monkeypatch.setattr(recipes, "expand_helper", record)
-  kernel = template(m=T.dynamic(lower=1) if static_m is None else static_m, n=T.dynamic(lower=1), tiled=tiled)
-  artifact = CPUBackend().lower(
-    kernel.ir, (), target=target, options={"cpu_outline_vector_fallback": outlined}
-  )
-  grouped = target == "SME"
-  assert choices == [grouped, grouped]
-  assert ("vecops::vec::widening_dot" in artifact.source) == grouped
-
-
 def test_explicit_dynamic_vector_keeps_grouped_dot(monkeypatch):
   _, artifact = expanded(
     monkeypatch,
@@ -112,23 +88,36 @@ def test_explicit_dynamic_vector_keeps_grouped_dot(monkeypatch):
   assert "vecops::vec::widening_dot" in artifact.source
 
 
-@pytest.mark.parametrize("outlined", (False, True))
-def test_dynamic_sme_byte_conversion_uses_compact_fallback(monkeypatch, outlined):
-  choices = []
-  original = recipes.expand_helper
+def test_missing_matrix_feature_selects_vector_before_expansion():
+  from dataclasses import replace
 
-  def record(helper, *args, **kwargs):
-    if helper.function.__name__ in {"vector_dot_into", "blocked_dot_into"}:
-      choices.append(kwargs.get("keyword_arguments", {}).get("widening", True))
-    return original(helper, *args, **kwargs)
+  actual = matrix_test_target("AVX512")
+  target = replace(actual, matrix_features=tuple(f for f in actual.matrix_features if f != "HAS_AMX_BF16"))
+  compiled = CPUBackend().lower(template(m=32, n=32, tiled=False).ir, (), target=target)
+  assert not compiled.backend_ir.hardware
+  with pytest.raises(TypeError, match="HAS_AMX_BF16"):
+    CPUBackend().lower(template(m=32, n=32, implementation="amx").ir, (), target=target)
 
-  monkeypatch.setattr(recipes, "expand_helper", record)
-  m, n, k = (T.dynamic(lower=1) for _ in range(3))
 
-  @T.template
-  def kernel(A: T.Tensor((m, k), dtype="float32"), B: T.Tensor((k, n), dtype="int8"),
-             C: T.Tensor((m, n), dtype="int32", access="output")):
-    T.dot((T.cast(T.load(A) * 1.25 + 3, "uint8"), B), C)
+def test_compiler_flags_remove_amx_before_lowering(tmp_path):
+  import platform
+  from dsl_test_utils import make_compiler
 
-  CPUBackend().lower(kernel.ir, (), target="SME", options={"cpu_outline_vector_fallback": outlined})
-  assert choices == [False, False]
+  if platform.machine() != "x86_64":
+    pytest.skip("requires the x86 compiler target")
+  compiler = make_compiler(
+    target="Native", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build",
+    cflags=("-mno-amx-bf16",),
+  )
+  kernel = T.compile(template(m=32, n=32, tiled=False), compiler=compiler)
+  assert not kernel.backend_ir.hardware
+  assert "dsl_recipe_dot_fallback" not in kernel.generated_source
+
+
+@pytest.mark.parametrize("target", ["AVX512", "SME"])
+def test_metadata_bound_prunes_native_for_either_spatial_axis(monkeypatch, target):
+  short, wide = T.dynamic(lower=1, upper=8), T.dynamic(lower=32)
+  for m, n in ((short, wide), (wide, short)):
+    with monkeypatch.context() as context:
+      calls, _ = expanded(context, template(m=m, n=n, tiled=False), target)
+    assert [name for name, _ in calls] == ["vector_dot_into"]

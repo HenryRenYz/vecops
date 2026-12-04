@@ -38,6 +38,42 @@ def range_relation(left,right):
   return 'overlap' if ranges_overlap(left,right) else 'disjoint'
 
 
+def disjoint_strided_runs(left, left_metadata, right, right_metadata):
+  """Prove separated payloads within a common, regular strided backing.
+
+  Two tensor views can have overlapping byte envelopes while touching disjoint
+  contiguous runs in every period. The full envelopes must already be proven
+  linear in the same physical backing; arbitrary layouts remain conservative.
+  """
+  if not left or not right or len(left)!=1 or len(right)!=1 or left[0][0]!=right[0][0]:
+    return False
+
+  def runs(metadata, envelope):
+    width = metadata.element_size
+    steps = sorted((stride * width, extent) for stride, extent in
+                   zip(metadata.strides, metadata.shape, strict=True) if extent > 1)
+    stride, count = 0, 1
+    for step, extent in steps:
+      if not stride and step==width:
+        width*=extent
+      elif not stride and step>=width:
+        stride,count=step,extent
+      elif stride and step==stride*count:
+        count*=extent
+      else:
+        return None
+    begin,end = envelope
+    if end-begin != width+(count-1)*stride:
+      return None
+    return begin,width,stride
+
+  a,b = runs(left_metadata,left[0][1:]),runs(right_metadata,right[0][1:])
+  if a is None or b is None or not a[2] or a[2]!=b[2]:
+    return False
+  offset = (b[0]-a[0]) % a[2]
+  return a[1] <= offset and offset+b[1] <= a[2]
+
+
 def host_action_ranges(descriptor,offset,size):
   """Use the same process-private identity as the default CPU allocator."""
   try:

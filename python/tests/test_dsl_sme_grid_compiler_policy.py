@@ -38,7 +38,7 @@ def test_failure_and_success_both_required_and_probe_reused(tmp_path, monkeypatc
   assert scalable_sink_flags(compiler) == (SINK_OPTION,)
   assert scalable_sink_flags(compiler) == (SINK_OPTION,)
   assert len(calls) == 2
-  assert all(kwargs["timeout"] == 15 for _, kwargs in calls)
+  assert all(kwargs["timeout"] == 45 for _, kwargs in calls)
   assert SINK_OPTION not in calls[0][0] and SINK_OPTION in calls[1][0]
   assert all("-fno-crash-diagnostics" in command for command, _ in calls)
   assert compiler.cflags == ("-O3",)

@@ -9,7 +9,7 @@ import sys
 
 from . import _C
 from ._identity import digest
-from ._operator import _declarations
+from ._operator import DeferredOperator, declaration_for
 
 
 def _definition_key(definition):
@@ -46,7 +46,7 @@ def _definition_key(definition):
 
 
 def operator_key(operator):
-  declaration = _declarations.get(operator._handle)
+  declaration = declaration_for(operator)
   if declaration is None:
     return None
   try:
@@ -60,6 +60,11 @@ def operator_key(operator):
 
 def _artifact_declaration(declaration):
   definition = _definition_key(declaration.kernel_def)
+  if isinstance(declaration, DeferredOperator):
+    if not declaration.lowering.shareable:
+      raise ValueError("custom DSL lowering stays in its declaring process")
+    declaration.lowering.identify()
+    return ("dsl", declaration.lowering.declaration_key, json.dumps(definition))
   return (str(declaration.source), json.dumps(definition),
           declaration._build_identity, declaration._source_identity, declaration._recipe_id)
 
@@ -171,7 +176,7 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
   for request in requests:
     handle = request.operator._handle
     if handle not in local:
-      declaration = _declarations.get(handle)
+      declaration = declaration_for(request.operator)
       key = (operator_key(request.operator) if declaration is not None
              and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write else None)
       local[handle] = (key, request)
@@ -187,8 +192,8 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
                         key=digest((key, signature, values))))
   shared = {key: request for key, request in local.values() if key is not None}
   if build_grant is not None:
-    for handle, (key, _) in local.items():
-      declaration = _declarations.get(handle)
+    for key, request in local.values():
+      declaration = declaration_for(request.operator)
       if key is None or declaration.compiler.cache_mode != _C.ArtifactCacheMode.read_write or (
           'VECOPS_BUILD_CPU_LIST' in declaration.compiler.environment):
         build_grant = None

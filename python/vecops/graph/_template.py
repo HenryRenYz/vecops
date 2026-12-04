@@ -11,6 +11,7 @@ from torch.utils._pytree import tree_flatten, treespec_dumps, treespec_loads
 
 from ._replay import _check_context, _Instruction, _Ref, _Tape
 from ._template_ir import load_graph, pack_graph
+from ._torch_effects import EFFECTS_VERSION
 
 try:
   from .._graph_template_native import materialize_instructions as _native_instruction_rows
@@ -27,7 +28,7 @@ def _tracked_operator(function):
     return True
   from vecops import _schema_bridge
   registration = _schema_bridge._registrations.get(tuple(function._schema.name.split('::',1)))
-  return registration is not None and registration.materialized and bool(registration.library_path)
+  return registration is not None and registration.materialized
 
 
 def encode(value):
@@ -282,7 +283,7 @@ def export_capture(capture, owner, args):
   # Only lengths are needed; logical starts follow IR storage offsets. Allocator
   # address reuse between distinct temporary lifetimes is not an alias proof.
   spans = {key: end-start for key, (start, end) in tape.tensor_spans.items()}
-  return {'version': 1, 'planned_state': planned_state, 'collectives': collectives,
+  return {'version': EFFECTS_VERSION, 'planned_state': planned_state, 'collectives': collectives,
               'pointwise_recipe':getattr(capture,'_pointwise_recipe',None),
               'graph': (pack_graph(graph) if getattr(tape,'metadata_only',False) else graph.to_dict()),
               'bindings': bindings,
@@ -297,7 +298,7 @@ def export_capture(capture, owner, args):
 
 def restore_capture(capture, payload, owner, args):
   _check_context()
-  if payload['version'] != 1:
+  if payload['version'] != EFFECTS_VERSION:
     raise ValueError('unsupported capture template version')
   session = None
   if bool(payload.get('planned_state')) != (session is not None):
@@ -495,7 +496,7 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
       raise ValueError('address-only template restore requires direct state bindings')
   elif mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
     raise ValueError('metadata template requires strict metadata_mode()')
-  if payload['version'] != 1:
+  if payload['version'] != EFFECTS_VERSION:
     raise ValueError('unsupported metadata template version')
   session = None
   if bool(payload.get('planned_state')) != (session is not None):

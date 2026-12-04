@@ -16,17 +16,17 @@ from vecops.language._debug.interpreter import Interpreter
 
 
 @T.template
-def primitive_kernel(A: T.Tensor((128,), dtype="bfloat16"), B: T.Tensor((128,), dtype="bfloat16"),
-                     C: T.Tensor((128,), dtype="float32", access="output")):
-  count = T.lanes(T.Vector("bfloat16"))
+def primitive_kernel(A: T.Tensor((128,), dtype=T.bfloat16), B: T.Tensor((128,), dtype=T.bfloat16),
+                     C: T.Tensor((128,), dtype=T.float32, access="output")):
+  count = T.lanes(T.Vector(T.bfloat16))
   index = T.arange(count)
-  a = T.as_vector(T.gather(A, index), T.Vector("bfloat16"))
-  b = T.as_vector(T.gather(B, index), T.Vector("bfloat16"))
+  a = T.as_vector(T.gather(A, index), T.Vector(T.bfloat16))
+  b = T.as_vector(T.gather(B, index), T.Vector(T.bfloat16))
   joined = sve.join_k_groups(a, b)
   pin = sve.broadcast_segment(joined, 0)
-  acc = T.as_vector(T.zeros((T.lanes(T.Vector("float32")),), dtype="float32"), T.Vector("float32"))
+  acc = T.as_vector(T.zeros((T.lanes(T.Vector(T.float32)),), dtype=T.float32), T.Vector(T.float32))
   result = sve.mmla(pin, joined, acc)
-  T.store(C[:T.lanes(T.Vector("float32"))], sve.row_pair(result, 1))
+  T.store(C[:T.lanes(T.Vector(T.float32))], sve.row_pair(result, 1))
 
 
 def test_ordinary_sve_segment_primitives_emit_public_calls():
@@ -81,11 +81,11 @@ def test_debug_segment_layout_and_byte_modular_accumulation():
   kernel = type("Kernel", (), {"bindings": {}})()
   interpreter = Interpreter(kernel, {})
   def value(array, dtype):
-    return I.Expr(I.TileType(dtype, (I.literal(array.size),)), "literal", data=array)
+    return I.Expr(I.TileType(T.DType(dtype), (I.literal(array.size),)), "literal", data=array)
   a = np.arange(16, dtype=np.uint8)
   b = np.arange(16, dtype=np.uint8)[::-1].copy()
   acc = np.full(4, 0x7FFFFFFF, dtype=np.int32)
-  expression = I.Expr(I.TileType("int32", (I.literal(4),)), "sve.mmla",
+  expression = I.Expr(I.TileType(T.int32, (I.literal(4),)), "sve.mmla",
                       (value(a, "uint8"), value(b, "uint8"), value(acc, "int32")))
   expected = (a.astype(np.int64).reshape(2, 8) @ b.astype(np.int64).reshape(2, 8).T).reshape(-1) + acc
   np.testing.assert_array_equal(interpreter.value(expression), (expected & 0xFFFFFFFF).astype(np.uint32).view(np.int32))
@@ -95,9 +95,9 @@ def test_debug_segment_layout_and_byte_modular_accumulation():
 
 
 @T.template
-def index_kernel(C: T.Tensor((128,), dtype="uint16", access="output")):
-  index = sve.iota("uint16")
-  T.store(C[:T.lanes(T.Vector("uint16"))], index)
+def index_kernel(C: T.Tensor((128,), dtype=T.uint16, access="output")):
+  index = sve.iota(T.uint16)
+  T.store(C[:T.lanes(T.Vector(T.uint16))], index)
 
 
 def test_sve_iota_is_one_typed_native_word():
@@ -106,7 +106,7 @@ def test_sve_iota_is_one_typed_native_word():
   assert "static_cast<std::uint16_t>" in source
   interpreter = Interpreter(type("Kernel", (), {"bindings": {}})(), {})
   for dtype in ("uint8", "uint16", "uint32", "uint64"):
-    expression = I.Expr(I.VectorType(dtype, (I.literal(64 // np.dtype(dtype).itemsize),),
+    expression = I.Expr(I.VectorType(T.DType(dtype), (I.literal(64 // np.dtype(dtype).itemsize),),
                                    tag=I.VectorTag(basis_dtype=dtype)), "sve.iota")
     np.testing.assert_array_equal(interpreter.value(expression),
                                   np.arange(64 // np.dtype(dtype).itemsize, dtype=dtype))

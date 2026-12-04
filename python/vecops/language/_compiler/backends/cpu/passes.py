@@ -7,7 +7,6 @@ from dataclasses import replace
 from ... import ir as I
 from ...analysis.facts import ValueFacts
 from ...cost import estimate
-from ...dtypes import ELEMENT_BYTES
 from ...ir import vector as V
 from ...passes.manager import PassResult, register_pass
 
@@ -138,13 +137,13 @@ def plan_native_word_tails(region, context):
   # Converting stores may deliberately omit their terminal cast from roots.
   # Their physical memory dtype still constrains a native masked fragment.
   memory_bytes = max(
-    (ELEMENT_BYTES[effect.store.destination.dtype] for effect in region.effects if effect.store is not None),
-    default=ELEMENT_BYTES[region.dtype],
+    (effect.store.destination.dtype.itemsize for effect in region.effects if effect.store is not None),
+    default=region.dtype.itemsize,
   )
-  store_headroom = max(0, memory_bytes.bit_length() - ELEMENT_BYTES[region.dtype].bit_length())
+  store_headroom = max(0, memory_bytes.bit_length() - region.dtype.itemsize.bit_length())
   # A grouped contraction can need several native source words even for
   # one result. Never shrink below one result lane at the minimum SVE VL.
-  minimum_result_power = -(16 // ELEMENT_BYTES[region.dtype]).bit_length() + 1
+  minimum_result_power = -(16 // region.dtype.itemsize).bit_length() + 1
   tail_power = max(-max(region.rebind_headroom, store_headroom), minimum_result_power)
   variants = tuple((power, region.base_power, groups) for power, groups in region.groupings.items())
   fallback_power = min(0, 2 - region.rebind_headroom)
@@ -159,7 +158,7 @@ def plan_native_word_tails(region, context):
       extent = I.constant(region.shape[-1])
       if type(extent) is not int or not target.vector_bits:
         continue
-      lanes = target.vector_bits // (8 * ELEMENT_BYTES[region.dtype])
+      lanes = target.vector_bits // (8 * region.dtype.itemsize)
       base_lanes = lanes << base_power if base_power >= 0 else lanes >> -base_power
       fragment_lanes = lanes << tail_power if tail_power >= 0 else lanes >> -tail_power
       # A partial first word provides no complete mask to fold. In that

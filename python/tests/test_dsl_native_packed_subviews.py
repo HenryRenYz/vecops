@@ -7,7 +7,7 @@ import platform
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import matrix_test_target, make_compiler
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -16,15 +16,15 @@ def template(family, *, shift=32, tiled=False, mixed=False):
   ca, cb = T.dynamic(lower=0), T.dynamic(lower=0)
 
   @T.template
-  def kernel(AP: T.Tensor((ca,), dtype="bfloat16"), BP: T.Tensor((cb,), dtype="bfloat16"),
-             B: T.Tensor((32, 32), dtype="bfloat16"),
-             C: T.Tensor((32, 32), dtype="float32", access="output")):
-    a = T.packed(AP, (96, 160), side="A", format=family)[shift:shift + 32, 32:64]
-    b = T.load(B) if mixed else T.packed(BP, (160, 96), side="B", format=family)[32:64, shift:shift + 32]
+  def kernel(AP: T.Tensor((ca,), dtype=T.bfloat16), BP: T.Tensor((cb,), dtype=T.bfloat16),
+             B: T.Tensor((32, 32), dtype=T.bfloat16),
+             C: T.Tensor((32, 32), dtype=T.float32, access="output")):
+    a = T.packed_view(AP, (96, 160), side="A", format=family)[shift:shift + 32, 32:64]
+    b = T.load(B) if mixed else T.packed_view(BP, (160, 96), side="B", format=family)[32:64, shift:shift + 32]
     if tiled:
-      T.library.matmul((a, b), C, implementation=family)
+      T.store(C, T.matmul(a, b, implementation=family))
     else:
-      T.dot((a, b), C, implementation=family)
+      T.store(C, T.dot(a, b, implementation=family))
 
   return kernel
 
@@ -33,7 +33,7 @@ def template(family, *, shift=32, tiled=False, mixed=False):
 @pytest.mark.parametrize("tiled,mixed", [(False, False), (True, False), (False, True)])
 def test_aligned_native_subviews_borrow_root_stride(family, tiled, mixed):
   lowered = CPUBackend().lower(template(family, tiled=tiled, mixed=mixed).ir, (),
-                              target="AVX512" if family == "amx" else "SME",
+                              target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert "borrowed aligned native packed subview with original panel pitch" in lowered.kernel.diagnostics
   body = lowered.source.partition("void __kernel__")[2]
@@ -45,7 +45,7 @@ def test_aligned_native_subviews_borrow_root_stride(family, tiled, mixed):
 @pytest.mark.parametrize("family", ["amx", "sme"])
 def test_unaligned_native_subviews_retain_decoder(family):
   lowered = CPUBackend().lower(template(family, shift=3).ir, (),
-                              target="AVX512" if family == "amx" else "SME",
+                              target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert "borrowed aligned native packed subview with original panel pitch" not in lowered.kernel.diagnostics
   assert "pack_offset" in lowered.source.partition("void __kernel__")[2]

@@ -45,11 +45,6 @@ written directly to task artifact directories; no shared install step is
 required. `compile()` delegates to a one-task batch, so single and batch builds
 cannot diverge. Both entry points remain deliberately cache-independent.
 
-An opted-in `precompiled_header` is shared within the batch when the header
-path, architecture, compile properties and linked targets agree. Those
-targets use `VECOPS_PCH_BUILD` as their CMake export definition so they can
-share the same compiler invocation policy.
-
 `compile_kernel(kernel_file, definition, call)` is the source-kernel adapter:
 
 1. it binds the `KernelDef` and call metadata;
@@ -77,21 +72,34 @@ The compiler gets no persistent cache policy. `ArtifactExecutableProvider`
 owns cache lookup/publication and invokes a compiler callback only when its
 configured mode allows a build.
 
+When a JIT build sets `VECOPS_CACHE_DIR` on Unix and a Python interpreter is
+available, the SME matmul leaf target shares its ordinary SVE objects across
+generated CMake projects. The compiler launcher keys objects by the toolchain,
+compile arguments and preprocessed translation unit. Per-key locking and
+atomic publication allow independent leaves to compile concurrently. The
+launcher still produces each project's compiler depfile. It runs under an
+existing compiler launcher, preserving the JIT CPU budget and placement.
+Debug builds and unsupported command formats pass through to the compiler.
+
 ## Kernel source contract
 
-Generated CPU-grid or explicit resident-team sources define `VECOPS_KERNEL_EXECUTION_CONTEXT` and take
+Source kernels can define `VECOPS_KERNEL_EXECUTION_CONTEXT` and take
 `const VecopsExecutionContext*` as the leading `__kernel__` argument. The source
 adapter forwards the size-versioned call context directly; it does not create
 a workspace replay session solely to obtain an executor. This is an explicit
 opt-in so unconstrained legacy workspace templates cannot accidentally bind
 an execution-context pointer. Sources without this macro retain the existing
 workspace-aware/ordinary invocation selection.
-When DSL workspace sites (or worker capacity queries) are present, generated
-sources instead take `execution::WorkspaceContext&`. The existing source
-adapter selects its allocation/replay path; `WorkspaceContext::thread_pool()`
-provides the borrowed call executor to grid/team lowering. Allocation sites
-remain serial and metadata-derived, so runtime-parallelism replay guards
-remain valid. Executor-only kernels keep their lightweight direct-context path.
+DSL workspace sites and worker-capacity queries use
+`execution::WorkspaceContext&`. The CPU storage plan collects explicit
+workspace sites, private allocations, and compiler-generated temporary
+storage. A planned DSL source defines `VECOPS_DSL_SCRATCH_PLAN` and emits
+`__vecops_dsl_scratch__`, a declaration entry point that uses tensor metadata
+and the execution budget. The source adapter uses that entry for eager
+preparation and the graph's metadata-only kernel-plan ABI. The kernel requests
+the same sites from a bound context. Replayed requests cannot spill to a
+different provider. Grid and Team share the captured budget and the context's
+borrowed executor. Each worker indexes its own planned replica.
 Pair it with `KernelDef.runtime_parallelism=true` for a runtime grid scheduler;
 otherwise execution parallelism retains legacy compile-time specialization.
 
@@ -100,6 +108,9 @@ indexed/mask vector regions and guarded CPU software-pipeline planning use
 the same frozen operation/cost/pass environment as existing kernels. The
 emitter runs no compiler passes. Ordered custom reducers/scans expand to
 structured IR; arbitrary scans do not currently imply SIMD prefix lowering.
+Fused scalar reductions share a traversal and publish individual scalar
+results from the same finalization scope. Source emission avoids tuple storage
+and accessors between the vector loop and its consumers.
 CPU pipelining means prefetch, explicit double-buffer storage and opt-in
 two-bank scheduling under an invariant-extent/no-alias proof, not arbitrary
 alias-dependent code motion or an asynchronous event model.
@@ -143,6 +154,13 @@ must match the `KernelDef` positional order and mutability. All outputs are
 out-style caller allocations; no external workspace is requested for
 generated kernels.
 
+Parsed DSL element types remain immutable `T.DType` objects across capture,
+Kernel IR, Vector IR, cost queries, and CPU plans. The CPU C++ emitter selects
+a C++ spelling from the object. The source adapter converts concrete tensor
+types and explicitly named dtype captures to the runtime ABI enum. Dtype
+specialization keys encode the ABI value and retain separately exported
+symbol names.
+
 Generated Tensor views construct every Dynamic coordinate from the current
 `VecopsCall` sizes/strides, never from the metadata that happened to trigger
 compilation. The adapter also checks equality relations for repeated named
@@ -176,20 +194,17 @@ messages. `ToolchainSpec::observer` receives `BuildEvent` phase/state/log-path,
 duration and exit status; Python exposes these via `Compiler.build_events` and
 kernel `get_build_report()`.
 
-Torch bridge compilation and native kernel compilation remain two separately
-batched CMake stages. They have distinct Torch ABI/link policies and may use
-different OpenMP/compiler choices. Within each compatible toolchain group,
-all pending tasks share a single configure/build. Keeping the two policies
-separate avoids coupling runtime-only kernels to a Torch installation. Progress
-labels distinguish `Torch bridges` from `kernels`, so the stages are visible
-instead of two unexplained CMake dumps. This change does not claim one combined
-configure across both stages.
+Native kernel tasks share a CMake configure/build within each compatible
+toolchain group. Torch registrations share one on-demand C++ adapter per
+compatible environment. Its compile, link, load and registration timings
+appear in the build session report. The adapter has its own content identity
+and does not participate in the native kernel CMake build.
 
 Python source recipes attest source/header inventories, implementation and
 toolchain contents, plus compile/link policy. Before and after a cold build,
 `SourceKernelRecipe::validate_inputs` rejects concurrent edits. Artifact cache
 publication uses staging and atomic rename, with a full identity manifest
-checked by the provider. Generated Torch bridges use the same staged/validated
+checked by the provider. The shared Torch adapter uses the same staged/validated
 publication discipline. Prepared executables remain immutable snapshots; their
 execution path does not re-hash source. Cache-only readers consume existing
 attestations without running native tools or creating a build tree.
@@ -228,6 +243,111 @@ sizeless SVE representations. It does not require compiler support for a fixed
 streaming-vector-bits flag. Actual code-generation architecture is recorded
 separately from the optimization cost profile.
 
+CPU matrix lowering reads the compilation target's feature attestation before
+expanding a recipe. It uses lexical geometry bounds and packed operand
+provenance to select one native or vector implementation. That recipe handles
+its own tails. A shape-specialized factory can compile another artifact for
+different ABI metadata.
+
+On ARM, the emitter outlines large resident worker callbacks so serial and
+pool dispatch can call the same body. Nested architectural owners and hot
+loop bodies retain their existing inline and ABI rules.
+
+Grid programs have unordered execution. Their owners must provide independence
+between programs. Lowering summarizes memory effects between grids and uses
+root alias facts to decide whether a resident team needs a phase barrier.
+Inside each program, the same facts can eliminate redundant historical-read
+snapshots. The compiler can select a bounded disjoint memory body once per
+worker while retaining the same worker count and program dispatch.
+
+The generated CPU grid selects the smaller of the logical program count and
+the effective execution budget. A resident region uses the largest phase's
+worker count.
+
+Straight-line scalar assignments in a statically expanded loop retain a
+distinct definition at each use. Grid planning can prove the resulting
+affine accesses independently, while structured loop-carried values retain
+their shared state. A static grid of independent, vector-sized row
+reductions may group four complete programs per scheduling unit when each
+active worker can still receive work. Grouping preserves reduction order
+inside a row and the entry ownership guards.
+An ordinary rank-one region that matches exactly one known native vector
+word uses one complete iteration. Reductions preserve their identity
+initialization and skip constructing additional inactive banks and tails.
+
+A Grid can borrow an earlier packed capture when the same storage proof
+establishes that every write in its body preserves the captured bytes. A
+root-level disjointness assertion can establish this across parameter
+storages. Missing disjointness or an intervening write retains capture
+materialization.
+
+Outlined callbacks, Grid and Team share the capture plan for immutable ABI
+pointers and dimensions. Scratch owners and mutable locals keep their
+original lifetime and reference semantics.
+
+CPU dot and pack planning use the same lexical read proof for the point of
+capture, intervening writes, and root disjointness. Recognized architecture
+calls distinguish memory accesses from register state changes. An
+unclassified call still invalidates the proof.
+
+SME matrix recipes can convert FP32 accumulators to BF16 directly on a
+contiguous output column. They read a vertical ZA slice and use a masked
+converting store. Fused arithmetic epilogues on a column-major output
+continue to use the buffered path.
+
+For unit-stride row output, compiler-planned SME writeback can fuse native
+FP32 pointwise arithmetic and fast negative exponential. It may read the
+old value of the exact destination lanes it will overwrite. Current
+column broadcasts and matching row views of FP32, BF16 or FP16 can be
+loaded at writeback when their read interval is disjoint from the output.
+Potential overlap and historical reads take the buffered path. Wide
+row-major FP32-to-BF16 output can use native converting stores directly.
+Explicit `sme.apply` retains its selection/conversion contract.
+
+Buffered AMX writeback uses that exact-destination proof to load the
+prior row at the writeback point. A historical or differently indexed
+producer keeps its ordinary captured read.
+
+The CPU planner can select streaming B loads per AMX dot for a sufficiently
+large current native BF16 B panel, as defined by the processor profile. An
+explicit schedule retains precedence. SME FP32 dots with a complete narrow
+axis can pair tiles along the other axis and handle its partial tiles with
+the existing predicated leaves.
+
+Guarded scalar fills through addresses loaded in the loop retain their
+original order. Automatic unrolling keeps one copy of this guarded loop
+body. An explicit unroll hint still permits duplicating complete iterations
+while preserving their order.
+
+An SME dot may convert directly from a proven K-contiguous read while
+producing a native panel. FP32 conversions to and from BF16 or FP16 keep
+their original precision boundary and zero-pad partial storage groups.
+Chained conversions, masked loads and unresolved captures retain value
+staging. The instruction leaf receives the same physical descriptor used
+for privately prepared panels.
+
+For a widening FP32 dot with a borrowed native peer, the compiler can
+transpose the BF16 or FP16 operand in its original storage type. The
+policy bounds opposite spatial reuse to four FP32 streaming words. The
+MOPA operand is still FP32, widened by a contiguous converting load. The
+private panel retains its physical pitch and zeros padded spatial rows.
+
+For FP32 dot operands whose source is proven contiguous along K, the SME
+matrix packer transposes complete spatial and reduction blocks directly
+from the source view. Separate predicated loops handle the spatial and K
+remainders. The private packed layout keeps its whole-chunk pitch, and
+the consumer reads only the logical K groups.
+
+For a single FP32 output word with a borrowed native B panel, bounded
+logical K and a proven disjoint output, the SME planner can place A's
+row-to-column transpose in the two ZA tiles beside the two accumulators.
+This path uses one owner and no memory-backed A panel. Wider output or
+unproven read geometry uses normal packing.
+
+Fixed x86 register programs preserve the captured vector basis across
+reinterpretations. Fixed pieces can then be reused by register slices
+without extracting individual lanes.
+
 A batch may contain kernels captured under different VL/SVL pairs: the build
 thread need not use those lengths. Entry adapters reject execution with a
 different current pair; callers obtain the appropriate specialization through
@@ -245,10 +365,10 @@ configuration; source its generated `job-env.sh` inside scheduled jobs before
 running Python/CMake. Both online and offline package caches remain inside the
 selected private storage. Only C++ headers/development files and runtimes are
 installed: clang remains the compiler and the host's C library is reused.
-The generated task-local envfile also selects that same Clang pair for the
-Torch bridge, overriding any older GNU bridge setting only in the current
-job. Mixing an older GCC executable with the selected GCC14 headers is not a
-supported configuration; no af3 activation hook or global setting is edited.
+The generated task-local envfile selects that same Clang pair for both kernel
+compilation and the shared Torch adapter through `CC` and `CXX`. The envfile
+applies to the compute job and leaves the activation hooks and global settings
+outside that job.
 An offline, checksummed package bundle can be passed with
 `--offline-package-dir` if compute nodes cannot access the login-node proxy.
 When explicitly permitted for a cluster run, `--scratch-root` instead selects
@@ -430,9 +550,10 @@ across source-kernel, graph pointwise, bridge and output-transfer preparation.
 The budget is independent of execution threads. Outside a session the default
 uses `VECOPS_BUILD_CPU_LIST` before the calling thread's affinity; close-pinned
 OpenMP workers must not reduce the compiler to one job. Explicit compiler job
-counts may be smaller than the session budget, but cannot exceed it. On Linux, ready kernel/bridge frontiers may overlap. A standalone CMake
-compiler/linker launcher and the graph-executor build share an interprocess
-slot pool, so multiple Ninja job counts do not multiply actual compiler jobs.
+counts may be smaller than the session budget, but cannot exceed it. On Linux,
+ready kernel and Torch adapter work may overlap. The CMake launcher, direct
+Torch adapter build and graph executor share an interprocess compiler and linker
+slot pool. This bounds concurrent tool invocations across build frontiers.
 The executor can be submitted while the model trace is collected. Real capture,
 initialization and binding retain their dependencies. `concurrent=False` selects
 serial frontiers. At most one independent session is active per process; worker
@@ -512,11 +633,23 @@ installations and cache-only kernel providers retain their existing behavior.
 
 ### Shared compilation work and graph preparation diagnostics
 
-Typed Torch bridges include `ATen/core/Tensor.h` rather than the ATen umbrella.
-The C++ typed functors, registration ABI, per-registration operator state and
-thread-pool adapters are unchanged; avoiding unrelated ATen operator declarations
-reduces repeated frontend work without adding dispatcher overhead. This is not
-cross-operator code fusion or a relaxation of content guards.
+Graph discovery records DSL declarations and native requests. Request exchange
+assigns owners using the canonical template, target and ABI identities.
+Preparation first checks the generated-source receipts, then uses a persistent
+subprocess pool within the build session for independent built-in DSL
+lowerings. Generated source files and their hashes are published before the
+native batch planner groups compatible source recipes for CMake/Ninja.
+Multiple translation units from one DSL lowering share the kernel's
+specialization. Process-local compiler callbacks use the same lowering
+interface in the parent process.
+
+The build session reports `lowering-cache-lookup`, `dsl-lowering`,
+`dsl-lowering-kernel`, and `native` separately. The lowering frontier includes
+dispatch, subprocess startup when needed, and source publication. Per-kernel
+worker times overlap. The native frontier covers native batch preparation,
+including provider planning and loading. Compiler command receipts provide
+the separate C++ compilation and link intervals. Retrying a failed batch
+validates the generated-source receipt and the native artifact independently.
 
 Executable graph capture records immutable filename/line/function provenance by
 walking at most 47 caller frames, matching the former bounded stack extraction.
@@ -562,13 +695,13 @@ excluding file paths, symbols, and assembly labels.
 
 | Target | Cases | Acceptance |
 | --- | --- | --- |
-| Local x86 AVX-512/AMX | Full tiles and masked M/N/K tails, direct vector fallback and outlined fallback, normal and exceptional grouped bf16 inputs | No new calls inside AMX ownership or changed loads/stores. Compare the tile body, tail-mask path, and spill/reload counts. Retest the affected shapes with paired runs. |
+| Local x86 AVX-512/AMX | Full tiles and masked M/N/K tails, supported native and vector targets, normal and exceptional grouped bf16 inputs | Compare tile bodies, tail masks, loads, stores and spills using the lowered recipe for each compiler target. Retest the affected shapes with paired runs. |
 | 920f-4 SVE/SME | SVE-only kernels and actual SME owners, normal inputs plus exp/log/rcp/rsqrt exceptional lanes, equal and unequal VL/SVL when supported | Verify the existing disassembly gate for each SME owner and private compute body. Compare outlined SVE tails, inline SME tails, and streaming/ZA lifetime. |
 | Vec option codegen | AVX/AVX2/AVX-512 and 920f-4 SVE, enclosing loop compiled with `NDEBUG`, each assumption compared with the unrestricted route | Check disappearance of the applicable NaN, large-angle, or saturation work. Include trig near roots and poles, signed negative reciprocal inputs, subword and multiword shuffle patterns, and inactive lanes containing invalid inputs. |
 
-For the old opt-in bf16 grouped-dot configuration on the DSL side, compile
-with `pass_options={"cpu_preserve_bf16_dot_subnormals": True}`. This emits a
-typed option on bf16-to-f32 grouped dots. The default backend selection and
+For the opt-in bf16 grouped-dot configuration on the DSL side, compile
+with `pass_options={"cpu_preserve_bf16_dot_subnormals": True}`. This emits
+`vec::opt::fp::preserve_subnormals` on bf16-to-f32 grouped dots. The default backend selection and
 native dot path remain in use for ordinary calls. Start with
 `test_dsl_outline_vector_fallback.py`, `test_dsl_math_placement.py`, and
 `test_dsl_private_widening_bf16_specials.py`. Measure throughput and latency
@@ -583,3 +716,35 @@ fixed-width SVE build, set the test process to the matching vector length
 before entering fixed-width code and verify the vector length on that
 process. The default shell vector length can differ from the core's
 maximum.
+
+### Registered pointwise lowering
+
+`OpDef.pointwise` describes the lane domain, result kind and available
+options of a same-shape call. The frontend infers broadcast geometry and
+constructs an ordinary expression, preserving a compatible explicit
+`VectorTag`. Runtime masks and inactive results remain DAG operands.
+A prefix mask has an explicit positional node, so a layout pass cannot
+commute it across an unordered lane permutation. Static accuracy, facts,
+and subnormal options are immutable payloads.
+
+`CPUImplementation` controls the public vec CPO and scalar spelling.
+The same scalar mapping is used for built-ins and registered CPOs.
+An ordinary vector expression shares the existing operation scheduler and
+emitter. Accuracy-sensitive unary operations retain the physical-word
+helper when all options are independent of the enclosing tag. Explicit
+predicates and tail-constrained assumed inputs use the typed CPO directly.
+The compiler captures semantics and implementations together in an
+immutable environment, including their versions and code-generation choices.
+
+
+### DSL matrix target capability receipts
+
+Python DSL lowering snapshots the generated-kernel target before expanding
+matrix recipes. The CMake probe uses the SDK architecture policy, the selected
+C/C++ compiler, the effective flags and the captured vector lengths. It reads
+the same feature macros used by native kernel headers.
+
+The capability receipt is keyed by build-input identity and stored under
+`cache_dir/target-capabilities`. Cache-only execution reads the receipt
+without running compiler tools. Explicit native matrix requests must match
+the recorded instruction family and operand subfeatures.

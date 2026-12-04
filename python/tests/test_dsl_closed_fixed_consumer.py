@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Closed Fixed consumers preserve physical padding and lazy projection."""
 
+import vecops.language as T
 import dataclasses
 
 import pytest
@@ -46,7 +47,7 @@ from vecops.language._compiler.backends.cpu.state import StatePiece, StatePlan, 
 def test_closed_fixed_consumer_boundaries(boundary):
   rows = []
   e = m.ProjectionEmitter()
-  typ = I.VectorType("uint8", (I.literal(16),), False, I.VectorTag(16, 0, "simd", "uint8"))
+  typ = I.VectorType(T.uint8, (I.literal(16),), False, I.VectorTag(16, 0, "simd", T.uint8))
   state = I.TileState("saved", typ)
   value = I.Expr(typ, "state_ref", data=state)
   plan = StatePlan(state, state_view(state), (StatePiece((0,), 16),), True)
@@ -87,11 +88,11 @@ def test_closed_fixed_consumer_boundaries(boundary):
     axis = -1
   elif boundary == "dynamic-length":
     value = dataclasses.replace(
-      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType("int64"), "raw", data="length"),))
+      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType(T.int64), "raw", data="length"),))
     )
   elif boundary == "literal-args":
     value = dataclasses.replace(
-      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType("int64"), "literal", (I.literal(1),), 16),))
+      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType(T.int64), "literal", (I.literal(1),), 16),))
     )
   elif boundary == "literal-subclass":
 
@@ -99,11 +100,11 @@ def test_closed_fixed_consumer_boundaries(boundary):
       pass
 
     value = dataclasses.replace(
-      value, type=dataclasses.replace(typ, shape=(Unknown(I.ScalarType("int64"), "literal", (), 16),))
+      value, type=dataclasses.replace(typ, shape=(Unknown(I.ScalarType(T.int64), "literal", (), 16),))
     )
   elif boundary == "boolean-literal":
     value = dataclasses.replace(
-      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType("int64"), "literal", (), True),))
+      value, type=dataclasses.replace(typ, shape=(I.Expr(I.ScalarType(T.int64), "literal", (), True),))
     )
   elif boundary == "singleton":
     value = dataclasses.replace(value, type=dataclasses.replace(typ, shape=(I.literal(1),)))
@@ -194,7 +195,7 @@ def test_native_closed_fixed_padding_and_shifted_projection(tmp_path, fixed_targ
     emitter.tag = destination
     emitter.tag_dtypes[destination] = "uint8"
     emitter.tag_geometry[destination] = (not fixed_target, 1 if not fixed_target else target)
-    typ = I.VectorType("uint8", (I.literal(count),), False, I.VectorTag(count, 0, "simd", "uint8"))
+    typ = I.VectorType(T.uint8, (I.literal(count),), False, I.VectorTag(count, 0, "simd", T.uint8))
     state = I.TileState("saved", typ)
     value = I.Expr(typ, "state_ref", data=state)
     plan = StatePlan(state, state_view(state), (StatePiece((0,), count),), True)
@@ -303,10 +304,10 @@ def test_register_alias_geometry_uses_actual_descriptor(physical_lanes):
   emitter = Emitter()
   # The supplied physical descriptor controls printing even when a logical
   # shape is different; a scalable descriptor must not become Fixed(16).
-  typ = I.VectorType("uint8", (I.literal(16),), False, I.VectorTag(16, 0, "simd", "uint8"))
+  typ = I.VectorType(T.uint8, (I.literal(16),), False, I.VectorTag(16, 0, "simd", T.uint8))
   value = I.Expr(typ, "state_ref", data=I.TileState("source", typ))
   program = SimpleNamespace(inputs=(value,), outputs=(value,), operations=(value,))
-  descriptor = I.VectorTag(physical_lanes, 0, "simd", "uint8")
+  descriptor = I.VectorTag(physical_lanes, 0, "simd", T.uint8)
   alias, outputs = emitter.register_program(program, lambda index, tag: "loaded", physical_tags={id(value): descriptor})
   assert outputs == ("loaded",)
   assert emitter.fixed_tag_lanes[alias] == 16

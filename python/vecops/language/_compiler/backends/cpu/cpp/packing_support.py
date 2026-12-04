@@ -6,26 +6,41 @@ PREAMBLE = r"""
 #include "vecops/platform/CacheInfo.h"
 #include "vecops/vec/SVE.h"
 namespace vecops_dsl {
-// Codes: dense=0, AMX=1, SME=2, automatic=-1. The build host never selects
-// the packed ABI of an AArch64 artifact.
-template<class T, int Format> inline constexpr int packing_format = []() VECOPS_INLINE_LAMBDA {
-  if constexpr (Format >= 0) return Format;
-#if defined(HAS_AMX_TILE)
-  if constexpr (sizeof(T) <= 2) return 1;
-#elif defined(HAS_SME)
-  return 2;
+// Concrete storage formats selected by the DSL target before C++ emission.
+template<std::integral T> VECOPS_ALWAYS_INLINE bool packed_svl_matches(T bytes) noexcept {
+#if defined(HAS_SME)
+  return bytes > 0 && std::cmp_equal(bytes, vecops_dsl::streaming_lanes<std::uint8_t>());
+#else
+  (void)bytes;
+  return false;
 #endif
-  return 0;
-}();
+}
+template<std::size_t Rank, class T>
+VECOPS_ALWAYS_INLINE bool packed_storage_valid(const T* base, vecops::nint_t offset, vecops::nint_t required,
+                                                const std::array<vecops::nint_t, Rank>& shape,
+                                                const std::array<vecops::nint_t, Rank>& strides) noexcept {
+  vecops::nint_t capacity = 1;
+  for (std::size_t axis = Rank; axis-- > 0;) {
+    if (shape[axis] < 0 || strides[axis] != capacity ||
+        __builtin_mul_overflow(capacity, shape[axis], &capacity)) return false;
+  }
+  if (offset < 0 || required < 0 || required > capacity) return false;
+  if (capacity == 0) return true;
+  const auto end = (static_cast<unsigned __int128>(offset) + capacity) * sizeof(T);
+  const auto address = reinterpret_cast<std::uintptr_t>(base);
+  return base != nullptr && address % alignof(T) == 0 &&
+         end <= static_cast<std::uintmax_t>(std::numeric_limits<std::ptrdiff_t>::max()) &&
+         end <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
 template<class T, int Format> VECOPS_ALWAYS_INLINE vecops::nint_t pack_panel() noexcept {
-  if constexpr (packing_format<T, Format> == 1) {
+  if constexpr (Format == 1) {
 #if defined(HAS_AMX_TILE)
     return 16;
 #else
     return 0;
 #endif
   }
-  else if constexpr (packing_format<T, Format> == 2) {
+  else if constexpr (Format == 2) {
 #if defined(HAS_SME)
     if constexpr (sizeof(T) == 8) return 2 * vecops::vec::sme::streaming_lanes<T>();
     else return 2 * vecops::vec::sme::streaming_lanes<vecops::float32_t>();
@@ -35,9 +50,9 @@ template<class T, int Format> VECOPS_ALWAYS_INLINE vecops::nint_t pack_panel() n
   } else return 1;
 }
 template<class T, int Format> inline constexpr vecops::nint_t pack_group =
-    packing_format<T, Format> == 0 ? 1 : (sizeof(T) > 4 ? 1 : 4 / sizeof(T));
+    Format == 0 ? 1 : (sizeof(T) > 4 ? 1 : 4 / sizeof(T));
 template<class T, int Format> VECOPS_ALWAYS_INLINE vecops::nint_t pack_kblock() noexcept {
-  if constexpr (packing_format<T, Format> == 1) return 64 / sizeof(T);
+  if constexpr (Format == 1) return 64 / sizeof(T);
   else return pack_group<T, Format>;
 }
 template<class T, int Format> inline vecops::nint_t pack_size(vecops::nint_t s, vecops::nint_t k) {
@@ -52,17 +67,49 @@ template<class T, int Format> inline vecops::nint_t pack_size(vecops::nint_t s, 
 template<class T, int Format, bool SideB>
 VECOPS_ALWAYS_INLINE vecops::nint_t pack_offset(vecops::nint_t s, vecops::nint_t k,
                                               vecops::nint_t spatial, vecops::nint_t logical_k) noexcept {
-  if constexpr (packing_format<T, Format> == 0) return s * logical_k + k;
+  if constexpr (Format == 0) return s * logical_k + k;
   else {
     const auto panel = pack_panel<T, Format>(), block = pack_kblock<T, Format>();
-    const auto groups = (logical_k + block - 1) / block;
+    const auto groups = logical_k / block + (logical_k % block != 0);
     constexpr auto kp = pack_group<T, Format>;
-    if constexpr (packing_format<T, Format> == 1 && !SideB)
+    if constexpr (Format == 1 && !SideB)
       return ((s / panel) * groups + k / block) * panel * block + (s % panel) * block + k % block;
     else
       return ((s / panel) * groups + k / block) * panel * block
            + (k % block / kp) * panel * kp + (s % panel) * kp + k % kp;
   }
+}
+template<class T, vecops::vec::VectorTag Tag>
+VECOPS_ALWAYS_INLINE vecops::vec::Vec<Tag> load_amx_a_panel(
+    Tag tag, const T* source, vecops::nint_t spatial, vecops::nint_t k,
+    vecops::nint_t extent_k, vecops::nint_t active) {
+  using namespace vecops::vec;
+  constexpr auto lanes = size(Tag{});
+  const auto block = pack_kblock<T, 1>();
+  const auto first = std::min(active, block - k % block);
+  if (active <= 0) return zeros(tag);
+  if (first == active)
+    return load_convert(tag, source + pack_offset<T, 1, false>(spatial, k, 0, extent_k), opt::first(active));
+  if constexpr (num_words(Tag{}) > 1) {
+    using Part = Half<Tag>;
+    constexpr auto split = size(Part{});
+    if (first == split) {
+      const auto lo = load_convert(Part{}, source + pack_offset<T, 1, false>(spatial, k, 0, extent_k), opt::first(split));
+      const auto hi = load_amx_a_panel(Part{}, source, spatial, k + split, extent_k, active - split);
+      return concat(tag, lo, hi);
+    }
+  }
+  alignas(64) std::array<T, lanes> reordered;
+  constexpr FixedTag<T, lanes> copy_tag{};
+  for (vecops::nint_t done = 0; done < active;) {
+    const auto absolute = k + done;
+    const auto count = std::min(active - done, block - absolute % block);
+    const auto mask = opt::first(count);
+    const auto* part = source + pack_offset<T, 1, false>(spatial, absolute, 0, extent_k);
+    store(copy_tag, reordered.data() + done, load(copy_tag, part, mask), mask);
+    done += count;
+  }
+  return load_convert(tag, reordered.data(), opt::first(active));
 }
 } // namespace vecops_dsl
 """

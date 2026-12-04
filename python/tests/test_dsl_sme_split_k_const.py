@@ -31,9 +31,9 @@ def _template(dtype, k, packed):
     C: T.Tensor((M, N), dtype=acc, access="output"),
     Bias: T.Tensor((1, N), dtype=acc),
   ):
-    a = T.packed(AP, (M, K), side="A", format="sme") if packed else T.load(A)
-    b = T.packed(BP, (K, N), side="B", format="sme") if packed else T.load(B)
-    value = T.library.matmul((a, b), C, acc=T.load(D), swap=False, BK=3, packing="none")
+    a = T.packed_view(AP, (M, K), side="A", format="sme") if packed else T.load(A)
+    b = T.packed_view(BP, (K, N), side="B", format="sme") if packed else T.load(B)
+    value = T.matmul(a, b, acc=T.load(D), BK=3, packing="none")
     T.store(C, T.max(value + T.load(Bias), 0))
 
   return kernel
@@ -88,7 +88,7 @@ def _wrapper(source, dtype, k):
     ),
   ):
     lines.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[element]}*>({pointer}),vecops::tensor::make_shape({shape}),vecops::tensor::make_strides({stride}));"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(element)]}*>({pointer}),vecops::tensor::make_shape({shape}),vecops::tensor::make_strides({stride}));"
     )
   lines.extend(("__kernel__(A,B,AP,BP,D,C,Bias);", "}"))
   return "\n".join(lines)

@@ -22,7 +22,6 @@ import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
 from vecops._arm_vector_state import PR_SME_GET_VL, PR_SVE_GET_VL, VL_LEN_MASK, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.cost.model import CostProfile
 
 native_arm = pytest.mark.skipif(
   platform.machine().lower() not in {"aarch64", "arm64"} or sys.platform != "linux",
@@ -148,9 +147,9 @@ def test_native_jit_distinguishes_vl_svl_and_restores_original_state(tmp_path, a
   def factory():
     @T.template
     def kernel(
-      A: T.Tensor((23, 37), dtype="float32"),
-      V: T.Tensor((851,), dtype="float32", access="output"),
-      C: T.Tensor((37, 23), dtype="float32", access="output"),
+      A: T.Tensor((23, 37), dtype=T.float32),
+      V: T.Tensor((851,), dtype=T.float32, access="output"),
+      C: T.Tensor((37, 23), dtype=T.float32, access="output"),
     ):
       T.copy(T.reshape(A, (851,)), V)
       with T.sme.region():
@@ -210,13 +209,13 @@ def mixed_worker_program(A, V, C, W, Stats, task):
   input_tile = A[task, :, :]
   output_tile = C[task, :, :]
   # Arithmetic prevents the ordinary-PCS sweeps becoming an opaque memcpy.
-  Stats[task, 0] = T.lanes(T.Vector("float32"))
-  Stats[task, 1] = T.sme.streaming_lanes("float32")
+  Stats[task, 0] = T.lanes(T.Vector(T.float32))
+  Stats[task, 1] = T.sme.streaming_lanes(T.float32)
   T.store(V[task, :], T.load(T.reshape(input_tile, (851,))) + 1)
   transposed_value = T.load(T.transpose(input_tile))
   with T.sme.region():
     T.store(output_tile, transposed_value, implementation="sme")
-  Stats[task, 2] = T.lanes(T.Vector("float32"))
+  Stats[task, 2] = T.lanes(T.Vector(T.float32))
   T.store(W[task, :], T.load(T.reshape(input_tile, (851,))) - 1)
 
 
@@ -225,16 +224,16 @@ def mixed_worker_template(mode, workers):
 
   @T.template
   def kernel(
-    A: T.Tensor((tasks, 23, 37), dtype="float32"),
-    V: T.Tensor((tasks, 851), dtype="float32", access="output"),
-    C: T.Tensor((tasks, 37, 23), dtype="float32", access="output"),
-    W: T.Tensor((tasks, 851), dtype="float32", access="output"),
-    Stats: T.Tensor((tasks, 3), dtype="int64", access="output"),
-    Team: T.Tensor((workers, 2), dtype="int64", access="output"),
+    A: T.Tensor((tasks, 23, 37), dtype=T.float32),
+    V: T.Tensor((tasks, 851), dtype=T.float32, access="output"),
+    C: T.Tensor((tasks, 37, 23), dtype=T.float32, access="output"),
+    W: T.Tensor((tasks, 851), dtype=T.float32, access="output"),
+    Stats: T.Tensor((tasks, 3), dtype=T.int64, access="output"),
+    Team: T.Tensor((workers, 2), dtype=T.int64, access="output"),
   ):
     if mode == "grid":
-      T.store(Team, T.full((workers, 2), 0, dtype="int64"))
-      for task in T.grid(tasks, parallel="require", schedule="static"):
+      T.store(Team, T.full((workers, 2), 0, dtype=T.int64))
+      for task in T.grid(tasks, schedule="static"):
         mixed_worker_program(A, V, C, W, Stats, task)
     else:
       with T.team(workers=workers) as worker:
@@ -247,16 +246,9 @@ def mixed_worker_template(mode, workers):
   return kernel
 
 
-def worker_pass_options():
-  # This is a vector-state regression, not a scheduling crossover benchmark.
-  # Force the cost model to actually launch the allowed worker team, even
-  # when a small 23x37 numerical tile would normally prefer serial execution.
-  return {"cost_profiles": (CostProfile("test-vector-state-workers", policies=(("grid_worker_cycles", 0),)),)}
-
-
 @pytest.mark.parametrize("mode", ["grid", "team"])
 def test_worker_vector_state_codegen_has_real_vectors_and_inline_callbacks(mode):
-  source = CPUBackend().lower(mixed_worker_template(mode, 4).ir, (), target="SME", options=worker_pass_options()).source
+  source = CPUBackend().lower(mixed_worker_template(mode, 4).ir, (), target="SME").source
   assert ("grid_lanes" if mode == "grid" else "grid_team") in source
   assert "VECOPS_INLINE_LAMBDA" in source
   assert "vecops::vec::load_convert" in source
@@ -276,7 +268,7 @@ def test_native_workers_reuse_pool_across_vector_pairs(tmp_path, arm_vector_cont
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
 
   def make_factory(mode):
-    @T.jit(compiler=compiler, pass_options=worker_pass_options())
+    @T.jit(compiler=compiler)
     def factory():
       return mixed_worker_template(mode, workers)
 

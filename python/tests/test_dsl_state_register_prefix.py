@@ -77,7 +77,7 @@ def test_arm_transpose_never_reinterprets_a_sizeless_register_as_a_fixed_vector(
   ),
 )
 def test_fixed_prefix_eligibility_preserves_projection_fallbacks(boundary):
-  state = I.TileState("saved", I.TileType("float64", (I.literal(2),)))
+  state = I.TileState("saved", I.TileType(T.float64, (I.literal(2),)))
   value = I.Expr(state.type, "state_ref", data=state)
   piece = StatePiece((0,), 0, scalable=True, power=0, full=True)
   plan = StatePlan(state, state_view(state), (piece,))
@@ -110,7 +110,7 @@ def test_fixed_prefix_eligibility_preserves_projection_fallbacks(boundary):
   elif boundary == "different-axis":
     axis = 1
   elif boundary == "dynamic-length":
-    value = replace(value, type=replace(value.type, shape=(I.Expr(I.ScalarType("int64"), "raw", data="length"),)))
+    value = replace(value, type=replace(value.type, shape=(I.Expr(I.ScalarType(T.int64), "raw", data="length"),)))
   emitter = StateEmitter()
   emitter.environment = SimpleNamespace(codegen_target=target)
   emitter.fixed_tag_lanes = {tag: wanted}

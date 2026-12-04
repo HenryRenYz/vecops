@@ -39,8 +39,8 @@ def kernels(compiler, m, n, k, mode, kind, pipeline, level, packing):
     AP: T.Tensor((PSA,), dtype=na, access="output"),
     BP: T.Tensor((PSB,), dtype=nb, access="output"),
   ):
-    a = T.load(A, dtype="float32") * 2 + 1 if input_scale == 2 else T.load(A)
-    b = T.load(B, dtype="float32") * 2 + 1 if input_scale == 2 else T.load(B)
+    a = T.load(A, dtype=T.float32) * 2 + 1 if input_scale == 2 else T.load(A)
+    b = T.load(B, dtype=T.float32) * 2 + 1 if input_scale == 2 else T.load(B)
     T.pack(a, AP, side="A", format=format_, dtype=na)
     T.pack(b, BP, side="B", format=format_, dtype=nb)
 
@@ -56,19 +56,19 @@ def kernels(compiler, m, n, k, mode, kind, pipeline, level, packing):
   ):
     for iteration in T.serial(repeat, unroll=1):
       if pa:
-        a = T.packed(AP, (M, K), side="A", format=format_)
+        a = T.packed_view(AP, (M, K), side="A", format=format_)
       else:
-        a = T.cast(T.load(A, dtype="float32") * 2 + 1, na) if input_scale == 2 else T.load(A, dtype=na)
+        a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, na) if input_scale == 2 else T.load(A, dtype=na)
       if pb:
-        b = T.packed(BP, (K, N), side="B", format=format_)
+        b = T.packed_view(BP, (K, N), side="B", format=format_)
       else:
-        b = T.cast(T.load(B, dtype="float32") * 2 + 1, nb) if input_scale == 2 else T.load(B, dtype=nb)
+        b = T.cast(T.load(B, dtype=T.float32) * 2 + 1, nb) if input_scale == 2 else T.load(B, dtype=nb)
       if level == "dot":
-        value = T.dot((a, b), C, acc=T.load(D) if prologue else None)
+        value = T.dot(a, b, acc=T.load(D) if prologue else None)
       else:
-        value = T.library.matmul((a, b), C, acc=T.load(D) if prologue else None)
+        value = T.matmul(a, b, acc=T.load(D) if prologue else None)
       if epilogue:
-        value = T.cast(value, "float32")
+        value = T.cast(value, T.float32)
         if epilogue == 1:
           value = T.max(value, 0)
         elif epilogue == 2:
@@ -77,7 +77,7 @@ def kernels(compiler, m, n, k, mode, kind, pipeline, level, packing):
           value = value * 0.5
         else:
           value = value / (1 + T.exp(-value))
-        T.store(C, value)
+      T.store(C, value)
       T.compiler_fence()
 
   NativeA, NativeB = T.DType(getattr(vecops, na)), T.DType(getattr(vecops, nb))

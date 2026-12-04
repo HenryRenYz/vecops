@@ -7,7 +7,7 @@ import platform
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_source_algorithms_lowered, make_compiler
+from dsl_test_utils import matrix_test_target, assert_source_algorithms_lowered, make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 BYTE_PAIRS = [(a, b, "int32") for a in ("int8", "uint8") for b in ("int8", "uint8")]
@@ -39,7 +39,7 @@ def matrix_template(a_dtype, b_dtype, acc_dtype, *, implementation="auto", fusio
 
 @pytest.mark.parametrize("family", SME_FAMILIES)
 def test_sme_families_are_source_instruction_programs_with_fusion(family):
-  artifact = CPUBackend().lower(matrix_template(*family, implementation="sme").ir, (), target="SME")
+  artifact = CPUBackend().lower(matrix_template(*family, implementation="sme").ir, (), target=matrix_test_target("SME"))
   assert artifact.backend_ir.hardware
   assert_source_algorithms_lowered(artifact.backend_ir)
   assert "vecops::vec::sme::mopa<0" in artifact.source
@@ -49,7 +49,7 @@ def test_sme_families_are_source_instruction_programs_with_fusion(family):
 
 @pytest.mark.parametrize("family", AMX_FAMILIES)
 def test_amx_families_are_source_instruction_programs_with_fusion(family):
-  artifact = CPUBackend().lower(matrix_template(*family, implementation="amx").ir, (), target="AVX512")
+  artifact = CPUBackend().lower(matrix_template(*family, implementation="amx").ir, (), target=matrix_test_target("AVX512"))
   assert artifact.backend_ir.hardware
   assert_source_algorithms_lowered(artifact.backend_ir)
   assert "vecops::vec::amx::dot<" in artifact.source
@@ -88,12 +88,12 @@ def blocked_template(implementation="auto"):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), "int8"),
-             B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), "uint8"),
-             Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), "int32"),
-             C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "int32", access="output")):
-    result = T.library.matmul(T.cast(T.load(A) * 2, "int8"), T.cast(T.load(B) + 1, "uint8"),
-                              acc=T.load(Prior), acc_dtype="int32", implementation=implementation,
+  def kernel(A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), T.int8),
+             B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), T.uint8),
+             Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), T.int32),
+             C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.int32, access="output")):
+    result = T.matmul(T.cast(T.load(A) * 2, T.int8), T.cast(T.load(B) + 1, T.uint8),
+                              acc=T.load(Prior), acc_dtype=T.int32, implementation=implementation,
                               BM=13, BN=17, BK=3)
     T.store(C, result * 2 + 1)
 
@@ -102,7 +102,7 @@ def blocked_template(implementation="auto"):
 
 @pytest.mark.parametrize("target,implementation", [("AVX512", "amx"), ("SME", "sme")])
 def test_cache_phases_stage_instruction_leaves_and_final_epilogue(target, implementation):
-  artifact = CPUBackend().lower(blocked_template(implementation).ir, (), target=target)
+  artifact = CPUBackend().lower(blocked_template(implementation).ir, (), target=matrix_test_target(target))
   assert artifact.backend_ir.hardware
   assert_source_algorithms_lowered(artifact.backend_ir)
   assert f"vecops::vec::{implementation}::" in artifact.source
@@ -170,16 +170,16 @@ def packed_b_template():
   m, n, k, capacity = (T.dynamic(lower=0) for _ in range(4))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="int8"), PackedB: T.Tensor((capacity,), dtype="uint8"),
-             C: T.Tensor((m, n), dtype="int32", access="output")):
-    b = T.packed(PackedB, (k, n), side="B", format="amx")
-    T.store(C, T.dot(T.load(A), b, acc_dtype="int32", implementation="amx"))
+  def kernel(A: T.Tensor((m, k), dtype=T.int8), PackedB: T.Tensor((capacity,), dtype=T.uint8),
+             C: T.Tensor((m, n), dtype=T.int32, access="output")):
+    b = T.packed_view(PackedB, (k, n), side="B", format="amx")
+    T.store(C, T.dot(T.load(A), b, acc_dtype=T.int32, implementation="amx"))
 
   return kernel
 
 
 def test_packed_b_reuse_is_staged_as_a_checked_source_view():
-  artifact = CPUBackend().lower(packed_b_template().ir, (), target="AVX512")
+  artifact = CPUBackend().lower(packed_b_template().ir, (), target=matrix_test_target("AVX512"))
   assert artifact.backend_ir.hardware
   assert "packed input buffer too small" in artifact.source
   assert "packed input and matrix output may not overlap" in artifact.source
@@ -220,14 +220,20 @@ def test_native_signedness_and_modular_accumulator(family, tmp_path):
     np.testing.assert_array_equal(out, expected)
 
 
-def test_sme_i16_optional_sign_pairs_and_geometry_guards():
+def test_sme_i16_optional_features_are_checked_before_recipe_expansion():
+  from dataclasses import replace
+
+  target = matrix_test_target("SME")
   for a in ("int16", "uint16"):
     for b in ("int16", "uint16"):
-      artifact = CPUBackend().lower(matrix_template(a, b, "int64", implementation="sme").ir, (), target="SME")
-      assert "defined(HAS_SME_I16I64)" in artifact.source
-      assert "FIXED_SVE_BITS == FIXED_STREAMING_SVE_BITS" in artifact.source
+      kernel = matrix_template(a, b, "int64", implementation="sme")
+      artifact = CPUBackend().lower(kernel.ir, (), target=target)
+      assert "vecops::vec::sme::mopa<" in artifact.source
+  missing_i16i64 = replace(target, matrix_features=tuple(f for f in target.matrix_features if f != "HAS_SME_I16I64"))
+  with pytest.raises(TypeError, match="HAS_SME_I16I64"):
+    CPUBackend().lower(kernel.ir, (), target=missing_i16i64)
   with pytest.raises(TypeError, match="unsupported sme dot dtype"):
-    CPUBackend().lower(matrix_template("int16", "uint16", "int32", implementation="sme").ir, (), target="SME")
+    CPUBackend().lower(matrix_template("int16", "uint16", "int32", implementation="sme").ir, (), target=target)
 
 
 def test_native_historical_input_and_broadcast_epilogue_alias(tmp_path):
@@ -236,13 +242,13 @@ def test_native_historical_input_and_broadcast_epilogue_alias(tmp_path):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def template(A: T.Tensor((m, k), dtype="bfloat16", access="inout"),
-               B: T.Tensor((k, n), dtype="bfloat16"), Bias: T.Tensor((1, n), dtype="float32"),
-               C: T.Tensor((m, n), dtype="float32", access="output")):
+  def template(A: T.Tensor((m, k), dtype=T.bfloat16, access="inout"),
+               B: T.Tensor((k, n), dtype=T.bfloat16), Bias: T.Tensor((1, n), dtype=T.float32),
+               C: T.Tensor((m, n), dtype=T.float32, access="output")):
     captured = T.load(A)
     initial_bias = T.load(Bias)
-    T.store(A, T.zeros(A.shape, dtype="bfloat16"))
-    product = T.dot(T.cast(captured + 2, "bfloat16"), B, acc=1.25)
+    T.store(A, T.zeros(A.shape, dtype=T.bfloat16))
+    product = T.dot(T.cast(captured + 2, T.bfloat16), B, acc=1.25)
     T.store(C, product * 2 + initial_bias)
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
@@ -263,9 +269,9 @@ def test_native_direct_rows_accept_negative_input_and_output_stride(tmp_path):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def template(A: T.Tensor((m, k), (T.dynamic(), 1), "int8"),
-               B: T.Tensor((k, n), dtype="uint8"),
-               C: T.Tensor((m, n), (T.dynamic(), 1), "int32", access="output")):
+  def template(A: T.Tensor((m, k), (T.dynamic(), 1), T.int8),
+               B: T.Tensor((k, n), dtype=T.uint8),
+               C: T.Tensor((m, n), (T.dynamic(), 1), T.int32, access="output")):
     T.store(C, T.dot(A, B))
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
@@ -297,10 +303,10 @@ def external_ab_template(implementation, library=False, a_dtype="int8", b_dtype=
   @T.template
   def kernel(AP: T.Tensor((ca,), dtype=a_dtype), BP: T.Tensor((cb,), dtype=b_dtype),
              Shape: T.Tensor((m, k), dtype=a_dtype), Prior: T.Tensor((1, n), dtype=acc_dtype), C: T.Tensor((m, n), dtype=acc_dtype, access="output")):
-    a = T.packed(AP, (m, k), side="A", format=implementation)
-    b = T.packed(BP, (k, n), side="B", format=implementation)
+    a = T.packed_view(AP, (m, k), side="A", format=implementation)
+    b = T.packed_view(BP, (k, n), side="B", format=implementation)
     if library:
-      value = T.library.matmul(a, b, acc=T.load(Prior), implementation=implementation)
+      value = T.matmul(a, b, acc=T.load(Prior), implementation=implementation)
     else:
       value = T.dot(a, b, acc=T.load(Prior), implementation=implementation)
     T.store(C, value * 2 + 1)
@@ -385,12 +391,12 @@ def test_native_converting_scalar_pack_preserves_overlapping_capture(tmp_path):
   m, k, capacity = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="float32", access="inout"),
-             P: T.Tensor((capacity,), dtype="bfloat16", access="output"),
-             C: T.Tensor((m, k), dtype="bfloat16", access="output")):
-    original = T.load(A, dtype="bfloat16")
+  def kernel(A: T.Tensor((m, k), dtype=T.float32, access="inout"),
+             P: T.Tensor((capacity,), dtype=T.bfloat16, access="output"),
+             C: T.Tensor((m, k), dtype=T.bfloat16, access="output")):
+    original = T.load(A, dtype=T.bfloat16)
     T.pack(original, P, side="A", format="auto")
-    T.store(A, T.zeros(A.shape, dtype="float32"))
+    T.store(A, T.zeros(A.shape, dtype=T.float32))
     T.store(C, original)
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
@@ -413,10 +419,10 @@ def test_native_inline_epilogue_broadcast_preserves_output_alias(library, tmp_pa
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="int8"), B: T.Tensor((k, n), dtype="uint8"),
-             Prior: T.Tensor((1, n), dtype="int32"), C: T.Tensor((m, n), dtype="int32", access="output")):
+  def kernel(A: T.Tensor((m, k), dtype=T.int8), B: T.Tensor((k, n), dtype=T.uint8),
+             Prior: T.Tensor((1, n), dtype=T.int32), C: T.Tensor((m, n), dtype=T.int32, access="output")):
     if library:
-      product = T.library.matmul(T.load(A), T.load(B), acc=T.load(Prior))
+      product = T.matmul(T.load(A), T.load(B), acc=T.load(Prior))
     else:
       product = T.dot(T.load(A), T.load(B), acc=T.load(Prior))
     # This fresh load is intentionally inline: expanding the sink into row
@@ -440,9 +446,9 @@ def test_native_default_fp64_cache_producers_prior_and_epilogue_alias(tmp_path):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="float64"), B: T.Tensor((k, n), dtype="float64"),
-             Prior: T.Tensor((1, n), dtype="float64"), C: T.Tensor((m, n), dtype="float64", access="output")):
-    product = T.library.matmul(T.load(A) * 2, T.load(B) + 1, acc=T.load(Prior), implementation="sme")
+  def kernel(A: T.Tensor((m, k), dtype=T.float64), B: T.Tensor((k, n), dtype=T.float64),
+             Prior: T.Tensor((1, n), dtype=T.float64), C: T.Tensor((m, n), dtype=T.float64, access="output")):
+    product = T.matmul(T.load(A) * 2, T.load(B) + 1, acc=T.load(Prior), implementation="sme")
     T.store(C, product * 0.25 + T.load(Prior))
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
@@ -467,10 +473,10 @@ def test_native_broadcast_za_seed_preserves_float_bits_and_alias(library, tmp_pa
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="float64"), B: T.Tensor((k, n), dtype="float64"),
-             Prior: T.Tensor((1, n), dtype="float64"), C: T.Tensor((m, n), dtype="float64", access="output")):
+  def kernel(A: T.Tensor((m, k), dtype=T.float64), B: T.Tensor((k, n), dtype=T.float64),
+             Prior: T.Tensor((1, n), dtype=T.float64), C: T.Tensor((m, n), dtype=T.float64, access="output")):
     if library:
-      product = T.library.matmul(T.load(A), T.load(B), acc=T.load(Prior), implementation="sme")
+      product = T.matmul(T.load(A), T.load(B), acc=T.load(Prior), implementation="sme")
     else:
       product = T.dot(T.load(A), T.load(B), acc=T.load(Prior), implementation="sme")
     T.store(C, product)
@@ -566,8 +572,8 @@ def test_native_sme_one_sided_packed_prefix_and_strided_epilogue(side, family, t
   def template(A: T.Tensor((m, k), dtype=family[0]), B: T.Tensor((k, n), dtype=family[1]),
                P: T.Tensor((capacity,), dtype=sd), Prior: T.Tensor((1, n), dtype=family[2]),
                C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), family[2], access="output")):
-    a = T.packed(P, (m, k), side="A", format="sme") if side == "A" else T.load(A)
-    b = T.packed(P, (k, n), side="B", format="sme") if side == "B" else T.load(B)
+    a = T.packed_view(P, (m, k), side="A", format="sme") if side == "A" else T.load(A)
+    b = T.packed_view(P, (k, n), side="B", format="sme") if side == "B" else T.load(B)
     product = T.dot(a, b, acc=T.load(Prior), implementation="sme")
     T.store(C, product * 2 + T.load(Prior))
 

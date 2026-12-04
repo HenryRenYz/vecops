@@ -29,13 +29,13 @@ def _template(
 
   @T.func
   def compute(AP, BP, D, C, Bias):
-    a = T.packed(AP, (M, K), side="A", format="sme")
-    b = T.packed(BP, (K, N), side="B", format="sme")
+    a = T.packed_view(AP, (M, K), side="A", format="sme")
+    b = T.packed_view(BP, (K, N), side="B", format="sme")
     initial = T.load(D) if seed else None
     result = (
-      T.library.matmul((a, b), C, acc=initial, swap=False, BM=bm, BN=bn, BK=bk)
+      T.matmul(a, b, acc=initial, BM=bm, BN=bn, BK=bk)
       if blocked
-      else T.dot((a, b), C, acc=initial)
+      else T.dot(a, b, acc=initial)
     )
     if pipeline == "bias_relu":
       T.store(C, T.max(result + T.load(Bias), 0))
@@ -106,7 +106,7 @@ def _cross_wrapper(source, dtype, output):
     ("Bias", "biasp", acc, "vecops::meta::cint<1>,vecops::meta::Any{n}", "vecops::meta::Any{n},vecops::meta::cint<1>"),
   ):
     definitions.append(
-      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[element]}*>({pointer}),"
+      f"auto {name}=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(element)]}*>({pointer}),"
       f"vecops::tensor::make_shape({shape}),vecops::tensor::make_strides({stride}));"
     )
   definitions.extend(("__kernel__(A,AP,BP,D,C,Bias);", "}"))

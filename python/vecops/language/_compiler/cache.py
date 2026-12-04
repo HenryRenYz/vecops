@@ -46,3 +46,8 @@ def _compiler_key(compiler: Compiler):
   """Return the immutable artifact key, including the snapshot's VL/SVL."""
   policy = _compiler_policy_key(compiler)
   return (policy[0], compiler.vector_state.env_token, *policy[1:])
+
+
+def _recipe_id(ir, source_identity):
+  recipe = ir.recipe_id or f"{ir.name}:{source_identity[:16]}"
+  return f"language-v2:{recipe}:{source_identity[:16]}"

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Automatic native fallbacks preserve the static whole-packed policy."""
+"""Portable vector matmul preserves the static whole-packed policy."""
 
 import pytest
 import vecops.language as T
@@ -15,14 +15,14 @@ def template(format_, *, configured=False, packing="auto", pair=True):
 
   @T.template
   def kernel(
-    AP: T.Tensor((4096,), dtype="bfloat16"),
-    BP: T.Tensor((4096,), dtype="bfloat16"),
-    B: T.Tensor((k, n), dtype="bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    AP: T.Tensor((4096,), dtype=T.bfloat16),
+    BP: T.Tensor((4096,), dtype=T.bfloat16),
+    B: T.Tensor((k, n), dtype=T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    a = T.packed(AP, (m, k), side="A", format=format_)
-    b = T.packed(BP, (k, n), side="B", format=format_) if pair else T.load(B)
-    T.matmul((a, b), C, BM=4 if configured else None, packing=packing)
+    a = T.packed_view(AP, (m, k), side="A", format=format_)
+    b = T.packed_view(BP, (k, n), side="B", format=format_) if pair else T.load(B)
+    T.store(C, T.matmul(a, b, BM=4 if configured else None, packing=packing, implementation="vector"))
 
   return kernel
 
@@ -32,10 +32,10 @@ def template(format_, *, configured=False, packing="auto", pair=True):
   "configured,packing,pair",
   ((False, "auto", True), (True, "auto", True), (False, "none", True), (False, "auto", False)),
 )
-def test_auto_fallback_preserves_packed_fact_and_explicit_policy(
+def test_vector_recipe_preserves_packed_fact_and_explicit_policy(
   monkeypatch, target, format_, configured, packing, pair
 ):
-  fallback_calls = []
+  vector_calls = []
   original = recipes.expand_helper
 
   class ExpansionCaptured(Exception):
@@ -46,14 +46,12 @@ def test_auto_fallback_preserves_packed_fact_and_explicit_policy(
     if helper.function.__name__ == "blocked_dot_into":
       parameters = kwargs["keyword_arguments"]
       work = [node for node in nodes(I.Block(body)) if isinstance(node, I.Allocate)]
-      fallback_calls.append((parameters["packed_pair"], bool(work)))
-      if len(fallback_calls) == 2:
-        raise ExpansionCaptured
+      vector_calls.append((parameters["packed_pair"], bool(work)))
+      raise ExpansionCaptured
     return result, body
 
   monkeypatch.setattr(recipes, "expand_helper", record)
   with pytest.raises(ExpansionCaptured):
     CPUBackend().lower(template(format_, configured=configured, packing=packing, pair=pair).ir, (), target=target)
-  assert len(fallback_calls) == 2  # Missing compile feature and small M/N.
   whole_problem = pair and not configured and packing == "auto"
-  assert fallback_calls == [(pair, not whole_problem)] * 2
+  assert vector_calls == [(pair, not whole_problem)]

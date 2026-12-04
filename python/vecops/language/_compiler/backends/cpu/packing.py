@@ -4,10 +4,72 @@
 
 from dataclasses import replace
 
+from .... import _dtype as DT
 from ... import ir as I
+from ...analysis.view_footprints import reindex_bounded_view
 from ...frontend.helpers import expand_helper
-from ...ir.traversal import children, nodes
+from ...ir.traversal import children, nodes, rewrite_expressions, walk_unique
 from ...passes.manager import PassResult, register_pass
+from ...analysis.physical_reads import physical_reads
+
+
+AMX_STORAGE = frozenset({DT.int8, DT.uint8, DT.float16, DT.bfloat16, DT.int16, DT.uint16})
+
+
+def resolve_packed_formats(ir, target):
+  """Resolve the stored format independently of the consumer's compute recipe."""
+  features = target.matrix_features
+
+  def resolve(dtype, format_):
+    if format_ != "auto":
+      return format_
+    if "HAS_SME" in features:
+      return "sme"
+    if "HAS_AMX_TILE" in features and dtype in AMX_STORAGE:
+      return "amx"
+    return "dense"
+
+  def descriptor(packed):
+    if not isinstance(packed, I.PackedView):
+      return packed
+    format_ = resolve(packed.view.dtype, packed.format)
+    if format_ == "amx" and packed.view.dtype not in AMX_STORAGE:
+      raise TypeError("AMX packing requires a supported 8-bit or 16-bit storage dtype")
+    if packed.streaming_bytes is not None and format_ != "sme":
+      raise TypeError("packed_view streaming_bytes is valid only for SME storage")
+    return packed if format_ == packed.format else replace(packed, format=format_)
+
+  def expr(value):
+    if value.op in {"packing_size", "packing_offset"}:
+      dtype, format_, *extra = value.data
+      concrete = resolve(dtype, format_)
+      if concrete != format_:
+        return replace(value, data=(dtype, concrete, *extra))
+    return value
+
+  return rewrite_expressions(ir, expr, rewrite_owned=descriptor)
+
+
+def packed_operands(*values):
+  seen = set()
+  for value in values:
+    if value is None:
+      continue
+    for node in walk_unique(value):
+      if node.op == "packed_load" and id(node.data) not in seen:
+        seen.add(id(node.data))
+        yield node.data
+
+
+def packed_contract(packed, *, output=False):
+  """Describe the same physical bounds for producers and all readers."""
+  spatial, reduction = packed.shape if packed.side == "A" else packed.shape[::-1]
+  typ = I.ScalarType(DT.int64)
+  count = I.Expr(typ, "packing_size", (spatial, reduction), (packed.view.dtype, packed.format))
+  args = (count,) if packed.streaming_bytes is None else (count, packed.streaming_bytes)
+  check = I.Expr(I.ScalarType(DT.bool_), "packed_storage_valid", args, packed.view)
+  direction = "output" if output else "input"
+  return count, I.Assert(check, f"packed {direction} buffer too small or invalid storage layout")
 
 
 @register_pass("cpu-expand-packing-recipes", after="cpu-expand-dot-recipes", before="fuse-elementwise")
@@ -15,23 +77,8 @@ def expand_packing_recipes(ir, context):
   from ...._library.packing import pack_amx, pack_generic, pack_sme
 
   environment, serial = context.environment, 0
-  bounded = context.options.get("cpu_pack_bounded", False)
-  if type(bounded) is not bool:
-    raise TypeError("cpu_pack_bounded must be bool")
   statements = tuple(nodes(ir.body))
-  write_views = tuple(
-    statement.destination.view if isinstance(statement, I.Pack) else statement.destination
-    for statement in statements
-    if isinstance(statement, (I.Pack, I.Store, I.IndexedStore))
-  )
-  # Root regions contain invocation metadata, unlike future slices whose
-  # offsets can refer to loop/branch locals unavailable at this pack site.
-  writes = tuple(
-    replace(view, shape=view.region.root_shape, strides=view.region.root_strides,
-            offset=I.literal(0), region=None)
-    for view in write_views if not view.owned and view.region is not None
-  )
-  opaque_hardware = any(isinstance(statement, I.ArchitectureCall) for statement in statements)
+  current_read, disjoint = physical_reads(ir, environment.operations)
   # Dot recipes have already exposed native owners. Keep online B-packing
   # scratch out of their large compute frame, while standalone pack kernels
   # retain inline register transforms and their original call overhead.
@@ -44,12 +91,11 @@ def expand_packing_recipes(ir, context):
       capture(helper.function, inline=helper.inline).identity: capture(helper.function, inline=False)
       for helper in (_pack_b_full, _pack_b_full_k, _pack_b_fringe)
     }
-  unknown_writes = any(not view.owned and view.region is None for view in write_views)
 
   def visit(block):
     nonlocal serial
     output = []
-    for statement in block.statements:
+    for index, statement in enumerate(block.statements):
       for child in children(statement):
         visit(child)
       if not isinstance(statement, I.Pack):
@@ -58,26 +104,14 @@ def expand_packing_recipes(ir, context):
       serial += 1
       source, packed = statement.source, statement.destination
       view = packed.view
-      spatial, k = packed.shape if packed.side == "A" else packed.shape[::-1]
-      count = I.Expr(I.ScalarType("int64"), "packing_size", (spatial, k), (view.dtype, packed.format))
-      capacity = I.Expr(I.ScalarType("int64"), "checked_shape", view.shape)
-      output.append(I.Assert(I.binary("ge", capacity, count), "packed output buffer too small"))
-      expected = I.literal(1)
-      for extent, stride in zip(reversed(view.shape), reversed(view.strides)):
-        output.append(I.Assert(I.binary("eq", stride, expected), "packed output must be dense"))
-        expected = I.binary("mul", expected, extent)
+      count, contract = packed_contract(packed, output=True)
+      output.append(contract)
       # Bind only the required prefix. Excess caller capacity is untouched.
-      flat = replace(view, shape=(count,), strides=(I.literal(1),), region=None)
+      flat = reindex_bounded_view(view, (count,), (I.literal(1),))
       target = environment.codegen_target
       format_ = packed.format
-      if format_ == "auto":
-        if target.isa == "sme":
-          format_ = "sme"
-        elif target.architecture == "x86" and target.isa != "scalar" and view.dtype in {"int8", "uint8", "float16", "bfloat16", "int16", "uint16"}:
-          format_ = "amx"
-        else:
-          format_ = "dense"
-      native = format_ == "sme" and target.isa == "sme" or format_ == "amx" and target.architecture == "x86" and target.isa != "scalar" and view.dtype in {"int8", "uint8", "bfloat16", "float16", "int16", "uint16"}
+      native = (format_ == "sme" and "HAS_SME" in target.matrix_features
+                or format_ == "amx" and "HAS_AMX_TILE" in target.matrix_features)
       helper = pack_sme if native and format_ == "sme" else pack_amx if native else pack_generic
       keywords = {"side": packed.side} if native else {"side": packed.side, "format": packed.format}
       if native:
@@ -87,16 +121,13 @@ def expand_packing_recipes(ir, context):
           else None
         )
         if format_ == "sme":
-          keywords["bounded"] = bounded
-          # A raw View loses a captured load's historical identity. Bypass
-          # its DAG only when no kernel write can have changed that backing.
+          # Currentness protects historical contents. The pack still
+          # needs a separate non-overlap proof for its own destination.
           raw = keywords["raw"]
-          safe = I.literal(not opaque_hardware and not unknown_writes)
-          if raw is not None:
-            if raw.owned and any(view.storage == raw.storage for view in write_views):
-              safe = I.literal(False)
-            for destination in writes:
-              safe = I.binary("and", safe, I.Expr(I.ScalarType("bool"), "view_disjoint", data=(raw, destination)))
+          safe = I.literal(False)
+          if raw is not None and current_read(source, block, index):
+            safe = (I.literal(True) if disjoint(raw, view)
+                    else I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(raw, flat)))
           keywords["raw_safe"] = safe
       _, generic = expand_helper(
         helper,
@@ -109,6 +140,7 @@ def expand_packing_recipes(ir, context):
       output.extend(generic)
     block.statements = output
 
+  resolve_packed_formats(ir, environment.codegen_target)
   visit(ir.body)
   if serial:
     ir.diagnostics.append(f"staged {serial} packed-layout recipe(s) from DSL library")

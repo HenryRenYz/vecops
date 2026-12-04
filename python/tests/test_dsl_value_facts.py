@@ -22,13 +22,13 @@ from vecops.language._compiler.passes.manager import PassContext
 
 
 def local(name, dtype="int64"):
-  return I.Expr(I.ScalarType(dtype), "local", data=name)
+  return I.Expr(I.ScalarType(T.DType(dtype)), "local", data=name)
 
 
 def test_validated_static_abi_metadata_is_shared_with_integer_facts():
   parameters = {
-    "A": T.Tensor((16, 7), (7, -1), "float32"),
-    "B": T.Tensor((0,), (0,), "float32"),
+    "A": T.Tensor((16, 7), (7, -1), T.float32),
+    "B": T.Tensor((0,), (0,), T.float32),
   }
   kernel = I.KernelIR(I.Block([]), parameters, {})
   expected = {"A.size(0)": 16, "A.size(1)": 7, "A.stride(0)": 7,
@@ -36,22 +36,22 @@ def test_validated_static_abi_metadata_is_shared_with_integer_facts():
   assert abi_metadata_constants(kernel) == expected
   facts = ValueFacts.from_kernel(kernel)
   for name, value in expected.items():
-    assert facts.infer(I.Expr(I.ScalarType("int64"), "raw", data=name)).constant == value
-  assert facts.infer(I.Expr(I.ScalarType("int64"), "raw", data="A.size(2)")).constant is None
+    assert facts.infer(I.Expr(I.ScalarType(T.int64), "raw", data=name)).constant == value
+  assert facts.infer(I.Expr(I.ScalarType(T.int64), "raw", data="A.size(2)")).constant is None
 
 
 def test_static_abi_constants_exclude_observed_dynamic_and_optional_descriptors():
   dimension = T.Dynamic(lower=0, upper=128, observed=16)
   kernel = I.KernelIR(I.Block([]), {
-    "A": T.Tensor((dimension,), (dimension,), "float32"),
-    "B": T.Tensor((16,), dtype="float32") | None,
+    "A": T.Tensor((dimension,), (dimension,), T.float32),
+    "B": T.Tensor((16,), dtype=T.float32) | None,
     "scalar": "int64",
   }, {})
   assert abi_metadata_constants(kernel) == {}
 
 
 def binary(op, left, right, dtype=None):
-  return I.Expr(I.ScalarType(dtype or ("bool" if op in {"eq", "lt", "ge"} else left.type.dtype)), op, (left, right))
+  return I.Expr(I.ScalarType(T.DType(dtype or ("bool" if op in {"eq", "lt", "ge"} else left.type.dtype))), op, (left, right))
 
 
 @pytest.mark.parametrize("divisor", [1, 2, 3, 16, (1 << 63) - 1])
@@ -114,7 +114,7 @@ def test_same_dag_is_evaluated_at_each_program_point_and_converges():
 def test_fact_queries_include_missing_bindings_and_the_reference_namespace():
   facts = ValueFacts()
   for operation in ("local", "frozen", "raw", "symbol"):
-    facts.infer(I.Expr(I.ScalarType("int64"), operation, data="x"))
+    facts.infer(I.Expr(I.ScalarType(T.int64), operation, data="x"))
   assert facts.queried == {(operation, "x") for operation in ("local", "frozen", "raw", "symbol")}
 
 
@@ -130,8 +130,8 @@ def test_unrelated_new_ssa_declaration_preserves_shared_dag_memo():
 
 @pytest.mark.parametrize("reference", ["local", "frozen"])
 def test_new_fact_invalidates_cached_missing_binding_and_failed_overflow_proof(reference):
-  read = I.Expr(I.ScalarType("int64"), "load", data=I.View("A", "int64", (), (), I.literal(0)))
-  expression = binary("add", I.Expr(I.ScalarType("int64"), reference, data="x"), I.literal(1))
+  read = I.Expr(I.ScalarType(T.int64), "load", data=I.View("A", T.int64, (), (), I.literal(0)))
+  expression = binary("add", I.Expr(I.ScalarType(T.int64), reference, data="x"), I.literal(1))
   statements, _, _ = run([
     I.Assign("x", read), I.Assign("first", expression),
     I.Assign("x", I.literal(3), declare=False), I.Assign("second", expression),
@@ -142,7 +142,7 @@ def test_new_fact_invalidates_cached_missing_binding_and_failed_overflow_proof(r
 
 @pytest.mark.parametrize("reference", ["local", "frozen"])
 def test_branch_forget_invalidates_both_mutable_reference_namespaces(reference):
-  expression = binary("add", I.Expr(I.ScalarType("int64"), reference, data="x"), I.literal(1))
+  expression = binary("add", I.Expr(I.ScalarType(T.int64), reference, data="x"), I.literal(1))
   branch = I.If(local("flag", "bool"), I.Block([I.Assign("x", I.literal(9), declare=False)]), I.Block([]))
   statements, _, _ = run([
     I.Assign("x", I.literal(3)), I.Assign("first", expression), branch, I.Assign("second", expression),
@@ -179,6 +179,15 @@ def test_induction_bounds_include_all_and_only_congruent_reachable_integers(star
 ])
 def test_empty_zero_step_and_exit_increment_overflow_have_no_induction_fact(start, stop, step):
   assert induction_facts(loop([], start, stop, step), ValueFacts()) is None
+
+
+def test_positive_runtime_step_bounds_keep_congruence_and_check_the_exit_increment():
+  step = local("step")
+  facts = ValueFacts({("local", "step"): IntegerFacts(2, 6, 2)})
+  statement = replace(loop([], 1, 10), step=step)
+  assert induction_facts(statement, facts) == IntegerFacts(1, 9, 2, 1)
+  statement = replace(loop([], (1 << 63) - 2, (1 << 63) - 1), step=step)
+  assert induction_facts(statement, facts) is None
 
 
 @pytest.mark.parametrize("start,stop,step", [(0, 64, 32), (32, -1, -32)])
@@ -225,9 +234,9 @@ def test_while_condition_is_not_specialized_from_initial_carried_value():
 @pytest.mark.parametrize("dtype,constant", [("int8", 127), ("uint8", 255), ("int64", (1 << 63) - 1)])
 def test_cancellation_cannot_hide_intermediate_integer_overflow(dtype, constant):
   x = local("x", dtype)
-  plus = binary("add", x, I.literal(1, dtype))
+  plus = binary("add", x, I.literal(1, T.DType(dtype)))
   expression = binary("sub", plus, x)
-  statements, _, _ = run([I.Assign("x", I.literal(constant, dtype)), I.Assign("result", expression)])
+  statements, _, _ = run([I.Assign("x", I.literal(constant, T.DType(dtype))), I.Assign("result", expression)])
   assert statements[1].value.op == "sub"
   assert statements[1].value.args[0].op == "add"
 
@@ -235,8 +244,8 @@ def test_cancellation_cannot_hide_intermediate_integer_overflow(dtype, constant)
 @pytest.mark.parametrize("dtype", ["int8", "int64"])
 def test_safe_narrow_integer_cancellation_preserves_type(dtype):
   x = local("x", dtype)
-  expression = binary("sub", binary("add", x, I.literal(1, dtype)), x)
-  statements, _, _ = run([I.Assign("x", I.literal(3, dtype)), I.Assign("result", expression)])
+  expression = binary("sub", binary("add", x, I.literal(1, T.DType(dtype))), x)
+  statements, _, _ = run([I.Assign("x", I.literal(3, T.DType(dtype))), I.Assign("result", expression)])
   assert I.constant(statements[1].value) == 1
   assert statements[1].value.type == expression.type
 
@@ -245,7 +254,7 @@ def test_safe_narrow_integer_cancellation_preserves_type(dtype):
 @pytest.mark.parametrize("operation", ["local", "frozen"])
 def test_unknown_auto_local_has_no_nominal_type_range(dtype, operation):
   facts = ValueFacts()
-  value = I.Expr(I.ScalarType(dtype), operation, data="unknown")
+  value = I.Expr(I.ScalarType(T.DType(dtype)), operation, data="unknown")
   assert facts.infer(value) is None
   assert (operation, "unknown") in facts.queried
   assert facts.infer(I.Expr(value.type, "raw", data="abi_parameter")) is not None
@@ -256,19 +265,19 @@ def test_unsigned_and_mixed_scalar_expressions_keep_original_operands(operation)
   unsigned = local("u", "uint64")
   expression = I.binary(operation, unsigned, I.literal(-1))
   assert ValueFacts().infer(expression) is None
-  statements, _, _ = run([I.Assign("u", I.literal(0, "uint64")), I.Assign("result", expression)])
+  statements, _, _ = run([I.Assign("u", I.literal(0, T.uint64)), I.Assign("result", expression)])
   assert statements[1].value is expression
   assert statements[1].value.args[0] is unsigned
 
 
 @pytest.mark.parametrize("reference", ["local", "frozen"])
 def test_promoted_local_does_not_inherit_narrow_range_and_later_binding_invalidates_unknown(reference):
-  value = I.binary("add", I.Expr(I.ScalarType("int8"), "raw", data="x"), I.literal(1))
-  local_value = I.Expr(I.ScalarType("int8"), reference, data="y")
+  value = I.binary("add", I.Expr(I.ScalarType(T.int8), "raw", data="x"), I.literal(1))
+  local_value = I.Expr(I.ScalarType(T.int8), reference, data="y")
   comparison = I.binary("le", local_value, I.literal(127))
   statements, _, _ = run([
     I.Assign("y", value), I.Assign("before", comparison),
-    I.Assign("y", I.literal(3, "int8"), declare=False), I.Assign("after", comparison),
+    I.Assign("y", I.literal(3, T.int8), declare=False), I.Assign("after", comparison),
   ])
   assert statements[1].value is comparison, "auto y executes in int64 and can equal 128"
   assert I.constant(statements[3].value) is True, "a newly established binding must invalidate the missing proof"
@@ -278,14 +287,14 @@ def test_public_scalar_frontend_comparisons_retain_existing_cpp_promotions():
   from vecops.language._compiler.frontend.parser import lower
 
   @T.template
-  def unsigned(u: T.uint64, C: T.Tensor((1,), dtype="int64", access="output")):
+  def unsigned(u: T.uint64, C: T.Tensor((1,), dtype=T.int64, access="output")):
     if u >= -1:
       T.store(C[0], 1)
     else:
       T.store(C[0], 0)
 
   @T.template
-  def promoted(x: T.int8, C: T.Tensor((1,), dtype="int64", access="output")):
+  def promoted(x: T.int8, C: T.Tensor((1,), dtype=T.int64, access="output")):
     y = x + 1
     if y <= 127:
       T.store(C[0], 1)
@@ -308,9 +317,9 @@ def test_owned_data_read_or_trap_cannot_be_canceled(payload):
   definitions = dict(snapshot().definitions)
   definitions["owned_metadata"] = OpDef("owned_metadata", "metadata", may_trap=False, speculatable=True)
   catalog = OperationCatalog(definitions, "facts-owned-data")
-  data = (I.Expr(I.ScalarType("int64"), "load", data=I.View("A", "int64", (), (), I.literal(0)))
-          if payload == "load" else I.Expr(I.ScalarType("int64"), "broadcast_dim", (I.literal(2), I.literal(3))))
-  value = I.Expr(I.ScalarType("int64"), "owned_metadata", data=data)
+  data = (I.Expr(I.ScalarType(T.int64), "load", data=I.View("A", T.int64, (), (), I.literal(0)))
+          if payload == "load" else I.Expr(I.ScalarType(T.int64), "broadcast_dim", (I.literal(2), I.literal(3))))
+  value = I.Expr(I.ScalarType(T.int64), "owned_metadata", data=data)
   expression = I.binary("sub", value, value)
   statements, _, _ = run([I.Assign("result", expression)], catalog=catalog)
   assert statements[0].value is expression
@@ -318,7 +327,7 @@ def test_owned_data_read_or_trap_cannot_be_canceled(payload):
 
 @pytest.mark.parametrize("op", ["floordiv", "mod", "broadcast_dim", "unknown"])
 def test_constant_range_does_not_remove_traps_or_unknown_effects(op):
-  dangerous = I.Expr(I.ScalarType("int64"), op, (I.literal(1), I.literal(0)))
+  dangerous = I.Expr(I.ScalarType(T.int64), op, (I.literal(1), I.literal(0)))
   expression = binary("min", dangerous, I.literal(-(1 << 63)))
   statements, _, _ = run([I.Assign("result", expression)])
   assert statements[0].value is expression
@@ -326,10 +335,10 @@ def test_constant_range_does_not_remove_traps_or_unknown_effects(op):
 
 def test_historical_load_and_state_identity_survive_changing_index_facts():
   index = local("x")
-  view = I.View("A", "int64", (index,), (I.literal(1),), index)
-  read = I.Expr(I.ScalarType("int64"), "load", (index,), view)
-  state = I.Expr(I.ScalarType("int64"), "state_ref", data="s")
-  tile = I.Expr(I.TileType("int64", (index,)), "fill", (index,))
+  view = I.View("A", T.int64, (index,), (I.literal(1),), index)
+  read = I.Expr(I.ScalarType(T.int64), "load", (index,), view)
+  state = I.Expr(I.ScalarType(T.int64), "state_ref", data="s")
+  tile = I.Expr(I.TileType(T.int64, (index,)), "fill", (index,))
   statements, _, _ = run([
     I.Assign("x", I.literal(1)), I.BindTile(read), I.BindTile(tile),
     I.Assign("x", I.literal(2), declare=False), I.Assign("read", read), I.Assign("state", state),
@@ -346,7 +355,7 @@ def test_unknown_control_and_expression_kill_facts_across_iterations(unknown):
   class Opaque(I.Node):
     pass
 
-  barrier = I.Assign("opaque", I.Expr(I.ScalarType("int64"), "opaque_mutation")) if unknown else Opaque()
+  barrier = I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "opaque_mutation")) if unknown else Opaque()
   modulo = binary("mod", local("i"), I.literal(32))
   statements, _, _ = run([
     I.Assign("x", I.literal(7)),
@@ -360,7 +369,7 @@ def test_unknown_control_and_expression_kill_facts_across_iterations(unknown):
 
 @pytest.mark.parametrize("kind", ["condition", "header", "assert", "sibling", "raw"])
 def test_opaque_evaluation_never_leaves_stale_sibling_or_continuation_facts(kind):
-  effect = I.Expr(I.ScalarType("int64"), "opaque_mutation")
+  effect = I.Expr(I.ScalarType(T.int64), "opaque_mutation")
   if kind == "condition":
     statement = I.If(effect, I.Block([I.Assign("inside", local("x"))]), I.Block([]))
   elif kind == "header":
@@ -369,7 +378,7 @@ def test_opaque_evaluation_never_leaves_stale_sibling_or_continuation_facts(kind
     statement = I.Assert(effect, "opaque predicate")
   else:
     if kind == "raw":
-      effect = I.Expr(I.ScalarType("int64"), "raw", data="mutate_x()")
+      effect = I.Expr(I.ScalarType(T.int64), "raw", data="mutate_x()")
     statement = I.Assign("result", binary("add", effect, local("x")))
   statements, _, _ = run([I.Assign("x", I.literal(7)), statement, I.Assign("outside", local("x"))])
   assert statements[2].value.op == "local"
@@ -381,18 +390,18 @@ def test_opaque_evaluation_never_leaves_stale_sibling_or_continuation_facts(kind
 
 @pytest.mark.parametrize("metadata", ["address", "shape"])
 def test_opaque_owned_metadata_kills_facts_without_cloning_the_read(metadata):
-  effect = I.Expr(I.ScalarType("int64"), "opaque_mutation")
-  view = I.View("A", "int64", (effect if metadata == "shape" else I.literal(1),),
+  effect = I.Expr(I.ScalarType(T.int64), "opaque_mutation")
+  view = I.View("A", T.int64, (effect if metadata == "shape" else I.literal(1),),
                 (I.literal(1),), effect if metadata == "address" else I.literal(0))
-  read = I.Expr(I.ScalarType("int64"), "load", data=view)
+  read = I.Expr(I.ScalarType(T.int64), "load", data=view)
   statements, _, _ = run([I.Assign("x", I.literal(7)), I.Assign("read", read), I.Assign("after", local("x"))])
   assert statements[1].value is read
   assert statements[2].value.op == "local"
 
 
 def test_opaque_store_address_cannot_specialize_its_value():
-  effect = I.Expr(I.ScalarType("int64"), "opaque_mutation")
-  destination = I.View("C", "int64", (), (), effect)
+  effect = I.Expr(I.ScalarType(T.int64), "opaque_mutation")
+  destination = I.View("C", T.int64, (), (), effect)
   store = I.Store(destination, local("x"))
   statements, _, _ = run([I.Assign("x", I.literal(7)), store, I.Assign("after", local("x"))])
   assert statements[1] is store
@@ -470,7 +479,7 @@ def test_aliases_do_not_cross_loop_carried_or_explicit_induction_writes():
 @pytest.mark.parametrize("dtype", ["int8", "int32", "uint64", "float32"])
 def test_symbolic_alias_domain_excludes_narrow_unsigned_and_float_values(dtype):
   index = local("i", dtype)
-  expression = binary("add", index, I.literal(1, dtype))
+  expression = binary("add", index, I.literal(1, T.DType(dtype)))
   statements, _, _ = run([loop([
     I.Assign("end", expression), I.Assign("width", binary("sub", local("end", dtype), index)),
   ])])
@@ -479,8 +488,8 @@ def test_symbolic_alias_domain_excludes_narrow_unsigned_and_float_values(dtype):
 
 def test_aliases_preserve_historical_read_and_owned_metadata_identity():
   index = local("end")
-  view = I.View("A", "int64", (index,), (I.literal(1),), index)
-  read = I.Expr(I.ScalarType("int64"), "load", data=view)
+  view = I.View("A", T.int64, (index,), (I.literal(1),), index)
+  read = I.Expr(I.ScalarType(T.int64), "load", data=view)
   statements, _, _ = run([loop([
     I.Assign("end", binary("add", local("i"), I.literal(1))), I.BindTile(read), I.Assign("copy", read),
   ])])
@@ -493,7 +502,7 @@ def test_owned_statement_barrier_kills_scalar_and_symbolic_facts():
   definitions = dict(snapshot().definitions)
   definitions["wrapper"] = OpDef("wrapper", "metadata", may_trap=False, speculatable=True)
   catalog = OperationCatalog(definitions, "alias-owned-statement")
-  effect = I.Expr(I.ScalarType("int64"), "wrapper", data=I.Block([I.Assign("x", I.literal(9), declare=False)]))
+  effect = I.Expr(I.ScalarType(T.int64), "wrapper", data=I.Block([I.Assign("x", I.literal(9), declare=False)]))
   statements, _, _ = run([
     I.Assign("x", I.literal(3)), I.Assign("opaque", effect), I.Assign("after", local("x")),
   ], catalog=catalog)
@@ -589,7 +598,7 @@ def test_aliases_use_only_proven_reachable_loop_domains(start, stop, step, expec
 @pytest.mark.parametrize("operation", ["floordiv", "mod", "streaming_lanes"])
 def test_alias_definitions_cannot_hide_traps_or_hardware_queries(operation):
   args = () if operation == "streaming_lanes" else (I.literal(1), I.literal(0))
-  value = I.Expr(I.ScalarType("int64"), operation, args, "float32" if not args else None)
+  value = I.Expr(I.ScalarType(T.int64), operation, args, "float32" if not args else None)
   statements, _, _ = run([I.Assign("end", value), I.Assign("after", binary("sub", local("end"), local("end")))])
   assert statements[0].value is value
   assert I.constant(statements[1].value) is None
@@ -605,7 +614,7 @@ def test_aliases_do_not_recompute_unvalidated_raw_geometry(monkeypatch, operatio
     return define(self, name, value, dependencies)
 
   monkeypatch.setattr(ScalarAliases, "define", record)
-  geometry = I.Expr(I.ScalarType("int64"), operation, data="runtime_lanes")
+  geometry = I.Expr(I.ScalarType(T.int64), operation, data="runtime_lanes")
   statements, _, _ = run([I.Assign("captured", geometry), I.Assign("use", local("captured"))])
   assert "captured" not in definitions
   assert statements[0].value is geometry
@@ -621,7 +630,7 @@ def test_unrolled_wrapper_does_not_invent_counter_ranges_or_export_writes():
 
 
 def test_uint64_bound_uses_no_signed_counter_fact():
-  current = replace(loop([]), stop=I.literal(64, "uint64"))
+  current = replace(loop([]), stop=I.literal(64, T.uint64))
   assert induction_facts(current, ValueFacts()) is None
 
 
@@ -638,7 +647,7 @@ def test_custom_pure_but_trapping_operation_cannot_be_canceled():
   definitions = dict(snapshot().definitions)
   definitions["checked"] = OpDef("checked", "metadata", effects="none", may_trap=True)
   catalog = OperationCatalog(definitions, "facts-trapping")
-  checked = I.Expr(I.ScalarType("int64"), "checked", (local("x"),))
+  checked = I.Expr(I.ScalarType(T.int64), "checked", (local("x"),))
   expression = binary("sub", checked, checked)
   statements, _, _ = run([I.Assign("x", I.literal(3)), I.Assign("result", expression)], catalog=catalog)
   assert statements[1].value.op == "sub"
@@ -656,7 +665,7 @@ def test_default_recipe_cleanup_consumes_loop_local_facts_in_source_only_lowerin
   assert names.index("propagate-value-facts") < names.index("simplify-ir")
 
   @T.template
-  def panels(C: T.Tensor((2,), dtype="int64", access="output")):
+  def panels(C: T.Tensor((2,), dtype=T.int64, access="output")):
     for begin in T.serial(0, 64, 32, unroll=1):
       if T.min(begin + 32, 64) - begin == 32 and begin % 32 == 0:
         T.store(C[begin // 32], 1)
@@ -674,7 +683,7 @@ def test_default_recipe_cleanup_consumes_captured_full_span_equality():
   from vecops.language._compiler.ir.traversal import nodes
 
   @T.template
-  def panels(C: T.Tensor((2,), dtype="int64", access="output")):
+  def panels(C: T.Tensor((2,), dtype=T.int64, access="output")):
     for begin in T.serial(0, 64, 32, unroll=1):
       end = T.min(begin + 32, 64)
       span = end - begin
@@ -694,7 +703,7 @@ def test_ownership_traversal_can_stop_at_expression_roots_without_skipping_them(
   from vecops.language._compiler.ir.traversal import nodes
 
   extent, argument = local("extent"), local("argument")
-  expression = I.Expr(I.TileType("int64", (extent,)), "wrapper", (argument,))
+  expression = I.Expr(I.TileType(T.int64, (extent,)), "wrapper", (argument,))
   statement = I.Assign("result", expression)
   assert list(nodes(statement, stop=(I.Expr,))) == [statement, expression]
   assert list(nodes(statement, skip=(I.Expr,))) == [statement]
@@ -726,9 +735,9 @@ def test_opaque_region_checks_scale_with_shared_expression_roots(monkeypatch):
 
 
 def test_stopped_expression_still_accounts_for_opaque_type_metadata_in_a_loop():
-  effect = I.Expr(I.ScalarType("int64"), "opaque_mutation")
-  view = I.View("A", "int64", (effect,), (I.literal(1),), I.literal(0))
-  read = I.Expr(I.TileType("int64", (effect,)), "load", data=view)
+  effect = I.Expr(I.ScalarType(T.int64), "opaque_mutation")
+  view = I.View("A", T.int64, (effect,), (I.literal(1),), I.literal(0))
+  read = I.Expr(I.TileType(T.int64, (effect,)), "load", data=view)
   statements, _, _ = run([
     I.Assign("x", I.literal(7)), loop([I.Assign("read", read)], stop=1, step=1),
     I.Assign("after", local("x")),
@@ -740,10 +749,10 @@ def test_stopped_expression_still_accounts_for_opaque_type_metadata_in_a_loop():
 @pytest.mark.parametrize("a,b", [(0, 1), (64, 2), (-9, 2), (9, -2), (-9, -2), (-(1 << 63), 2), ((1 << 63) - 1, 2)])
 @pytest.mark.parametrize("strong", [False, True])
 def test_integer_ceiling_division_constructor_folds_exact_metadata(a, b, strong):
-  left, right = (I.literal(v, dtype="int64" if strong else None) for v in (a, b))
+  left, right = (I.literal(v, dtype=T.int64 if strong else None) for v in (a, b))
   expression = I.binary("ceildiv", left, right)
   assert expression.op == "literal"
-  assert expression.type == I.ScalarType("int64", weak=not strong)
+  assert expression.type == I.ScalarType(T.int64, weak=not strong)
   assert expression.data == a // b + (a % b != 0)
 
 
@@ -754,7 +763,7 @@ def test_integer_ceiling_division_constructor_folds_exact_metadata(a, b, strong)
 def test_cleanup_retains_traps_and_unmodeled_ceildiv_conversions(dtype, a, b):
   from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
 
-  expression = I.Expr(I.ScalarType(dtype), "ceildiv", tuple(I.literal(v, dtype=dtype) for v in (a, b)))
+  expression = I.Expr(I.ScalarType(T.DType(dtype)), "ceildiv", tuple(I.literal(v, dtype=T.DType(dtype)) for v in (a, b)))
   kernel = I.KernelIR(I.Block([I.Assign("result", expression)]), {}, {})
   simplify_ir(kernel, PassContext("kernel-cleanup"))
   assert kernel.body.statements[0].value is expression
@@ -763,8 +772,8 @@ def test_cleanup_retains_traps_and_unmodeled_ceildiv_conversions(dtype, a, b):
 def test_cleanup_does_not_evaluate_unselected_ceildiv_trap():
   from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
 
-  bad = I.Expr(I.ScalarType("int64"), "ceildiv", (I.literal(-(1 << 63)), I.literal(-1)))
-  selected = I.literal(7, dtype="int64")
+  bad = I.Expr(I.ScalarType(T.int64), "ceildiv", (I.literal(-(1 << 63)), I.literal(-1)))
+  selected = I.literal(7, dtype=T.int64)
   expression = I.Expr(selected.type, "where", (I.literal(False), bad, selected))
   kernel = I.KernelIR(I.Block([I.Assign("result", expression)]), {}, {})
   simplify_ir(kernel, PassContext("kernel-cleanup"))
@@ -777,10 +786,10 @@ def test_cleanup_does_not_evaluate_unselected_ceildiv_trap():
   ("int64", -(1 << 63), -1), ("int64", 9, 0),
 ])
 def test_ceildiv_constructor_retains_unmodeled_types_and_traps(dtype, a, b):
-  left, right = (I.literal(v, dtype=dtype) for v in (a, b))
+  left, right = (I.literal(v, dtype=T.DType(dtype)) for v in (a, b))
   expression = I.binary("ceildiv", left, right)
   assert expression.op == "ceildiv"
-  assert expression.type == I.ScalarType(dtype)
+  assert expression.type == I.ScalarType(T.DType(dtype))
   assert expression.args == (left, right)
 
 

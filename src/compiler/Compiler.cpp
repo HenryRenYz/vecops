@@ -137,9 +137,7 @@ std::optional<std::string> validate(const KernelBuildRequest& request, SdkLayout
       return "kernel source does not exist: " + source.string();
     }
   }
-  if (request.precompiled_header && !fs::is_regular_file(*request.precompiled_header)) {
-    return "precompiled header source does not exist: " + request.precompiled_header->string();
-  }
+
   for (const auto& directory : request.include_directories) {
     if (!fs::is_directory(directory)) {
       return "include directory does not exist: " + directory.string();
@@ -201,15 +199,7 @@ std::optional<std::string> validate(const KernelBuildRequest& request, SdkLayout
   return std::nullopt;
 }
 
-auto header_policy(const KernelBuildRequest& request) {
-  // Include linked targets because their interface can supply compile flags.
-  return std::make_tuple(fs::absolute(*request.precompiled_header).lexically_normal(),
-                         request.target_arch, request.link_runtime, request.include_directories,
-                         request.compile_definitions, request.compile_options,
-                         request.link_directories, request.link_libraries, request.link_options);
-}
-
-std::string generated_task(const KernelBuildRequest& request, const std::string& header_owner) {
+std::string generated_task(const KernelBuildRequest& request) {
   std::ostringstream cmake;
   cmake << "vecops_add_kernel_library(\n"
            "    NO_INSTALL\n";
@@ -235,16 +225,6 @@ std::string generated_task(const KernelBuildRequest& request, const std::string&
         << "    LIBRARY_OUTPUT_DIRECTORY " << cmake_quote(fs::absolute(request.artifact_directory).string()) << '\n'
         << "    RUNTIME_OUTPUT_DIRECTORY " << cmake_quote(fs::absolute(request.artifact_directory).string()) << '\n'
         << ")\n";
-  if (request.precompiled_header) {
-    cmake << "set_target_properties(" << request.target_name << " PROPERTIES DEFINE_SYMBOL VECOPS_PCH_BUILD)\n";
-    cmake << "target_precompile_headers(" << request.target_name;
-    if (header_owner == request.target_name) {
-      cmake << " PRIVATE " << cmake_quote(fs::absolute(*request.precompiled_header).string());
-    } else {
-      cmake << " REUSE_FROM " << header_owner;
-    }
-    cmake << ")\n";
-  }
   return cmake.str();
 }
 
@@ -599,7 +579,6 @@ BuildBatchResult Compiler::compile_batch(const KernelBuildBatchRequest& request)
     result.stage = BuildStage::Generate;
     fs::create_directories(request.generated_source_directory / "tasks");
     fs::create_directories(request.build_directory);
-    std::map<decltype(header_policy(common)), std::string> headers;
     for (std::size_t index = 0; index < request.tasks.size(); ++index) {
       const auto task_directory = request.generated_source_directory / "tasks" / std::to_string(index);
       fs::create_directories(task_directory);
@@ -610,12 +589,7 @@ BuildBatchResult Compiler::compile_batch(const KernelBuildBatchRequest& request)
         result.error = "cannot write generated task: " + task_file.string();
         return result;
       }
-      const auto& task = request.tasks[index];
-      std::string owner;
-      if (task.precompiled_header) {
-        owner = headers.try_emplace(header_policy(task), task.target_name).first->second;
-      }
-      task_project << generated_task(task, owner);
+      task_project << generated_task(request.tasks[index]);
       task_project.close();
       if (!task_project) {
         result.error = "failed while writing generated task: " + task_file.string();
@@ -657,7 +631,7 @@ BuildBatchResult Compiler::compile_batch(const KernelBuildBatchRequest& request)
       append_cache_argument(configure, name, value);
 
     result.stage = BuildStage::Configure;
-    const std::string domain = common.target_name.starts_with("vecops_bridge_") ? "Torch bridges" : "kernels";
+    const std::string domain = "kernels";
     result.configure = run_command(configure, request.build_directory / "vecops-configure.log", common.toolchain,
                                    domain + ": configure");
     if (result.configure->exit_code != 0) {

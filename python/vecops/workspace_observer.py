@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Python-side control of the native workspace allocation observer.
 
-The native collector is installed into every loaded Torch bridge DSO
+The native collector is installed into the shared Torch bridge
 through their exported ``vecops_torch_bridge_set_allocation_observer_v1``
 setter.  The C callback only pushes records into a mutex-held native
 buffer, so it never touches the GIL and is safe under kernel worker
@@ -47,25 +47,6 @@ def _pointer() -> ctypes.c_void_p:
 _schema_bridge._workspace_observer_factory = _pointer
 
 
-def _install_into_loaded_bridges() -> int:
-  """Push the current observer into every already-loaded bridge DSO.
-
-  ``_loaded_bridge_modules`` is a flat list (bridge DSOs interleaved with
-  the native runtime DSO); only bridge DSOs expose the observer setter.
-  """
-  installed = 0
-  pointer = _pointer()
-  for module in list(_schema_bridge._loaded_bridge_modules):
-    setter = getattr(module, "vecops_torch_bridge_set_allocation_observer_v1", None)
-    if setter is None:
-      continue
-    setter.argtypes = [ctypes.c_void_p]
-    setter.restype = None
-    setter(pointer)
-    installed += 1
-  return installed
-
-
 def drain() -> list[dict[str, Any]]:
   """Return and clear the collected workspace allocation records."""
   return list(_C.drain_workspace_allocations())
@@ -84,24 +65,22 @@ def tracking() -> Iterator[None]:
     if _active:
       raise RuntimeError("workspace allocation tracking is already active")
     callback, user_context, struct_size = _C.set_workspace_allocation_tracking(True)
-    observer = _ObserverV1()
     if ctypes.sizeof(_ObserverV1) != struct_size:
       raise RuntimeError(
         f"workspace observer ABI mismatch: python {ctypes.sizeof(_ObserverV1)} != native {struct_size}"
       )
-    observer.struct_size = struct_size
-    observer.user_context = ctypes.c_void_p(user_context)
-    observer.on_workspace_allocation = ctypes.c_void_p(callback)
-    observer.on_memory_event = ctypes.c_void_p(_C.memory_event_callback_address())
-    _observer = observer
+    if _observer is None:
+      # Keep one stable record alive for calls that loaded the pointer before
+      # a tracking scope ended. The native collector controls event admission.
+      _observer = _ObserverV1(struct_size, user_context, callback, _C.memory_event_callback_address())
     _active = True
-  _install_into_loaded_bridges()
+  _schema_bridge._update_workspace_observer()
   try:
     yield
   finally:
     with _state:
       _active = False
-    _install_into_loaded_bridges()
+    _schema_bridge._update_workspace_observer()
     _C.set_workspace_allocation_tracking(False)
 
 

@@ -14,6 +14,7 @@ import math
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
 from ...ir.traversal import children, nodes
@@ -35,7 +36,7 @@ def branch_buffer_scopes(block):
       for item in value:
         visit(item, path, looping)
       return
-    if not is_dataclass(value) or isinstance(value, type):
+    if isinstance(value, (DT.DType, type)) or not is_dataclass(value):
       return
     key = id(value), path, looping
     if key in seen:
@@ -74,7 +75,7 @@ def branch_buffer_scopes(block):
 @dataclass(frozen=True)
 class ScratchInterval:
   storage: str
-  dtype: str
+  dtype: DT.DType
   first: int
   last: int
   scope: int | None
@@ -116,7 +117,7 @@ class _SnapshotOwners:
     self.owners, self.argument_owners, self.pointwise = {}, {}, {}
 
   def inspect(self, value):
-    if value is None or type(value) in (bool, int, float, str, bytes):
+    if value is None or type(value) in (bool, int, float, str, bytes, DT.DType):
       return True
     kind = type(value)
     if kind not in _IR_NODES and kind not in (tuple, list, dict):
@@ -313,10 +314,13 @@ def referenced_storage(block, catalog):
       if isinstance(statement, I.UnrolledFor):
         visit(statement.copies.statements)
         visit(statement.loop.body.statements)
-      for name in ("value", "condition", "mask", "indices"):
+      for name in ("value", "condition", "mask"):
         value = getattr(statement, name, None)
         if isinstance(value, I.Expr):
           reads(value)
+      if isinstance(statement, I.IndexedStore):
+        for operand in (*statement.indices, *statement.shape):
+          reads(operand)
       if isinstance(statement, (I.Store, I.IndexedStore)):
         result.add(statement.destination.storage)
       if isinstance(statement, I.ArchitectureCall) and statement.view is not None:
@@ -339,7 +343,41 @@ class StoragePlan:
   referenced: frozenset | None = None
 
 
-@register_pass("cpu-plan-storage", stage="cpu-memory", after="cpu-plan-hardware")
+def color_scratch(intervals, reuse):
+  slots, available = {}, []
+  for interval in sorted(intervals, key=lambda value: (value.first, value.storage)):
+    for index, (previous, slot) in enumerate(available) if reuse else ():
+      if (
+        previous.last < interval.first
+        and previous.dtype == interval.dtype
+        and previous.scope == interval.scope
+        and (
+          previous.capacity is not None
+          and interval.capacity is not None
+          and previous.capacity >= interval.capacity
+          or previous.capacity is None
+          and interval.capacity is None
+          and len(previous.shape) == len(interval.shape)
+          and all(I.same_expr(a, b) for a, b in zip(previous.shape, interval.shape))
+        )
+      ):
+        slots[interval.storage] = slot
+        # A slot retains its original capacity when a smaller interval reuses it.
+        available[index] = replace(interval, capacity=previous.capacity), slot
+        break
+    else:
+      slots[interval.storage] = interval.storage
+      available.append((interval, interval.storage))
+  return slots
+
+
+def scratch_interval(view, bounds, scope=None):
+  dimensions = tuple(I.constant(extent) for extent in view.shape)
+  capacity = math.prod(dimensions) if all(type(v) is int and v >= 0 for v in dimensions) else None
+  return ScratchInterval(view.storage, view.dtype, *bounds, scope, capacity, view.shape)
+
+
+@register_pass("cpu-plan-storage", stage="cpu-memory", after=("cpu-plan-hardware", "cpu-plan-grids"))
 def plan_storage(prepared, context):
   local = context.options.get("cpu_branch_local_buffers", True)
   reuse = context.options.get("cpu_scratch_reuse", True)
@@ -352,73 +390,48 @@ def plan_storage(prepared, context):
     raise TypeError("cpu_snapshot_lifetime_scopes must be bool")
   kernel = prepared.vectors.kernel
   scopes = branch_buffer_scopes(kernel.body) if local else {}
-  intervals, allocations, references, forbidden = [], {}, {}, set()
+  intervals = []
   effects = ValueEffects(context.environment.operations)
   assigned = assigned_scalars(kernel.body)
-  for index, statement in enumerate(kernel.body.statements):
-    # Worker callbacks have their own declaration/parallel ownership. Do not
-    # assign their storage to invocation-level slots even on a serial fallback.
-    for region in nodes(statement):
-      if isinstance(region, (I.Grid, I.Team, I.HardwareRegion)):
-        forbidden.update(node.view.storage for node in nodes(region) if isinstance(node, I.Allocate))
-    for node in nodes(statement):
-      if isinstance(node, I.Allocate):
-        allocations.setdefault(node.view.storage, node.view)
-      elif isinstance(node, I.View):
-        first, _ = references.get(node.storage, (index, index))
-        references[node.storage] = first, index
-  for name, view in allocations.items():
-    if not view.owned or name in forbidden or name not in references:
-      continue
-    dimensions = tuple(I.constant(extent) for extent in view.shape)
-    capacity = math.prod(dimensions) if all(type(v) is int and v >= 0 for v in dimensions) else None
-    if capacity is None and any(
-      not effects.speculatable(extent) or scalar_references(extent) & assigned for extent in view.shape
-    ):
-      continue
-    first, last = references[name]
-    intervals.append(ScratchInterval(name, view.dtype, first, last, scopes.get(name), capacity, view.shape))
+  fences = (I.Grid, I.Team, I.HardwareRegion)
+
+  def color_owner(block, scope=None):
+    allocations, references = {}, {}
+    for index, statement in enumerate(block.statements):
+      for node in nodes(statement, stop=fences):
+        if isinstance(node, I.Allocate):
+          allocations.setdefault(node.view.storage, node.view)
+      for node in nodes(statement):
+        if isinstance(node, I.View):
+          first, _ = references.get(node.storage, (index, index))
+          references[node.storage] = first, index
+    for name, view in allocations.items():
+      if not view.owned or name not in references:
+        continue
+      interval = scratch_interval(view, references[name], scopes.get(name, scope))
+      if interval.capacity is None and any(
+        not effects.speculatable(extent) or scalar_references(extent) & assigned for extent in view.shape
+      ):
+        continue
+      intervals.append(interval)
+
+  color_owner(kernel.body)
+  for owner in nodes(kernel.body, skip=(I.Expr, I.View)):
+    if isinstance(owner, (I.Grid, I.Team)):
+      color_owner(owner.body, id(owner))
   intervals.sort(key=lambda value: (value.first, value.storage))
-  slots, available = {}, []
-  for interval in intervals:
-    owner = None
-    if reuse:
-      for index, (previous, slot) in enumerate(available):
-        compatible = (
-          previous.last < interval.first
-          and previous.dtype == interval.dtype
-          and previous.scope == interval.scope
-          and (
-            previous.capacity is not None
-            and interval.capacity is not None
-            and previous.capacity >= interval.capacity
-            or previous.capacity is None
-            and interval.capacity is None
-            and len(previous.shape) == len(interval.shape)
-            and all(I.same_expr(a, b) for a, b in zip(previous.shape, interval.shape))
-          )
-        )
-        if compatible:
-          owner = slot
-          # Preserve the slot's actual capacity after a smaller reuse; the
-          # Buffer implementation retains capacity on shrinking resize().
-          previous = replace(interval, capacity=previous.capacity)
-          available[index] = previous, slot
-          break
-    if owner is None:
-      owner = interval.storage
-      available.append((interval, owner))
-    slots[interval.storage] = owner
+  slots = color_scratch(intervals, reuse)
   if reuse and len(set(slots.values())) < len(slots):
     kernel.diagnostics.append(
       f"scratch lifetime reuse: {len(slots)} logical allocations in {len(set(slots.values()))} slots"
     )
   snapshot_scopes = snapshot_lifetime_scopes(kernel, context.environment.operations) if snapshots else {}
+  referenced = referenced_storage(kernel.body, context.environment.operations)
   plan = StoragePlan(
     MappingProxyType(scopes),
     MappingProxyType(slots),
     tuple(intervals),
     MappingProxyType(snapshot_scopes),
-    referenced_storage(kernel.body, context.environment.operations),
+    referenced,
   )
   return replace(prepared, storage=plan)

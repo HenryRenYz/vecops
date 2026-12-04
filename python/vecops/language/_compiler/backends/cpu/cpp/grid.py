@@ -5,54 +5,142 @@
 from dataclasses import replace
 
 from .... import ir as I
-from ....ir.traversal import values, walk
-from ....operations import Trait
+from ..grid import constant_program_count
 
 
 class GridEmitter:
-  def grid_guard(self, statement):
-    plan = self.prepared.grids[id(statement)]
-    if not plan.safe or statement.parallel == "serial":
-      return "false"
-    guards = []
-    for guard in plan.guards:
-      arguments = [self.scalar_inline(guard.base), self.scalar_inline(guard.width), str(guard.factor)]
-      if guard.programs is not None:
-        arguments += [self.scalar_inline(guard.programs), self.scalar_inline(guard.extent), str(guard.clipped).lower()]
-      guards.append(f"vecops_dsl::grid_axis_safe({','.join(arguments)})")
-    for storage in sorted(plan.writes):
-      root = self.storage_views[storage]
-      shape = ", ".join(self.scalar(v) for v in root.shape)
-      strides = ", ".join(self.scalar(v) for v in root.strides)
-      guards.append(f"vecops_dsl::grid_layout_safe<{len(root.shape)}>({{{shape}}}, {{{strides}}})")
-      for other in sorted((plan.reads | plan.writes) - {storage}):
-        guards.append(f"!({self.overlap(root, self.storage_views[other])})")
-    return " && ".join(dict.fromkeys(guards)) or "true"
+  def grid_serial_only(self, statement):
+    return I.constant(statement.workers) == 1 or constant_program_count(statement) in (0, 1)
+
+  def grid_alias_checks(self, grids, active=None):
+    """Compute invocation-invariant root facts used by task-local memory operations."""
+    plans = [self.prepared.grids[id(statement)] for statement in grids]
+    external = self.ir.parameters.keys() & self.storage_views.keys()
+    reads = external.intersection(set().union(*(plan.reads for plan in plans)))
+    writes = external.intersection(set().union(*(plan.writes for plan in plans)))
+    pairs = {tuple(sorted((writer, other))) for writer in writes for other in reads | writes if writer != other}
+    checks = {}
+    for pair in sorted(pairs):
+      roots = tuple(self.storage_views[name] for name in pair)
+      flag = self.unique("grid_disjoint")
+      test = self.try_disjoint_roots(*roots)
+      if active is not None:
+        test = f"({active}) && {test}"
+      self.line(f"[[maybe_unused]] const bool {flag} = {test};")
+      checks[pair] = (roots, flag)
+    return checks
 
   def grid_metadata(self, statement):
-    shape = ", ".join(self.scalar(v) for v in statement.extents)
-    count, workers = self.unique("programs"), self.unique("workers")
-    self.line(f"const auto {count}=vecops_dsl::grid_count({{{shape}}});")
+    extents = []
+    for value in statement.extents:
+      size = I.constant(value)
+      if type(size) is int:
+        extents.append(str(size))
+      else:
+        name = self.unique("grid_extent")
+        self.line(f"const auto {name}={self.scalar(value)};")
+        extents.append(name)
+    count = constant_program_count(statement)
+    if count is None:
+      count = self.unique("programs")
+      self.line(f"const auto {count}=vecops_dsl::grid_count({{{', '.join(extents)}}});")
+    else:
+      count = str(count)
+    cap = self.scalar(statement.workers)
+    if self.grid_serial_only(statement):
+      if I.constant(statement.workers) is None:
+        self.line(f"(void)vecops_dsl::grid_worker_limit({cap});")
+      return count, f"({count}>0)", extents
+    workers = self.unique("workers")
+    self.line(f"const auto {workers}=vecops_dsl::grid_workers({count}, dsl_grid_capacity, {cap});")
+    return count, workers, extents
+
+  def bind_grid_program(self, statement):
     plan = self.prepared.grids[id(statement)]
-    overhead = self.environment.costs.policy("grid_worker_cycles", 2000)
-    self.line(
-      f"const auto {workers}=vecops::execution::grid_workers_available(dsl_grid_capacity,dsl_grid_requested,{count},"
-      f"static_cast<double>({self.scalar_inline(plan.cycles)}),{overhead});"
-    )
-    return count, workers
+    if plan.program_batch != 1 or plan.alias_version_budget or self.grid_serial_only(statement):
+      return None
+    # The program and its workspace sites do not depend on how the caller
+    # got its coordinates. Give both dispatch paths the same body and slots.
+    name, worker = self.unique("grid_body"), self.unique("worker")
+    parameters = ", ".join(f"vecops::nint_t {v}" for v in (worker, *statement.targets))
+    # A prior phase can publish a scalar after this declaration.
+    self.opening(f"const auto {name}=[&]({parameters})")
+    old = self.buffer_declarations
+    self.buffer_declarations = {}
+    insertion = len(self.lines)
+    self.emit_program_body(statement, worker)
+    self.worker_buffers(insertion)
+    self.buffer_declarations = old
+    self.close()
+    self.lines[-1] += ";"
+    return name
 
-  def ordered_grid(self, statement):
-    for name, extent in zip(statement.targets, statement.extents):
-      self.opening(f"for (vecops::nint_t {name}=0; {name}<({self.scalar_inline(extent)}); ++{name})")
-    self.parallel_depth += 1
-    self.block(statement.body)
-    self.parallel_depth -= 1
-    for _ in statement.targets:
+  def emit_serial_grid(self, statement, count, extents, body=None):
+    """Use the same serial repetition and scope as an ordinary T.serial."""
+    if count == "0":
+      return
+    if body is None:
+      old = self.buffer_declarations
+      self.buffer_declarations = {}
+      insertion = len(self.lines)
+    # A one-program Cartesian domain has all-zero coordinates.
+    if count == "1":
+      self.opening("/* single grid program */")
+      for name in statement.targets:
+        self.line(f"[[maybe_unused]] constexpr vecops::nint_t {name}=0;")
+    else:
+      for name, limit in zip(statement.targets, extents, strict=True):
+        self.serial_loop_header(name, "0", limit, "1")
+    self.trace_grid_program()
+    if body is None:
+      with self.worker_workspace_scope(statement, "0"):
+        self.serial_block(statement.body)
+    else:
+      self.line(f"{body}(0, {', '.join(statement.targets)});")
+    for _ in range(1 if count == "1" else len(extents)):
       self.close()
+    if body is None:
+      # Parallel emission of the same IR must bind its own replica. In
+      # particular, a serial alternative inside a team cannot publish the
+      # lane-zero scratch binding into every lane's lexical scope.
+      self.worker_buffers(insertion)
+      self.buffer_declarations = old
 
-  def grid_program(self, statement, program):
+  def grid_dispatch_count(self, count, workers, batch):
+    if batch == 1:
+      return count
+    dispatch = self.unique("dispatch_programs")
+    # Preserve one unit of work per active lane when grouping rows.
+    self.line(f"const auto {dispatch}={count}/{batch}>={workers} ? {count}/{batch} : {count};")
+    return dispatch
+
+  def grouped_grid_program(self, statement, program, worker, batch, count, dispatch, body):
+    if batch == 1:
+      self.grid_program(statement, program, worker, body)
+      return
+    self.opening(f"if ({dispatch} != {count})")
+    row = self.unique("row_in_program")
+    # Force a bounded group of independent rows into one scheduling unit.
+    # The planner proved the domain is an exact multiple of the group size.
+    self.line("#if defined(__clang__)")
+    self.line("#pragma clang loop unroll(full)")
+    self.line("#elif defined(__GNUC__)")
+    self.line(f"#pragma GCC unroll {batch}")
+    self.line("#endif")
+    self.opening(f"for (vecops::nint_t {row}=0; {row}<{batch}; ++{row})")
+    self.grid_program(statement, f"{program} * {batch} + {row}", worker, body)
+    self.close()
+    self.close()
+    self.opening("else")
+    self.grid_program(statement, program, worker, body)
+    self.close()
+
+  def trace_grid_program(self):
     if self.vector_ir.manager.options.get("debug_timeline", False):
       self.line(f'vecops_dsl::TraceScope {self.unique("program_trace")}(dsl_allocation_observer,"grid-program");')
+
+  def grid_program(self, statement, program, worker, body):
+    self.trace_grid_program()
     remainder = program
     for axis in reversed(range(len(statement.targets))):
       extent = self.scalar_inline(statement.extents[axis])
@@ -60,12 +148,54 @@ class GridEmitter:
       coordinate = remainder if axis == 0 else f"({remainder}) % ({extent})"
       self.line(f"const vecops::nint_t {name}=({coordinate});")
       remainder = f"(({remainder}) / ({extent}))"
+    if body is None:
+      self.emit_program_body(statement, worker)
+    else:
+      self.line(f"{body}({worker}, {', '.join(statement.targets)});")
+
+  def emit_program_body(self, statement, worker):
     self.parallel_depth += 1
-    previous_proof = self.verified_grid
-    self.verified_grid = self.prepared.grids[id(statement)]
-    self.block(statement.body)
-    self.verified_grid = previous_proof
-    self.parallel_depth -= 1
+    try:
+      with self.worker_workspace_scope(statement, worker):
+        self.block(statement.body)
+    finally:
+      self.parallel_depth -= 1
+
+  def emit_grid_programs(self, statement, count, workers, worker, cursor, body=None):
+    plan = self.prepared.grids[id(statement)]
+    dispatch = self.grid_dispatch_count(count, workers, plan.program_batch)
+
+    def programs():
+      program = self.unique("program")
+      dynamic = "true" if statement.schedule == "dynamic" else "false"
+      self.opening(
+        f"vecops::execution::grid_programs({dispatch},{worker},{workers},"
+        f"{dynamic},{statement.chunk},{cursor},[{self.value_capture(statement)}]"
+        f"(vecops::nint_t {program}) VECOPS_INLINE_LAMBDA"
+      )
+      self.grouped_grid_program(statement, program, worker, plan.program_batch, count, dispatch, body)
+      self.indent -= 1
+      self.line("});")
+
+    checked = {
+      pair: check for pair, check in self.grid_root_aliases.items()
+      if any(a in plan.writes and b in plan.reads | plan.writes for a, b in (pair, pair[::-1]))
+    }
+    if 0 < len(checked) <= plan.alias_version_budget:
+      previous = getattr(self, "disjoint_roots", {})
+      condition = " && ".join(flag for _, flag in checked.values())
+      self.opening(f"if ({condition}) /* disjoint task-local memory path */")
+      self.disjoint_roots = {**previous, **{pair: roots for pair, (roots, _) in checked.items()}}
+      try:
+        programs()
+      finally:
+        self.disjoint_roots = previous
+      self.close()
+      self.opening("else /* preserve task-local overlapping reads */")
+      programs()
+      self.close()
+    else:
+      programs()
 
   def worker_buffers(self, insertion):
     # Hoisted allocations belong to this worker callback, never its parent
@@ -73,85 +203,78 @@ class GridEmitter:
     declarations = list(self.buffer_declarations.values())
     self.lines[insertion:insertion] = ["  " * self.indent + line.strip() for line in declarations]
 
-  def private_materializations(self, bodies):
-    produced = {
-      id(e.args[0])
-      for body in bodies
-      for root in values(body)
-      for e in walk(root)
-      if self.environment.operations.has(e, Trait.SCALAR_REDUCTION)
-    }
-    from ..capabilities import CPP_TYPES
-
-    for identity, view in self.ir.materializations.items():
-      if identity in produced and identity not in self.materialized:
-        self.line(f"vecops_dsl::Buffer<{CPP_TYPES[view.dtype]}> {view.storage}; /* worker-private reuse */")
-
-  def emit_grid(self, statement):
+  def emit_grid(self, statement, metadata=None, body=None):
     self.protect_region(statement.body, {})
-    if self.parallel_depth or statement.parallel == "serial" or not self.prepared.grids[id(statement)].safe:
-      self.ordered_grid(statement)
+    count, workers, extents = self.grid_metadata(statement) if metadata is None else metadata
+    if self.grid_serial_only(statement):
+      self.emit_serial_grid(statement, count, extents)
       return
-    count, workers = self.grid_metadata(statement)
-    guard = self.grid_guard(statement)
-    self.opening(f"if ({count}>0 && ({guard})) /* verified grid ownership */")
-    program, lane, cursor = self.unique("program"), self.unique("lane"), self.unique("cursor")
+    old_aliases = self.grid_root_aliases
+    if metadata is None and not old_aliases:
+      self.grid_root_aliases = self.grid_alias_checks((statement,), f"{count}>0")
+    if metadata is None:
+      body = self.bind_grid_program(statement)
+    self.opening(f"if ({workers}==1)")
+    self.emit_serial_grid(statement, count, extents, body)
+    self.close()
+    self.opening(f"else if ({workers}>1)")
+    lane, cursor = self.unique("lane"), self.unique("cursor")
     self.line(f"std::atomic<vecops::nint_t> {cursor}{{0}};")
     self.opening(
       f"vecops::execution::grid_lanes(dsl_grid_pool,{workers},"
-      f"[&](vecops::execution::ParallelContext {lane}) VECOPS_INLINE_LAMBDA"
+      f"[{self.value_capture(statement)}](vecops::execution::ParallelContext {lane}) VECOPS_INLINE_LAMBDA"
     )
     old = self.buffer_declarations
     self.buffer_declarations = {}
     insertion = len(self.lines)
-    self.private_materializations((statement.body,))
-    self.opening(
-      f"vecops::execution::grid_programs({count},{lane}.thread_id,{lane}.num_threads,"
-      f"{'true' if statement.schedule == 'dynamic' else 'false'},{statement.chunk},{cursor},"
-      f"[&](vecops::nint_t {program}) VECOPS_INLINE_LAMBDA"
-    )
-    self.grid_program(statement, program)
+    self.emit_grid_programs(statement, count, f"{lane}.num_threads", f"{lane}.thread_id", cursor, body)
     self.worker_buffers(insertion)
-    self.indent -= 1
-    self.line("});")
     self.buffer_declarations = old
     self.indent -= 1
     self.line("});")
     self.close()
-    self.opening("else /* alias/layout guard retains ordered execution */")
-    if statement.parallel == "require":
-      self.line(f'if ({count}>0) throw std::invalid_argument("required parallel grid failed its alias/layout guard");')
-    self.ordered_grid(statement)
-    self.close()
+    self.grid_root_aliases = old_aliases
 
   def grid_region(self, phases):
     grids = [p for p in phases if isinstance(p, I.Grid)]
-    if len(grids) < 2 or self.parallel_depth:
+    if len(grids) < 2:
       for phase in phases:
         self.emit_grid(phase)
       return
+    if all(self.grid_serial_only(grid) for grid in grids):
+      for phase in phases:
+        if isinstance(phase, I.Grid):
+          self.emit_grid(phase)
+        else:
+          self.block(I.Block([phase]))
+      return
     names = {id(grid): self.grid_metadata(grid) for grid in grids}
-    guards = " && ".join(f"({self.grid_guard(g)})" for g in grids)
-    maximum = "std::max<vecops::nint_t>({" + ",".join(names[id(g)][1] for g in grids) + "})"
+    maximum = self.unique("region_workers")
+    self.line(f"const auto {maximum}=std::max<vecops::nint_t>({{{','.join(names[id(g)][1] for g in grids)}}});")
     team = self.unique("team")
     for phase in phases:
       if isinstance(phase, I.Assign) and phase.declare:
         from ..capabilities import CPP_TYPES
 
         self.line(f"{CPP_TYPES[phase.value.type.dtype]} {phase.target}{{}};")
-    self.opening(f"if (({guards}) && vecops::execution::supports_grid_team(dsl_grid_pool)) /* shared grid team */")
+    old_aliases = self.grid_root_aliases
+    self.grid_root_aliases = self.grid_alias_checks(grids, f"{maximum}>0")
+    bodies = {id(grid): self.bind_grid_program(grid) for grid in grids}
+    self.opening(
+      f"if ({maximum}>1 && vecops::execution::supports_grid_team(dsl_grid_pool)) /* shared grid team */"
+    )
     cursors = {}
     for grid in grids:
       cursor = self.unique("cursor")
       self.line(f"std::atomic<vecops::nint_t> {cursor}{{0}};")
       cursors[id(grid)] = cursor
     self.opening(
-      f"vecops::execution::grid_team(dsl_grid_pool,{maximum},[&](vecops::execution::GridTeam {team}) VECOPS_INLINE_LAMBDA"
+      f"vecops::execution::grid_team(dsl_grid_pool,{maximum},[{self.value_capture(*grids)}]"
+      f"(vecops::execution::GridTeam {team}) VECOPS_INLINE_LAMBDA"
     )
     old = self.buffer_declarations
     self.buffer_declarations = {}
     insertion = len(self.lines)
-    self.private_materializations(tuple(g.body for g in grids))
     pending_read, pending_write = set(), set()
     for phase in phases:
       if isinstance(phase, I.Assign):
@@ -168,7 +291,16 @@ class GridEmitter:
       for writer, others in ((pending_write, plan.reads | plan.writes), (plan.writes, pending_read)):
         for a in sorted(writer):
           for b in sorted(others):
-            hazards.append("true" if a == b else self.overlap(self.storage_views[a], self.storage_views[b]))
+            if a == b or a not in self.storage_views or b not in self.storage_views:
+              hazards.append("true")
+            else:
+              pair = tuple(sorted((a, b)))
+              check = self.grid_root_aliases.get(pair)
+              # Unknown spans conservatively synchronize the entire phase.
+              if check is None:
+                hazards.append(f"!({self.try_disjoint_roots(self.storage_views[a], self.storage_views[b])})")
+              else:
+                hazards.append(f"!{check[1]}")
       if "true" in hazards:
         self.line(f"{team}.barrier(); /* RAW/WAR/WAW phase edge */")
         # A definite barrier completes every earlier phase. Keeping their
@@ -177,16 +309,20 @@ class GridEmitter:
         pending_write.clear()
       elif hazards:
         self.line(f"if ({' || '.join(dict.fromkeys(hazards))}) {team}.barrier(); /* RAW/WAR/WAW phase edge */")
-      count = names[id(phase)][0]
-      program = self.unique("program")
-      self.opening(
-        f"vecops::execution::grid_programs({count},{team}.worker_id(),{team}.worker_count(),"
-        f"{'true' if phase.schedule == 'dynamic' else 'false'},{phase.chunk},{cursors[id(phase)]},"
-        f"[&](vecops::nint_t {program}) VECOPS_INLINE_LAMBDA"
-      )
-      self.grid_program(phase, program)
-      self.indent -= 1
-      self.line("});")
+      count, workers, extents = names[id(phase)]
+      lane = f"{team}.worker_id()"
+      self.opening(f"if ({workers}==1 && {lane}==0)")
+      # Alias caches are not invocation-local inside a shared team callback.
+      self.parallel_depth += 1
+      try:
+        self.emit_serial_grid(phase, count, extents, bodies[id(phase)])
+      finally:
+        self.parallel_depth -= 1
+      self.close()
+      if not self.grid_serial_only(phase):
+        self.opening(f"else if ({workers}>1 && {lane}<{workers})")
+        self.emit_grid_programs(phase, count, workers, lane, cursors[id(phase)], bodies[id(phase)])
+        self.close()
       pending_read.update(plan.reads)
       pending_write.update(plan.writes)
     self.worker_buffers(insertion)
@@ -194,10 +330,11 @@ class GridEmitter:
     self.indent -= 1
     self.line("});")
     self.close()
-    self.opening("else /* logical-task-only executor or unsafe region */")
+    self.opening("else /* logical-task-only executor */")
     for phase in phases:
       if isinstance(phase, I.Grid):
-        self.emit_grid(phase)
+        self.emit_grid(phase, names[id(phase)], bodies[id(phase)])
       else:
         self.block(I.Block([replace(phase, declare=False)]))
     self.close()
+    self.grid_root_aliases = old_aliases

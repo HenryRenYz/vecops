@@ -29,7 +29,9 @@ def validate_p2p_leases(execution, phases, outputs):
   # Side effects stay in the native replay even when the graph has no outputs.
   # Cross-graph ordering (post, consume, and completion) is checked by the
   # communicator's generation and lease state on every invocation.
-  events = iter(execution.events)
+  # FakeTensor records device/layout/dtype observation as dispatcher events.
+  # They do not access payload bytes and are absent from the replay tape.
+  events = (event for event in execution.events if not event.attributes.get('metadata_query'))
   first = next(events)
   sequence = tuple(args[1] for args in phases.values())
   if sequence not in ((_Phase.acquire, _Phase.send), (_Phase.recv_ready, _Phase.recv_retire),

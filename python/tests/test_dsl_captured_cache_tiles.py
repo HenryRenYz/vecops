@@ -16,11 +16,11 @@ def test_library_matmul_accepts_captured_python_cache_tile(axis):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, K), dtype=T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((A, B), C, BM=BM, BN=BN, BK=BK, implementation="sme")
+    T.store(C, T.matmul(A, B, BM=BM, BN=BN, BK=BK, implementation="sme"))
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   assert "dsl_recipe_dot_" in source
@@ -33,13 +33,15 @@ def test_cache_tiles_from_captured_tuple_and_helper_default_are_constants():
 
   @T.func
   def multiply(a, b, c, block_m=32):
-    return T.library.matmul((a, b), c, BM=block_m, BN=blocks[1], BK=blocks[2])
+    matrix_result = T.matmul(a, b, BM=block_m, BN=blocks[1], BK=blocks[2])
+    T.store(c, matrix_result)
+    return matrix_result
 
   @T.template
   def kernel(
-    A: T.Tensor((4, 4), dtype="float32"),
-    B: T.Tensor((4, 4), dtype="float32"),
-    C: T.Tensor((4, 4), dtype="float32", access="output"),
+    A: T.Tensor((4, 4), dtype=T.float32),
+    B: T.Tensor((4, 4), dtype=T.float32),
+    C: T.Tensor((4, 4), dtype=T.float32, access="output"),
   ):
     multiply(A, B, C)
 
@@ -58,11 +60,11 @@ def test_cache_tiles_from_captured_tuple_and_helper_default_are_constants():
 def test_captured_cache_tile_retains_positive_integer_validation(block):
   @T.template
   def kernel(
-    A: T.Tensor((4, 4), dtype="float32"),
-    B: T.Tensor((4, 4), dtype="float32"),
-    C: T.Tensor((4, 4), dtype="float32", access="output"),
+    A: T.Tensor((4, 4), dtype=T.float32),
+    B: T.Tensor((4, 4), dtype=T.float32),
+    C: T.Tensor((4, 4), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((A, B), C, BM=block)
+    T.store(C, T.matmul(A, B, BM=block))
 
   with pytest.raises(TypeError, match="BM must be None or a positive constant"):
     lower(kernel.ir)

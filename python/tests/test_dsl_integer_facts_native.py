@@ -10,7 +10,7 @@ from dsl_test_utils import make_compiler
 
 def test_native_unsigned_comparison_retains_cpp_usual_conversions(tmp_path):
   @T.template
-  def program(u: T.uint64, C: T.Tensor((2,), dtype="int64", access="output")):
+  def program(u: T.uint64, C: T.Tensor((2,), dtype=T.int64, access="output")):
     if u >= -1:
       T.store(C[0], 1)
     else:
@@ -36,7 +36,7 @@ def test_native_auto_local_keeps_wider_cpp_addition(tmp_path, dtype):
   upper = int(limits.max)
 
   @T.template
-  def program(x: scalar, C: T.Tensor((1,), dtype="int64", access="output")):
+  def program(x: scalar, C: T.Tensor((1,), dtype=T.int64, access="output")):
     y = x + 1
     if y <= upper:
       T.store(C[0], 1)
@@ -53,7 +53,7 @@ def test_native_auto_local_keeps_wider_cpp_addition(tmp_path, dtype):
 
 def test_native_unsigned_auto_local_keeps_defined_cpp_wraparound(tmp_path):
   @T.template
-  def program(x: T.uint64, C: T.Tensor((1,), dtype="int64", access="output")):
+  def program(x: T.uint64, C: T.Tensor((1,), dtype=T.int64, access="output")):
     y = x + 1
     if y <= 0:
       T.store(C[0], 1)

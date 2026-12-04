@@ -71,9 +71,6 @@ TEST(GridTest, DynamicChunksAndStaticTailsCoverEveryProgram) {
         EXPECT_EQ(visited, 1);
     }
   }
-  EXPECT_EQ(execution::grid_workers(pool, 4, 0, 1000, 100), 0);
-  EXPECT_EQ(execution::grid_workers(pool, 4, 3, 1, 1000), 1);
-  EXPECT_EQ(execution::grid_workers(pool, 2, 100, 1000, 100), 2);
 }
 
 struct RecordingThreadPool {
@@ -150,7 +147,6 @@ TEST(GridTest, NestedLegacyProviderLimitsSelectionToOneWorker) {
   pool.struct_size = offsetof(VecopsThreadPoolV1, team_executor);
   pool.in_parallel_region = [](void*) -> std::uint32_t { return 1; };
   EXPECT_EQ(execution::grid_capacity(&pool), 1);
-  EXPECT_EQ(execution::grid_workers(&pool, 16, 1000, 10000, 100), 1);
   execution::grid_tasks(&pool, 37, 1, true, 4, [](nint_t) {});
   EXPECT_EQ(recording.calls, 0);
 }

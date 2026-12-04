@@ -27,7 +27,7 @@ def metadata_template(*, grid=False, scratch=False, outlined=False):
     repeat: int,
   ):
     if grid:
-      for index in T.grid(N, parallel="require"):
+      for index in T.grid(N):
         C[index] = T.load(A[index]) + 1
     else:
       offset = 0
@@ -35,7 +35,7 @@ def metadata_template(*, grid=False, scratch=False, outlined=False):
         if outlined:
           offset = private_copy(A, C, offset)
         elif scratch:
-          temporary = T.alloc((N + iteration,), dtype=T.float32)
+          temporary = T.alloc((N + T.min(iteration, 16),), dtype=T.float32)
           T.store(temporary[:N], T.load(A))
           T.store(temporary[0:1], offset)
           T.store(C, T.load(temporary[:N]))
@@ -55,17 +55,20 @@ def snapshot_map(source):
 @pytest.mark.parametrize("target", ("SVE", "AVX512"))
 @pytest.mark.parametrize("grid", (False, True))
 def test_entry_parameter_metadata_reads_once_and_uses_only_exact_raw_mapping(target, grid):
-  source = CPUBackend().lower(metadata_template(grid=grid).ir, (), target=target).source
+  artifact = CPUBackend().lower(metadata_template(grid=grid).ir, (), target=target)
+  source = artifact.source
   snapshots = snapshot_map(source)
+  captured = {name for plan in artifact.backend_ir.private_captures.values() for name in plan.pointers}
   assert set(snapshots.values()) == {
     *(
       f"static_cast<std::int64_t>({name}.template {operation}<0>())"
       for name in ("A", "C")
       for operation in ("size", "stride")
     ),
+    *(f"{name}.data()" for name in captured),
   }
-  assert "parameter_A_data" not in source and "parameter_C_data" not in source
-  assert all(source.count(expression) == 1 for expression in snapshots.values())
+  execute = source[source.index("void __kernel__") :]
+  assert all(execute.count(expression) == 1 for expression in snapshots.values())
   # Runtime scalar arguments and induction/carried locals are not tensor
   # descriptor metadata. Their evaluation must remain in the loop domain.
   assert not any("repeat" in expression or "offset" in expression for expression in snapshots.values())
@@ -79,14 +82,14 @@ def test_entry_parameter_metadata_reads_once_and_uses_only_exact_raw_mapping(tar
     assert re.search(r"dsl_f_offset_\d+ =", loop)
 
 
-def test_resizable_scratch_keeps_live_pointer_and_dynamic_extent_reads():
+def test_bounded_scratch_keeps_dynamic_logical_extent_reads():
   source = CPUBackend().lower(metadata_template(scratch=True).ir, (), target="SVE").source
   snapshots = snapshot_map(source)
   assert all(re.search(r"\b(?:A|C)\.", expression) for expression in snapshots.values())
-  storage = re.search(r"vecops_dsl::Buffer<float> (dsl_f_\w+);", source).group(1)
+  storage = re.search(r"auto (dsl_f_\w+) = vecops_dsl::scratch<float>", source).group(1)
   assert f"{storage}.data()" in source
   loop = source[source.index("for (vecops::nint_t") :]
-  assert f"{storage}.resize(" in loop
+  assert f"{storage}.require(" in loop
   assert "dsl_f_iteration_" in loop
   assert "invocation-invariant" in source
 

@@ -19,8 +19,8 @@ def declaration(narrow):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "float32"),
-    B: T.Tensor((capacity,), dtype="float32", access="output"),
+    A: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.float32),
+    B: T.Tensor((capacity,), dtype=T.float32, access="output"),
   ):
     assert B.shape[0] >= m * n, "output prefix too small"
     prefix = B[: m * n]
@@ -33,7 +33,7 @@ def declaration(narrow):
       for row in T.serial(m):
         T.store(matrix[row, :], T.load(A[row, :]))
     else:
-      staged = T.alloc((m, n), dtype="float32")
+      staged = T.alloc((m, n), dtype=T.float32)
       T.store(staged, T.load(A))
       T.store(T.reshape(prefix, (m, n)), T.load(staged))
 
@@ -56,7 +56,7 @@ def guard_body(source):
 def test_checked_reshape_guard_covers_only_its_actual_source_span(target, narrow):
   artifact = CPUBackend().lower(declaration(narrow).ir, (), target=target)
   body = guard_body(artifact.source)
-  assert ("vecops_dsl::Buffer<float>" in body) == narrow
+  assert ("vecops_dsl::scratch<float>" in body) == narrow
 
 
 @pytest.mark.parametrize("narrow", (False, True))
@@ -96,7 +96,7 @@ def view(storage, dtype, count, offset=0, *, origin=None):
     region = I.ViewRegion(
       (lit(16),), (lit(1),), (lit(offset - origin),), (lit(count),), (1,), (0,), (False,), root_offset=lit(origin)
     )
-  return I.View(storage, dtype, (lit(count),), (lit(1),), lit(offset), region=region)
+  return I.View(storage, T.DType(dtype), (lit(count),), (lit(1),), lit(offset), region=region)
 
 
 def emitter(a, b):
@@ -141,24 +141,24 @@ def test_span_metadata_can_expand_immutable_capture_definitions():
   e.ir = SimpleNamespace(bindings={}, parameters={})
   e.environment = SimpleNamespace(operations=current())
   e.prepared = SimpleNamespace(
-    immutable_geometry={"n": I.literal(16), "captured": I.Expr(I.ScalarType("int64"), "local", data="n")}
+    immutable_geometry={"n": I.literal(16), "captured": I.Expr(I.ScalarType(T.int64), "local", data="n")}
   )
   own = I.View(
-    "A", "float32", (I.Expr(I.ScalarType("int64"), "frozen", data="captured"),), (I.literal(1),), I.literal(0)
+    "A", T.float32, (I.Expr(I.ScalarType(T.int64), "frozen", data="captured"),), (I.literal(1),), I.literal(0)
   )
   assert e.disjoint_proven(own, b)
 
 
 def test_captures_of_mutable_coordinates_do_not_cover_guarded_spans():
-  count = I.Expr(I.ScalarType("int64"), "local", data="n")
-  a = I.View("A", "float32", (count,), (I.literal(1),), I.literal(0))
+  count = I.Expr(I.ScalarType(T.int64), "local", data="n")
+  a = I.View("A", T.float32, (count,), (I.literal(1),), I.literal(0))
   b = view("B", "float32", 16)
   e = emitter(a, b)
   e.ir = SimpleNamespace(bindings={}, parameters={})
   e.environment = SimpleNamespace(operations=current())
   e.prepared = SimpleNamespace(immutable_geometry={"captured": count})
   own = I.View(
-    "A", "float32", (I.Expr(I.ScalarType("int64"), "frozen", data="captured"),), (I.literal(1),), I.literal(0)
+    "A", T.float32, (I.Expr(I.ScalarType(T.int64), "frozen", data="captured"),), (I.literal(1),), I.literal(0)
   )
   assert not e.disjoint_proven(own, b)
   assert not e.disjoint_proven(a, b)
@@ -167,15 +167,15 @@ def test_captures_of_mutable_coordinates_do_not_cover_guarded_spans():
 @pytest.mark.parametrize("stride", [-1, 0, 1, 3])
 def test_guarded_static_abi_roots_match_descriptor_metadata_on_both_roles(stride):
   def root(name):
-    return I.View(name, "float32", (I.literal(16),), (I.literal(stride),), I.literal(0))
+    return I.View(name, T.float32, (I.literal(16),), (I.literal(stride),), I.literal(0))
 
   def descriptor(name):
-    return I.View(name, "float32", (I.Expr(I.ScalarType("int64"), "raw", data=f"{name}.size(0)"),),
-                  (I.Expr(I.ScalarType("int64"), "raw", data=f"{name}.stride(0)"),), I.literal(0))
+    return I.View(name, T.float32, (I.Expr(I.ScalarType(T.int64), "raw", data=f"{name}.size(0)"),),
+                  (I.Expr(I.ScalarType(T.int64), "raw", data=f"{name}.stride(0)"),), I.literal(0))
 
   a, b = root("A"), root("B")
   e = emitter(a, b)
-  e.ir = I.KernelIR(I.Block([]), {name: T.Tensor((16,), (stride,), "float32") for name in ("A", "B")}, {})
+  e.ir = I.KernelIR(I.Block([]), {name: T.Tensor((16,), (stride,), T.float32) for name in ("A", "B")}, {})
   assert e.disjoint_proven(descriptor("A"), descriptor("B"))
   assert e.disjoint_proven(descriptor("B"), descriptor("A"))
   # Matching parameter names cannot widen a proof for a shorter guarded view.
@@ -186,7 +186,7 @@ def test_guarded_static_abi_roots_match_descriptor_metadata_on_both_roles(stride
 def test_observed_dynamic_descriptor_does_not_match_a_static_guard():
   a, b = view("A", "float32", 16), view("B", "float32", 16)
   e = emitter(a, b)
-  e.ir = I.KernelIR(I.Block([]), {"A": T.Tensor((T.Dynamic(observed=16),), dtype="float32")}, {})
-  own = I.View("A", "float32", (I.Expr(I.ScalarType("int64"), "raw", data="A.size(0)"),),
+  e.ir = I.KernelIR(I.Block([]), {"A": T.Tensor((T.Dynamic(observed=16),), dtype=T.float32)}, {})
+  own = I.View("A", T.float32, (I.Expr(I.ScalarType(T.int64), "raw", data="A.size(0)"),),
                (I.literal(1),), I.literal(0))
   assert not e.disjoint_proven(own, b)

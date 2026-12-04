@@ -12,63 +12,6 @@ namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] torch_bridge {
 
 namespace {
-struct BoundPublication;
-std::unordered_map<int64_t,std::weak_ptr<BoundPublication>> publication_bindings;
-std::atomic<int64_t> next_publication_id{-1};
-
-struct BoundPublication {
-  const int64_t id=next_publication_id.fetch_sub(1,std::memory_order_relaxed);
-  std::shared_ptr<Prepared> tensors;
-  std::shared_ptr<Queue> queue;
-  std::unique_ptr<vc::Plan::Deferred> operation;
-  std::atomic_flag busy=ATOMIC_FLAG_INIT;
-
-  BoundPublication(std::shared_ptr<Prepared> prepared,std::shared_ptr<Queue> owner,
-      std::shared_ptr<vc::CollectiveWorkspace> workspace,size_t site,uint64_t logical_site)
-      :tensors(std::move(prepared)),queue(std::move(owner)),
-       operation(tensors->plan->prepare_deferred(std::move(workspace),site,logical_site)) {}
-  ~BoundPublication() {
-    std::lock_guard lock(registry_mutex);
-    publication_bindings.erase(id);
-  }
-
-  template<class Body> void on_team(Body body) {
-    const auto* pool=tensors->plan->thread_pool();
-    char buffer[512]{};
-    VecopsError error{sizeof(VecopsError),0,buffer,sizeof(buffer),0};
-    const auto workers=std::min(tensors->plan->workers(),pool->max_parallelism(pool->context));
-    const auto status=pool->team_executor->run(pool->context,workers,&body,
-        [](void* opaque,const VecopsTeamContextV1* team){(*static_cast<Body*>(opaque))(*team);},&error);
-    TORCH_CHECK(status==VECOPS_STATUS_OK,"collective publication team: ",buffer);
-  }
-
-  void wait() {
-    if(tensors->specification.operation==vc::Operation::AllToAll) {
-      on_team([&](const auto& team){operation->wait_on_team(team);});
-    } else {
-      // The AllGather start already joined all copies except SDMA. The
-      // caller can retire the receipt without waking another compute team.
-      VecopsTeamContextV1 caller{sizeof(VecopsTeamContextV1),0,1,nullptr,nullptr};
-      operation->wait_on_team(caller);
-    }
-  }
-};
-
-struct PublicationTicket {
-  explicit PublicationTicket(std::shared_ptr<BoundPublication> value)
-      :binding(std::move(value)) {
-    TORCH_CHECK(!binding->busy.test_and_set(std::memory_order_acquire),
-                "overlapping replay of one collective publication");
-  }
-  ~PublicationTicket(){if(pending){binding->operation->cancel();retire();}}
-  void retire() noexcept {
-    pending=false;
-    binding->busy.clear(std::memory_order_release);
-  }
-  std::shared_ptr<BoundPublication> binding;
-  bool pending=true;
-};
-void destroy_publication_ticket(void* arg){delete static_cast<PublicationTicket*>(arg);}
 struct DistributedTicket {
   std::shared_ptr<Prepared> plan;
   std::vector<at::Tensor> outputs;
@@ -79,7 +22,6 @@ struct DistributedTicket {
       : plan(std::move(prepared)), outputs(out.vec()), inputs(in.vec()) {
     auto queue=plan->queue.lock();
     TORCH_CHECK(queue,"expired graph transfer queue");
-    check_prepared_owner(*plan,*queue);
     queue->drain();
     std::lock_guard lock(plan->mutex);
     plan->bind_tensors(outputs, inputs);
@@ -107,82 +49,35 @@ void destroy_distributed_ticket(void* arg) {delete static_cast<DistributedTicket
 
 } // namespace
 
-bool qualifies_deferred(int64_t id) {
+at::Tensor start_publication(at::TensorList outputs,at::TensorList inputs,int64_t id) {
   std::shared_ptr<Prepared> plan;
   {
     std::lock_guard lock(registry_mutex);
     if(auto it=registry.find(id);it!=registry.end())plan=it->second.lock();
   }
-  return plan && plan->specification.operation!=vc::Operation::SumFloat32 &&
-      (plan->distributed || plan->plan->qualifies_deferred_publication());
-}
-
-at::Tensor start_publication(at::TensorList outputs,at::TensorList inputs,int64_t id) {
-  if (id >= 0) {
-    std::shared_ptr<Prepared> plan;
-    {
-      std::lock_guard lock(registry_mutex);
-      if(auto it=registry.find(id);it!=registry.end())plan=it->second.lock();
-    }
-    TORCH_CHECK(plan, "expired collective publication plan");
-    TORCH_CHECK(plan->specification.operation!=vc::Operation::SumFloat32,
-                "reduction does not use a publication ticket");
-    if (plan->distributed) {
-      auto ticket = std::make_unique<DistributedTicket>(plan,outputs,inputs);
-      auto* pointer = ticket.release();
-      return at::for_blob(pointer,{sizeof(PublicationTicket)})
-          .context(pointer,destroy_distributed_ticket).options(at::kByte).make_tensor();
-    }
-    // Native local sampling has no reserved shared workspace yet.
-    return at::empty({sizeof(PublicationTicket)},at::kByte);
-  }
-  std::shared_ptr<BoundPublication> binding;
-  {
-    std::lock_guard lock(registry_mutex);
-    if(auto it=publication_bindings.find(id);it!=publication_bindings.end())binding=it->second.lock();
-  }
-  TORCH_CHECK(binding,"expired graph publication binding");
-  auto ticket=std::make_unique<PublicationTicket>(binding);
-  binding->queue->drain();
-  auto retained=std::make_shared<std::vector<at::Tensor>>();
-  retained->reserve(outputs.size()+inputs.size());
-  retained->insert(retained->end(),outputs.begin(),outputs.end());
-  retained->insert(retained->end(),inputs.begin(),inputs.end());
-  const std::shared_ptr<const void> owner=retained;
-  {
-    std::lock_guard lock(binding->tensors->mutex);
-    binding->tensors->bind_tensors(outputs,inputs);
-    binding->on_team([&](const auto& team){
-      binding->operation->start_on_team(binding->tensors->out_pointers.data(),
-          binding->tensors->in_pointers.data(),team,owner);
-    });
-  }
+  TORCH_CHECK(plan,"expired collective publication plan");
+  TORCH_CHECK(plan->specification.operation!=vc::Operation::SumFloat32,
+              "reduction does not use a publication ticket");
+  // Capture probes use a dispatcher token. Native graph replay materializes
+  // neither the ticket nor a new thread-team submission for these actions.
+  if (!plan->distributed) return at::empty({1},at::kByte);
+  auto ticket=std::make_unique<DistributedTicket>(plan,outputs,inputs);
   auto* pointer=ticket.release();
-  return at::for_blob(pointer,{sizeof(PublicationTicket)})
-      .context(pointer,destroy_publication_ticket).options(at::kByte).make_tensor();
+  return at::for_blob(pointer,{1})
+      .context(pointer,destroy_distributed_ticket).options(at::kByte).make_tensor();
 }
 
 void wait_publication(const at::Tensor& ticket,at::TensorList outputs,at::TensorList inputs,int64_t id) {
-  if (id >= 0) {
-    if (auto* work=ticket.storage().data_ptr().cast_context<DistributedTicket>(destroy_distributed_ticket)) {
-      TORCH_CHECK(work->plan && work->plan->id==id,"invalid or completed distributed publication ticket");
-      work->finish(outputs,inputs);
-    } else {
-      run(id,outputs,inputs);
-    }
-    return;
+  if (auto* work=ticket.storage().data_ptr().cast_context<DistributedTicket>(destroy_distributed_ticket)) {
+    TORCH_CHECK(work->plan && work->plan->id==id,"invalid or completed distributed publication ticket");
+    work->finish(outputs,inputs);
+  } else {
+    run(id,outputs,inputs);
   }
-  TORCH_CHECK(ticket.device().is_cpu() && ticket.scalar_type()==at::kByte && ticket.is_contiguous() &&
-      ticket.numel()==sizeof(PublicationTicket),"invalid graph publication ticket");
-  auto* work=ticket.storage().data_ptr().cast_context<PublicationTicket>(destroy_publication_ticket);
-  TORCH_CHECK(work && work==ticket.const_data_ptr() && work->binding->id==id && work->pending,
-      "invalid or completed graph publication ticket");
-  work->binding->wait();
-  work->retire();
 }
 
 at::Tensor meta_start_publication(at::TensorList,at::TensorList,int64_t) {
-  return at::empty({sizeof(PublicationTicket)},at::TensorOptions().device(at::kMeta).dtype(at::kByte));
+  return at::empty({1},at::TensorOptions().device(at::kMeta).dtype(at::kByte));
 }
 void meta_wait_publication(const at::Tensor&,at::TensorList,at::TensorList,int64_t) {}
 
@@ -213,8 +108,6 @@ struct ResidentKernel {
   std::shared_ptr<PreparedExchange> direct_source;
   std::shared_ptr<vc::CollectiveWorkspace> workspace;
   size_t workspace_site=0;
-  bool deferred_requested=false;
-  std::shared_ptr<BoundPublication> deferred;
 
   void bind_shared_source(int64_t handle) {
     std::unique_lock execution_lock(mutex,std::try_to_lock);
@@ -387,8 +280,7 @@ std::shared_ptr<vc::CollectiveWorkspace> bind_graph_workspace(
     const auto& kernel=*leases[index]->kernel;
     TORCH_CHECK(kernel.queue==queue && !kernel.entered_once && !kernel.workspace &&
         !kernel.direct_source,"graph collective binding requires stopped, unbound sites of one group");
-    sites.push_back({kernel.publication->plan,kernel.logical_site,import_workspace(bindings[index]),
-                     kernel.deferred_requested});
+    sites.push_back({kernel.publication->plan,kernel.logical_site,import_workspace(bindings[index])});
   }
   py::gil_scoped_release release;
   std::lock_guard lock(queue->mutex);
@@ -399,11 +291,7 @@ std::shared_ptr<vc::CollectiveWorkspace> bind_graph_workspace(
     kernel.workspace=workspace;
     kernel.workspace_site=i;
     kernel.abi.ends_with_team_join=true;
-    if(workspace->deferred_publication(i)) {
-      kernel.deferred=std::make_shared<BoundPublication>(kernel.publication,queue,workspace,i,kernel.logical_site);
-      std::lock_guard registry_lock(registry_mutex);
-      publication_bindings.emplace(kernel.deferred->id,kernel.deferred);
-    }
+
   }
   return workspace;
 }
@@ -661,10 +549,12 @@ py::list GraphPublicationAction::receipt() const {
   const auto address=[](const TransferAddress& operand) {
     return py::make_tuple(operand.rank,operand.tensor,operand.offset,operand.output);
   };
-  const auto copy_candidate=[](const RankTransferEffect& effect) {
+  const auto copy_candidate=[&](const RankTransferEffect& effect) {
     const auto& edge=effect.transfer;
     if(edge.kind==TransferKind::mpi && !effect.ingress_publication)return "none";
     if(edge.local_method==LocalTransferMethod::sdma)return "graph-grid-or-sdma";
+    if(edge.destination.rank==transfer.rank() && transfer.direct_layout_output(edge.destination.tensor))
+      return "graph-strided-grid";
     return "graph-grid";
   };
   size_t index=0;
@@ -693,13 +583,16 @@ py::list GraphPublicationAction::receipt() const {
   return records;
 }
 
+std::shared_ptr<Prepared> publication_plan(int64_t id) {
+  std::lock_guard lock(registry_mutex);
+  const auto found=registry.find(id);
+  return found==registry.end() ? nullptr : found->second.lock();
+}
+
 std::shared_ptr<Prepared> graph_publication(int64_t id) {
-  std::shared_ptr<Prepared> plan;
-  {
-    std::lock_guard lock(registry_mutex);
-    if(auto found=registry.find(id);found!=registry.end())plan=found->second.lock();
-  }
-  if(!plan || !plan->distributed || !plan->distributed->supports_graph_transfer())return {};
+  auto plan=publication_plan(id);
+  if (!plan || (plan->distributed ? !plan->distributed->supports_graph_transfer() :
+      !plan->plan || !DistributedPlan::supports_local_graph_transfer(plan->specification))) return {};
   auto queue=plan->queue.lock();
   const auto* pool=queue ? queue->executor : nullptr;
   if(!pool || pool->struct_size<sizeof(VecopsThreadPoolV1) ||
@@ -727,10 +620,18 @@ py::object resident_publication_actions(int64_t id,const std::vector<at::Tensor>
               "graph transfer copy artifact does not export the lane ABI");
   const auto* pool=queue->executor;
   const auto workers=pool->max_parallelism(pool->context);
-  auto transfer=plan->distributed->prepare_graph_transfer(workers,
-      reinterpret_cast<VecopsByteCopyLaneFnV1>(symbol),
-      reinterpret_cast<VecopsByteLayoutCopyLaneFnV1>(
-          dlsym(artifact.get(),"vecops_graph_byte_layout_copy_lane_v1")));
+  auto copy=reinterpret_cast<VecopsByteCopyLaneFnV1>(symbol);
+  auto copy_layout=reinterpret_cast<VecopsByteLayoutCopyLaneFnV1>(
+      dlsym(artifact.get(),"vecops_graph_byte_layout_copy_lane_v1"));
+  std::unique_ptr<DistributedPlan::GraphTransfer> transfer;
+  {
+    py::gil_scoped_release release;
+    if (plan->distributed)
+      transfer=plan->distributed->prepare_graph_transfer(workers,copy,copy_layout);
+    else
+      transfer=DistributedPlan::prepare_local_graph_transfer(
+          plan->context.lock(),plan->specification,workers,copy,copy_layout);
+  }
   if(!transfer)return py::none();
   auto binding=std::make_shared<GraphPublication>(std::move(artifact),std::move(plan),std::move(queue),
       std::move(transfer),std::move(types));
@@ -861,8 +762,23 @@ void register_resident(py::module_& m) {
   m.def("graph_publication_workers",[](int64_t id) -> uint32_t {
     auto plan=graph_publication(id);
     auto queue=plan ? plan->queue.lock() : nullptr;
-    if (queue) check_prepared_owner(*plan,*queue);
     return queue ? queue->executor->max_parallelism(queue->executor->context) : 0;
+  },py::call_guard<py::gil_scoped_release>());
+  m.def("graph_publication_is_local",[](int64_t id) {
+    auto plan=graph_publication(id);
+    return plan && plan->plan;
+  },py::call_guard<py::gil_scoped_release>());
+  m.def("graph_publication_consensus",[](int64_t id,bool ready) {
+    auto plan=publication_plan(id);
+    TORCH_CHECK(plan,"expired collective publication plan");
+    auto queue=plan->queue.lock();
+    auto context=plan->context.lock();
+    TORCH_CHECK(queue && context,"expired graph publication process group");
+    const auto& spec=plan->specification;
+    const uint64_t signature=0x5643500000000000ULL |
+        (static_cast<uint64_t>(spec.operation)<<32) | static_cast<uint32_t>(spec.root);
+    return group_preparation_consensus(*context,*queue,
+        queue->preparation_consensus(ready,signature),signature);
   },py::call_guard<py::gil_scoped_release>());
   m.def("resident_publication_actions",resident_publication_actions);
   py::class_<GraphPublicationAction,std::shared_ptr<GraphPublicationAction>>(m,"GraphPublicationAction")
@@ -920,16 +836,6 @@ void register_resident(py::module_& m) {
     .def_property_readonly("capacity_provider_id",&ResidentLease::capacity_provider_id)
     .def_property_readonly("payload_pool",[](const ResidentLease& lease){return lease.kernel->queue->payload_pool;})
     .def_property_readonly("payload_page",[](const ResidentLease& lease){return lease.kernel->queue->payload_page;})
-    .def("enable_deferred",[](ResidentLease& lease){
-      auto& kernel=*lease.kernel;
-      TORCH_CHECK(!kernel.workspace && !kernel.borrowed,"deferred publication must be requested before workspace binding");
-      kernel.deferred_requested=true;
-    })
-    .def_property_readonly("deferred_handle",[](const ResidentLease& lease)->std::optional<int64_t>{
-      TORCH_CHECK(lease.kernel->workspace,"deferred publication has no planned workspace");
-      if(lease.kernel->deferred)return lease.kernel->deferred->id;
-      return {};
-    })
     .def("workspace_sizes",&ResidentLease::workspace_sizes)
     .def("provision_capacity",&ResidentLease::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())
     .def("preparation_consensus",&ResidentLease::preparation_consensus,py::call_guard<py::gil_scoped_release>())

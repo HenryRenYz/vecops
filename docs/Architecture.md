@@ -109,7 +109,7 @@ own Python-buffer conversion; neither type appears in the core ABI. Generated
 adapter C++ may still be compiled into a framework-specific extension DSO so
 that execution does not round-trip through Python.
 
-Generated Torch bridges register each logical operator exactly once and call a
+The shared Torch adapter registers each logical operator exactly once and call a
 narrow framework C ABI exported by the Python runtime module. Per-shape kernel
 DSOs continue to export only `vecops_kernel_query_v1`. Output tensors are
 caller-allocated mutable arguments; internal Torch schemas use distinct alias

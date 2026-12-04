@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import RLock
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -16,6 +17,51 @@ from ._schema import KernelDef, TensorDef, TensorMeta
 # Only Python declarations can attest a transferable recipe. Raw expert-level
 # C++ Operators remain valid, but are prepared by their originating process.
 _declarations = WeakValueDictionary()
+
+
+def declaration_for(operator):
+    if isinstance(operator, DeferredOperator):
+        return operator
+    return _declarations.get(operator._handle)
+
+
+def native_operator(operator):
+    return operator.native if isinstance(operator, DeferredOperator) else operator
+
+
+class DeferredOperator:
+    """A source declaration whose native provider is constructed by preparation."""
+
+    def __init__(self, compiler, kernel_def, lowering):
+        self.kernel_def = kernel_def
+        self.compiler = compiler
+        self.lowering = lowering
+        self._handle = -id(self)
+        self._resolved = None
+        self._lock = RLock()
+
+    @property
+    def source(self):
+        return self._resolved.source if self._resolved is not None else None
+
+    @property
+    def native(self):
+        with self._lock:
+            if self._resolved is None:
+                self.lowering.prepare(self)
+            return self._resolved.native
+
+    def __call__(self, *args, **kwargs):
+        from ._precompile import maybe_collect_call
+
+        values = Operator._specializations(self, kwargs)
+        if maybe_collect_call(self, self.kernel_def._native(), args, values, name=self.kernel_def.name):
+            return
+        return self.native(*args, **values)
+
+    def compile_for(self, *args, **kwargs):
+        self.native
+        return self._resolved.compile_for(*args, **kwargs)
 
 
 class Operator:

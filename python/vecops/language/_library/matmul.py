@@ -8,7 +8,7 @@ no C++ spelling or native operator is embedded in the source algorithms.
 """
 
 from .. import dsl as T
-from .matrix_recipe import whole_packed_problem
+from .matrix_recipe import apply_matrix_row, whole_packed_problem
 
 
 @T.func
@@ -17,7 +17,7 @@ def vector_dot_into(
   output,
   *,
   acc=None,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   epilogue=None,
   unroll=2,
   prefer_k=False,
@@ -50,7 +50,7 @@ def blocked_dot_into(
   output,
   *,
   acc=None,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   epilogue=None,
   BM=None,
   BN=None,
@@ -89,9 +89,9 @@ def blocked_dot_into(
       and BK is None
       and packing == "auto"
       and (
-        a.shape[0] <= T.cache_bytes("L2") // 4 // T.itemsize(acc_dtype) // b.shape[1]
+        a.shape[0] <= T.cache_bytes("L2") // 4 // acc_dtype.itemsize // b.shape[1]
         and a.shape[1]
-        <= T.cache_bytes("L2") // 2 // (a.shape[0] * T.itemsize(a.dtype) + b.shape[1] * T.itemsize(b.dtype))
+        <= T.cache_bytes("L2") // 2 // (a.shape[0] * a.dtype.itemsize + b.shape[1] * b.dtype.itemsize)
       )
     ):
       vector_dot_into(
@@ -127,7 +127,7 @@ def blocked_dot_into(
 
 
 @T.func
-def vector_tile_dot(inputs, *, acc=None, acc_dtype="float32", unroll=2):
+def vector_tile_dot(inputs, *, acc=None, acc_dtype=T.float32, unroll=2):
   """Outer-product FMA microtile with register-eligible carried state.
 
   Constant small tiles are placed into independent register pieces by the
@@ -147,10 +147,10 @@ def vector_tile_dot(inputs, *, acc=None, acc_dtype="float32", unroll=2):
   for k in T.serial(a.shape[1], unroll=unroll):
     left = T.expand_dims(T.cast(a[:, k], acc_dtype), 1)
     right = T.expand_dims(T.cast(b[k, :], acc_dtype), 0)
-    if acc_dtype == "float32" or acc_dtype == "float64":
+    if acc_dtype == T.float32 or acc_dtype == T.float64:
       result = T.fma(left, right, result)
-    elif acc_dtype == "int32" or acc_dtype == "int64":
-      bits = "uint64" if acc_dtype == "int64" else "uint32"
+    elif acc_dtype == T.int32 or acc_dtype == T.int64:
+      bits = T.uint64 if acc_dtype == T.int64 else T.uint32
       result = T.bitcast(T.bitcast(result, bits) + T.bitcast(left, bits) * T.bitcast(right, bits), acc_dtype)
     else:
       result = result + left * right
@@ -160,29 +160,26 @@ def vector_tile_dot(inputs, *, acc=None, acc_dtype="float32", unroll=2):
 @T.func
 def _vector_row_update(value, columns, a, row, k, dtype):
   scalar = T.cast(T.element_at(a, (row, k)), dtype)
-  if dtype == "float32" or dtype == "float64":
+  if dtype == T.float32 or dtype == T.float64:
     return T.fma(scalar, columns, value)
-  bits = "uint64" if dtype == "int64" else "uint32"
+  bits = T.uint64 if dtype == T.int64 else T.uint32
   return T.bitcast(T.bitcast(value, bits) + T.bitcast(scalar, bits) * T.bitcast(columns, bits), dtype)
 
 
 @T.func
 def _vector_row_store(value, output, row, column, width, epilogue):
-  if epilogue is not None:
-    transformed = epilogue(value, row, column)
-  else:
-    transformed = value
   # SIMD induction carries the bounded register extent through indexed-memory
   # canonicalization. A generic tile store otherwise groups multiple words
   # and reconstructs a clipped one-word state in its wider tail traversal.
   region = output[row, column : column + width]
+  transformed = apply_matrix_row(value, region, epilogue, row, column)
   for indices in T.simd(region.shape[0], vector=T.Vector(value.dtype), unroll=1):
     T.scatter(region, indices, transformed)
 
 
 @T.func
 def _vector_dot_core(
-  inputs, output, *, acc=None, acc_dtype="float32", epilogue=None, unroll=2, pipeline="off", distance=1
+  inputs, output, *, acc=None, acc_dtype=T.float32, epilogue=None, unroll=2, pipeline="off", distance=1
 ):
   """Four-row streaming vector family in ordinary DSL, including both tails.
 
@@ -195,7 +192,7 @@ def _vector_dot_core(
   a, b = inputs
   a, b = T.as_value(a), T.as_value(b)
   T.static_assert(len(a.shape) == 2 and len(b.shape) == 2 and len(output.shape) == 2)
-  T.static_assert(acc_dtype == "float32" or acc_dtype == "float64" or acc_dtype == "int32" or acc_dtype == "int64")
+  T.static_assert(acc_dtype == T.float32 or acc_dtype == T.float64 or acc_dtype == T.int32 or acc_dtype == T.int64)
   assert a.shape[1] == b.shape[0], "incompatible vector dot reduction extents"
   assert output.shape[0] == a.shape[0] and output.shape[1] == b.shape[1], "vector dot output shape mismatch"
   descriptor = T.Vector(acc_dtype)
@@ -249,28 +246,28 @@ def _inner_sum_four(left, right):
 
 @T.func
 def _inner_grouped_product(left, right, dtype):
-  if dtype == "float32":
-    return T.widening_dot(left, right, dtype="float32")
-  return T.widening_dot(left, right, dtype="uint32")
+  if dtype == T.float32:
+    return T.widening_dot(left, right, dtype=T.float32)
+  return T.widening_dot(left, right, dtype=T.uint32)
 
 
 @T.func
 def _inner_finish(product, output, initial, row, column, dtype, epilogue):
-  if dtype == "int32":
-    result = T.bitcast(product, "int32")
+  if dtype == T.int32:
+    result = T.bitcast(product, T.int32)
   else:
     result = product
   value = T.as_vector(T.full((1,), result, dtype=dtype), T.Vector(dtype, N=1))
   if initial is not None:
-    if dtype == "int32":
-      value = T.bitcast(T.bitcast(value, "uint32") + T.bitcast(T.element_at(initial, (row, column)), "uint32"), dtype)
+    if dtype == T.int32:
+      value = T.bitcast(T.bitcast(value, T.uint32) + T.bitcast(T.element_at(initial, (row, column)), T.uint32), dtype)
     else:
       value = value + T.cast(T.element_at(initial, (row, column)), dtype)
   _vector_row_store(value, output, row, column, 1, epilogue)
 
 
 @T.func
-def _vector_inner_four_into(inputs, output, *, acc=None, acc_dtype="float32", epilogue=None, unroll=2, vary_rows=False):
+def _vector_inner_four_into(inputs, output, *, acc=None, acc_dtype=T.float32, epilogue=None, unroll=2, vary_rows=False):
   """Four independent grouped accumulators share one K-vector traversal.
 
   The associative tuple fold is lowered by the ordinary reduction planner;
@@ -312,13 +309,13 @@ def _vector_inner_four_into(inputs, output, *, acc=None, acc_dtype="float32", ep
 
 @T.func
 def _vector_inner_grouped_dot_into(
-  inputs, output, *, acc=None, acc_dtype="float32", epilogue=None, unroll=2, widening=True
+  inputs, output, *, acc=None, acc_dtype=T.float32, epilogue=None, unroll=2, widening=True
 ):
   a, b = inputs
   grouped = widening and (
-    (acc_dtype == "float32" and a.dtype == "bfloat16" and b.dtype == "bfloat16")
+    (acc_dtype == T.float32 and a.dtype == T.bfloat16 and b.dtype == T.bfloat16)
     or (
-      acc_dtype == "int32" and (a.dtype == "int8" or a.dtype == "uint8") and (b.dtype == "int8" or b.dtype == "uint8")
+      acc_dtype == T.int32 and (a.dtype == T.int8 or a.dtype == T.uint8) and (b.dtype == T.int8 or b.dtype == T.uint8)
     )
   )
   if grouped:
@@ -339,7 +336,46 @@ def _vector_inner_grouped_dot_into(
 
 
 @T.func
-def _vector_inner_dot_into(inputs, output, *, acc=None, acc_dtype="float32", epilogue=None, unroll=2, widening=True):
+def vector_short_k_into(inputs, output, *, axis, k_extent, short_extent, epilogue):
+  """Unroll short K and keep the long output axis in vector lanes."""
+  a, b = inputs
+  a, b = T.as_value(a), T.as_value(b)
+  count = a.shape[0] if axis == 0 else b.shape[1]
+  width = T.lanes(T.Vector(T.float32))
+  for start in T.serial(0, count, width, unroll=1):
+    stop = T.min(start + width, count)
+    for fixed in T.unroll(short_extent):
+      value = T.zeros((stop - start,), dtype=T.float32)
+      for k in T.unroll(k_extent):
+        if axis == 0:
+          value = T.fma(a[start:stop, k], T.element_at(b, (k, fixed)), value)
+        else:
+          value = T.fma(T.element_at(a, (fixed, k)), b[k, start:stop], value)
+      if axis == 0:
+        destination = output[start:stop, fixed]
+        row, column = start, fixed
+      else:
+        destination = output[fixed, start:stop]
+        row, column = fixed, start
+      T.store(destination, apply_matrix_row(value, destination, epilogue, row, column))
+
+
+@T.func
+def vector_gemv_into(inputs, output, *, vary_rows, epilogue, unroll=2):
+  """Reduce along contiguous K and write each completed scalar once."""
+  a, b = inputs
+  a, b = T.as_value(a), T.as_value(b)
+  count = a.shape[0] if vary_rows else b.shape[1]
+  for index in T.serial(count, unroll=1):
+    row, column = (index, 0) if vary_rows else (0, index)
+    value = T.reduce_add(a[row, :] * b[:, column], unroll=unroll)
+    if epilogue is not None:
+      value = epilogue(value, row, column)
+    T.store(output[row, column], value)
+
+
+@T.func
+def _vector_inner_dot_into(inputs, output, *, acc=None, acc_dtype=T.float32, epilogue=None, unroll=2, widening=True):
   """K-vectorized inner products for column GEMV/K-contiguous B layouts.
 
   BF16 and byte inner products use typed grouped widening-dot primitives;
@@ -352,20 +388,20 @@ def _vector_inner_dot_into(inputs, output, *, acc=None, acc_dtype="float32", epi
   initial = None if acc is None else T.broadcast_to(T.cast(T.as_value(acc), acc_dtype), output.shape)
   for row in T.serial(a.shape[0], unroll=1):
     for column in T.serial(b.shape[1], unroll=1):
-      if widening and acc_dtype == "float32" and a.dtype == "bfloat16" and b.dtype == "bfloat16":
+      if widening and acc_dtype == T.float32 and a.dtype == T.bfloat16 and b.dtype == T.bfloat16:
         product = T.reduce_add(T.widening_dot(a[row, :], b[:, column], dtype=acc_dtype), unroll=unroll)
       elif (
         widening
-        and acc_dtype == "int32"
-        and (a.dtype == "int8" or a.dtype == "uint8")
-        and (b.dtype == "int8" or b.dtype == "uint8")
+        and acc_dtype == T.int32
+        and (a.dtype == T.int8 or a.dtype == T.uint8)
+        and (b.dtype == T.int8 or b.dtype == T.uint8)
       ):
         product = T.bitcast(
-          T.reduce_add(T.widening_dot(a[row, :], b[:, column], dtype="uint32"), unroll=unroll),
+          T.reduce_add(T.widening_dot(a[row, :], b[:, column], dtype=T.uint32), unroll=unroll),
           acc_dtype,
         )
-      elif acc_dtype == "int32" or acc_dtype == "int64":
-        bits = "uint64" if acc_dtype == "int64" else "uint32"
+      elif acc_dtype == T.int32 or acc_dtype == T.int64:
+        bits = T.uint64 if acc_dtype == T.int64 else T.uint32
         product = T.bitcast(
           T.reduce_add(
             T.bitcast(T.cast(a[row, :], acc_dtype), bits) * T.bitcast(T.cast(b[:, column], acc_dtype), bits),
@@ -377,8 +413,8 @@ def _vector_inner_dot_into(inputs, output, *, acc=None, acc_dtype="float32", epi
         product = T.reduce_add(T.cast(a[row, :], acc_dtype) * T.cast(b[:, column], acc_dtype), unroll=unroll)
       value = T.as_vector(T.full((1,), product, dtype=acc_dtype), T.Vector(acc_dtype, N=1))
       if initial is not None:
-        if acc_dtype == "int32" or acc_dtype == "int64":
-          bits = "uint64" if acc_dtype == "int64" else "uint32"
+        if acc_dtype == T.int32 or acc_dtype == T.int64:
+          bits = T.uint64 if acc_dtype == T.int64 else T.uint32
           value = T.bitcast(T.bitcast(value, bits) + T.bitcast(T.element_at(initial, (row, column)), bits), acc_dtype)
         else:
           value = value + T.cast(T.element_at(initial, (row, column)), acc_dtype)
@@ -391,7 +427,7 @@ def _vector_dispatch(
   output,
   *,
   acc=None,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   epilogue=None,
   unroll=2,
   prefer_k=False,
@@ -429,7 +465,7 @@ def _vector_dot_disjoint(
   output,
   *,
   acc=None,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   epilogue=None,
   unroll=2,
   prefer_k=False,
@@ -511,11 +547,8 @@ def _panel_store(source, output, origin_row, origin_column, epilogue):
   for row in T.serial(source.shape[0], unroll=1):
     for column in T.serial(0, source.shape[1], width, unroll=1):
       value = T.as_vector(T.load(source[row, column : column + width]), descriptor)
-      if epilogue is not None:
-        transformed = epilogue(value, origin_row + row, origin_column + column)
-      else:
-        transformed = value
-      T.store(output[row, column : column + width], transformed)
+      destination = output[row, column : column + width]
+      T.store(destination, apply_matrix_row(value, destination, epilogue, origin_row + row, origin_column + column))
 
 
 @T.func
@@ -524,7 +557,7 @@ def _blocked_dot_core(
   output,
   *,
   acc=None,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   epilogue=None,
   BM=None,
   BN=None,
@@ -552,11 +585,11 @@ def _blocked_dot_core(
   k_block = (
     BK
     if BK is not None
-    else T.max(1, T.cache_bytes("L1") // (2 * (4 * T.itemsize(a.dtype) + width * T.itemsize(b.dtype))))
+    else T.max(1, T.cache_bytes("L1") // (2 * (4 * a.dtype.itemsize + width * b.dtype.itemsize)))
   )
   budget = T.max(1, T.cache_bytes("L2") * 3 // 4)
-  m_block = BM if BM is not None else T.max(4, T.min(256, budget // (3 * T.max(1, k_block) * T.itemsize(a.dtype))))
-  n_block = BN if BN is not None else T.max(width, T.min(512, budget // (3 * T.max(1, k_block) * T.itemsize(b.dtype))))
+  m_block = BM if BM is not None else T.max(4, T.min(256, budget // (3 * T.max(1, k_block) * a.dtype.itemsize)))
+  n_block = BN if BN is not None else T.max(width, T.min(512, budget // (3 * T.max(1, k_block) * b.dtype.itemsize)))
   for row in T.serial(0, a.shape[0], m_block, unroll=1):
     for column in T.serial(0, b.shape[1], n_block, unroll=1):
       destination = output[row : row + m_block, column : column + n_block]

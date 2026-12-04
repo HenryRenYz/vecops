@@ -35,11 +35,11 @@ def _template(dtype, side, pipeline, parameter_dtype="float32", masked=False, re
 
     @T.template(source=Path(__file__).with_name("dsl_sme_transformed_pack_reference.cpp"))
     def cpp(
-      X: T.Tensor(shape, strides, "float32"),
+      X: T.Tensor(shape, strides, T.float32),
       Mean: T.Tensor(row_shape, dtype=parameter_dtype),
-      Rstd: T.Tensor(row_shape, dtype="float32"),
-      Weight: T.Tensor(column_shape, dtype="float32"),
-      Bias: T.Tensor(column_shape, dtype="float32"),
+      Rstd: T.Tensor(row_shape, dtype=T.float32),
+      Weight: T.Tensor(column_shape, dtype=T.float32),
+      Bias: T.Tensor(column_shape, dtype=T.float32),
       P: T.Tensor((PS,), dtype=dtype, access="output"),
     ):
       Pipeline, SideB, Native  # noqa: B018 -- C++ specialization captures
@@ -48,11 +48,11 @@ def _template(dtype, side, pipeline, parameter_dtype="float32", masked=False, re
 
   @T.template
   def kernel(
-    X: T.Tensor(shape, strides, "float32"),
+    X: T.Tensor(shape, strides, T.float32),
     Mean: T.Tensor(row_shape, dtype=parameter_dtype),
-    Rstd: T.Tensor(row_shape, dtype="float32"),
-    Weight: T.Tensor(column_shape, dtype="float32"),
-    Bias: T.Tensor(column_shape, dtype="float32"),
+    Rstd: T.Tensor(row_shape, dtype=T.float32),
+    Weight: T.Tensor(column_shape, dtype=T.float32),
+    Bias: T.Tensor(column_shape, dtype=T.float32),
     P: T.Tensor((PS,), dtype=dtype, access="output"),
   ):
     x = T.load(X)
@@ -61,9 +61,9 @@ def _template(dtype, side, pipeline, parameter_dtype="float32", masked=False, re
     if pipeline == "affine":
       value = x * 0.5 + 7.0
     elif pipeline == "rowstats":
-      value = (x - T.load(Mean, dtype="float32")) * T.load(Rstd) + 7.0
+      value = (x - T.load(Mean, dtype=T.float32)) * T.load(Rstd) + 7.0
     elif pipeline == "params":
-      normalized = (x - T.load(Mean, dtype="float32")) * T.load(Rstd)
+      normalized = (x - T.load(Mean, dtype=T.float32)) * T.load(Rstd)
       value = normalized * T.load(Weight) + T.load(Bias)
     else:
       value = x
@@ -79,7 +79,7 @@ def _uncaptured_convert_template(dtype, side):
 
   @T.template
   def kernel(
-    X: T.Tensor(shape, strides, "float32"),
+    X: T.Tensor(shape, strides, T.float32),
     P: T.Tensor((PS,), dtype=dtype, access="output"),
   ):
     # Unlike _template's lexical x binding, this load has no historical
@@ -103,9 +103,9 @@ def test_widening_parameter_loads_and_masked_primary_preserve_ordinary_fallback(
 
 def test_intermediate_fp16_rounding_is_not_removed_from_a_bf16_pack():
   @T.template
-  def kernel(X: T.Tensor((19, 17), dtype="float32"), P: T.Tensor((4096,), dtype="bfloat16", access="output")):
-    half = T.cast(T.load(X), dtype="float16")
-    T.pack(half, P, dtype="bfloat16", format="sme")
+  def kernel(X: T.Tensor((19, 17), dtype=T.float32), P: T.Tensor((4096,), dtype=T.bfloat16, access="output")):
+    half = T.cast(T.load(X), dtype=T.float16)
+    T.pack(half, P, dtype=T.bfloat16, format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   assert "FP32 DAG K-contiguous SME ZA packing" not in source

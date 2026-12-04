@@ -58,11 +58,11 @@ def owned_template():
 
   @T.template
   def kernel(
-    A: T.Tensor((m, n), dtype="float32"),
-    C: T.Tensor((n, m), dtype="float32", access="output"),
+    A: T.Tensor((m, n), dtype=T.float32),
+    C: T.Tensor((n, m), dtype=T.float32, access="output"),
   ):
     for iteration in T.serial(2, unroll=1):
-      temporary = T.alloc((m * n + iteration,), dtype="float32")
+      temporary = T.alloc((m * n + iteration,), dtype=T.float32)
       T.store(temporary, -7)
       temporary[0] = 0  # Force real scratch, not promoted producer forwarding.
       matrix = T.reshape(temporary[: m * n], (m, n))
@@ -139,7 +139,7 @@ def test_transpose_owner_snapshots_exact_geometry_before_za_loops(source, output
   assert f"std::int64_t{{{svl // (8 if compute == 'float64' else 4)}}}" in body
   assert "vecops_dsl::vector_size" not in body  # Never substitute ordinary VL.
   assert "/* overlapping operands */" in artifact.source
-  assert "/* unsupported strides: preserve gather/scatter */" in artifact.source
+  assert "/* general layout or broadcast */" in artifact.source
   assert_no_vec_mask_arrays(artifact.source)
 
 
@@ -166,13 +166,13 @@ def test_batch_origins_include_offset_and_leading_coordinate_once():
   assert_no_vec_mask_arrays(artifact.source)
 
 
-def test_owned_storage_origin_is_read_fresh_after_each_resize():
+def test_owned_storage_origin_is_read_after_each_logical_allocation():
   source = lower(owned_template()).source
-  storage = re.search(r"vecops_dsl::Buffer<float> (dsl_f_\w+);", source)[1]
+  storage = re.search(r"auto (dsl_f_\w+) = vecops_dsl::scratch<float>", source)[1]
   body = sme_body(source)
   origin = re.search(r"const auto (dsl_c_transpose_source_base_\d+)=(.+);", body)
   assert storage + ".data()" in origin[2]
-  assert source.index(storage + ".resize(") < source.index(origin[0])
+  assert source.index(storage + ".require(") < source.index(origin[0])
   assert storage + ".data()" not in body[body.index("for (vecops::nint_t") :]
   assert "dsl_f_iteration_" in source
   assert_no_vec_mask_arrays(source)
@@ -193,7 +193,7 @@ def test_dynamic_pitch_unroll_hint_is_opt_in_and_does_not_change_constant_pitche
   assert hinted.count("#pragma GCC unroll 2") == 2 * len(owners)
 
   @T.template
-  def constant(A: T.Tensor((17, 19), dtype="float64"), C: T.Tensor((19, 17), dtype="float64", access="output")):
+  def constant(A: T.Tensor((17, 19), dtype=T.float64), C: T.Tensor((19, 17), dtype=T.float64, access="output")):
     T.transpose_copy(A, C, implementation="sme")
 
   assert "#pragma clang loop unroll_count(2)" not in lower(constant, dynamic_unroll=True).source
@@ -209,10 +209,10 @@ def cross_wrapper(source, source_dtype, output_dtype):
     + source
     + '\nextern "C" void transpose_ssa(void* ap,void* cp,vecops::nint_t m,vecops::nint_t n,'
     "vecops::nint_t as0,vecops::nint_t as1,vecops::nint_t cs0,vecops::nint_t cs1) {\n"
-    + f"auto A=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[source_dtype]}*>(ap),"
+    + f"auto A=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(source_dtype)]}*>(ap),"
     "vecops::tensor::make_shape(vecops::meta::Any{m},vecops::meta::Any{n}),"
     "vecops::tensor::make_strides(vecops::meta::Any{as0},vecops::meta::Any{as1}));\n"
-    + f"auto C=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[output_dtype]}*>(cp),"
+    + f"auto C=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(output_dtype)]}*>(cp),"
     "vecops::tensor::make_shape(vecops::meta::Any{n},vecops::meta::Any{m}),"
     "vecops::tensor::make_strides(vecops::meta::Any{cs0},vecops::meta::Any{cs1}));\n"
     "__kernel__(A,C);\n}\n"
@@ -514,7 +514,7 @@ def test_native_transpose_offsets_tails_aliases_and_signed_layouts(native_transp
   assert_no_vec_mask_arrays(compiled.generated_source)
 
 
-def test_native_owned_source_pointer_tracks_resize_each_invocation(native_transposes):
+def test_native_owned_source_pointer_tracks_bound_scratch_each_invocation(native_transposes):
   compiled = native_transposes["owned"]
   for shape in ((3, 5), (17, 19), (2, 1), (37, 23)):
     a = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)

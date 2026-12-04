@@ -34,10 +34,10 @@ def kernels(compiler, size, kind):
 
   @T.template
   def dsl(
-    A: T.Tensor((N,), dtype="float32"),
-    B: T.Tensor((N,), dtype="float32", access="inout"),
-    C: T.Tensor((N,), dtype="float32", access="output"),
-    R: T.Tensor((2,), dtype="float32", access="output"),
+    A: T.Tensor((N,), dtype=T.float32),
+    B: T.Tensor((N,), dtype=T.float32, access="inout"),
+    C: T.Tensor((N,), dtype=T.float32, access="output"),
+    R: T.Tensor((2,), dtype=T.float32, access="output"),
     repeat: int,
   ):
     for _iteration in T.serial(repeat, unroll=1):
@@ -57,10 +57,10 @@ def kernels(compiler, size, kind):
 
   @T.template(source=ROOT / "benchmarks/dsl_iteration_reference.cpp")
   def cpp(
-    A: T.Tensor((N,), dtype="float32"),
-    B: T.Tensor((N,), dtype="float32", access="inout"),
-    C: T.Tensor((N,), dtype="float32", access="output"),
-    R: T.Tensor((2,), dtype="float32", access="output"),
+    A: T.Tensor((N,), dtype=T.float32),
+    B: T.Tensor((N,), dtype=T.float32, access="inout"),
+    C: T.Tensor((N,), dtype=T.float32, access="output"),
+    R: T.Tensor((2,), dtype=T.float32, access="output"),
     repeat: int,
   ):
     N, Kind  # noqa: B018 -- explicit C++ specialization captures

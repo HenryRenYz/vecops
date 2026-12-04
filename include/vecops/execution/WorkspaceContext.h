@@ -8,13 +8,14 @@
 
 /**
  * @file vecops/execution/WorkspaceContext.h
- * @brief Kernel-call workspace authority with dynamic, trace, and replay modes.
+ * @brief Kernel-call workspace authority with dynamic, trace, describe and replay modes.
  *
  * `WorkspaceContext` is the object intended to become the first argument of a
  * compiler-managed `__kernel__`. A default context services requests from an
  * optional caller-provided fast arena and spills preferred requests to aligned
  * host storage. Trace mode performs the same real allocations while recording
- * a pointer-free plan. Replay mode resolves stable sites from a bound plan.
+ * a pointer-free plan. Describe records the plan without obtaining any backing
+ * storage. Replay resolves stable sites from a bound plan.
  *
  * The context is intentionally single-threaded. Parallel regions must fork one
  * logical worker context per worker; they must not race on this object.
@@ -47,6 +48,8 @@ namespace vecops::execution {
 
 struct TraceWorkspaceTag {};
 inline constexpr TraceWorkspaceTag trace_workspace{};
+struct DescribeWorkspaceTag {};
+inline constexpr DescribeWorkspaceTag describe_workspace{};
 
 class WorkspaceContext {
 public:
@@ -154,23 +157,34 @@ public:
   /** Trace mode: execute dynamically and retain a logical allocation plan. */
   WorkspaceContext(TraceWorkspaceTag, std::string recipe, DecisionFingerprint fingerprint = {},
                    void* fast_base = nullptr, nint_t fast_capacity = 0, void* slow_base = nullptr,
-                   nint_t slow_capacity = 0, const VecopsExecutionContext* execution_context = nullptr)
+                   nint_t slow_capacity = 0, const VecopsExecutionContext* execution_context = nullptr,
+                   nint_t resolved_parallelism = 0)
     : mode_(Mode::Trace)
     , recipe_(std::move(recipe))
     , fast_(fast_base, fast_capacity)
     , slow_(slow_base, slow_capacity)
     , trace_(std::make_unique<BufferTrace>(recipe_, fingerprint)) {
-    bind_execution_context(execution_context);
+    bind_execution_context(execution_context, resolved_parallelism);
+    initialize_root();
+  }
+
+  /** Metadata-only mode. Requests return size and stride with a null base. */
+  WorkspaceContext(DescribeWorkspaceTag, std::string recipe, DecisionFingerprint fingerprint = {},
+                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0)
+    : mode_(Mode::Describe)
+    , recipe_(std::move(recipe))
+    , trace_(std::make_unique<BufferTrace>(recipe_, fingerprint)) {
+    bind_execution_context(execution_context, resolved_parallelism);
     initialize_root();
   }
 
   /** Replay mode over an already placed and bound plan. */
   WorkspaceContext(std::string recipe, const BoundBufferPlan& replay,
-                   const VecopsExecutionContext* execution_context = nullptr)
+                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0)
     : mode_(Mode::Replay)
     , recipe_(std::move(recipe))
     , replay_(&replay) {
-    bind_execution_context(execution_context);
+    bind_execution_context(execution_context, resolved_parallelism);
     initialize_root();
   }
 
@@ -180,20 +194,18 @@ public:
   WorkspaceContext& operator=(WorkspaceContext&&) = delete;
 
   /** Rebind call-scoped execution services before a cached replay invocation. */
-  void bind_execution_context(const VecopsExecutionContext* context) noexcept {
-    requested_parallelism_ = 0;
+  void bind_execution_context(const VecopsExecutionContext* context, nint_t resolved_parallelism = 0) noexcept {
+    parallelism_ = 1;
     thread_pool_ = nullptr;
     allocation_observer_ = nullptr;
     workspace_provider_ = nullptr;
     if (context == nullptr)
       return;
-    if (context->struct_size >=
-        offsetof(VecopsExecutionContext, requested_threads) + sizeof(context->requested_threads))
-      requested_parallelism_ = static_cast<nint_t>(context->requested_threads);
     if (context->struct_size >= offsetof(VecopsExecutionContext, workspace_provider)+sizeof(context->workspace_provider))
       workspace_provider_=context->workspace_provider;
     if (context->struct_size >= offsetof(VecopsExecutionContext, thread_pool) + sizeof(context->thread_pool))
       thread_pool_ = context->thread_pool;
+    parallelism_ = resolved_parallelism > 0 ? resolved_parallelism : execution_parallelism(context);
     if (context->struct_size >=
         offsetof(VecopsExecutionContext, allocation_observer) + sizeof(context->allocation_observer))
       allocation_observer_ = context->allocation_observer;
@@ -205,9 +217,20 @@ public:
   }
 
   /** Effective logical parallelism captured from this call's execution context. */
-  [[nodiscard]] nint_t parallelism() const noexcept {
-    const auto available = execution::max_parallelism(thread_pool_);
-    return requested_parallelism_ > 0 ? std::min(requested_parallelism_, available) : available;
+  [[nodiscard]] nint_t parallelism() const noexcept { return parallelism_; }
+
+  [[nodiscard]] static nint_t execution_parallelism(const VecopsExecutionContext* context) noexcept {
+    if (!context)
+      return 1;
+    const auto requested = context->struct_size >=
+        offsetof(VecopsExecutionContext, requested_threads) + sizeof(context->requested_threads)
+      ? static_cast<nint_t>(context->requested_threads) : 0;
+    if (requested == 1)
+      return 1;
+    const auto* pool = context->struct_size >= offsetof(VecopsExecutionContext, thread_pool) + sizeof(context->thread_pool)
+      ? context->thread_pool : nullptr;
+    const auto available = execution::max_parallelism(pool);
+    return requested > 0 ? std::min(requested, available) : available;
   }
 
   /** Borrow the call's executor; allocation authority remains single-threaded. */
@@ -414,7 +437,7 @@ public:
    */
   void observe_axis(AxisContract contract) {
     VECOPS_ASSERT(!finished_, "cannot observe an axis on a finished workspace context");
-    if (mode_ == Mode::Trace) {
+    if (trace_) {
       trace_->add_axis(contract);
     } else if (mode_ == Mode::Replay) {
       VECOPS_ASSERT(replay_->accepts_axis(observed_axes_, contract),
@@ -456,7 +479,7 @@ public:
   }
 
 private:
-  enum class Mode : std::uint8_t { Dynamic, Trace, Replay };
+  enum class Mode : std::uint8_t { Dynamic, Trace, Describe, Replay };
 
   template <typename T, meta::ValueInput Replicas, ::vecops::tensor::LayoutLike Layout>
   auto worker_tensor_impl(std::string_view local_name, Replicas&& replicas, Layout&& layout,
@@ -502,7 +525,7 @@ private:
     const auto geometry = buffer_plan_details::candidate(request);
     const auto total = geometry.bytes, stride = geometry.stride;
     const auto allocation_alignment = geometry.alignment;
-    if (total == 0)
+    if (mode_ == Mode::Describe || total == 0)
       return {nullptr, request.bytes, stride, request.replicas};
 
     if (request.placement != BufferPlacementPolicy::SlowAllowed && fast_.can_allocate(total, allocation_alignment)) {
@@ -614,9 +637,58 @@ private:
   std::size_t observed_axes_ = 0;
   bool finished_ = false;
   const VecopsThreadPoolV1* thread_pool_ = nullptr;
-  nint_t requested_parallelism_ = 0;
+  nint_t parallelism_ = 1;
   const VecopsAllocationObserverV1* allocation_observer_ = nullptr;
   const VecopsWorkspaceArenaProvider* workspace_provider_ = nullptr;
+};
+
+/** Own the backing of a placed workspace and keep its binding stable. */
+class OwnedWorkspaceBinding {
+public:
+  OwnedWorkspaceBinding(const LogicalBufferPlan& logical, WorkspaceArenaProvider& provider)
+    : placement_(provider.place(logical)) {
+    try {
+      reserve(provider);
+    } catch (const WorkspaceArenaUnavailable&) {
+      fallback_to_slow(logical, provider);
+    } catch (const std::bad_alloc&) {
+      fallback_to_slow(logical, provider);
+    }
+  }
+
+  OwnedWorkspaceBinding(const OwnedWorkspaceBinding&) = delete;
+  OwnedWorkspaceBinding& operator=(const OwnedWorkspaceBinding&) = delete;
+  [[nodiscard]] const BoundBufferPlan& bound() const noexcept { return *bound_; }
+
+private:
+  [[nodiscard]] nint_t tier_alignment(BufferTier tier) const {
+    nint_t result = arena_min_align;
+    for (const auto& entry : placement_.entries)
+      if (entry.tier == tier)
+        result = std::max(result, entry.alignment);
+    return result;
+  }
+
+  void reserve(WorkspaceArenaProvider& provider) {
+    fast_ = provider.allocate(BufferTier::Fast, placement_.fast_bytes, tier_alignment(BufferTier::Fast));
+    slow_ = provider.allocate(BufferTier::Slow, placement_.slow_bytes, tier_alignment(BufferTier::Slow));
+    bound_.emplace(placement_, fast_.data, fast_.capacity, slow_.data, slow_.capacity);
+  }
+
+  void fallback_to_slow(const LogicalBufferPlan& logical, WorkspaceArenaProvider& provider) {
+    if (std::any_of(logical.allocations.begin(), logical.allocations.end(), [](const auto& allocation) {
+          return allocation.request.placement == BufferPlacementPolicy::FastRequired;
+        }))
+      throw;
+    placement_ = place_buffers(logical, 0, provider.capacity(BufferTier::Slow));
+    fast_ = {};
+    slow_ = {};
+    reserve(provider);
+  }
+
+  BufferPlacement placement_;
+  WorkspaceArena fast_, slow_;
+  std::optional<BoundBufferPlan> bound_;
 };
 
 /**
@@ -650,14 +722,14 @@ public:
   WorkspaceReplayCache(const WorkspaceReplayCache&) = delete;
   WorkspaceReplayCache& operator=(const WorkspaceReplayCache&) = delete;
 
-  template <typename Setup, typename Invoke>
+  template <typename Setup, typename Invoke, typename Describe = std::nullptr_t>
   void invoke(std::string_view recipe, DecisionFingerprint fingerprint, Setup&& setup, Invoke&& invoke,
-              const VecopsExecutionContext* execution_context = nullptr) {
+              const VecopsExecutionContext* execution_context = nullptr, Describe describe = nullptr) {
     // Worker-local allocation counts commonly depend on the ambient OpenMP
     // team size. Tensor metadata alone therefore cannot identify a safe
     // replay plan when a framework changes its thread count between calls.
-    fingerprint.decision = buffer_plan_details::mix(
-      fingerprint.decision, static_cast<std::uint64_t>(effective_parallelism(execution_context)));
+    const auto parallelism = WorkspaceContext::execution_parallelism(execution_context);
+    fingerprint.decision = buffer_plan_details::mix(fingerprint.decision, static_cast<std::uint64_t>(parallelism));
     AxisCollector observed;
     setup(observed);
     auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
@@ -665,20 +737,22 @@ public:
     });
     if (found != entries_.end()) {
       entries_.splice(entries_.begin(), entries_, found);
-      auto& entry = entries_.front();
-      entry.replay->bind_execution_context(execution_context);
-      entry.replay->restart_replay();
-      try {
-        setup(*entry.replay);
-        invoke(*entry.replay);
-        entry.replay->finish_replay();
-      } catch (...) {
-        entry.rebuild_replay(recipe);
-        throw;
-      }
+      execute_front(setup, invoke, execution_context, parallelism);
       return;
     }
 
+    if (entries_.size() == capacity_)
+      entries_.pop_back();
+    if constexpr (!std::is_same_v<Describe, std::nullptr_t>) {
+      WorkspaceContext description{describe_workspace, std::string(recipe), fingerprint, execution_context, parallelism};
+      setup(description);
+      describe(description);
+      auto logical = description.finish_trace();
+      VECOPS_CHECK(same_axes(logical.axes, observed), "workspace description differs from the replay cache key");
+      entries_.emplace_front(recipe, std::move(logical), arena_provider_);
+      execute_front(setup, invoke, execution_context, parallelism);
+      return;
+    }
     LogicalBufferPlan logical;
     {
       WorkspaceArena trace_fast;
@@ -689,8 +763,8 @@ public:
         trace_slow = arena_provider_->allocate(BufferTier::Slow, arena_provider_->capacity(BufferTier::Slow),
                                                arena_min_align);
       }
-      WorkspaceContext tracing{trace_workspace,     std::string(recipe), fingerprint,         trace_fast.data,
-                               trace_fast.capacity, trace_slow.data,     trace_slow.capacity, execution_context};
+      WorkspaceContext tracing{trace_workspace, std::string(recipe), fingerprint, trace_fast.data, trace_fast.capacity,
+                               trace_slow.data, trace_slow.capacity, execution_context, parallelism};
       setup(tracing);
       invoke(tracing);
       logical = tracing.finish_trace();
@@ -702,8 +776,6 @@ public:
     // into an error. A later call may trace again and retry.
     try {
       entries_.emplace_front(recipe, std::move(logical), arena_provider_);
-      if (entries_.size() > capacity_)
-        entries_.pop_back();
     } catch (...) {
     }
   }
@@ -715,18 +787,20 @@ public:
   }
 
 private:
-  static nint_t effective_parallelism(const VecopsExecutionContext* context) noexcept {
-    const VecopsThreadPoolV1* pool = nullptr;
-    nint_t requested = 0;
-    if (context != nullptr) {
-      if (context->struct_size >=
-          offsetof(VecopsExecutionContext, requested_threads) + sizeof(context->requested_threads))
-        requested = static_cast<nint_t>(context->requested_threads);
-      if (context->struct_size >= offsetof(VecopsExecutionContext, thread_pool) + sizeof(context->thread_pool))
-        pool = context->thread_pool;
+  template <typename Setup, typename Invoke>
+  void execute_front(Setup& setup, Invoke& invoke, const VecopsExecutionContext* execution_context, nint_t parallelism) {
+    auto& replay = entries_.front().replay;
+    replay.bind_execution_context(execution_context, parallelism);
+    try {
+      replay.restart_replay();
+      setup(replay);
+      invoke(replay);
+      replay.finish_replay();
+    } catch (...) {
+      entries_.pop_front();
+      throw;
     }
-    const auto available = execution::max_parallelism(pool);
-    return requested > 0 ? std::min(requested, available) : available;
+    replay.bind_execution_context(nullptr);
   }
 
   struct AxisCollector {
@@ -755,68 +829,18 @@ private:
   };
 
   struct Entry {
-    Entry(std::string_view recipe, LogicalBufferPlan logical,
+    Entry(std::string_view recipe, const LogicalBufferPlan& logical,
           const std::shared_ptr<WorkspaceArenaProvider>& arena_provider)
       : fingerprint(logical.fingerprint)
       , axes(logical.axes)
-      , placement(arena_provider->place(logical)) {
-      try {
-        reserve(arena_provider);
-      } catch (const WorkspaceArenaUnavailable&) {
-        fallback_to_slow(logical, arena_provider);
-      } catch (const std::bad_alloc&) {
-        fallback_to_slow(logical, arena_provider);
-      }
-      rebuild_replay(recipe);
-    }
-
-    Entry(const Entry&) = delete;
-    Entry& operator=(const Entry&) = delete;
-    Entry(Entry&&) = delete;
-    Entry& operator=(Entry&&) = delete;
-
-    static nint_t tier_alignment(const BufferPlacement& placement, BufferTier tier) {
-      nint_t result = arena_min_align;
-      for (const auto& entry : placement.entries) {
-        if (entry.tier == tier)
-          result = std::max(result, entry.alignment);
-      }
-      return result;
-    }
-
-    void fallback_to_slow(const LogicalBufferPlan& logical,
-                          const std::shared_ptr<WorkspaceArenaProvider>& arena_provider) {
-      const bool requires_fast =
-        std::any_of(logical.allocations.begin(), logical.allocations.end(), [](const auto& allocation) {
-          return allocation.request.placement == BufferPlacementPolicy::FastRequired;
-        });
-      if (requires_fast)
-        throw;
-      placement = place_buffers(logical, 0, arena_provider->capacity(BufferTier::Slow));
-      fast = {};
-      slow = {};
-      reserve(arena_provider);
-    }
-
-    void reserve(const std::shared_ptr<WorkspaceArenaProvider>& arena_provider) {
-      fast = arena_provider->allocate(BufferTier::Fast, placement.fast_bytes,
-                                      tier_alignment(placement, BufferTier::Fast));
-      slow = arena_provider->allocate(BufferTier::Slow, placement.slow_bytes,
-                                      tier_alignment(placement, BufferTier::Slow));
-      bound.emplace(placement, fast.data, fast.capacity, slow.data, slow.capacity);
-    }
-
-    void rebuild_replay(std::string_view recipe) {
-      replay = std::make_unique<WorkspaceContext>(std::string(recipe), *bound);
+      , binding(logical, *arena_provider)
+      , replay(std::string(recipe), binding.bound()) {
     }
 
     DecisionFingerprint fingerprint;
     std::vector<AxisContract> axes;
-    BufferPlacement placement;
-    WorkspaceArena fast;
-    WorkspaceArena slow;
-    std::optional<BoundBufferPlan> bound;
-    std::unique_ptr<WorkspaceContext> replay;
+    OwnedWorkspaceBinding binding;
+    WorkspaceContext replay;
   };
 
   template <typename Axes>
@@ -837,6 +861,43 @@ private:
   std::shared_ptr<WorkspaceArenaProvider> arena_provider_;
   std::list<Entry> entries_;
 };
+
+/** Use a caller-owned replay cache when the invocation supplies one. The
+ * synchronous kernel is executed exactly once, including first-use tracing.
+ * Nested calls and shared physical arenas use ordinary invocation storage. */
+template <typename Setup, typename Invoke, typename Describe = std::nullptr_t>
+bool try_workspace_replay(const VecopsExecutionContext* context, std::string_view recipe, Setup&& setup,
+                          Invoke&& invoke, Describe describe = nullptr) {
+  if (!context || context->struct_size <
+                    offsetof(VecopsExecutionContext, workspace_replay) + sizeof(context->workspace_replay))
+    return false;
+  auto* slot = context->workspace_replay;
+  if (!slot || slot->struct_size < sizeof(*slot))
+    return false;
+  struct State {
+    explicit State(std::shared_ptr<WorkspaceArenaProvider> provider)
+      : cache(1, std::move(provider)) {}
+    WorkspaceReplayCache cache;
+    bool active = false;
+  };
+  if (!slot->state) {
+    auto provider = default_workspace_arena_provider();
+    if (provider->shares_arenas_between_plans())
+      return false;
+    slot->state = new State(std::move(provider));
+    slot->destroy = [](void* state) { delete static_cast<State*>(state); };
+  }
+  auto& state = *static_cast<State*>(slot->state);
+  if (state.active)
+    return false;
+  struct Active {
+    bool& active;
+    ~Active() { active = false; }
+  } active{state.active};
+  state.active = true;
+  state.cache.invoke(recipe, {}, std::forward<Setup>(setup), std::forward<Invoke>(invoke), context, std::move(describe));
+  return true;
+}
 
 } // namespace vecops::execution
 

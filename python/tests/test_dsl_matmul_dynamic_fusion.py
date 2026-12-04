@@ -9,15 +9,15 @@ from dsl_test_utils import make_compiler
 
 @T.func
 def produced(x):
-  return T.cast(T.exp(T.load(x,dtype='float32')*2+1),'bfloat16')
+  return T.cast(T.exp(T.load(x,dtype=T.float32)*2+1),T.bfloat16)
 
 
 def test_expensive_inputs_row_col_and_packing(tmp_path):
   M,N,K=(T.dynamic(lower=0) for _ in range(3))
   @T.template
-  def kernel(A:T.Tensor((M,K),dtype='float32'),B:T.Tensor((K,N),dtype='float32'),
-             C:T.Tensor((M,N),dtype='float32',access='output')):
-    value=T.library.matmul((produced(A),produced(B)),C,BM=16,BN=16,BK=32)
+  def kernel(A:T.Tensor((M,K),dtype=T.float32),B:T.Tensor((K,N),dtype=T.float32),
+             C:T.Tensor((M,N),dtype=T.float32,access='output')):
+    value=T.matmul(produced(A), produced(B), BM=16, BN=16, BK=32)
     T.store(C,value*0.5)
   compiler=make_compiler(target='Native',jobs=6,
                          cache_dir=tmp_path/'cache',build_dir=tmp_path/'build')

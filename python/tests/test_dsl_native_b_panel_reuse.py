@@ -27,7 +27,7 @@ def template(a_dtype, b_dtype, acc_dtype):
     # The physical B memory type deliberately differs from its native type;
     # a layout proof must never bypass this conversion boundary.
     b = T.cast(T.load(B), b_dtype)
-    product = T.matmul((T.load(A), b), C, acc=T.load(Prior), acc_dtype=acc_dtype, BM=16, BN=33, BK=17, packing="auto")
+    product = T.matmul(T.load(A), b, acc=T.load(Prior), acc_dtype=acc_dtype, BM=16, BN=33, BK=17, packing="auto")
     T.store(C, product * 2 + 1)
 
   return kernel
@@ -107,14 +107,14 @@ def test_native_prepared_b_multiple_phases_conversion_strides_alias_and_empty(na
 
 @T.func
 def _prepare_probe(value, acc_dtype, raw=None):
-  prepared = T.alloc((1, 7), dtype="int16")
-  T.store(prepared, T.full(prepared.shape, 5, dtype="int16"))
+  prepared = T.alloc((1, 7), dtype=T.int16)
+  T.store(prepared, T.full(prepared.shape, 5, dtype=T.int16))
   return prepared
 
 
 @T.func
 def _prepared_probe_leaf(inputs, output, *, acc=None, acc_dtype="float32", raw_a=None, prepared_b=None):
-  T.static_assert(prepared_b is not None and prepared_b.dtype == "int16")
+  T.static_assert(prepared_b is not None and prepared_b.dtype == T.int16)
   T.static_assert(len(prepared_b.shape) == 2)
   T.store(output, T.full(output.shape, 1, dtype=acc_dtype))
 
@@ -122,9 +122,9 @@ def _prepared_probe_leaf(inputs, output, *, acc=None, acc_dtype="float32", raw_a
 def test_private_b_preparation_is_outside_m_loop_with_exact_cache_steps():
   @T.template
   def kernel(
-    A: T.Tensor((33, 35), dtype="float32"),
-    B: T.Tensor((35, 67), dtype="float32"),
-    C: T.Tensor((33, 67), dtype="float32", access="output"),
+    A: T.Tensor((33, 35), dtype=T.float32),
+    B: T.Tensor((35, 67), dtype=T.float32),
+    C: T.Tensor((33, 67), dtype=T.float32, access="output"),
   ):
     blocked_matrix(
       (T.load(A), T.load(B)), C, _prepared_probe_leaf, BM=16, BN=33, BK=17, packing="auto", prepare_b=_prepare_probe

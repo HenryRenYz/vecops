@@ -25,6 +25,9 @@
 
 namespace vecops::runtime {
 
+/** Retire this thread's eager scratch bindings before changing resource scope. */
+void clear_workspace_replay_cache() noexcept;
+
 class PreparedKernelLease;
 
 /**

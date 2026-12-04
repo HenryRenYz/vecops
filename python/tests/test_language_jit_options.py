@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""JIT must preserve the compile configuration, including worker cost policy."""
+"""JIT must preserve the compile configuration, including backend pass options."""
 
 import importlib
 
@@ -11,7 +11,7 @@ def test_jit_forwards_compile_options_and_snapshots_option_mapping(monkeypatch):
   module = importlib.import_module("vecops.language.jit")
   calls = []
   compiler, pipeline, debug = object(), ("stream-row-maps",), object()
-  options = {"cpu_grid_regions": "adjacent"}
+  options = {"cpu_full_chunks": True}
 
   def compile_template(template, **kwargs):
     calls.append((template, kwargs))
@@ -22,12 +22,12 @@ def test_jit_forwards_compile_options_and_snapshots_option_mapping(monkeypatch):
   @T.jit(compiler=compiler, pipeline=pipeline, pass_options=options, debug=debug, out_idx=[-1])
   def factory(N):
     @T.template
-    def kernel(A: T.Tensor((N,), dtype="float32"), C: T.Tensor((N,), dtype="float32")):
+    def kernel(A: T.Tensor((N,), dtype=T.float32), C: T.Tensor((N,), dtype=T.float32)):
       T.store(C, T.load(A))
 
     return kernel
 
-  options["cpu_grid_regions"] = "individual"
+  options["cpu_full_chunks"] = False
   first = factory(17)
   assert factory(17) is first
   assert len(calls) == 1
@@ -35,7 +35,7 @@ def test_jit_forwards_compile_options_and_snapshots_option_mapping(monkeypatch):
     "out_idx": [-1],
     "compiler": compiler,
     "pipeline": pipeline,
-    "pass_options": {"cpu_grid_regions": "adjacent"},
+    "pass_options": {"cpu_full_chunks": True},
     "debug": debug,
   }
   factory.cache_clear()
@@ -51,7 +51,7 @@ def test_jit_compile_options_do_not_compile_python_forwarders(monkeypatch):
 
   monkeypatch.setattr(module, "compile", unexpected_compile)
 
-  @T.jit(pass_options={"cpu_grid_regions": "adjacent"}, pipeline=("stream-row-maps",))
+  @T.jit(pass_options={"cpu_full_chunks": True}, pipeline=("stream-row-maps",))
   def factory(N):
     def forward(value):
       return value + int(N)

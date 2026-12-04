@@ -210,9 +210,6 @@ def main():
   parser.add_argument("--b-layout", choices=("row", "col"), default="col")
   parser.add_argument("--side", nargs="+", default=["A", "B"], choices=("A", "B"))
   parser.add_argument("--implementation", default="auto")
-  parser.add_argument(
-    "--shared-amx-cache", action="store_true", help="Measure the experimental shared AMX cache driver"
-  )
   parser.add_argument("--target", default="Native")
   parser.add_argument("--cc", default=os.environ.get("CC", "gcc"))
   parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
@@ -296,11 +293,10 @@ def main():
   if not cases:
     parser.error("no original benchmark metadata selected")
   if args.emit:
-    options = {"cpu_amx_shared_cache_dispatch": True} if args.operator == "matmul" and args.shared_amx_cache else None
     records = []
     for case in cases:
       declaration, _ = prototype(case)
-      dsl = T.compile(declaration, compiler=compiler, pass_options=options)
+      dsl = T.compile(declaration, compiler=compiler)
       records.append({"case": case, "source": dsl.generated_source})
     args.emit.write_text(
       json.dumps(

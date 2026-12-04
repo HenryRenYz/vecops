@@ -11,18 +11,19 @@ import textwrap
 from dataclasses import dataclass
 from types import MappingProxyType, ModuleType
 
+from ... import _dtype as DT
 from ..._debug.options import PrintTarget
 from ...dsl import DSLFunction, ExecutionLayout, Intrinsic, Reducer, Vector
-from ...expr import Const, DType, Dynamic, IntExpr
+from ...expr import Const, Dynamic, IntExpr
 from .. import ir as I
-from ..dtypes import dtype_name
 from .diagnostics import DSLError
 
-VERSION = "vecops-dsl-9"
+VERSION = "vecops-dsl-10"
 DSL_MODULES = {
   "vecops",
   "vecops.language",
   "vecops.language.dsl",
+  "vecops.language.aes",
   "vecops.language.sme",
   "vecops.language.sve",
   "vecops.language.amx",
@@ -37,7 +38,7 @@ def symbol(value):
   if isinstance(value, Dynamic):
     if value.name is None:
       raise DSLError("unbound dynamic value: expose its symbol in a template tensor annotation")
-    return I.Expr(I.ScalarType("int64"), "symbol", data=value.name)
+    return I.Expr(I.ScalarType(DT.int64), "symbol", data=value.name)
   if isinstance(value, IntExpr):
     return I.binary(value.op, symbol(value.left), symbol(value.right))
   if isinstance(value, (bool, int, float)):
@@ -95,7 +96,15 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
     for node in ast.walk(statement)
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
   }
-  for name in sorted((set(function.__code__.co_freevars) | set(function.__code__.co_names)) & references):
+  default_names = {
+    node.id
+    for value in (*target.args.defaults, *target.args.kw_defaults)
+    if value is not None
+    for node in ast.walk(value)
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+  }
+  used_names = (set(function.__code__.co_freevars) | set(function.__code__.co_names)) & references
+  for name in sorted(used_names | default_names):
     if name not in namespace:
       continue
     value = namespace[name]
@@ -110,14 +119,13 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
       else:
         value = capture(value.function, seen=seen, inline=value.inline)
         key = value.identity
-    elif isinstance(value, type) and value in (Vector, ExecutionLayout):
+    elif isinstance(value, type) and value in (Vector, ExecutionLayout, DT.DType):
       key = value.__name__
     elif isinstance(value, (Const, Dynamic, IntExpr)):
       value = symbol(value)
       key = repr(value)
-    elif isinstance(value, DType):
-      value = dtype_name(value)
-      key = ("dtype", value)
+    elif isinstance(value, DT.DType):
+      key = value.canonical()
     elif isinstance(value, ModuleType):
       if value.__name__ not in DSL_MODULES:
         raise DSLError(f"unsupported captured module {value.__name__}")
@@ -134,12 +142,12 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
           return tuple(freeze_tuple(v) for v in item)
         if isinstance(item, (Const, Dynamic, IntExpr)):
           return symbol(item)
-        if isinstance(item, DType):
-          return dtype_name(item)
+        if isinstance(item, DT.DType):
+          return item
         if isinstance(item, (str, bool, int, float, type(None), Vector, Intrinsic)):
           return item
         try:
-          return dtype_name(item)
+          return DT.DType(item)
         except (TypeError, ValueError) as error:
           raise DSLError(f"capture {capture_name!r} must be immutable kernel data") from error
 
@@ -147,8 +155,8 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
       key = repr(value)
     else:
       try:
-        value = dtype_name(value)
-        key = ("dtype", value)
+        value = DT.DType(value)
+        key = value.canonical()
       except (TypeError, ValueError) as error:
         raise DSLError(f"unsupported mutable/host capture {name!r}: {type(value).__name__}") from error
     environment[name] = value
@@ -180,6 +188,8 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
         key = value.identity
     elif isinstance(value, Intrinsic):
       key = value.name
+    elif isinstance(value, DT.DType):
+      key = value.canonical()
     else:
       continue
     name = ".".join((root.id, *reversed(attributes)))

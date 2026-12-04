@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Version-pinned optional Torch bridge; core itself has no Torch dependency."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import functools
 import hashlib
 import importlib.util
@@ -11,7 +11,10 @@ import platform
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
+import sysconfig
+from threading import Lock
 
 
 def _resolve_memory_library(sdk, native_extension, override=None):
@@ -45,6 +48,54 @@ def _resolve_memory_library(sdk, native_extension, override=None):
                      + ', '.join(str(path) for path in candidates)
                      + '. For a separately copied source/frozen extension, set '
                      'VECOPS_MEMORY_LIBRARY to its matching archive')
+
+
+def _compile_objects(tasks, directory, *, jobs, launcher, environment):
+  # Start each compiler in its own process group so cancellation also reaches
+  # the compiler behind a build-budget launcher and any compiler children.
+  lock = Lock()
+  running = set()
+  stopped = False
+
+  def compile_object(name, argv):
+    receipt = directory / f'{name}-build-command.txt'
+    log = directory / f'{name}-build.log'
+    with lock:
+      if stopped:
+        return
+      receipt.write_text(shlex.join(argv) + '\n')
+      with log.open('wb') as output:
+        process = subprocess.Popen(launcher + argv, env=environment, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+      running.add(process)
+    try:
+      status = process.wait()
+    finally:
+      with lock:
+        running.remove(process)
+    if status:
+      raise RuntimeError(f'VecOps communication compilation failed for {name} (exit {status}). '
+                         f'Command: {receipt}; log: {log}\n'
+                         + log.read_text(errors='replace'))
+
+  with ThreadPoolExecutor(max_workers=jobs) as pool:
+    futures = [pool.submit(compile_object, name, argv) for name, argv in tasks.items()]
+    try:
+      for future in as_completed(futures):
+        future.result()
+    except BaseException:
+      with lock:
+        stopped = True
+        for process in running:
+          if process.returncode is not None:
+            continue
+          try:
+            os.killpg(process.pid, signal.SIGKILL)
+          except ProcessLookupError:
+            pass
+      for future in futures:
+        future.cancel()
+      raise
 
 
 @functools.cache
@@ -107,7 +158,8 @@ def load():
   core_archive = core_library.read_bytes()
   compile_flags = shlex.split(os.environ.get('VECOPS_COMM_CXXFLAGS', os.environ.get('CXXFLAGS', '')))
   link_flags = shlex.split(os.environ.get('VECOPS_COMM_LDFLAGS', os.environ.get('LDFLAGS', '')))
-  identity = (manifest, source_files, headers, torch.__version__, torch.compiled_with_cxx11_abi(),
+  identity = (manifest, source_files, headers, torch.__version__, torch.version.git_version,
+              torch.compiled_with_cxx11_abi(), sysconfig.get_config_var('SOABI'),
               compiler, subprocess.check_output(compiler + ['--version']), variants, compile_flags, link_flags,
               mpi_wrapper, mpi_flags,
               hashlib.sha256(memory_archive).hexdigest(), hashlib.sha256(core_archive).hexdigest())
@@ -129,7 +181,6 @@ def load():
         target=directory/'include'/relative
         target.parent.mkdir(parents=True,exist_ok=True)
         target.write_bytes(contents)
-      import sysconfig
       common = compiler + compile_flags + ['-std=c++20', '-O3', '-fPIC', '-pthread',
           '-DTORCH_EXTENSION_NAME=_vecops_comm',
           f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
@@ -163,16 +214,8 @@ def load():
       cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
       jobs = min(len(tasks), cpus, build_parallelism())
 
-      def build_task(task):
-        name, argv = task
-        (directory / f'{name}-build-command.txt').write_text(shlex.join(argv)+'\n')
-        subprocess.run(launcher + argv, env=environment, check=True,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-
       try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-          for _ in pool.map(build_task, tasks.items()):
-            pass
+        _compile_objects(tasks, directory, jobs=jobs, launcher=launcher, environment=environment)
         (directory/'build-command.txt').write_text(shlex.join(command)+'\n')
         subprocess.run(launcher + command, env=environment, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

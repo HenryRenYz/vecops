@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Scoped certificates preserve geometry identities and reject stale domains."""
 
+import vecops.language as T
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from vecops.language._compiler.backends.cpu.verification import verify_broadcast
 
 
 def local(name, *, dtype="int64", frozen=False):
-  return I.Expr(I.ScalarType(dtype), "frozen" if frozen else "local", data=name)
+  return I.Expr(I.ScalarType(T.DType(dtype)), "frozen" if frozen else "local", data=name)
 
 
 def clamp_example():
@@ -26,8 +27,8 @@ def clamp_example():
   destination = I.binary("sub", end, start)
   simplified = I.binary("min", I.literal(16), I.binary("sub", limit, i))
   source = local("captured", frozen=True)
-  view = I.View("C", "float32", (destination,), (I.literal(1),), zero)
-  value = I.Expr(I.TileType("float32", (source,)), "literal", data=0.0)
+  view = I.View("C", T.float32, (destination,), (I.literal(1),), zero)
+  value = I.Expr(I.TileType(T.float32, (source,)), "literal", data=0.0)
   store = I.Store(view, value)
   body = I.Block([I.Assign("captured", simplified), store])
   loop = I.For("i", zero, limit, I.literal(16), body)
@@ -68,7 +69,7 @@ def test_shared_store_must_be_safe_at_every_lexical_occurrence():
 def test_loop_counter_write_and_opaque_effect_kill_the_domain():
   for mutation in (
     I.Assign("i", I.literal(18), False),
-    I.Assign("opaque", I.Expr(I.ScalarType("int64"), "raw", data="mutate(i)")),
+    I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "raw", data="mutate(i)")),
   ):
     kernel, _store, _source, _destination = clamp_example()
     kernel.body.statements[0].body.statements.insert(0, mutation)
@@ -78,7 +79,7 @@ def test_loop_counter_write_and_opaque_effect_kill_the_domain():
 def test_branch_write_does_not_leak_an_extent_equality_after_the_join():
   kernel, _store, _source, _destination = clamp_example()
   body = kernel.body.statements[0].body
-  condition = I.Expr(I.ScalarType("bool"), "raw", data="unknown_flag")
+  condition = I.Expr(I.ScalarType(T.bool_), "raw", data="unknown_flag")
   body.statements.insert(1, I.If(condition, I.Block([I.Assign("captured", I.literal(3), False)]), I.Block()))
   assert not collect_broadcast_proofs(kernel)
 
@@ -88,7 +89,7 @@ def test_unmodelled_scalar_extent_types_never_receive_a_certificate(dtype):
   kernel, _store, _source, _destination = clamp_example()
   body = kernel.body.statements[0].body
   assignment = body.statements[0]
-  body.statements[0] = replace(assignment, value=I.Expr(I.ScalarType(dtype), "raw", data="unknown_extent"))
+  body.statements[0] = replace(assignment, value=I.Expr(I.ScalarType(T.DType(dtype)), "raw", data="unknown_extent"))
   assert not collect_broadcast_proofs(kernel)
 
 
@@ -96,10 +97,10 @@ def test_unknown_and_overflowing_extents_are_not_elided():
   for extent in (
     local("unbound"),
     I.binary("add", I.literal((1 << 63) - 1), I.literal(1)),
-    I.Expr(I.ScalarType("int64"), "raw", data="may_throw()"),
+    I.Expr(I.ScalarType(T.int64), "raw", data="may_throw()"),
   ):
-    view = I.View("C", "float32", (I.literal(4),), (I.literal(1),), I.literal(0))
-    value = I.Expr(I.TileType("float32", (extent,)), "literal", data=0.0)
+    view = I.View("C", T.float32, (I.literal(4),), (I.literal(1),), I.literal(0))
+    value = I.Expr(I.TileType(T.float32, (extent,)), "literal", data=0.0)
     store = I.Store(view, value)
     assert not collect_broadcast_proofs(I.KernelIR(I.Block([store]), {}, {}))
 
@@ -120,7 +121,7 @@ def test_verifier_rejects_detached_subjects_and_changed_final_domains():
 
 def test_repeated_operand_pairs_are_counted_once_per_actual_store_occurrence():
   kernel, store, source, destination = clamp_example()
-  store = replace(store, mask=I.Expr(I.TileType("bool", (source,)), "literal", data=True))
+  store = replace(store, mask=I.Expr(I.TileType(T.bool_, (source,)), "literal", data=True))
   body = kernel.body.statements[0].body
   body.statements[-1] = I.ElementwiseGroup((store, store))
   proof = collect_broadcast_proofs(kernel)[broadcast_key(store, source, destination)]
@@ -169,8 +170,8 @@ def test_singleton_compatibility_never_becomes_coordinate_equality():
 
   source = local("one", frozen=True)
   destination = I.literal(4)
-  view = I.View("C", "float32", (destination,), (I.literal(1),), I.literal(0))
-  store = I.Store(view, I.Expr(I.TileType("float32", (source,)), "literal", data=0.0))
+  view = I.View("C", T.float32, (destination,), (I.literal(1),), I.literal(0))
+  store = I.Store(view, I.Expr(I.TileType(T.float32, (source,)), "literal", data=0.0))
   kernel = I.KernelIR(I.Block([I.Assign("one", I.literal(1)), store]), {}, {})
   analysis = collect_broadcast_analysis(kernel)
   proof = analysis.proofs[broadcast_key(store, source, destination)]
@@ -181,8 +182,8 @@ def test_shared_subject_intersects_equality_separately_from_compatibility():
   from vecops.language._compiler.backends.cpu.broadcasts import collect_broadcast_analysis
 
   source, destination = local("extent", frozen=True), I.literal(4)
-  view = I.View("C", "float32", (destination,), (I.literal(1),), I.literal(0))
-  store = I.Store(view, I.Expr(I.TileType("float32", (source,)), "literal", data=0.0))
+  view = I.View("C", T.float32, (destination,), (I.literal(1),), I.literal(0))
+  store = I.Store(view, I.Expr(I.TileType(T.float32, (source,)), "literal", data=0.0))
   group = I.ElementwiseGroup((store,))
   kernel = I.KernelIR(
     I.Block([I.Assign("extent", I.literal(4)), group, I.Assign("extent", I.literal(1), False), group]), {}, {}
@@ -198,8 +199,8 @@ def test_syntactically_known_broadcasts_do_not_need_certificates():
   for source in (I.literal(1), extent):
     destination = extent
     store = I.Store(
-      I.View("C", "float32", (destination,), (I.literal(1),), I.literal(0)),
-      I.Expr(I.TileType("float32", (source,)), "literal", data=0.0),
+      I.View("C", T.float32, (destination,), (I.literal(1),), I.literal(0)),
+      I.Expr(I.TileType(T.float32, (source,)), "literal", data=0.0),
     )
     assert not collect_broadcast_proofs(I.KernelIR(I.Block([store]), {}, {}))
 
@@ -244,7 +245,7 @@ def test_geometry_equality_preserves_direct_state_register_consumption():
   kernel, store, source, destination = clamp_example()
   analysis = collect_broadcast_analysis(kernel)
   emitter = Emitter()
-  state = I.TileState("saved", I.TileType("float32", (source,)))
+  state = I.TileState("saved", I.TileType(T.float32, (source,)))
   value = I.Expr(state.type, "state_ref", data=state)
   plan = SimpleNamespace(pieces=(object(),))
   emitter.prepared = SimpleNamespace(scalar_geometry=analysis.geometry, states={"saved": plan})
@@ -298,7 +299,7 @@ def test_group_geometry_unites_equal_pairs_without_leaking_to_a_copied_group():
 
   kernel, first, source, destination = clamp_example()
   other = local("second", frozen=True)
-  second = I.Store(first.destination, I.Expr(I.TileType("float32", (other,)), "literal", data=1.0))
+  second = I.Store(first.destination, I.Expr(I.TileType(T.float32, (other,)), "literal", data=1.0))
   group = I.ElementwiseGroup((first, second))
   body = kernel.body.statements[0].body
   body.statements.insert(1, I.Assign("second", source))
@@ -389,7 +390,7 @@ def separate_group_captures():
   kernel, first, a, destination = clamp_example()
   b = local("other", frozen=True)
   second = I.Store(
-    replace(first.destination, shape=(deepcopy(destination),)), I.Expr(I.TileType("float32", (b,)), "literal", data=1.0)
+    replace(first.destination, shape=(deepcopy(destination),)), I.Expr(I.TileType(T.float32, (b,)), "literal", data=1.0)
   )
   group = I.ElementwiseGroup((first, second))
   body = kernel.body.statements[0].body
@@ -437,9 +438,9 @@ def test_group_singleton_source_is_not_unified_with_the_iteration_root():
 
   one = local("one", frozen=True)
   shape = (I.literal(4),)
-  view = I.View("C", "float32", shape, (I.literal(1),), I.literal(0))
-  first = I.Store(view, I.Expr(I.TileType("float32", shape), "literal", data=2.0))
-  second = I.Store(replace(view, storage="D"), I.Expr(I.TileType("float32", (one,)), "literal", data=3.0))
+  view = I.View("C", T.float32, shape, (I.literal(1),), I.literal(0))
+  first = I.Store(view, I.Expr(I.TileType(T.float32, shape), "literal", data=2.0))
+  second = I.Store(replace(view, storage="D"), I.Expr(I.TileType(T.float32, (one,)), "literal", data=3.0))
   group = I.ElementwiseGroup((first, second))
   kernel = I.KernelIR(I.Block([I.Assign("one", I.literal(1)), group]), {}, {})
   analysis = collect_broadcast_analysis(kernel)
@@ -454,11 +455,11 @@ def test_group_cross_store_geometry_covers_every_aligned_dimension():
   a, b = local("rows", frozen=True), local("cols", frozen=True)
   shape = (I.literal(2), I.literal(3))
   first = I.Store(
-    I.View("C", "float32", shape, (I.literal(3), I.literal(1)), I.literal(0)),
-    I.Expr(I.TileType("float32", shape), "literal", data=2.0),
+    I.View("C", T.float32, shape, (I.literal(3), I.literal(1)), I.literal(0)),
+    I.Expr(I.TileType(T.float32, shape), "literal", data=2.0),
   )
   second = I.Store(
-    replace(first.destination, storage="D", shape=(a, b)), I.Expr(I.TileType("float32", (a, b)), "literal", data=3.0)
+    replace(first.destination, storage="D", shape=(a, b)), I.Expr(I.TileType(T.float32, (a, b)), "literal", data=3.0)
   )
   group = I.ElementwiseGroup((first, second))
   kernel = I.KernelIR(I.Block([I.Assign("rows", I.literal(2)), I.Assign("cols", I.literal(3)), group]), {}, {})

@@ -15,12 +15,12 @@ def template(dtype):
   @T.template
   def kernel(
     A: T.Tensor((k,), dtype=dtype),
-    B: T.Tensor((k,), dtype="int8"),
+    B: T.Tensor((k,), dtype=T.int8),
     Scale: T.Tensor((1,), dtype=dtype),
-    C: T.Tensor(((k + 3) // 4,), dtype="int32", access="output"),
+    C: T.Tensor(((k + 3) // 4,), dtype=T.int32, access="output"),
   ):
-    converted = T.cast(T.load(A) * T.load(Scale) + 3, "uint8")
-    T.store(C, T.widening_dot(converted, T.load(B), dtype="int32"))
+    converted = T.cast(T.load(A) * T.load(Scale) + 3, T.uint8)
+    T.store(C, T.widening_dot(converted, T.load(B), dtype=T.int32))
 
   return kernel
 

@@ -5,6 +5,8 @@
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 
+from .._dtype import DType
+
 
 def format_ir(value, *, max_nodes=20000):
   from .._compiler import ir as I
@@ -54,6 +56,8 @@ def format_ir(value, *, max_nodes=20000):
       return "(" + ", ".join(render(x, depth + 1) for x in v) + ")"
     if isinstance(v, (set, frozenset)):
       return "{" + ", ".join(sorted(render(x, depth + 1) for x in v)) + "}"
+    if isinstance(v, DType):
+      return repr(v.name)
     if is_dataclass(v):
       hidden = {"origins", "manager", "environment", "materializations", "plans", "pass_trace", "vector_regions"}
       parts = [f"{f.name}={render(getattr(v, f.name), depth + 1)}" for f in fields(v) if f.name not in hidden]

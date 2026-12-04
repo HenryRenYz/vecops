@@ -19,7 +19,9 @@ def _reduce(rank, size, store, policy, capacity):
         (torch.int32, dist.ReduceOp.PRODUCT, 6),
         (torch.float64, dist.ReduceOp.MIN, 1),
         (torch.float32, dist.ReduceOp.MAX, 3),
-        (torch.float32, dist.ReduceOp.SUM, 6))
+        (torch.float32, dist.ReduceOp.SUM, 6),
+        (torch.float16, dist.ReduceOp.SUM, 6),
+        (torch.bfloat16, dist.ReduceOp.PRODUCT, 6))
     for dtype, operation, expected in cases:
       backing = torch.full((5, 46), -7, dtype=dtype)
       values = backing[:, ::2]
@@ -54,8 +56,8 @@ def test_host_reduction_uses_bounded_tiles_and_preserves_strided_destinations(tm
 def _resident_sum(rank, store, policy, capacity, cpu_lists):
   import time
   os.sched_setaffinity(0, cpu_lists[rank])
-  os.environ.update(VECOPS_THREAD_POOL='torch', VECOPS_NUM_THREADS='2',
-                    VECOPS_TORCH_RESIDENT_TEAM='1', OMP_WAIT_POLICY='PASSIVE',
+  os.environ.update(VECOPS_THREAD_POOL='torch-resident', VECOPS_NUM_THREADS='2',
+                    OMP_WAIT_POLICY='PASSIVE',
                     VECOPS_THREAD_POOL_CPU_LIST=','.join(map(str, cpu_lists[rank])),
                     VECOPS_MEMORY_CAPACITY_DIRECTORY=capacity)
   import torch
@@ -103,7 +105,8 @@ def _resident_sum(rank, store, policy, capacity, cpu_lists):
     typed = []
     for dtype, kind in ((torch.uint8, 'sum'), (torch.int8, 'product'), (torch.int16, 'min'),
                         (torch.int32, 'max'), (torch.int64, 'sum'), (torch.float32, 'max'),
-                        (torch.float64, 'min'), (torch.float32, 'sum')):
+                        (torch.float64, 'min'), (torch.float32, 'sum'), (torch.float16, 'sum'),
+                        (torch.float16, 'max'), (torch.bfloat16, 'product'), (torch.bfloat16, 'min')):
       def views(dtype=dtype, source_rank=rank):
         storage = torch.full((13, 34), 71, dtype=dtype)
         target, source = storage[:, 1::2], storage[:, ::2]

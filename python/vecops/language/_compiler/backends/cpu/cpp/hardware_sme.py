@@ -3,7 +3,6 @@
 """Streaming operands are created and consumed within one SME region."""
 
 from .... import ir as I
-from ....dtypes import ELEMENT_BYTES
 from ..capabilities import CPP_TYPES
 
 
@@ -17,9 +16,9 @@ class SMEInstructionEmitter:
     native = self.environment.vector_state.sme_bytes
     if (
       native is not None
-      and I.constant(extent) == native // ELEMENT_BYTES[dtype]
+      and I.constant(extent) == native // dtype.itemsize
       or extent.op == "streaming_lanes"
-      and ELEMENT_BYTES[extent.data] == ELEMENT_BYTES[dtype]
+      and extent.data.itemsize == dtype.itemsize
     ):
       return f"vecops::vec::mtrue({tag}{{}})"
     return f"vecops::vec::mwhilelt({tag}{{}}, 0, {self.scalar(extent)})"
@@ -37,7 +36,7 @@ class SMEInstructionEmitter:
       result_tag = self.rebound_tag(handle.dtype, source_tag)
       self.line(f"using {tag} = {result_tag};")
       self.tag_dtypes[tag] = handle.dtype
-      self.tag_geometry[tag] = (True, source_geometry[1] + ELEMENT_BYTES[handle.dtype].bit_length() - ELEMENT_BYTES[source.dtype].bit_length())
+      self.tag_geometry[tag] = (True, source_geometry[1] + handle.dtype.itemsize.bit_length() - source.dtype.itemsize.bit_length())
       previous_cache = self.chunk_cache
       previous_selection = getattr(self, "streaming_selection_scope", False)
       self.chunk_cache, self.streaming_selection_scope = {}, True
@@ -50,19 +49,19 @@ class SMEInstructionEmitter:
     elif statement.operation == "sme.mask":
       mask = statement.vector
       tag = mask.name + "_tag"
-      unsigned = f"std::uint{ELEMENT_BYTES[mask.dtype] * 8}_t"
+      unsigned = f"std::uint{mask.dtype.itemsize * 8}_t"
       self.line(f"using {tag} = vecops::vec::ScalableTag<{unsigned}, 0>;")
       self.line(f"const auto {mask.name} = {self.streaming_mask(tag, mask.dtype, mask.extent)};")
     elif statement.operation in {"sme.load_hor", "sme.load_ver", "sme.store_hor", "sme.store_ver"}:
       view, index = statement.view, statement.slice_index
-      word_bytes = ELEMENT_BYTES[statement.operands[0]]
+      word_bytes = statement.operands[0].itemsize
       unsigned = f"std::uint{word_bytes * 8}_t"
       tag, mask = self.unique("za_slice_tag"), self.unique("za_slice_mask")
       self.line(f"using {tag} = vecops::vec::ScalableTag<{unsigned}, 0>;")
       count = view.shape[0]
-      if word_bytes != ELEMENT_BYTES[view.dtype]:
+      if word_bytes != view.dtype.itemsize:
         count = I.binary(
-          "floordiv", I.binary("mul", count, I.literal(ELEMENT_BYTES[view.dtype])), I.literal(word_bytes)
+          "floordiv", I.binary("mul", count, I.literal(view.dtype.itemsize)), I.literal(word_bytes)
         )
       self.line(f"auto {mask} = {self.streaming_mask(tag, statement.operands[0], count)};")
       const = "const " if statement.operation.startswith("sme.load") else ""
@@ -79,7 +78,7 @@ class SMEInstructionEmitter:
       handle, view = statement.vector, statement.view
       tag = handle.name + "_tag"
       memory_tag = self.unique("streaming_bits_tag")
-      memory_type = f"std::uint{ELEMENT_BYTES[view.dtype] * 8}_t"
+      memory_type = f"std::uint{view.dtype.itemsize * 8}_t"
       self.line(f"using {memory_tag} = vecops::vec::ScalableTag<{memory_type}, 0>;")
       mask = self.unique("streaming_bits_mask")
       self.line(f"auto {mask} = {self.streaming_mask(memory_tag, view.dtype, view.shape[0])};")
@@ -101,22 +100,29 @@ class SMEInstructionEmitter:
       tag = handle.name + "_tag"
       self.line(f"using {tag} = vecops::vec::ScalableTag<{CPP_TYPES[handle.dtype]}, 0>;")
       self.line(f"auto {handle.name}_mask = {self.streaming_mask(tag, handle.dtype, handle.extent)};")
+      access = statement.operands[1] if len(statement.operands) == 2 else handle.extent
+      memory_mask = f"{handle.name}_mask"
+      if access is not handle.extent:
+        # Mask options reference the predicate. Keep the clipped memory mask
+        # alive for the load independently of the result's logical prefix.
+        memory_mask = f"{handle.name}_memory_mask"
+        self.line(f"auto {memory_mask} = {self.streaming_mask(tag, handle.dtype, access)};")
       stride = (
         f", vecops::vec::opt::strided({self.scalar(statement.view.strides[0])})"
-        if statement.operands == (True,) and I.constant(statement.view.strides[0]) != 1
+        if statement.operands and statement.operands[0] is True and I.constant(statement.view.strides[0]) != 1
         else ""
       )
       pointer = self.pointer(statement.view)
-      if I.constant(handle.extent) == 0:
+      if I.constant(access) == 0:
         pointer = self.storage_pointer(statement.view.storage)
-      elif I.constant(handle.extent) is None:
-        pointer = f"({self.scalar(handle.extent)}>0 ? {pointer} : {self.storage_pointer(statement.view.storage)})"
+      elif I.constant(access) is None:
+        pointer = f"({self.scalar(access)}>0 ? {pointer} : {self.storage_pointer(statement.view.storage)})"
       # Identical storage/compute types need no conversion or post-load blend.
       # The public masked load already zeroes inactive lanes. A proven unit
       # stride uses contiguous addressing, rather than constructing a gather.
       operation = "load" if handle.dtype == statement.view.dtype else "load_convert"
       self.line(
-        f"auto {handle.name} = vecops::vec::{operation}({tag}{{}}, {pointer}, vecops::vec::opt::masked({handle.name}_mask){stride});"
+        f"auto {handle.name} = vecops::vec::{operation}({tag}{{}}, {pointer}, vecops::vec::opt::masked({memory_mask}){stride});"
       )
     elif statement.operation == "sme.store":
       handle = statement.vector
@@ -126,7 +132,7 @@ class SMEInstructionEmitter:
     elif statement.operation in {"sme.read_hor", "sme.read_ver", "sme.write_hor", "sme.write_ver"}:
       handle, index = statement.vector, statement.slice_index
       tag, bits = handle.name + "_tag", self.unique("za_vector_bits")
-      unsigned = f"std::uint{ELEMENT_BYTES[handle.dtype] * 8}_t"
+      unsigned = f"std::uint{handle.dtype.itemsize * 8}_t"
       self.line(f"using {bits} = vecops::vec::ScalableTag<{unsigned}, 0>;")
       mask = self.unique("za_vector_mask")
       predicate = (
@@ -147,6 +153,12 @@ class SMEInstructionEmitter:
         self.line(
           f"vecops::vec::sme::{instruction}<{statement.tile}>({slice_index}, {mask}, vecops::vec::bitcast({bits}{{}}, {tag}{{}}, {handle.name}));"
         )
+    elif statement.operation == "sme.addha":
+      rows, columns, value = statement.operands
+      tag = f"{value.name}_tag"
+      active = self.unique("za_active_columns")
+      self.line(f"auto {active} = vecops::vec::mask_and({tag}{{}}, {columns.name}, {value.name}_mask);")
+      self.line(f"vecops::vec::sme::addha<{statement.tile}, {CPP_TYPES[value.dtype]}>({rows.name}, {active}, {value.name});")
     elif statement.operation == "sme.mopa":
       dtype, a, b = statement.operands
       self.line(
@@ -154,7 +166,7 @@ class SMEInstructionEmitter:
       )
     elif statement.operation == "sme.store_tile":
       view = statement.view
-      unsigned = "std::uint64_t" if ELEMENT_BYTES[view.dtype] == 8 else "std::uint32_t"
+      unsigned = "std::uint64_t" if view.dtype.itemsize == 8 else "std::uint32_t"
       row, tag, mask = self.unique("za_row"), self.unique("za_tag"), self.unique("za_mask")
       self.line(f"using {tag} = vecops::vec::ScalableTag<{unsigned}, 0>;")
       self.line(f"auto {mask} = vecops::vec::mwhilelt({tag}{{}}, 0, {self.scalar(view.shape[1])});")

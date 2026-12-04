@@ -5,6 +5,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/ops/empty.h>
+#include <c10/core/CPUAllocator.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include "DistributedPlan.h"
@@ -27,7 +28,6 @@ struct Ref {size_t argument,offset;};
 struct Queue;
 struct EagerReduction;
 std::shared_ptr<EagerReduction> prepare_eager_reduction(const struct Prepared&,const std::string&,uint32_t workers);
-bool reduction_owner_payload_qualified(const EagerReduction&) noexcept;
 void run_eager_reduction(EagerReduction&,void* output,const void* input,int reserved_tag);
 void drain_queue(const std::weak_ptr<Queue>&);
 void abort_queue(const std::weak_ptr<Queue>&) noexcept;
@@ -53,8 +53,17 @@ struct Prepared {
       if (reduction) run_eager_reduction(*reduction,out_pointers[0],in_pointers[0],reserved_tag);
       return;
     }
-    if (distributed) distributed->execute(out_pointers.data(),in_pointers.data());
+    if (distributed) distributed->execute(out_pointers.data(),in_pointers.data(),
+                                          default_cpu_output_storage(outputs));
     else plan->execute(out_pointers.data(),in_pointers.data());
+  }
+  static bool default_cpu_output_storage(at::TensorList outputs) {
+    // Range addresses alone cannot tell whether two custom storages map
+    // the same backing. Only the ordinary CPU allocation owns its range.
+    const auto* allocator=c10::GetDefaultCPUAllocator();
+    for(const auto& output:outputs)
+      if(output.numel() && output.storage().allocator()!=allocator)return false;
+    return true;
   }
   void bind_tensors(at::TensorList outputs,at::TensorList inputs) {
     TORCH_CHECK(inputs.size()==input_metadata.size() && outputs.size()==output_metadata.size(),"prepared communication arity changed");
@@ -176,7 +185,6 @@ struct PreparedExchange {
 };
 
 extern std::mutex registry_mutex;
-bool qualifies_deferred(int64_t);
 at::Tensor start_publication(at::TensorList,at::TensorList,int64_t);
 at::Tensor meta_start_publication(at::TensorList,at::TensorList,int64_t);
 void wait_publication(const at::Tensor&,at::TensorList,at::TensorList,int64_t);

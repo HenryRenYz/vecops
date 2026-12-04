@@ -31,18 +31,16 @@ def _template(dtype="bfloat16", *, side="B", level="dot", packed_origin=False, i
     D: T.Tensor((M, N), dtype=acc_dtype),
     C: T.Tensor((M, N), dtype=acc_dtype, access="output"),
   ):
-    a = T.packed(P, (M, K), side="A", format="auto") if side == "A" else T.load(A)
-    b = T.packed(P, (K, N), side="B", format="auto") if side == "B" else T.load(B)
+    a = T.packed_view(P, (M, K), side="A", format="auto") if side == "A" else T.load(A)
+    b = T.packed_view(P, (K, N), side="B", format="auto") if side == "B" else T.load(B)
     if packed_origin:
       # Explicit cache panels create packed origins, including the first
       # zero-origin panel; these must not get the new whole-panel proof.
-      value = T.library.matmul(
-        (a, b), C, acc=T.load(D), BM=64, BN=64, BK=3, packing="none", swap=False, implementation=implementation
-      )
+      value = T.matmul(a, b, acc=T.load(D), BM=64, BN=64, BK=3, packing="none", implementation=implementation)
     elif level == "matmul":
-      value = T.library.matmul((a, b), C, acc=T.load(D), packing="none", swap=False, implementation=implementation)
+      value = T.matmul(a, b, acc=T.load(D), packing="none", implementation=implementation)
     else:
-      value = T.dot((a, b), C, acc=T.load(D), implementation=implementation)
+      value = T.dot(a, b, acc=T.load(D), implementation=implementation)
     T.store(C, T.max(value * 0.5 + 0.125, 0))
 
   return kernel
@@ -66,7 +64,7 @@ def _lower(**kwargs):
 
 
 def _wrapper(source, dtype):
-  element = CPP_TYPES[dtype]
+  element = CPP_TYPES[T.DType(dtype)]
   return "\n".join(
     (
       '#include "vecops/Kernel.h"',

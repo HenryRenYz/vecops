@@ -638,7 +638,7 @@ def compile_prelowered(template, proof, compiler, *, attestation=None):
   import dsl_matmul_artifact_ab as ab
   from vecops._operator import Operator
   from vecops.language._compiler.backends.cpu.source import _build_definition
-  from vecops.language._compiler.cache import _source_identity
+  from vecops.language._compiler.cache import _recipe_id, _source_identity
 
   source = Path(proof["source"])
   source_bytes(proof)
@@ -657,8 +657,7 @@ def compile_prelowered(template, proof, compiler, *, attestation=None):
   definition, values, order = _build_definition(template.ir, (), runtime_parallelism=True)
   ir = replace(template.ir, source=source)
   identity = _source_identity(ir)
-  recipe = ir.recipe_id or f"{ir.name}:{identity[:16]}"
-  recipe = f"language-v1:{recipe}:{identity[:16]}"
+  recipe = _recipe_id(ir, identity)
   operation = (
     attestation.operator(source, definition, effective, recipe_id=recipe, dependencies=ir.dependencies)
     if attestation is not None
@@ -682,7 +681,7 @@ def compile_cpp_source(template, compiler, *, attestation=None):
 
   from vecops._operator import Operator
   from vecops.language._compiler.backends.cpu.source import _build_definition
-  from vecops.language._compiler.cache import _source_identity
+  from vecops.language._compiler.cache import _recipe_id, _source_identity
 
   ir = template.ir
   if ir.source is None:
@@ -690,8 +689,7 @@ def compile_cpp_source(template, compiler, *, attestation=None):
   selected = compiler.snapshot()
   definition, values, order = _build_definition(ir, (), runtime_parallelism=False)
   identity = _source_identity(ir)
-  recipe = ir.recipe_id or f"{ir.name}:{identity[:16]}"
-  recipe = f"language-v1:{recipe}:{identity[:16]}"
+  recipe = _recipe_id(ir, identity)
   operation = (
     attestation.operator(ir.source, definition, selected, recipe_id=recipe, dependencies=ir.dependencies)
     if attestation is not None
@@ -709,7 +707,7 @@ def lower_worker(args, source, plan):
   import dsl_matmul_artifact_ab as ab
   import vecops
   import vecops.language as T
-  from vecops.language._compiler.driver import _sme_grid_compiler, _strict_dsl_compiler
+  from vecops.language._compiler.driver import _strict_dsl_compiler
 
   selected = vecops.Compiler(
     target=plan["target"],
@@ -732,7 +730,7 @@ def lower_worker(args, source, plan):
     lowered = T.lower(
       pair[0], target=plan["target"], pass_options={**plan["pass_options"], "_vector_state": selected.vector_state}
     )
-    effective = _sme_grid_compiler(_strict_dsl_compiler(selected), lowered.artifact)
+    effective = _strict_dsl_compiler(selected)
     text = lowered.artifact.source.encode()
     path = directory / "dsl-sources" / digest(text) / "kernel.cpp"
     path.parent.mkdir(parents=True, exist_ok=True)

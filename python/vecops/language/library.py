@@ -10,7 +10,7 @@ compiler may cache reused expensive expressions instead of recomputing them.
 from . import dsl as T
 from ._library.attention import scaled_dot_product_attention
 from ._library.batched_matmul import batched_matmul
-from ._library.math import layernorm_row, masked_softmax, rmsnorm, silu, softmax_row, stable_sigmoid
+from ._library.math import layernorm_axis, layernorm_row, masked_softmax, rmsnorm, sigmoid, silu, softmax_row
 from ._library.packing import pack_b_compensated
 from ._library.registers import pack_interleave, transpose_registers
 from ._library.runtime_quant_int8 import dequantize as dequantize_per_row_column
@@ -21,30 +21,58 @@ __all__ = [
   "dequantize_per_row_column",
   "layernorm",
   "masked_softmax",
-  "matmul",
   "pack_interleave",
   "pack_b_compensated",
   "quantize_per_row_u8",
   "rmsnorm",
   "scaled_dot_product_attention",
+  "sigmoid",
   "silu",
   "softmax",
-  "stable_sigmoid",
   "transpose_copy",
   "transpose_registers",
 ]
 
 
 @T.func
-def layernorm(x, *, eps=1e-5, variance="centered", unroll=2):
+def _norm_parameter(parameter, shape, axis, dtype):
+  parameter = T.cast(T.as_value(parameter), dtype)
+  if len(parameter.shape) == 1:
+    for _ in T.unroll(len(shape) - axis - 1):
+      parameter = T.expand_dims(parameter, -1)
+  offset = len(shape) - len(parameter.shape)
+  T.static_assert(offset >= 0)
+  for i in T.unroll(len(parameter.shape)):
+    assert parameter.shape[i] == 1 or parameter.shape[i] == shape[offset + i], "layernorm parameter shape mismatch"
+  return parameter
+
+
+@T.func
+def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5, variance="centered", unroll=2):
+  """Normalize one axis, then apply optional scale and bias in the compute dtype.
+
+  Rank-one parameters align with the normalized axis. Higher-rank parameters
+  use trailing-axis broadcasting, and scalar parameters apply to every lane.
+  The result computes in float32 by default, preserving float64 input.
+  """
   x = T.as_value(x)
-  if len(x.shape) == 2:
-    if x.dtype != "float32" and x.dtype != "float64":
-      x = T.cast(x, "float32")
+  if compute_dtype is None:
+    if x.dtype != T.float32 and x.dtype != T.float64:
+      x = T.cast(x, T.float32)
+  else:
+    x = T.cast(x, compute_dtype)
+    T.static_assert(x.dtype == T.float32 or x.dtype == T.float64)
+  rank = len(x.shape)
+  T.static_assert(rank >= 1 and -rank <= axis and axis < rank)
+  axis = axis % rank
+  if rank == 2 and axis == 1:
     result = T.map_rows(layernorm_row, x, eps=eps, variance=variance, unroll=unroll)
   else:
-    T.static_assert(len(x.shape) == 1)
-    result = layernorm_row(x, eps=eps, variance=variance, unroll=unroll)
+    result = layernorm_axis(x, axis=axis, eps=eps, variance=variance, unroll=unroll)
+  if scale is not None:
+    result = result * _norm_parameter(scale, x.shape, axis, x.dtype)
+  if bias is not None:
+    result = result + _norm_parameter(bias, x.shape, axis, x.dtype)
   return result
 
 
@@ -57,8 +85,8 @@ def softmax(x, *, unroll=2, accuracy="strict"):
   """
   x = T.as_value(x)
   if len(x.shape) == 2:
-    if x.dtype != "float32" and x.dtype != "float64":
-      x = T.cast(x, "float32")
+    if x.dtype != T.float32 and x.dtype != T.float64:
+      x = T.cast(x, T.float32)
     result = T.map_rows(softmax_row, x, unroll=unroll, accuracy=accuracy)
   else:
     T.static_assert(len(x.shape) == 1)
@@ -103,72 +131,3 @@ def transpose_copy(source, destination, *, compute_dtype=None, implementation="a
       T.copy(T.transpose(source), destination, implementation=implementation)
     else:
       T.store(destination, T.load(T.transpose(source), dtype=compute_dtype), implementation=implementation)
-
-
-@T.func
-def matmul(
-  inputs,
-  output,
-  acc=None,
-  *,
-  acc_dtype=None,
-  BM=None,
-  BN=None,
-  BK=None,
-  packing="auto",
-  swap=True,
-  implementation="auto",
-  workspace=None,
-):
-  """Cache-blocked matrix multiply; B has the conventional [K,N] shape.
-
-  `dot` is the unblocked leaf. This wrapper preserves the input/accumulator
-  DAG, so packing folds input transforms and the final store folds epilogues.
-  None block sizes use the target cache hierarchy, not the build host's CPU.
-  An owned output tile can be forwarded without a memory intermediate.
-  Optional workspace is caller-declared T.workspace result storage with the
-  exact output shape and accumulation dtype. Disjointness from producer reads,
-  initializer and output is checked before writing. This reuses result capacity;
-  internal instruction packing and cache scratch retain their own lifetimes.
-  """
-  if workspace is not None:
-    a, b = inputs
-    if acc_dtype is None:
-      if (a.dtype == "int8" or a.dtype == "uint8") and (b.dtype == "int8" or b.dtype == "uint8"):
-        acc_dtype = "int32"
-      elif (a.dtype == "int16" or a.dtype == "uint16") and (b.dtype == "int16" or b.dtype == "uint16"):
-        acc_dtype = "int64"
-      elif a.dtype == "float64" or b.dtype == "float64":
-        acc_dtype = "float64"
-      else:
-        acc_dtype = "float32"
-    acc_dtype = T.cast(0, acc_dtype).dtype
-    T.static_assert(len(workspace.shape) == 2 and workspace.dtype == acc_dtype)
-    assert workspace.shape[0] == output.shape[0] and workspace.shape[1] == output.shape[1], "matmul workspace shape mismatch"
-    assert T.view_disjoint(workspace, a) and T.view_disjoint(workspace, b), "matmul workspace overlaps input producer"
-    assert T.view_disjoint(workspace, output), "matmul workspace overlaps output"
-    if acc is not None:
-      assert T.view_disjoint(workspace, T.as_value(acc)), "matmul workspace overlaps initializer"
-    target = workspace
-  else:
-    target = output
-  if acc_dtype is None:
-    result = T._matmul(
-      inputs, target, acc=acc, BM=BM, BN=BN, BK=BK, packing=packing, swap=swap, implementation=implementation
-    )
-  else:
-    result = T._matmul(
-      inputs,
-      target,
-      acc=acc,
-      acc_dtype=acc_dtype,
-      BM=BM,
-      BN=BN,
-      BK=BK,
-      packing=packing,
-      swap=swap,
-      implementation=implementation,
-    )
-  if workspace is not None:
-    T.store(output, result)
-  return result

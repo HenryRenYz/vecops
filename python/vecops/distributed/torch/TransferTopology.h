@@ -41,6 +41,7 @@ inline TransferCostModel read_transfer_cost(const TransferResources& resources,
   }
   if (paths.empty())
     return result;
+  result.staging_pools.resize(rank_count);
   const auto convert = [](const WireDemands& demands) {
     std::vector<mm::ResourceDemand> result;
     for (const auto& [resource, service, amount] : demands) {
@@ -63,6 +64,15 @@ inline TransferCostModel read_transfer_cost(const TransferResources& resources,
     if (source < 0 || target < 0 || std::size_t(source) >= rank_count ||
         std::size_t(target) >= rank_count)
       throw std::invalid_argument("communication cost references an unknown rank");
+    const auto register_pool=[&](int rank,const std::string& pool) {
+      if(pool.empty())return;
+      auto& current=result.staging_pools[rank];
+      if(!current.empty() && current!=pool)
+        throw std::invalid_argument("conflicting communication staging pools");
+      current=pool;
+    };
+    register_pool(source,source_pool);
+    register_pool(target,target_pool);
     Path path{{startup, convert(demands)}, source_pool, target_pool,
               convert(view_reads), convert(copied_reads)};
     if (!estimates.emplace(std::pair{source, target}, std::move(path)).second)

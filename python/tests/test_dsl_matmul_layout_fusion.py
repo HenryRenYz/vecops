@@ -16,10 +16,10 @@ def compiler(tmp_path_factory):
 
 def test_dense_pack_uses_automatic_transpose(compiler):
   @T.template
-  def kernel(A:T.Tensor((17,65),dtype='float32'),B:T.Tensor((65,45),dtype='float32'),
-             C:T.Tensor((17,45),dtype='float32',access='output')):
-    b=T.pack(T.load(B)+T.cast(T.arange(45),'float32'),side='B',format='dense')
-    value=T.library.matmul((A,b),C,BM=16,BN=16,BK=32)
+  def kernel(A:T.Tensor((17,65),dtype=T.float32),B:T.Tensor((65,45),dtype=T.float32),
+             C:T.Tensor((17,45),dtype=T.float32,access='output')):
+    b=T.pack(T.load(B)+T.cast(T.arange(45),T.float32),side='B',format='dense')
+    value=T.matmul(A, b, BM=16, BN=16, BK=32)
     T.store(C,value*0.5)
   compiled=T.compile(kernel,compiler=compiler)
   rng=np.random.default_rng(9)
@@ -34,8 +34,8 @@ def test_dense_pack_uses_automatic_transpose(compiler):
 
 def test_dense_pack_overlap_and_plain_transpose_plan(compiler):
   @T.template
-  def kernel(B:T.Tensor((19,23),dtype='float32'),
-             P:T.Tensor((19*23,),dtype='float32',access='output')):
+  def kernel(B:T.Tensor((19,23),dtype=T.float32),
+             P:T.Tensor((19*23,),dtype=T.float32,access='output')):
     T.pack(B,P,side='B',format='dense')
   compiled=T.compile(kernel,compiler=compiler)
   assert_source_algorithms_lowered(compiled.backend_ir)
@@ -47,19 +47,19 @@ def test_dense_pack_overlap_and_plain_transpose_plan(compiler):
 
 @T.func
 def normalized_affine(x,gamma,bias):
-  return T.cast(T.library.layernorm(x)*T.load(gamma)+T.load(bias),'bfloat16')
+  return T.cast(T.library.layernorm(x)*T.load(gamma)+T.load(bias),T.bfloat16)
 
 
 @pytest.mark.parametrize('column_output',[False,True])
 def test_rank_one_normalization_tail_and_output_orientation(compiler,column_output):
   stride=(1,17) if column_output else (23,1)
   @T.template
-  def kernel(A:T.Tensor((17,65),dtype='float32'),B:T.Tensor((65,23),dtype='bfloat16'),
-             G:T.Tensor((65,),dtype='float32'),H:T.Tensor((65,),dtype='float32'),
-             C:T.Tensor((17,23),stride,'float32',access='output')):
+  def kernel(A:T.Tensor((17,65),dtype=T.float32),B:T.Tensor((65,23),dtype=T.bfloat16),
+             G:T.Tensor((65,),dtype=T.float32),H:T.Tensor((65,),dtype=T.float32),
+             C:T.Tensor((17,23),stride,T.float32,access='output')):
     a=normalized_affine(T.load(A)+T.load(H),G,H)
-    value=T.library.matmul((a,B),C,BM=16,BN=16,BK=32)
-    T.store(C,value+T.cast(T.arange(23),'float32'))
+    value=T.matmul(a, B, BM=16, BN=16, BK=32)
+    T.store(C,value+T.cast(T.arange(23),T.float32))
   compiled=T.compile(kernel,compiler=compiler)
   import ml_dtypes
   rng=np.random.default_rng(9)

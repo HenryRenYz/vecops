@@ -6,6 +6,7 @@ Native add/min/max reductions retain the existing vector fast paths. Arbitrary
 pure combiners have an ordered fallback, including coupled argmax-like state.
 """
 
+from ... import _dtype as DT
 from .. import ir as I
 from ..ir.iteration import ReductionSpec
 from ..ir.traversal import children, walk
@@ -13,7 +14,34 @@ from ..operations import Trait
 from .capture import CapturedReducer, symbol
 
 
+def reduction_identity(operation, dtype):
+  if operation == "add":
+    return 0
+  if dtype.is_floating:
+    return float("inf") if operation == "min" else float("-inf")
+  return dtype.integer_max if operation == "min" else dtype.integer_min
+
+
 class ReducersFrontend:
+  def masked_reduction_input(self, value, predicate, operation, node):
+    if predicate is None:
+      return value
+    mask = self.value(predicate, node)
+    if value.type.dtype == DT.bool_ or getattr(value.type, "mask", False):
+      self.error(node, "masked numeric reductions require numeric input")
+    if mask.type.dtype != DT.bool_ and not getattr(mask.type, "mask", False):
+      self.error(node, "reduction mask must be a predicate")
+    if isinstance(mask.type, I.TileType):
+      if not isinstance(value.type, I.TileType) or len(mask.type.shape) > len(value.type.shape):
+        self.error(node, "reduction mask cannot increase the input rank")
+      for dim, extent in zip(reversed(mask.type.shape), reversed(value.type.shape)):
+        self.block.statements.append(I.Assert(
+          I.binary("or", I.binary("eq", dim, I.literal(1)), I.binary("eq", dim, extent)),
+          "reduction mask cannot expand the input",
+        ))
+    neutral = I.literal(reduction_identity(operation, value.type.dtype), value.type.dtype)
+    return I.Expr(value.type, "where", (mask, value, neutral))
+
   def fold(self, operation, args, kwargs, node):
     unroll = self.unroll_count(kwargs.get("unroll", I.literal(2)), node) if operation == "reduce" else 1
     if not args or len(args) > 2:
@@ -51,25 +79,19 @@ class ReducersFrontend:
       if reducer not in {"add", "min", "max"} or isinstance(values, tuple):
         self.error(node, "built-in reducer is add/min/max and requires one value")
       dtype = leaves[0].type.dtype
-      if leaves[0].type.mask or dtype == "bool":
+      if leaves[0].type.mask or dtype == DT.bool_:
         self.error(node, "built-in numeric folds require numeric values; use mask queries for predicates")
-      identity = 0 if reducer == "add" else float("inf") if reducer == "min" else float("-inf")
-      if not dtype.startswith(("float", "bfloat")) and reducer != "add":
-        bits = int(dtype.removeprefix("uint").removeprefix("int"))
-        identity = (
-          (1 << (bits - (not dtype.startswith("uint")))) - 1
-          if reducer == "min"
-          else 0
-          if dtype.startswith("uint")
-          else -(1 << (bits - 1))
-        )
+      identity = reduction_identity(reducer, dtype)
       if operation == "reduce":
+        values = self.masked_reduction_input(values, kwargs.get("mask"), reducer, node)
         if axis is not None:
           output_shape = shape[:axis] + shape[axis + 1 :]
           if output_shape:
             return I.Expr(I.TileType(dtype, output_shape), "axis_reduce", (values,), (axis, reducer, unroll))
         return I.Expr(I.ScalarType(dtype), "reduce_" + reducer, (values,), unroll)
     elif isinstance(reducer, CapturedReducer):
+      if kwargs.get("mask") is not None:
+        self.error(node, "masked T.reduce requires the built-in add, min or max reducer")
       identity = reducer.identity
     else:
       self.error(node, "reducer must be add/min/max or a T.reducer helper")
@@ -85,7 +107,7 @@ class ReducersFrontend:
     outer_loops = []
     for a in outer_axes:
       name = self.unique("fold_axis")
-      coords[a] = I.Expr(I.ScalarType("int64"), "local", data=name)
+      coords[a] = I.Expr(I.ScalarType(DT.int64), "local", data=name)
       outer_loops.append((name, shape[a]))
 
     def slots(value, initial):
@@ -94,13 +116,13 @@ class ReducersFrontend:
           self.error(node, "reducer identity tuple arity mismatch")
         return tuple(slots(v, init) for v, init in zip(value, initial))
       name = self.unique("fold_acc")
-      dtype = "bool" if value.type.mask else value.type.dtype
+      dtype = DT.bool_ if value.type.mask else value.type.dtype
       self.block.statements.append(I.Assign(name, I.Expr(I.ScalarType(dtype), "cast", (symbol(initial),))))
       return I.Expr(I.ScalarType(dtype), "local", data=name)
 
     accumulators = slots(values, identity)
     name = self.unique("fold_index")
-    index = I.Expr(I.ScalarType("int64"), "local", data=name)
+    index = I.Expr(I.ScalarType(DT.int64), "local", data=name)
     extent = shape[axis] if axis is not None else I.literal(1)
     if axis is None:
       for n in shape:
@@ -133,7 +155,7 @@ class ReducersFrontend:
       return (
         tuple(point(v) for v in value)
         if isinstance(value, tuple)
-        else I.Expr(I.ScalarType("bool" if value.type.mask else value.type.dtype), "element_at", (value, *coords))
+        else I.Expr(I.ScalarType(DT.bool_ if value.type.mask else value.type.dtype), "element_at", (value, *coords))
       )
 
     def store_outputs(view, value):
@@ -230,7 +252,7 @@ class ReducersFrontend:
         tuple(
           ReductionSpec(
             reducer if isinstance(reducer, str) else "custom",
-            "bool" if leaf.type.mask else leaf.type.dtype,
+            DT.bool_ if leaf.type.mask else leaf.type.dtype,
             ordering="sequential",
             associative=isinstance(reducer, str) or reducer.associative,
           )
@@ -289,7 +311,7 @@ class ReducersFrontend:
         ),
         None,
       )
-      if source.type.mask or source.type.dtype == "bool":
+      if source.type.mask or source.type.dtype == DT.bool_:
         return None
       if (
         native is None
@@ -303,7 +325,7 @@ class ReducersFrontend:
       ):
         return None
       neutral = 0 if value.op == "add" else float("inf") if value.op == "min" else float("-inf")
-      if not source.type.dtype.startswith(("float", "bfloat")) and value.op != "add":
+      if not source.type.dtype.is_floating and value.op != "add":
         return None
       if I.constant(symbol(initial)) != neutral:
         return None

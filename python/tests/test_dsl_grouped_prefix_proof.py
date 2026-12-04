@@ -27,11 +27,11 @@ def test_prefix_proof_for_all_small_extents_and_scalable_width_multiples():
 def test_partial_source_group_is_masked_only_when_it_can_end_a_full_chunk(k, masked):
   @T.template
   def kernel(
-    A: T.Tensor((k,), dtype="uint8"),
-    B: T.Tensor((k,), dtype="uint8"),
-    C: T.Tensor(((k + 3) // 4,), dtype="uint32", access="output"),
+    A: T.Tensor((k,), dtype=T.uint8),
+    B: T.Tensor((k,), dtype=T.uint8),
+    C: T.Tensor(((k + 3) // 4,), dtype=T.uint32, access="output"),
   ):
-    T.store(C, T.widening_dot(T.load(A), T.load(B), dtype="uint32"))
+    T.store(C, T.widening_dot(T.load(A), T.load(B), dtype=T.uint32))
 
   source = CPUBackend().lower(kernel.ir, (), target="AVX512").source
   full = [

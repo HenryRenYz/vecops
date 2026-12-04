@@ -16,9 +16,9 @@ from vecops.language._compiler.passes.manager import PassContext
 
 def example():
   shape = (I.literal(17),)
-  temporary = I.View("temporary", "float32", shape, (I.literal(1),), I.literal(0), owned=True)
+  temporary = I.View("temporary", T.float32, shape, (I.literal(1),), I.literal(0), owned=True)
   source, output = replace(temporary, storage="A", owned=False), replace(temporary, storage="C", owned=False)
-  original = I.Expr(I.TileType("float32", shape), "load", data=source)
+  original = I.Expr(I.TileType(T.float32, shape), "load", data=source)
   value = I.Expr(original.type, "add", (original, I.literal(1)))
   read = I.Expr(original.type, "load", data=temporary)
   producer = I.Store(temporary, value)
@@ -77,7 +77,7 @@ def test_forwarding_requires_a_complete_private_identity_round_trip(boundary):
   elif boundary == "masked-output":
     consumer = replace(consumer, mask=I.literal(True))
   elif boundary == "narrowing":
-    producer = replace(producer, value=replace(producer.value, type=I.TileType("float64", temporary.shape)))
+    producer = replace(producer, value=replace(producer.value, type=I.TileType(T.float64, temporary.shape)))
   elif boundary == "partial":
     producer = replace(producer, destination=replace(temporary, shape=(I.literal(16),)))
   elif boundary == "strided":
@@ -93,14 +93,14 @@ def test_forwarding_requires_a_complete_private_identity_round_trip(boundary):
   elif boundary == "control":
     consumer = I.If(I.literal(True), I.Block([consumer]), I.Block())
   elif boundary == "metadata":
-    suffix = [I.Assign("metadata", I.Expr(I.ScalarType("int64"), "raw", data=(read,)))]
+    suffix = [I.Assign("metadata", I.Expr(I.ScalarType(T.int64), "raw", data=(read,)))]
   elif boundary == "opaque":
 
     class Hidden:
       def __getattribute__(self, name):
         raise AssertionError("opaque ownership must not run custom access")
 
-    suffix = [I.Assign("metadata", I.Expr(I.ScalarType("int64"), "raw", data=Hidden()))]
+    suffix = [I.Assign("metadata", I.Expr(I.ScalarType(T.int64), "raw", data=Hidden()))]
   elif boundary == "duplicate-statement":
     suffix = [I.If(I.literal(True), I.Block([consumer]), I.Block())]
   elif boundary == "broadcast":
@@ -126,15 +126,15 @@ def test_forwarding_rejects_cycles_and_nonlocal_storage_owners(where):
   if where == "container-cycle":
     cyclic = []
     cyclic.append(cyclic)
-    ir.body.statements.append(I.Assign("metadata", I.Expr(I.ScalarType("int64"), "raw", data=cyclic)))
+    ir.body.statements.append(I.Assign("metadata", I.Expr(I.ScalarType(T.int64), "raw", data=cyclic)))
   elif where == "node-cycle":
-    cyclic = I.Expr(I.ScalarType("int64"), "identity")
+    cyclic = I.Expr(I.ScalarType(T.int64), "identity")
     object.__setattr__(cyclic, "args", (cyclic,))
     ir.body.statements.append(I.Assign("metadata", cyclic))
   elif where == "materialization":
     ir.materializations[123] = temporary
   elif where == "binding":
-    ir.bindings["escaped"] = I.Expr(I.TileType("float32", temporary.shape), "load", data=temporary)
+    ir.bindings["escaped"] = I.Expr(I.TileType(T.float32, temporary.shape), "load", data=temporary)
   elif where == "raw-code":
     ir.body.statements.append(I.Control("consume(temporary.data());"))
   else:
@@ -148,9 +148,9 @@ def test_native_forwarding_keeps_overlapping_inputs_historical(tmp_path, width):
   N = T.dynamic(lower=0, upper=512)
 
   @T.template
-  def program(A: T.Tensor((N, width), dtype="float32"), C: T.Tensor((N, width), dtype="float32", access="output")):
+  def program(A: T.Tensor((N, width), dtype=T.float32), C: T.Tensor((N, width), dtype=T.float32, access="output")):
     for row in T.serial(N, unroll=1):
-      temporary = T.alloc((width,), dtype="float32")
+      temporary = T.alloc((width,), dtype=T.float32)
       T.store(temporary, T.load(A[row, :]) + 1)
       T.store(C[row, :], T.load(temporary) * 2)
 

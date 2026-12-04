@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import IntFlag, auto
 from types import MappingProxyType
 
+from .pointwise import Pointwise
+
 
 class Trait(IntFlag):
   NONE = 0
@@ -64,6 +66,7 @@ class OpDef:
   speculatable: bool = False
   # Optional pure predicate over typed literal Expr operands.
   fold_guard: object = None
+  pointwise: Pointwise | None = None
 
 
 _missing_definition = object()
@@ -92,6 +95,13 @@ _definitions = {}
 _lock = threading.RLock()
 _snapshot = None
 _active_catalog = ContextVar("vecops_operation_catalog", default=None)
+
+
+@contextmanager
+def registry_transaction():
+  """Publish frontend and backend definitions in the same snapshot."""
+  with _lock:
+    yield
 
 
 def current():
@@ -123,6 +133,15 @@ def register_operation(definition):
     raise ValueError("speculatable operations must be effect-free and nontrapping")
   if definition.fold_guard is not None and (not callable(definition.fold_guard) or not callable(definition.fold)):
     raise ValueError("fold_guard requires callable guard and fold callbacks")
+  if definition.pointwise is not None and (
+    not isinstance(definition.pointwise, Pointwise)
+    or not definition.traits & Trait.ELEMENTWISE
+    or type(definition.arity) is not int
+    or definition.arity < 1
+    or definition.pointwise.count_operand is not None
+    and (definition.arity < 2 or not 0 <= definition.pointwise.count_operand < definition.arity)
+  ):
+    raise ValueError("pointwise operations require elementwise semantics and a valid signature")
   global _snapshot
   with _lock:
     if definition.name in _definitions:
@@ -157,6 +176,7 @@ def snapshot():
         definition.version,
         definition.may_trap,
         definition.speculatable,
+        definition.pointwise,
         getattr(definition.fold, "__qualname__", None),
       )
       + (

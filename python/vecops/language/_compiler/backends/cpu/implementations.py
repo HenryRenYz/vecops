@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ...operations import Trait
+from ...operations import OpDef, Trait, register_operation, unregister_operation
 from ...operations import snapshot as operation_snapshot
+from ...operations.pointwise import Pointwise
+from ...operations.registry import registry_transaction
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,8 @@ class CPUImplementation:
   # the result domain; nonnegative entries refer to operand domains.
   half_domains: tuple[int, ...] = ()
   version: str = "1"
+  nonpositive_or_nan: bool = False
+  static_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,32 @@ def snapshot():
     return _snapshot
 
 
+def register_vec_intrinsic(name, *, cpo, arity, domain, predicate, mask, cse, version):
+  """Register a same-shape call to one public C++ vec entry point."""
+  if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", v) for v in (name, cpo)):
+    raise ValueError("operation and CPO must be C++ identifiers")
+  if not all(type(flag) is bool for flag in (predicate, mask, cse)):
+    raise ValueError("predicate, mask and cse must be bool")
+  if not isinstance(version, str) or not version:
+    raise ValueError("operation version must be a nonempty string")
+  traits = Trait.ELEMENTWISE | Trait.TRANSPOSE_STREAMABLE
+  if predicate or domain == "predicate":
+    traits |= Trait.COMPARISON
+  if cse:
+    traits |= Trait.CSE
+  with registry_transaction():
+    register_operation(OpDef(
+      name, "arithmetic", traits,
+      arity=arity, keywords=("mask", "first", "other", "zero") if mask else (), version=version,
+      pointwise=Pointwise(domain, predicate=predicate, masked=mask),
+    ))
+    try:
+      register_implementation(CPUImplementation(name, cpo, "vec_cpo", version=version))
+    except BaseException:
+      unregister_operation(name)
+      raise
+
+
 _INFIX = {
   "add": "+",
   "sub": "-",
@@ -100,8 +131,14 @@ _VECTOR = {
   "and": "mask_and",
   "or": "mask_or",
   "not": "mask_not",
+  "saturating_add": "add",
+  "saturating_sub": "sub",
 }
-_HALF_DOMAINS = {"lower": (0,), "upper": (0,), "concat": (-1,), "interleave": (-1,)}
+_HALF_DOMAINS = {
+  **dict.fromkeys(("lower", "upper", "even", "odd"), (0,)),
+  **dict.fromkeys(("concat", "interleave", "concat_even", "concat_odd", "interleave_even", "interleave_odd"), (-1,)),
+}
+_NONPOSITIVE_EXP = {"exp_neg": "exp", "exp2_neg": "exp2"}
 for name, definition in operation_snapshot().definitions.items():
   kind, spelling = "special", None
   if name in _INFIX:
@@ -112,15 +149,19 @@ for name, definition in operation_snapshot().definitions.items():
     kind, spelling = ("reciprocal", name) if name in {"rcp", "rsqrt"} else ("std_math", name.removesuffix("_neg"))
   elif name in {"min", "max"}:
     kind, spelling = "std_binary", name
+  elif definition.pointwise is not None:
+    kind = "vec_cpo"
   lane_fallback = name in {"floordiv", "mod", "ceildiv"}
   register_implementation(
     CPUImplementation(
       name,
-      _VECTOR.get(name, name) if definition.traits & Trait.ELEMENTWISE else None,
+      _VECTOR.get(name, _NONPOSITIVE_EXP.get(name, name)) if definition.traits & Trait.ELEMENTWISE else None,
       kind,
       spelling,
       bool(definition.traits & Trait.ACCURACY),
       lane_fallback,
       _HALF_DOMAINS.get(name, ()),
+      nonpositive_or_nan=name in _NONPOSITIVE_EXP,
+      static_options=("saturate",) if name in {"saturating_add", "saturating_sub"} else (),
     )
   )

@@ -354,11 +354,45 @@ def test_dsl_batch_capture_isolation(compiler):
     first(np.ones(17, dtype=np.float32))
     second(np.ones(37, dtype=np.float32))
   assert len(collection.requests) == 2
-  built = vecops.compile_batch(collection.requests, parallelism=2, execution_parallelism=1)
+  assert first.operator.source is None and second.operator.source is None
+  with vecops.BuildSession(parallelism=2) as session:
+    built = vecops.compile_batch(collection.requests, parallelism=2, execution_parallelism=1)
+    tasks = [event for event in session.events if event["kind"] == "dsl-lowering-kernel"]
+    assert len(tasks) == 2 and all(task["worker"] for task in tasks)
+    vecops.compile_batch(collection.requests, parallelism=2, execution_parallelism=1)
+    assert sum(event["kind"] == "dsl-lowering-kernel" for event in session.events) == 2
   assert built.prepared == 2
   np.testing.assert_array_equal(first(np.ones(17, dtype=np.float32)), 2)
   np.testing.assert_array_equal(second(np.ones(37, dtype=np.float32)), 3)
   assert first.template.ir.body.identity != second.template.ir.body.identity
+
+
+def test_failed_worker_does_not_publish_the_lowering_batch(tmp_path):
+  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache",
+                             build_dir=tmp_path / "build", jobs=2)
+
+  @T.jit(out_idx=[1], compiler=compiler)
+  def good():
+    @T.template
+    def kernel(x: T.Tensor((8,), dtype=T.float32), out: T.Tensor((8,), dtype=T.float32)):
+      T.copy(x, out)
+    return kernel
+
+  @T.jit(out_idx=[1], compiler=compiler)
+  def invalid():
+    @T.template
+    def kernel(x: T.Tensor((8,), dtype=T.float32), out: T.Tensor((8,), dtype=T.float32)):
+      T.store(out, T.load(x, dtype="invalid-test-dtype"))
+    return kernel
+
+  first, second = good(), invalid()
+  with vecops.collect_compile_requests() as collection:
+    first(np.zeros(8, dtype=np.float32))
+    second(np.zeros(8, dtype=np.float32))
+  with pytest.raises(RuntimeError, match="DSL lowering worker failed"):
+    vecops.compile_batch(collection.requests, parallelism=2, execution_parallelism=1)
+  assert first.operator.source is None and second.operator.source is None
+  assert not tuple((compiler.cache_dir.parent / "dsl-sources").rglob("sources.json"))
 
 
 def test_cache_only_dsl_never_creates_directories(tmp_path):
@@ -541,7 +575,7 @@ def test_independent_reductions_fuse_one_memory_pass(compiler):
   kernel = factory()
   a = np.linspace(-3, 3, 257, dtype=np.float32)
   np.testing.assert_allclose(kernel(a), [a.sum(), (a * a).sum()], rtol=1e-6, atol=1e-5)
-  assert "std::tuple{" in kernel.generated_source
+  assert "std::tuple{" not in kernel.generated_source
   assert len([r for r in kernel.vector_ir.regions if len(r.roots) == 2]) == 1
 
 
@@ -556,7 +590,7 @@ def test_layernorm_moments_is_visible_and_fused(compiler):
   kernel = factory()
   a = np.linspace(-3, 3, 257, dtype=np.float32)
   np.testing.assert_allclose(kernel(a), (a - a.mean()) / np.sqrt(a.var() + 1e-5), atol=1e-6, rtol=1e-5)
-  assert "std::tuple{" in kernel.generated_source
+  assert "std::tuple{" not in kernel.generated_source
   assert "vecops::ops::" not in kernel.generated_source
 
 

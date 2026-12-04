@@ -19,7 +19,7 @@ def template(family, memory="float32", native="int8"):
   @T.template
   def kernel(B: T.Tensor((k, n), (ks, ns), dtype=memory),
              P: T.Tensor((capacity,), dtype=native, access="output"),
-             D: T.Tensor((n,), dtype="int32", access="output"), Z: T.int32):
+             D: T.Tensor((n,), dtype=T.int32, access="output"), Z: T.int32):
     value = T.cast(T.load(B) * 4, native) if memory == "float32" else T.load(B)
     T.library.pack_b_compensated(value, P, D, zero_point=Z, format=family)
 

@@ -3,6 +3,7 @@
 #include "DistributedPlan.h"
 
 #include "vecops/comm/LocalTransfer.h"
+#include "vecops/ops/ByteLayout.h"
 #include "vecops/ops/ByteTransfer.h"
 #include "vecops/platform/Isolation.h"
 
@@ -171,14 +172,18 @@ bool is_gather(BroadcastKind kind) {
 }
 
 std::vector<TransferShard> gather_shards(const std::vector<std::size_t>& sizes,
-    const std::vector<int>& readers,bool borrowed) {
+    const std::vector<int>& readers,bool borrowed,
+    std::span<const std::string> staging_pools={},unsigned read_passes=0) {
   std::vector<TransferShard> result;
   for (std::size_t src = 0; src < sizes.size(); ++src) {
     TransferShard shard{{static_cast<int>(src), 0, 0, false}, sizes[src], {}};
+    if(!staging_pools.empty())shard.source.pool=staging_pools[src];
     auto add=[&](int rank) {
       TransferReader reader{{rank,src,0,true}};
+      if(!staging_pools.empty())reader.address.pool=staging_pools[rank];
       reader.allow_readonly_view=borrowed;
       reader.allow_cpu_copy=true;
+      reader.read_passes=read_passes;
       shard.readers.push_back(std::move(reader));
     };
     if (readers.empty()) {
@@ -211,9 +216,18 @@ std::shared_ptr<const TransferPlan> plan_native_gather(
   std::vector<size_t> sizes;
   sizes.reserve(specification.outputs.size());
   for (const auto& layout:specification.outputs) sizes.push_back(layout_bytes(layout));
-  auto shards=gather_shards(sizes,specification.gather_receivers,borrowed);
+  const auto* cost=context.native_cost.get();
+  // A borrowed native gather stages publications and chosen replicas in
+  // the communicator's own backing. A materialized gather may receive into
+  // arbitrary caller tensors, so these pools cannot describe its outputs.
+  std::span<const std::string> pools;
+  if(borrowed && specification.gather_read_passes && cost &&
+     cost->staging_pools.size()==context.locations.size())
+    pools=cost->staging_pools;
+  auto shards=gather_shards(sizes,specification.gather_receivers,borrowed,
+                            pools,specification.gather_read_passes);
   return std::make_shared<const TransferPlan>(
-      plan_transfers(context.locations,shards,context.native_cost.get()));
+      plan_transfers(context.locations,shards,cost));
 }
 
 int DistributedContext::local_peer(int peer) const noexcept {
@@ -260,6 +274,7 @@ void DistributedContext::admit(const std::shared_ptr<ReadyAdvance>& task) {
     PhaseTime timing(profile.enabled,profile.caller[static_cast<unsigned>(ReadyPhase::scan)]);
     task->start_ready_edges();
     pending.push_back(task);
+    if (progress->dedicated()) eager_change_epoch_.fetch_add(1,std::memory_order_release);
     eager_pending_.store(true,std::memory_order_release);
   }
   progress->notify();
@@ -286,7 +301,8 @@ ProgressResult DistributedContext::advance_admitted(std::size_t budget,std::shar
 
 bool DistributedContext::advance() {
   bool progressed=false;
-  if (!progress->dedicated()) {
+  const bool dedicated=progress->dedicated();
+  if (!dedicated) {
     PhaseTime timing(profile.enabled,profile.caller_cooperative_ns);
     progressed=progress->progress_once().progressed;
   }
@@ -294,7 +310,9 @@ bool DistributedContext::advance() {
   {
     auto lock=acquire_for_compute();
     PhaseTime held(profile.enabled,profile.caller_lock_held_ns);
-    progressed|=advance_admitted(std::numeric_limits<std::size_t>::max(),&copy).progressed;
+    const auto result=advance_admitted(std::numeric_limits<std::size_t>::max(),&copy);
+    if (dedicated && result.progressed) eager_change_epoch_.fetch_add(1,std::memory_order_release);
+    progressed|=result.progressed;
   }
   if (!copy) return progressed;
   {
@@ -314,6 +332,7 @@ bool DistributedContext::advance() {
     PhaseTime timing(profile.enabled,profile.caller[static_cast<unsigned>(ReadyPhase::scan)]);
     copy->commit_ready_copy();
     compute_copy_reserved_=false;
+    if (dedicated) eager_change_epoch_.fetch_add(1,std::memory_order_release);
   }
   progress->notify();
   return true;
@@ -322,6 +341,15 @@ bool DistributedContext::advance() {
 ProgressResult DistributedContext::advance(std::size_t budget) noexcept {
   const auto graph=advance_graph_effects(budget);
   if (!eager_pending_.load(std::memory_order_acquire)) return graph;
+  const bool dedicated=progress->dedicated();
+  const auto source_epoch=dedicated ? progress->source_progress_epoch() : 0;
+  const auto eager_epoch=dedicated ? eager_change_epoch_.load(std::memory_order_acquire) : 0;
+  const bool changed=source_epoch!=owner_source_epoch_ || eager_epoch!=owner_eager_epoch_;
+  if (dedicated && !changed && owner_skip_turns_) {
+    --owner_skip_turns_;
+    if (profile.enabled) profile.owner_no_progress_skips.fetch_add(1,std::memory_order_relaxed);
+    return {.progressed=graph.progressed,.pending=true};
+  }
   const auto defer_to_compute=[&] {
     if (!waiting_compute_.load(std::memory_order_acquire)) return false;
     if (profile.enabled) profile.owner_deferrals.fetch_add(1,std::memory_order_relaxed);
@@ -353,6 +381,17 @@ ProgressResult DistributedContext::advance(std::size_t budget) noexcept {
     profile.owner_visits_during_copy.fetch_add(1,std::memory_order_relaxed);
   try {
     const auto eager=advance_admitted(budget);
+    if (dedicated) {
+      // Providers still get every visit. A bounded retry covers peer SHM
+      // publications, ACKs and transient admission failures with no local epoch.
+      constexpr unsigned max_skip_turns=8;
+      owner_source_epoch_=source_epoch;
+      owner_eager_epoch_=eager_epoch;
+      if (changed || eager.progressed || !eager.pending) owner_retry_interval_=0;
+      if (!eager.progressed && eager.pending)
+        owner_retry_interval_=std::clamp(2*owner_retry_interval_,1u,max_skip_turns);
+      owner_skip_turns_=owner_retry_interval_;
+    }
     return {.progressed=graph.progressed || eager.progressed,.pending=graph.pending || eager.pending};
   } catch (...) {
     remote->abort();
@@ -448,6 +487,11 @@ void DistributedContext::detach_progress() {
 
 DistributedContext::~DistributedContext() { detach_progress(); }
 
+void DistributedContext::abort_transfer() noexcept {
+  local->abort();
+  if (remote) remote->abort();
+}
+
 struct DistributedPlan::State {
   std::shared_ptr<DistributedContext> context;
   std::optional<LocalExchange> local_exchange;
@@ -468,6 +512,7 @@ struct DistributedPlan::State {
   std::string kind;
 
   enum class RouteView { incident };
+  enum class Preparation { ordinary, local_graph };
 
   State(const State& original,RouteView)
       :context(original.context),borrowed(false),route(original.route),
@@ -549,7 +594,8 @@ struct DistributedPlan::State {
   }
 
   State(std::shared_ptr<DistributedContext> owner, const Specification& spec,
-        std::string op, const std::vector<int64_t>& counts,bool borrow)
+        std::string op, const std::vector<int64_t>& counts,bool borrow,
+        Preparation preparation=Preparation::ordinary)
       : context(std::move(owner)), borrowed(borrow), kind(std::move(op)) {
     const auto rank = context->rank;
     const auto size = context->locations.size();
@@ -585,7 +631,7 @@ struct DistributedPlan::State {
         }
       }
       TORCH_CHECK(inputs.front().bytes == bytes[rank], "AllGather input bytes disagree with the declared shard");
-      shards = gather_shards(bytes, spec.gather_receivers,borrowed);
+      shards = gather_shards(bytes, spec.gather_receivers,borrowed,{},spec.gather_read_passes);
     } else if (kind == "broadcast") {
       TORCH_CHECK(inputs.size() == 1 && outputs.size() == 1, "invalid planned broadcast operands");
       TransferShard shard{{spec.root, 0, 0, false}, inputs.front().bytes, {}};
@@ -609,9 +655,15 @@ struct DistributedPlan::State {
       }
     }
 
-    route = plan_transfers(context->locations, shards, context->transfer_cost.get());
+    const bool local_graph=preparation==Preparation::local_graph;
+    route = local_graph && spec.gather_route ? *spec.gather_route :
+        plan_transfers(context->locations, shards, context->transfer_cost.get());
     TORCH_CHECK(!borrowed || (context->mixed() && is_gather(kind)),
                 "a distributed borrowed plan requires AllGather and a live remote transport");
+    if (local_graph) {
+      lower_ready(!is_gather(kind) && kind!="broadcast");
+      return;
+    }
     if ((is_gather(kind) || kind=="broadcast") && context->mixed()) {
       lower_ready(false);
       return;
@@ -768,36 +820,64 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     std::vector<OperandScratch> pack,unpack;
     std::vector<const std::byte*> external_inputs;
     std::vector<std::optional<std::size_t>> input_offsets,output_offsets;
+    std::vector<std::vector<int64_t>> direct_output_strides;
     std::byte* base=nullptr;
     std::size_t bytes=0;
     const std::size_t alignment=platform::isolation().line_bytes;
 
     explicit GraphStorage(const State& plan)
         :external_inputs(plan.inputs.size()),input_offsets(plan.inputs.size()),
-         output_offsets(plan.outputs.size()) {
-      const auto prepare=[&](const auto& operands,auto& offsets,auto& descriptions) {
+         output_offsets(plan.outputs.size()),direct_output_strides(plan.outputs.size()) {
+      const auto dense_strides=[](const Layout& layout) {
+        std::vector<int64_t> strides(layout.sizes.size());
+        size_t stride=1;
+        for (size_t d=strides.size(); d; --d) {
+          strides[d-1]=static_cast<int64_t>(stride);
+          stride*=static_cast<size_t>(layout.sizes[d-1]);
+        }
+        return strides;
+      };
+      if (!plan.context->mixed()) {
+        const int rank=plan.context->rank;
+        const bool device=plan.context->local->statistics().sdma_device>=0;
+        std::vector<unsigned> definitions(plan.outputs.size());
+        std::vector<bool> direct(plan.outputs.size());
+        std::vector<bool> relay(plan.outputs.size());
+        for (const auto& action:plan.ready_edges) {
+          const auto& edge=action.transfer;
+          if (edge.source.rank==rank && edge.source.output) relay[edge.source.tensor]=true;
+          if (edge.destination.rank!=rank) continue;
+          const auto i=edge.destination.tensor;
+          ++definitions[i];
+          const bool cpu=edge.local_method==LocalTransferMethod::cpu_copy ||
+              (edge.local_method==LocalTransferMethod::native && (!device || !action.local_slot));
+          direct[i]=cpu && !edge.destination.offset && edge.bytes==plan.outputs[i].bytes;
+        }
+        // Relay producers still need a packed range; device-selected edges
+        // retain the existing staging path and its prepared DMA alignment.
+        for (size_t i=0; i<plan.outputs.size(); ++i)
+          if (!plan.outputs[i].is_contiguous && definitions[i]==1 && direct[i] && !relay[i])
+            direct_output_strides[i]=dense_strides(plan.outputs[i].layout);
+      }
+      const auto prepare=[&](const auto& operands,auto& offsets,auto& descriptions,bool output) {
         for (size_t i=0; i<operands.size(); ++i) {
           const auto& operand=operands[i];
           if (operand.is_contiguous || !operand.bytes) continue;
+          if (output && !direct_output_strides[i].empty()) continue;
           const auto padding=(alignment-bytes%alignment)%alignment;
           TORCH_CHECK(bytes<=SIZE_MAX-padding && bytes+padding<=SIZE_MAX-operand.bytes,
                       "graph transfer workspace is too large");
           bytes+=padding;
           offsets[i]=bytes;
-          auto& desc=descriptions.emplace_back(OperandScratch{i,bytes,
-              std::vector<int64_t>(operand.layout.sizes.size())});
-          size_t stride=1;
-          for (size_t d=desc.packed_strides.size(); d; --d) {
-            desc.packed_strides[d-1]=static_cast<int64_t>(stride);
-            stride*=static_cast<size_t>(operand.layout.sizes[d-1]);
-          }
+          descriptions.push_back({i,bytes,dense_strides(operand.layout)});
           bytes+=operand.bytes;
         }
       };
-      prepare(plan.inputs,input_offsets,pack);
-      prepare(plan.outputs,output_offsets,unpack);
-      for (const auto& item:unpack) {
-        const auto& layout=plan.outputs[item.operand].layout;
+      prepare(plan.inputs,input_offsets,pack,false);
+      prepare(plan.outputs,output_offsets,unpack,true);
+      for (const auto& output:plan.outputs) {
+        if (output.is_contiguous || !output.bytes) continue;
+        const auto& layout=output.layout;
         (void)physical_span(layout);
         std::vector<std::pair<size_t,size_t>> dimensions;
         for (size_t axis=0; axis<layout.sizes.size(); ++axis) {
@@ -814,8 +894,10 @@ struct DistributedPlan::Invocation : ReadyAdvance {
       }
     }
   };
+  struct DirectLayoutCopy { std::size_t operand; const void* source; };
   std::optional<GraphStorage> graph_storage;
   const bool resident_copy;
+  const bool outputs_use_default_cpu_storage;
   std::vector<const std::byte*> inputs;
   std::vector<std::byte*> outputs;
   std::vector<std::byte*> ingress;
@@ -832,15 +914,19 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   std::vector<Edge> edge_state;
   LocalTransferSchedule::CopyWave copy_wave;
   std::vector<LocalTransferSchedule::CopyRange> direct_copies;
+  std::vector<DirectLayoutCopy> layout_copies;
+  std::vector<size_t> layout_readers;
   std::vector<size_t> copy_edges;
   std::vector<size_t> pending_ingress;
   bool copy_ingress = false;
+  bool coalesce_ingress = false;
   size_t remaining = 0;
   uint64_t local_generation = 0;
   std::atomic<bool> ready_complete{false};
 
-  explicit Invocation(std::shared_ptr<const State> plan,bool graph)
+  explicit Invocation(std::shared_ptr<const State> plan,bool graph,bool default_cpu_storage=false)
       : plan_lifetime(std::move(plan)),state(*plan_lifetime),resident_copy(graph),
+        outputs_use_default_cpu_storage(default_cpu_storage),
         inputs(state.inputs.size()),outputs(state.outputs.size()),ingress(state.outputs.size()),
         destination(state.outputs.size()),
         requests(state.ready_edges.size()),edge_state(state.ready_edges.size(),Edge::waiting) {
@@ -856,11 +942,14 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     copy_edges.reserve(edges);
     pending_ingress.reserve(state.incoming.size());
     direct_copies.reserve(edges);
+    layout_copies.reserve(edges);
+    layout_readers.reserve(edges);
     copy_wave.reserve(edges);
   }
 
-  Invocation(std::shared_ptr<const State> plan,void* const* out,const void* const* in)
-      :Invocation(std::move(plan),false) {
+  Invocation(std::shared_ptr<const State> plan,void* const* out,const void* const* in,
+             bool default_cpu_storage)
+      :Invocation(std::move(plan),false,default_cpu_storage) {
     bind(out,in);
   }
 
@@ -878,7 +967,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
       auto& operand = state.outputs[i];
       if (resident_copy && operand.bytes)
         TORCH_CHECK(destination[i],"graph transfer has no output storage");
-      const bool storage_required=!state.borrowed && !operand.is_contiguous;
+      const bool storage_required=!state.borrowed && !operand.is_contiguous &&
+          (!resident_copy || graph_storage->output_offsets[i].has_value());
       if (operand.bytes && storage_required) {
         if (resident_copy) {
           TORCH_CHECK(graph_storage->base,"strided graph output has no planned buffer");
@@ -954,6 +1044,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     copy_ingress=false;
     copy_edges.clear();
     direct_copies.clear();
+    layout_copies.clear();
+    layout_readers.clear();
     copy_wave.discard();
     state.context->release_tag(std::exchange(tag,-1));
     return true;
@@ -963,7 +1055,7 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     if (remote && !remote->ready() && !remote->wait_until(deadline)) state.context->remote->abort();
     for (const auto& request:requests)
       if (request && !request->ready() && !request->wait_until(deadline)) state.context->remote->abort();
-    if (local_generation) state.context->remote->abort();
+    if (local_generation) state.context->abort_transfer();
     if (tag >= 0) state.context->release_tag(tag);
   }
 
@@ -989,13 +1081,9 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     // provider has credits for both sides of an exchange.
     for (bool sending : {false,true}) for (const auto& action : state.remote_exchange) {
       if (action.sending != sending) continue;
-      const auto tensor=action.slice.address.tensor;
-      const auto packed=action.slice.bytes &&
-          (sending ? staging->inputs[tensor].defined() : staging->outputs[tensor].defined());
       transfers.push_back({action.peer, tag, action.slice.bytes,
                            sending ? source(action.slice) : nullptr,
-                           sending ? nullptr : target(action.slice),
-                           packed ? PayloadBacking::compute_staging : PayloadBacking::external});
+                           sending ? nullptr : target(action.slice)});
     }
     remote = state.context->remote->start(transfers);
   }
@@ -1033,16 +1121,9 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   RemoteTransfer describe_remote(size_t i,bool sends) {
     const auto& edge=state.ready_edges[i].transfer;
     auto* received=!sends && state.ready_edges[i].ingress_publication ? ingress.at(edge.destination.tensor) : nullptr;
-    const auto& endpoint=sends ? edge.source : edge.destination;
-    const auto shared=received || (sends && (endpoint.output ? ingress[endpoint.tensor]!=nullptr
-                                                           : endpoint.tensor==0 && direct_source));
-    const auto& layout=(sends && !endpoint.output ? state.inputs : state.outputs)[endpoint.tensor];
-    const auto backing=shared ? PayloadBacking::shared_staging :
-        !layout.is_contiguous || (state.borrowed && endpoint.output) ? PayloadBacking::compute_staging :
-        PayloadBacking::external;
     return {sends ? edge.destination.rank : edge.source.rank,tag,edge.bytes,
         sends ? source({edge.source,edge.bytes}) : nullptr,
-        sends ? nullptr : received ? received : target({edge.destination,edge.bytes}),backing};
+        sends ? nullptr : received ? received : target({edge.destination,edge.bytes})};
   }
 
   bool try_post(size_t i,bool sends,ReadyVisit& visit) {
@@ -1052,12 +1133,33 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     return static_cast<bool>(requests[i]);
   }
 
+  bool has_disjoint_ordered_outputs() const {
+    uintptr_t previous=0;
+    size_t previous_bytes=0;
+    for (size_t i=0; i<outputs.size(); ++i) {
+      const auto bytes=state.outputs[i].bytes;
+      if (!bytes) continue;
+      const auto start=reinterpret_cast<uintptr_t>(outputs[i]);
+      if (start<previous || start-previous<previous_bytes) return false;
+      previous=start;
+      previous_bytes=bytes;
+    }
+    return true;
+  }
+
   void start_ready_edges() override {
     {
       auto lock=lock_local_generation();
-      if (state.local_schedule) local_generation=state.local_schedule->begin(producers);
+      if (state.local_schedule) {
+        state.local_schedule->check_running();
+        local_generation=state.local_schedule->begin(producers);
+      }
       for (const auto edge:state.incoming) prepare_receive(edge);
     }
+    // Inspect the actual execution buffers. Joined outputs have ascending
+    // slices, which makes the disjointness proof a single allocation-free pass.
+    coalesce_ingress=resident_copy || (outputs_use_default_cpu_storage &&
+        !pending_ingress.empty() && has_disjoint_ordered_outputs());
     if (remote_effects) {
       remote_effects->begin([&](size_t i) {
         return describe_remote(i,state.ready_edges[i].transfer.source.rank==state.context->rank);
@@ -1091,6 +1193,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
       const auto& edge=action.transfer;
       const bool sends=edge.source.rank==state.context->rank;
       const bool ready=!edge.dependency || edge_state.at(*edge.dependency)==Edge::done;
+      const bool layout=graph_storage && edge.destination.rank==state.context->rank &&
+          !graph_storage->direct_output_strides[edge.destination.tensor].empty();
       bool complete=false;
       auto local_step=LocalStep::pending;
       if (edge.kind==TransferKind::mpi) {
@@ -1118,6 +1222,13 @@ struct DistributedPlan::Invocation : ReadyAdvance {
             const auto* address=state.local_schedule->borrow(*action.local_slot,local_generation);
             if (address) outputs.at(edge.destination.tensor)=static_cast<std::byte*>(const_cast<void*>(address));
             complete=address!=nullptr;
+          } else if (layout) {
+            if (!can_copy) continue;
+            if (const auto* address=state.local_schedule->borrow(*action.local_slot,local_generation)) {
+              layout_copies.push_back({edge.destination.tensor,address});
+              layout_readers.push_back(*action.local_slot);
+              local_step=LocalStep::compute;
+            }
           } else if (!state.borrowed || can_copy) {
             if (state.borrowed) allocate_borrowed_output(edge.destination.tensor);
             local_step=state.local_schedule->receive(*action.local_slot,local_generation,
@@ -1133,7 +1244,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         if (aliases_reader(edge)) outputs.at(edge.destination.tensor)=const_cast<std::byte*>(src);
         else if (can_copy) {
           if (state.borrowed) allocate_borrowed_output(edge.destination.tensor);
-          direct_copies.push_back({target({edge.destination,edge.bytes}),src,edge.bytes});
+          if (layout) layout_copies.push_back({edge.destination.tensor,src});
+          else direct_copies.push_back({target({edge.destination,edge.bytes}),src,edge.bytes});
           local_step=LocalStep::compute;
         } else continue;
         complete=local_step!=LocalStep::compute;
@@ -1162,6 +1274,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   void commit_ready_copy() noexcept override {
     auto lock=lock_local_generation();
     if (state.local_schedule) state.local_schedule->commit(copy_wave);
+    for (const auto slot:layout_readers)
+      state.local_schedule->acknowledge(slot,local_generation,true);
     for (const auto i:copy_edges) {
       edge_state[i]=Edge::done;
       if (remote_effects) remote_effects->ready_local(i);
@@ -1169,6 +1283,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     remaining-=copy_edges.size();
     copy_edges.clear();
     direct_copies.clear();
+    layout_copies.clear();
+    layout_readers.clear();
     copy_ingress=false;
   }
 
@@ -1176,11 +1292,10 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     if (ready_complete.load(std::memory_order_acquire)) return {};
     auto lock=lock_local_generation();
     bool progressed=advance_ready_edges(compute_caller,can_copy,budget,visit);
-    // A resident binding proves physical separation (or uses packed scratch).
-    // Add a visible ingress to a ready compute wave without adding a team
-    // boundary. Other readers continue to use its shared, generation-held source.
+    // Add a visible ingress to an existing compute wave for a disjoint
+    // binding. Other readers still use the generation-held shared source.
     if (can_copy && !pending_ingress.empty() &&
-        (!remaining || (resident_copy && !copy_edges.empty()))) {
+        (!remaining || (coalesce_ingress && !copy_edges.empty()))) {
       const auto queued=std::erase_if(pending_ingress,[&](const auto i) {
         const auto& action=state.ready_edges[i];
         const auto& edge=action.transfer;
@@ -1205,7 +1320,11 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         }
       }
     }
-    if (std::chrono::steady_clock::now()>=deadline) state.context->remote->abort();
+    if (!progressed && state.local_schedule) state.local_schedule->check_running();
+    if (std::chrono::steady_clock::now()>=deadline) {
+      state.context->abort_transfer();
+      TORCH_CHECK(false,"host-local graph transfer timed out");
+    }
     return {.progressed=progressed,.pending=true};
   }
 
@@ -1276,10 +1395,48 @@ struct DistributedPlan::Invocation : ReadyAdvance {
 
 struct DistributedPlan::GraphTransfer::Binding {
   enum class Grid { none, pack, transfer, unpack };
+  struct LayoutCopy {
+    std::vector<int64_t> sizes, source, destination;
+    std::vector<size_t> boundaries;
+    size_t element_bytes=0;
+
+    LayoutCopy() = default;
+    LayoutCopy(const Operand& operand, const std::vector<int64_t>& from,
+               const std::vector<int64_t>& to, size_t max_lanes, size_t chunk) {
+      const auto& shape=operand.layout.sizes;
+      const auto [outer,run]=ops::common_contiguous_suffix(shape.data(),from.data(),to.data(),shape.size());
+      sizes.assign(shape.begin(),shape.begin()+outer);
+      source.assign(from.begin(),from.begin()+outer);
+      destination.assign(to.begin(),to.begin()+outer);
+      if (outer<shape.size()) {
+        sizes.push_back(static_cast<int64_t>(run));
+        source.push_back(1);
+        destination.push_back(1);
+      }
+      element_bytes=operand.layout.element_bytes;
+      const auto elements=operand.bytes/element_bytes;
+      if (!elements) return;
+      // Assign entire runs to one lane when the layout has multiple runs.
+      // A dense whole-buffer transfer is still divisible among workers.
+      const auto grain=run<elements ? run : 1;
+      const auto blocks=elements/grain;
+      const auto lanes=std::min({max_lanes,blocks,1+(operand.bytes-1)/chunk});
+      boundaries.reserve(lanes+1);
+      for (size_t lane=0;lane<=lanes;++lane)
+        boundaries.push_back((blocks/lanes*lane+std::min(lane,blocks%lanes))*grain);
+    }
+
+    void append(std::vector<VecopsByteLayoutCopyV1>& work,void* out,const void* in,size_t lane) const {
+      if (lane+1>=boundaries.size()) return;
+      work.push_back({out,in,sizes.data(),destination.data(),source.data(),
+                      sizes.size(),element_bytes,boundaries[lane],boundaries[lane+1]});
+    }
+  };
   std::shared_ptr<Invocation> invocation;
   std::vector<VecopsByteCopyRangeV1> work;
   std::vector<VecopsByteLayoutCopyV1> layout_work;
   std::vector<size_t> lane_begin;
+  std::vector<LayoutCopy> packs, unpacks, direct_outputs;
   const VecopsByteCopyLaneFnV1 copy;
   const VecopsByteLayoutCopyLaneFnV1 copy_layout;
   const uint32_t max_lanes;
@@ -1296,12 +1453,32 @@ struct DistributedPlan::GraphTransfer::Binding {
     TORCH_CHECK(ranges<=work.max_size()/max_lanes,"oversized graph copy descriptor");
     work.reserve(ranges*max_lanes);
     const auto& storage=*invocation->graph_storage;
-    if (storage.bytes) {
-      const auto layouts=std::max(storage.pack.size(),storage.unpack.size());
+    const auto direct=std::count_if(storage.direct_output_strides.begin(),storage.direct_output_strides.end(),
+                                    [](const auto& strides){return !strides.empty();});
+    if (storage.bytes || direct) {
+      const auto layouts=std::max({storage.pack.size(),storage.unpack.size(),size_t(direct)});
       TORCH_CHECK(copy_layout && layouts<=layout_work.max_size()/max_lanes,
                   "strided graph transfer needs a compatible byte layout kernel");
       layout_work.reserve(layouts*max_lanes);
       lane_begin.resize(max_lanes+1);
+      const auto& state=invocation->state;
+      const auto chunk=state.context->chunk_bytes;
+      for (const auto& description:storage.pack) {
+        const auto& operand=state.inputs[description.operand];
+        packs.emplace_back(operand,operand.layout.strides,description.packed_strides,max_lanes,chunk);
+      }
+      for (const auto& description:storage.unpack) {
+        const auto& operand=state.outputs[description.operand];
+        unpacks.emplace_back(operand,description.packed_strides,operand.layout.strides,max_lanes,chunk);
+      }
+      direct_outputs.resize(state.outputs.size());
+      for (size_t i=0;i<direct_outputs.size();++i) {
+        const auto& dense=storage.direct_output_strides[i];
+        if (!dense.empty()) {
+          const auto& operand=state.outputs[i];
+          direct_outputs[i]=LayoutCopy(operand,dense,operand.layout.strides,max_lanes,chunk);
+        }
+      }
     }
   }
 
@@ -1310,26 +1487,17 @@ struct DistributedPlan::GraphTransfer::Binding {
     auto& operation=*invocation;
     const auto& storage=*operation.graph_storage;
     const auto& descriptions=packing ? storage.pack : storage.unpack;
-    const auto& operands=packing ? operation.state.inputs : operation.state.outputs;
+    const auto& layouts=packing ? packs : unpacks;
     layout_work.clear();
     for (size_t lane=0; lane<max_lanes; ++lane) {
       lane_begin[lane]=layout_work.size();
-      for (const auto& description:descriptions) {
+      for (size_t part=0;part<descriptions.size();++part) {
+        const auto& description=descriptions[part];
         const auto i=description.operand;
-        const auto& operand=operands[i];
-        const auto& layout=operand.layout;
-        const auto elements=operand.bytes/layout.element_bytes;
-        const auto lanes=std::min({size_t(max_lanes),elements,1+(operand.bytes-1)/operation.state.context->chunk_bytes});
-        if (lane>=lanes) continue;
-        const auto boundary=[&](size_t n) {return elements/lanes*n+std::min(n,elements%lanes);};
         auto* packed=storage.base+description.offset;
-        layout_work.push_back({
+        layouts[part].append(layout_work,
             packing ? packed : operation.destination[i],
-            packing ? storage.external_inputs[i] : packed,
-            layout.sizes.data(),
-            packing ? description.packed_strides.data() : layout.strides.data(),
-            packing ? layout.strides.data() : description.packed_strides.data(),
-            layout.sizes.size(),layout.element_bytes,boundary(lane),boundary(lane+1)});
+            packing ? storage.external_inputs[i] : packed,lane);
       }
     }
     lane_begin.back()=layout_work.size();
@@ -1358,9 +1526,20 @@ struct DistributedPlan::GraphTransfer::Binding {
     work.clear();
     for (const auto& range:operation.direct_copies) append(range);
     for (size_t i=0; i<operation.copy_wave.size(); ++i) append(operation.copy_wave.range(i));
+    layout_work.clear();
+    if (!operation.layout_copies.empty()) {
+      for (size_t lane=0; lane<max_lanes; ++lane) {
+        lane_begin[lane]=layout_work.size();
+        for (const auto& range:operation.layout_copies) {
+          const auto i=range.operand;
+          direct_outputs[i].append(layout_work,operation.destination[i],range.source,lane);
+        }
+      }
+      lane_begin.back()=layout_work.size();
+    }
     // Keep the whole team on copies that make an input visible to host peers.
     // A direct producer publishes its receipt without reserving a copy edge.
-    caller_progresses=max_lanes>1 && !work.empty() && operation.remote_effects &&
+    caller_progresses=layout_work.empty() && max_lanes>1 && !work.empty() && operation.remote_effects &&
         operation.remote_effects->caller_can_progress() &&
         std::none_of(operation.copy_edges.begin(),operation.copy_edges.end(),[&](size_t i) {
           const auto& action=operation.state.ready_edges[i];
@@ -1375,7 +1554,8 @@ struct DistributedPlan::GraphTransfer::Binding {
     auto& operation=*invocation;
     auto& context=*operation.state.context;
     operation.start_ready_edges();
-    if (!context.progress->dedicated()) context.progress->poll_between_kernels();
+    if (const auto& progress=context.progress; progress && !progress->dedicated())
+      progress->poll_between_kernels();
     advance(false,true);
     if (!operation.has_ready_copy()) return GraphTransfer::Step::complete;
     build_grid();
@@ -1387,7 +1567,7 @@ struct DistributedPlan::GraphTransfer::Binding {
     auto& context=*operation.state.context;
     ReadyVisit visit(context.profile.enabled ? &context.profile.caller : nullptr);
     if (commit) operation.commit_ready_copy();
-    auto budget=context.progress->submit_budget();
+    auto budget=context.progress ? context.progress->submit_budget() : 0;
     const auto result=operation.advance_ready(true,reserve,budget,visit);
     visit.finish(result.progressed);
   }
@@ -1442,18 +1622,9 @@ bool DistributedPlan::GraphTransfer::accepts_producer_pool(const std::string& po
 
 std::size_t DistributedPlan::GraphTransfer::direct_source_bytes() const noexcept {
   const auto& state=binding_->invocation->state;
-  const auto& context=*state.context;
   if (!supports_direct_source() || !state.has_local_source_reader || state.inputs.size()!=1 ||
       !state.inputs.front().is_contiguous || !state.local_schedule)
     return 0;
-  if (context.progress->dedicated())
-    for (const auto& action:state.ready_edges) {
-      const auto& edge=action.transfer;
-      if (edge.kind==TransferKind::mpi && edge.source.rank==context.rank && !edge.source.output &&
-          !context.remote->graph_payload_qualified({edge.destination.rank,edge.bytes,
-              PayloadDirection::send,PayloadBacking::shared_staging}))
-        return 0;
-    }
   return state.inputs.front().bytes;
 }
 
@@ -1477,6 +1648,11 @@ bool DistributedPlan::GraphTransfer::stages_operand(bool output,std::size_t oper
   const auto& operands=output ? operation.state.outputs : operation.state.inputs;
   const auto& offsets=output ? storage.output_offsets : storage.input_offsets;
   return !operands[operand].bytes || offsets[operand].has_value();
+}
+
+bool DistributedPlan::GraphTransfer::direct_layout_output(std::size_t operand) const noexcept {
+  const auto& strides=binding_->invocation->graph_storage->direct_output_strides;
+  return operand<strides.size() && !strides[operand].empty();
 }
 
 std::vector<DistributedPlan::GraphTransfer::LayoutEffect>
@@ -1503,7 +1679,7 @@ DistributedPlan::GraphTransfer::Step DistributedPlan::GraphTransfer::submit(
   auto& context=*operation.state.context;
   TORCH_CHECK(!binding.submitted && !context.closed.load(std::memory_order_acquire),
               "graph transfer admission is closed or already active");
-  TORCH_CHECK(context.progress->dedicated() || context.progress->on_owner(),
+  TORCH_CHECK(!context.mixed() || context.progress->dedicated() || context.progress->on_owner(),
               "cooperative graph submission must run on the MPI owner");
   TORCH_CHECK(!operation.direct_source || inputs[0]==operation.direct_source,
               "graph transfer input lost its bound shared producer");
@@ -1524,7 +1700,7 @@ DistributedPlan::GraphTransfer::Step DistributedPlan::GraphTransfer::publish_sub
   if (prior==Binding::Grid::pack) return binding.submit_ready();
   binding.advance(true,false);
   const auto& progress=operation.state.context->progress;
-  if (!progress->dedicated()) progress->poll_between_kernels();
+  if (progress && !progress->dedicated()) progress->poll_between_kernels();
   return Step::complete;
 }
 
@@ -1552,13 +1728,15 @@ DistributedPlan::GraphTransfer::Step DistributedPlan::GraphTransfer::await() {
 int32_t DistributedPlan::GraphTransfer::copy_lane(const VecopsTeamContextV1& team,VecopsError* error) const noexcept {
   const auto& binding=*binding_;
   if (binding.grid_outstanding==Binding::Grid::none) return VECOPS_STATUS_INVALID_ARGUMENT;
-  if (binding.grid_outstanding!=Binding::Grid::transfer) {
-    if (team.worker_id>=binding.max_lanes) return VECOPS_STATUS_OK;
+  if (!binding.layout_work.empty() && team.worker_id<binding.max_lanes) {
     const auto first=binding.lane_begin[team.worker_id];
     const auto last=binding.lane_begin[team.worker_id+1];
-    if (first==last) return VECOPS_STATUS_OK;
-    return binding.copy_layout(binding.layout_work.data()+first,last-first,&team,error);
+    if (first!=last) {
+      const auto status=binding.copy_layout(binding.layout_work.data()+first,last-first,&team,error);
+      if (status!=VECOPS_STATUS_OK) return status;
+    }
   }
+  if (binding.grid_outstanding!=Binding::Grid::transfer) return VECOPS_STATUS_OK;
   auto worker=team.worker_id;
   auto width=team.worker_count;
   if (binding.caller_progresses && width>1) {
@@ -1590,14 +1768,19 @@ void DistributedPlan::GraphTransfer::close() noexcept {
   } catch (...) {
     // Treat an unproven retirement the same as a visible transfer.
   }
-  binding.invocation->state.context->remote->abort();
+  auto& operation=*binding.invocation;
+  operation.state.context->abort_transfer();
+  if (operation.local_generation) {
+    auto lock=operation.lock_local_generation();
+    operation.state.local_schedule->stop_device_access(operation.local_generation);
+  }
+  binding.grid_outstanding=Binding::Grid::none;
+  binding.retire();
 }
 
 std::unique_ptr<DistributedPlan::GraphTransfer> DistributedPlan::prepare_graph_transfer(
     uint32_t max_lanes,VecopsByteCopyLaneFnV1 kernel,VecopsByteLayoutCopyLaneFnV1 layout_kernel) const {
   if (!max_lanes || !kernel || !supports_graph_transfer()) return {};
-  TORCH_CHECK(owner_payload_qualified(),
-              "mixed resident collective payload does not qualify its MPI owner");
   auto lowered=state_->ready_mode ? state_ : std::make_shared<State>(*state_,State::RouteView::incident);
   return std::unique_ptr<GraphTransfer>(new GraphTransfer(std::move(lowered),max_lanes,kernel,layout_kernel));
 }
@@ -1606,40 +1789,21 @@ bool DistributedPlan::supports_graph_transfer() const noexcept {
   return !state_->borrowed && (state_->ready_mode || state_->can_negotiate_rank_ranges());
 }
 
-bool DistributedPlan::owner_payload_qualified() const noexcept {
-  const auto& state=*state_;
-  const auto& context=*state.context;
-  if (!context.remote || !context.progress->dedicated()) return true;
-  const auto& route=state.route.transfers;
-  for (const auto& edge:route) {
-    if (edge.kind!=TransferKind::mpi || !edge.bytes) continue;
-    const bool sending=edge.source.rank==context.rank;
-    if (!sending && edge.destination.rank!=context.rank) continue;
-    const auto& end=sending ? edge.source : edge.destination;
-    const auto& operand=(sending && !end.output ? state.inputs : state.outputs)[end.tensor];
-    const auto backing=operand.is_contiguous && !(state.borrowed && end.output)
-        ? PayloadBacking::external : PayloadBacking::compute_staging;
-    GraphPayload payload{sending ? edge.destination.rank : edge.source.rank,edge.bytes,
-                         sending ? PayloadDirection::send : PayloadDirection::receive,backing};
-    if (!context.remote->graph_payload_qualified(payload)) return false;
-    // MPI may target an available SHM relay slot directly. A preceding live
-    // generation can defer that slot, so the ordinary backing needs proof too.
-    if (!sending || end.output) {
-      const auto uses_ingress=[&](const PlannedTransfer& local) {
-        if (local.kind!=TransferKind::local || !local.dependency ||
-            local.source.rank!=context.rank || local.destination.rank==context.rank)
-          return false;
-        const auto& incoming=route[*local.dependency];
-        return incoming.kind==TransferKind::mpi && incoming.destination.rank==context.rank &&
-               incoming.destination.tensor==end.tensor && incoming.destination.offset==0;
-      };
-      if (std::any_of(route.begin(),route.end(),uses_ingress)) {
-        payload.backing=PayloadBacking::shared_staging;
-        if (!context.remote->graph_payload_qualified(payload)) return false;
-      }
-    }
-  }
-  return true;
+bool DistributedPlan::supports_local_graph_transfer(const Specification& spec) noexcept {
+  return (spec.operation==Operation::AllGather && spec.gather_route) ||
+      spec.operation==Operation::AllToAll || spec.operation==Operation::Broadcast;
+}
+
+std::unique_ptr<DistributedPlan::GraphTransfer> DistributedPlan::prepare_local_graph_transfer(
+    std::shared_ptr<DistributedContext> context,const Specification& spec,uint32_t max_lanes,
+    VecopsByteCopyLaneFnV1 kernel,VecopsByteLayoutCopyLaneFnV1 layout_kernel) {
+  if (!max_lanes || !kernel || !context || context->mixed() || !supports_local_graph_transfer(spec)) return {};
+  // An explicit native relay policy must still run through that native plan.
+  std::string kind=spec.operation==Operation::AllGather ? "all_gather" :
+      spec.operation==Operation::AllToAll ? "all_to_all" : "broadcast";
+  auto state=std::make_shared<State>(std::move(context),spec,std::move(kind),std::vector<int64_t>{},false,
+                                     State::Preparation::local_graph);
+  return std::unique_ptr<GraphTransfer>(new GraphTransfer(std::move(state),max_lanes,kernel,layout_kernel));
 }
 
 DistributedPlan::DistributedPlan(std::shared_ptr<DistributedContext> context, const Specification& spec,
@@ -1650,10 +1814,10 @@ DistributedPlan::~DistributedPlan() = default;
 const TransferPlan& DistributedPlan::route() const noexcept {return state_->route;}
 
 std::shared_ptr<DistributedPlan::Invocation> DistributedPlan::start(void* const* outputs,
-                                                                  const void* const* inputs) {
+    const void* const* inputs,bool outputs_use_default_cpu_storage) {
   TORCH_CHECK(!state_->context->closed.load(std::memory_order_acquire),
               "VecOps communication was already stopped");
-  auto invocation = std::make_shared<Invocation>(state_, outputs, inputs);
+  auto invocation = std::make_shared<Invocation>(state_,outputs,inputs,outputs_use_default_cpu_storage);
   if (state_->barrier) state_->barrier->execute(nullptr,nullptr);
   if (state_->ready_mode) {
     state_->context->admit(invocation);
@@ -1679,8 +1843,9 @@ void DistributedPlan::finish(Invocation& invocation) {
   invocation.publish_outputs();
 }
 
-void DistributedPlan::execute(void* const* outputs, const void* const* inputs) {
-  auto invocation = start(outputs,inputs);
+void DistributedPlan::execute(void* const* outputs, const void* const* inputs,
+                             bool outputs_use_default_cpu_storage) {
+  auto invocation = start(outputs,inputs,outputs_use_default_cpu_storage);
   finish(*invocation);
 }
 

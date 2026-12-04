@@ -35,7 +35,7 @@ def _template(source_dtype, intermediate_dtype, unroll, masked):
   @T.template
   def kernel(
     A: T.Tensor((N,), (AS,), source_dtype),
-    Valid: T.Tensor((N,), (MS,), "int8"),
+    Valid: T.Tensor((N,), (MS,), T.int8),
     C: T.Tensor((N,), (CS,), source_dtype, access="output"),
     Sum: T.Tensor((1,), dtype=source_dtype, access="output"),
   ):
@@ -72,7 +72,7 @@ def _assert_ordered_source(source, source_dtype, intermediate_dtype):
   assert "vecops::vec::load_convert(" in source
   assert "vecops::vec::store_convert(" in source
   assert "vecops::vec::convert(" in source
-  assert CPP_TYPES[source_dtype] in source and CPP_TYPES[intermediate_dtype] in source
+  assert CPP_TYPES[T.DType(source_dtype)] in source and CPP_TYPES[T.DType(intermediate_dtype)] in source
 
 
 @pytest.mark.parametrize("source_dtype,intermediate_dtype", CONVERSIONS)
@@ -86,7 +86,7 @@ def test_ordered_composed_casts_group_full_words_and_keep_rounding(source_dtype,
   counts = {1: [1], 2: [2], 7: [4, 2, 1]}[unroll]
   assert any([group.count for group in groups] == counts for region in regions for groups in region.groupings.values())
   if unroll == 7:
-    assert f"ScalableTag<{CPP_TYPES[source_dtype]}, 2>" in artifact.source
+    assert f"ScalableTag<{CPP_TYPES[T.DType(source_dtype)]}, 2>" in artifact.source
 
 
 def _dtype(name):
@@ -172,8 +172,8 @@ def _cross_wrapper(source, source_dtype):
     "namespace vecops::spec { inline constexpr auto Parallelism = vecops::meta::cint<1>; }",
     source,
     (
-      f'extern "C" void probe({CPP_TYPES[source_dtype]}* a, std::int8_t* valid, '
-      f"{CPP_TYPES[source_dtype]}* c, {CPP_TYPES[source_dtype]}* sum,vecops::nint_t n) {{"
+      f'extern "C" void probe({CPP_TYPES[T.DType(source_dtype)]}* a, std::int8_t* valid, '
+      f"{CPP_TYPES[T.DType(source_dtype)]}* c, {CPP_TYPES[T.DType(source_dtype)]}* sum,vecops::nint_t n) {{"
     ),
     "auto shape=vecops::tensor::make_shape(vecops::meta::Any{n});",
     "auto strides=vecops::tensor::make_strides(vecops::meta::Any{-2});",

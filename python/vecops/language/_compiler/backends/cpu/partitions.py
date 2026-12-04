@@ -11,12 +11,12 @@ import re
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
 from ...analysis.affine import canonical_integer, interval, simplify_ordered
 from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
-from ...analysis.facts import ScalarAliases, ValueFacts, induction_facts
-from ...dtypes import dtype_name
+from ...analysis.facts import IntegerFacts, ScalarAliases, ValueFacts, induction_facts
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import current
 
@@ -84,7 +84,7 @@ class _Scope:
       active.add(id(node))
       if not all(visit(argument) for argument in node.args):
         return False
-      if type(node.type) is not I.ScalarType or node.type.dtype != "int64":
+      if type(node.type) is not I.ScalarType or node.type.dtype != DT.int64:
         return False
       definition = current().get(node)
       if definition.effects != "none" or definition.may_trap and node.op not in {"floordiv", "mod"}:
@@ -337,7 +337,7 @@ def walk_lexical_scopes(kernel, callback):
   # optional annotations too for manually constructed or transformed IR.
   # This records only pointer identity/dtype, never a capacity or nonalias
   # promise between separate arguments. View arithmetic remains authoritative.
-  abi = {name: dtype_name(value.dtype) for name, value in required.items() if isinstance(value, TensorType)}
+  abi = {name: value.dtype for name, value in required.items() if isinstance(value, TensorType)}
 
   def opaque(statement):
     return any(
@@ -383,6 +383,21 @@ def walk_lexical_scopes(kernel, callback):
           pass
         elif isinstance(statement, I.ElementwiseGroup):
           pass
+        elif isinstance(statement, I.Grid):
+          written = writes(statement.body)
+          coordinates = set(statement.targets)
+          incoming = scope.copy().forget(written | coordinates)
+          for name, extent in zip(statement.targets, statement.extents, strict=True):
+            size = incoming.range(extent)
+            if name not in written and size is not None and size[1] > 0:
+              incoming.bind(name, IntegerFacts(0, size[1] - 1))
+          if block(statement.body, incoming):
+            scope = _Scope(base)
+            uncertain = True
+          else:
+            scope.forget(written | coordinates)
+          for storage in allocations(statement):
+            scope.roots.pop(storage, None)
         elif isinstance(statement, I.For):
           written = writes(statement.body)
           incoming = scope.copy().forget(written | {statement.target})

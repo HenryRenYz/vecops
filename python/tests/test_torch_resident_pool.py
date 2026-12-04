@@ -121,8 +121,7 @@ def test_shared_team_and_nonleader_failure_recover_in_fresh_process(probe):
 import ctypes, os, torch
 from vecops._torch_pool import address
 from vecops import _schema_bridge
-os.environ['VECOPS_THREAD_POOL']='torch'
-os.environ['VECOPS_TORCH_RESIDENT_TEAM']='1'
+os.environ['VECOPS_THREAD_POOL']='torch-resident'
 torch.set_num_threads(4)
 a=address()
 from pathlib import Path
@@ -130,8 +129,7 @@ import vecops._torch_pool as provider
 command=Path(provider._owner._name).with_name('build-command.txt').read_text()
 assert '-DVECOPS_TORCH_PROVIDER_BUILD_FLAG=1' in command
 assert '-Wl,--as-needed' in command
-assert a.value==_schema_bridge._thread_pool_pointer(torch,'test::first').value
-assert a.value==_schema_bridge._thread_pool_pointer(torch,'test::second').value
+assert a.value==_schema_bridge._thread_pool_pointer(torch).value
 library=ctypes.CDLL(os.environ['TEST_PROBE'])
 library.check.argtypes=[ctypes.c_void_p,ctypes.c_uint,ctypes.c_int,ctypes.POINTER(ctypes.c_uint)]
 for n,fail in [(1,-1),(4,-1),(3,2),(4,-1),(2,-1),(5,-1)]:
@@ -145,7 +143,7 @@ for n,fail in [(1,-1),(4,-1),(3,2),(4,-1),(2,-1),(5,-1)]:
       CXXFLAGS=os.environ.get('CXXFLAGS','')+' -DVECOPS_TORCH_PROVIDER_BUILD_FLAG=1',
       LDFLAGS=os.environ.get('LDFLAGS','')+' -Wl,--as-needed')
   if 'GNU' in torch.__config__.parallel_info() or 'OpenMP 201511' in torch.__config__.parallel_info():
-    env.update(VECOPS_TORCH_BRIDGE_CC='gcc', VECOPS_TORCH_BRIDGE_CXX='g++')
+    env.update(CC='gcc', CXX='g++')
   subprocess.run([sys.executable,'-c',code],env=env,check=True,
       timeout=int(os.environ.get('VECOPS_TEST_BUILD_TIMEOUT','120')))
 
@@ -179,9 +177,9 @@ with torch.inference_mode():
   raise AssertionError('invalid island index accepted')
  torch.testing.assert_close(p(x), ((x+1)*2).relu())
 '''
-  env=dict(os.environ,VECOPS_THREAD_POOL='torch',VECOPS_TORCH_RESIDENT_TEAM='1',OMP_DYNAMIC='FALSE')
+  env=dict(os.environ,VECOPS_THREAD_POOL='torch-resident',OMP_DYNAMIC='FALSE')
   if 'OpenMP 201511' in torch.__config__.parallel_info():
-    env.update(VECOPS_TORCH_BRIDGE_CC='gcc',VECOPS_TORCH_BRIDGE_CXX='g++')
+    env.update(CC='gcc',CXX='g++')
   subprocess.run([sys.executable,'-c',code],env=env,check=True,
       timeout=int(os.environ.get('VECOPS_TEST_BUILD_TIMEOUT','180')))
 
@@ -220,7 +218,7 @@ with torch.inference_mode():
     assert probe.read_progress(calls, True) == 0, 'cooperative progress ran on a foreign thread'
     assert probe.read_progress(calls, False) == (1 if detached else sizes[0])
 '''
-  env = dict(os.environ, VECOPS_THREAD_POOL='torch', VECOPS_TORCH_RESIDENT_TEAM='1', OMP_DYNAMIC='FALSE')
+  env = dict(os.environ, VECOPS_THREAD_POOL='torch-resident', OMP_DYNAMIC='FALSE')
   subprocess.run([sys.executable, '-c', code, str(probe), str(detached)], env=env, check=True,
                  timeout=int(os.environ.get('VECOPS_TEST_BUILD_TIMEOUT', '180')))
 
@@ -238,5 +236,5 @@ for workers in (1,4,1):
  assert module.check_nested(pool,workers,ctypes.byref(flags))==0
  assert flags.value==0,flags.value
 '''
-  env=dict(os.environ,VECOPS_THREAD_POOL='torch',VECOPS_TORCH_RESIDENT_TEAM='1')
+  env=dict(os.environ,VECOPS_THREAD_POOL='torch-resident')
   subprocess.run([sys.executable,'-c',code,str(probe)],env=env,check=True,timeout=180)

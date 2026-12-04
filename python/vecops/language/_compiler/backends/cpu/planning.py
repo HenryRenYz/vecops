@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields, replace
 from types import MappingProxyType
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...ir.iteration import AxisResult
 from ...lowering.tile_to_vector import lower_axis, lower_axis_fold, lower_reduction, lower_region, lower_stores
@@ -102,10 +103,14 @@ def prepare(vectors, *, memory_manager=None):
       return
     seen.add(id(value))
     if isinstance(value, I.IndexedStore):
-      indices = I.Expr(I.shaped_type("int64", value.indices.type.shape, value.indices.type), "cast", (value.indices,))
-      roots = (indices, value.value) + ((value.mask,) if value.mask is not None else ())
+      indices = tuple(
+        I.Expr(replace(index.type, dtype=DT.int64), "cast", (index,))
+        if index.type.dtype != DT.int64 else index
+        for index in value.indices
+      )
+      roots = (*indices, value.value) + ((value.mask,) if value.mask is not None else ())
       primitives[id(value)] = lower_region(
-        value.indices.type.shape, value.value.type.dtype, roots, unroll=1, manager=manager
+        value.shape, value.value.type.dtype, roots, unroll=1, manager=manager
       )
     if isinstance(value, (I.DeclareState, I.UpdateState)):
       from .state import state_view, stored_value

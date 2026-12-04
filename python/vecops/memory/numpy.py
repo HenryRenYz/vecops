@@ -20,7 +20,7 @@ def empty(shape: int | Sequence[int], dtype='float32', *, pool: Pool,
   """Allocate a contiguous array from an explicit arena-backed Pool.
 
   Array views keep the native allocation alive. The final base owner returns
-  its pages to the arena; ``pool.trim()`` releases idle growth chunks.
+  its pages to the arena; ``pool.trim()`` discards eligible idle pages.
   Framework-only dtypes remain valid storage even if no native kernel supports
   their arithmetic. Object dtypes require Python reference management and are
   deliberately rejected.

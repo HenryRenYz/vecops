@@ -41,7 +41,7 @@ def test_register_recurrence_and_snapshot(compiler, shape):
     np.testing.assert_allclose(kernel(a, count=count), expected)
   source = kernel.generated_source
   assert re.search(r"dsl_f_state_\d+_r0", source)
-  assert not re.search(r"vecops_dsl::Buffer<[^>]+> dsl_f_state_", source)
+  assert not re.search(r"auto dsl_f_state_\w+ = vecops_dsl::scratch<", source)
   assert not re.search(r"(?:Vec|Mask)<[^;\n]+>\s+\w+\s*\[", source)
 
 
@@ -120,7 +120,7 @@ def test_tuple_simultaneous_state_swap(compiler):
 
 def tuple_recurrence_template():
   @T.template
-  def kernel(A: T.Tensor((7,), dtype="float32"), C: T.Tensor((7,), dtype="float32", access="output"), count: int = 3):
+  def kernel(A: T.Tensor((7,), dtype=T.float32), C: T.Tensor((7,), dtype=T.float32, access="output"), count: int = 3):
     values = (T.load(A), (T.load(A) + 10, 0))
     for i in T.serial(count):
       values = (values[1][0], (values[0] + values[1][1], values[1][1] + 1))
@@ -276,7 +276,7 @@ def test_scalable_vector_register_state(compiler):
     kernel(a, c)
     np.testing.assert_array_equal(c[:32], a[:32] * 8 + 7)
     assert np.all(c[32:] == -123)
-  assert not re.search(r"vecops_dsl::Buffer<[^>]+> dsl_f_state_", kernel.generated_source)
+  assert not re.search(r"auto dsl_f_state_\w+ = vecops_dsl::scratch<", kernel.generated_source)
 
 
 def test_scalable_vector_widened_state(compiler):
@@ -284,8 +284,8 @@ def test_scalable_vector_widened_state(compiler):
   descriptor = T.Vector(T.float32)
 
   @T.template
-  def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((n,), dtype="int64", access="output")):
-    x = T.cast(T.load(A, vector=descriptor), "int64")
+  def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((n,), dtype=T.int64, access="output")):
+    x = T.cast(T.load(A, vector=descriptor), T.int64)
     for i in T.serial(3):
       x = x + 1
     T.store(C[: T.lanes(descriptor)], x)
@@ -421,7 +421,7 @@ def test_worker_private_state(compiler):
   def factory():
     @T.template
     def kernel(A: T.Tensor((64, 17), dtype=T.float32), C: T.Tensor((64, 17), dtype=T.float32)):
-      for row in T.grid(64, parallel="require"):
+      for row in T.grid(64):
         x = T.load(A[row, :])
         for i in T.serial(3):
           x = x * 2 + 1
@@ -455,21 +455,14 @@ def test_invalid_state_changes(compiler, kind):
     T.compile(kernel, compiler=compiler)
 
 
-@pytest.mark.parametrize("policy", ["auto", "require"])
-def test_shared_carried_state_cannot_run_concurrently(compiler, policy):
+def test_serial_loop_preserves_shared_carried_state(compiler):
   @T.template
   def kernel(C: T.Tensor((7,), dtype=T.float32, access="output")):
     x = T.zeros((7,), dtype=T.float32)
-    for i in T.grid(3, parallel=policy):
+    for i in T.serial(3):
       x = x + i + 1
     T.store(C, x)
 
-  if policy == "require":
-    with pytest.raises(TypeError, match="shared mutable tile state"):
-      T.compile(kernel, compiler=compiler)
-  else:
-    compiled = T.compile(kernel, compiler=compiler)
-    c = np.empty(7, dtype=np.float32)
-    with vecops.cpu_thread_limit(4):
-      compiled(c)
-    np.testing.assert_array_equal(c, np.full(7, 6, dtype=np.float32))
+  c = np.empty(7, dtype=np.float32)
+  T.compile(kernel, compiler=compiler)(c)
+  np.testing.assert_array_equal(c, np.full(7, 6, dtype=np.float32))

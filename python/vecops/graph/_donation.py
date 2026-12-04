@@ -22,21 +22,14 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
   events = {event.id: event.index for event in execution.events}
   owned, donations, replacements, rewritten = set(), {}, {}, {}
   factory_ids = set(factories)
-  # These schema arguments describe geometry only. In particular AF3 returns
-  # output.reshape_as(old_input), which must not keep old input *data* alive.
-  # Keep self reads, writes, unknown operators and escaping aliases conservative.
-  template_events = {instruction.event_id for instruction in instructions
-                     if instruction.function._schema.name in {
-                         'aten::view_as', 'aten::reshape_as', 'aten::expand_as'}}
-  def accesses_data(event, use):
-    return (use.access.value not in {'alias', 'allocate'} and not (
-        event.id in template_events and use.argument == 'other' and use.access.value == 'read'))
   last_data_use = {}
   first_storage_use = {}
   for event in execution.events:
     for use in event.uses:
-      if accesses_data(event, use):last_data_use[use.tensor_id] = event.index
-      if use.access.value not in {'alias','allocate'}:
+      if event.payload_access(use).value != 'alias':
+        last_data_use[use.tensor_id] = event.index
+      # A metadata use can precede the definition of the replacement tensor.
+      if use.access.value != 'allocate':
         storage = execution.tensors[use.tensor_id].storage_id
         first_storage_use[storage] = min(first_storage_use.get(storage,event.index),event.index)
 
@@ -100,6 +93,7 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
         low, high = spans[identity]
         spans[identity] = low + delta, high + delta
       storage.tensors.extend(result_storage.tensors)
+      storage.lifetime_start = min(storage.lifetime_start, result_storage.lifetime_start)
       storage.lifetime_end = max(storage.lifetime_end, result_storage.lifetime_end)
       storage.bytes = max(storage.bytes, result_storage.bytes)
       if result_storage.id in first_storage_use:
@@ -165,6 +159,7 @@ def restore_reuse(decisions, execution, instructions, pointwise, protected, span
       low, high = spans[identity]
       spans[identity] = low + delta, high + delta
     execution.storages[storage.id] = replace(storage,tensors=storage.tensors+removed.tensors,
+        lifetime_start=min(storage.lifetime_start,removed.lifetime_start),
         lifetime_end=max(storage.lifetime_end,removed.lifetime_end),bytes=max(storage.bytes,removed.bytes))
     del execution.storages[removed.id]
     replacements[output_id] = source

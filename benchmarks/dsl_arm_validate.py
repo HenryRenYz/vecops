@@ -230,7 +230,6 @@ def validation_cache_selection(basetemp):
   root.mkdir(mode=0o700, exist_ok=False)
   paths = {
     "VECOPS_CACHE_DIR": root / "artifacts",
-    "VECOPS_TORCH_BRIDGE_DIR": root / "torch-bridges",
     "VECOPS_BUILD_DIR": root / "builds",
   }
   previous = {name: os.environ.get(name) for name in paths}

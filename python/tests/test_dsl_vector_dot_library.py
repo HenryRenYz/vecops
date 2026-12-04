@@ -26,8 +26,8 @@ def template(dtype="float32", *, seed=False, affine=False, columns=16):
   def kernel(
     A: T.Tensor((4, 17), dtype=dtype),
     B: T.Tensor((17, columns), dtype=dtype),
-    D: T.Tensor((4, columns), dtype="float32"),
-    C: T.Tensor((4, columns), dtype="float32", access="output"),
+    D: T.Tensor((4, columns), dtype=T.float32),
+    C: T.Tensor((4, columns), dtype=T.float32, access="output"),
   ):
     a, b = T.load(A), T.load(B)
     if affine:
@@ -57,21 +57,21 @@ def test_vector_dot_uses_standard_register_state_and_fma_not_opaque_matmul():
 def dot_template(*, columns=8, k=17, historical=False, packed=False, affine=True, implementation="vector"):
   @T.template
   def kernel(
-    A: T.Tensor((4, k), dtype="float32", access="inout"),
-    B: T.Tensor((k, columns), dtype="float32"),
-    D: T.Tensor((1, columns), dtype="float32"),
-    C: T.Tensor((4, columns), dtype="float32", access="output"),
+    A: T.Tensor((4, k), dtype=T.float32, access="inout"),
+    B: T.Tensor((k, columns), dtype=T.float32),
+    D: T.Tensor((1, columns), dtype=T.float32),
+    C: T.Tensor((4, columns), dtype=T.float32, access="output"),
   ):
     a = T.load(A)
     if affine:
       a = a * 2 + 1
     if historical:
-      T.store(A, T.full((4, k), 99, dtype="float32"))
+      T.store(A, T.full((4, k), 99, dtype=T.float32))
     if packed:
       b = T.pack(B, side="B", format="dense")
     else:
       b = T.load(B)
-    result = T.dot((a, b), C, acc=T.load(D), acc_dtype="float32", implementation=implementation)
+    result = T.dot(a, b, acc=T.load(D), acc_dtype=T.float32, implementation=implementation)
     T.store(C, T.max(result * 0.5 + 1, 0))
 
   return kernel
@@ -120,16 +120,16 @@ def streaming_template(*, historical=False, scalar_seed=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), "float32", access="inout"),
-    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), "float32"),
-    D: T.Tensor((1, n), (T.dynamic(), 1), "float32"),
-    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "float32", access="output"),
+    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), T.float32, access="inout"),
+    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), T.float32),
+    D: T.Tensor((1, n), (T.dynamic(), 1), T.float32),
+    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.float32, access="output"),
   ):
     a = affine(T.load(A))
     if historical:
       T.store(A, 99)
     seed = 2.0 if scalar_seed else T.load(D)
-    result = T.dot((a, T.load(B)), C, acc=seed, implementation="vector")
+    result = T.dot(a, T.load(B), acc=seed, implementation="vector")
     T.store(C, finish(result, T.load(D)))
 
   return kernel
@@ -187,12 +187,12 @@ def test_staged_value_helper_retains_original_read_identity():
   from vecops.language._compiler import ir as I
   from vecops.language._compiler.frontend.helpers import ValueFunction
 
-  extent = I.Expr(I.ScalarType("int64"), "region_argument")
-  parameter = I.Expr(I.VectorType("float32", (extent,)), "region_argument")
-  view = I.View("original", "float32", (I.literal(1),), (I.literal(1),), I.literal(0))
-  read = I.Expr(I.TileType("float32", view.shape), "load", data=view)
+  extent = I.Expr(I.ScalarType(T.int64), "region_argument")
+  parameter = I.Expr(I.VectorType(T.float32, (extent,)), "region_argument")
+  view = I.View("original", T.float32, (I.literal(1),), (I.literal(1),), I.literal(0))
+  read = I.Expr(I.TileType(T.float32, view.shape), "load", data=view)
   function = ValueFunction((parameter,), I.binary("add", parameter, read))
-  actual = I.Expr(I.VectorType("float32", (I.literal(7),)), "register_input")
+  actual = I.Expr(I.VectorType(T.float32, (I.literal(7),)), "register_input")
   result = function.bind((actual,))
   assert result.args == (actual, read)
   assert I.constant(result.type.shape[0]) == 7
@@ -205,10 +205,10 @@ def integer_template(left="uint8", right="int8"):
   def kernel(
     A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), left),
     B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), right),
-    D: T.Tensor((1, n), (T.dynamic(), 1), "int32"),
-    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "int32", access="output"),
+    D: T.Tensor((1, n), (T.dynamic(), 1), T.int32),
+    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.int32, access="output"),
   ):
-    T.dot((A, B), C, acc=T.load(D), acc_dtype="int32", implementation="vector")
+    T.store(C, T.dot(A, B, acc=T.load(D), acc_dtype=T.int32, implementation="vector"))
 
   return kernel
 
@@ -233,8 +233,8 @@ def packed_dot_template(*, capacity=None, stride=1, integer=False):
     P: T.Tensor((capacity,), (stride,), dtype),
     C: T.Tensor((m, n), dtype=acc_dtype, access="output"),
   ):
-    b = T.packed(P, (k, n), side="B", format="dense")
-    T.dot((A, b), C, acc_dtype=acc_dtype, implementation="vector")
+    b = T.packed_view(P, (k, n), side="B", format="dense")
+    T.store(C, T.dot(A, b, acc_dtype=acc_dtype, implementation="vector"))
 
   return kernel
 

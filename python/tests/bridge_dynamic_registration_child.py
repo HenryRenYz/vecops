@@ -53,14 +53,15 @@ def main() -> None:
   @T.jit(out_idx=-1, compiler=compiler)
   def factory():
     @T.template
-    def copy(A: T.Tensor((4,), dtype="float32"), C: T.Tensor((4,), dtype="float32")):
-      for index in T.grid(4, parallel="require"):
+    def copy(A: T.Tensor((4,), dtype=T.float32), C: T.Tensor((4,), dtype=T.float32)):
+      for index in T.grid(4):
         T.store(C[index], T.load(A[index]))
 
     return copy
 
   values = torch.arange(4, dtype=torch.float32)
-  torch.testing.assert_close(factory()(values), values)
+  with vecops.BuildSession(parallelism=1, concurrent=False):
+    torch.testing.assert_close(factory()(values), values)
   print(factory()._core.torch().__name__)
 
 

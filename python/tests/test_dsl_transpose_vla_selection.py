@@ -51,7 +51,7 @@ def transpose_template(
       if expression == "affine":
         value = value * 0.5 + 1
       elif expression == "cast":
-        value = T.cast(value, dtype="float16")
+        value = T.cast(value, dtype=T.float16)
       T.store(C, value, implementation=implementation)
 
   return kernel
@@ -152,7 +152,7 @@ def test_intermediate_load_rounding_and_unknown_strides_use_general_memory_seman
   assert id(statement) not in artifact.backend_ir.transposes
   region = artifact.lowered.plans[id(statement)]
   assert region.dtype == "float16"
-  assert region.roots[0].type.dtype == "float16"
+  assert region.roots[0].type.dtype == T.float16
   assert next(I.loads_unique(region.roots[0])).data.dtype == "float64"
   assert region.effects[0].store.destination.dtype == "float32"
   assert "vecops::vec::ScalableTag<vecops::float16_t, 0>" in artifact.source
@@ -183,7 +183,7 @@ def test_vla_gather_reuses_shared_sme_conversion_rejection_thresholds(source, sh
   zero, one = I.literal(0), I.literal(1)
   input_view = I.View("A", source, extents, (one, I.literal(n)), zero, writable=False)
   original = I.Store(
-    I.View("C", "float32", extents, (I.literal(m), one), zero),
+    I.View("C", T.float32, extents, (I.literal(m), one), zero),
     I.Expr(I.TileType(compute, extents), "load", data=input_view),
   )
   plan = plan_transpose(original, options)
@@ -250,7 +250,7 @@ def test_medium_intermediate_rounding_and_alias_snapshots_remain_in_vector_ir():
   assert id(statement) not in artifact.backend_ir.transposes
   region = artifact.lowered.plans[id(statement)]
   assert region.dtype == "float16"
-  assert region.roots[0].type.dtype == "float16"
+  assert region.roots[0].type.dtype == T.float16
   assert next(I.loads_unique(region.roots[0])).data.dtype == "float64"
   assert region.effects[0].store.destination.dtype == "float32"
   assert "dsl_c_alias_" in artifact.source

@@ -74,26 +74,26 @@ def compensated_templates(row):
   LogicalN,LogicalK=T.Const(s),T.Const(k)
 
   @T.template
-  def dsl(A:T.Tensor((K,S),(1,K),dtype=memory),O:T.Tensor((P,),dtype='int8',access='output'),
-          D:T.Tensor((DS,),dtype='int32',access='output'),repeat:T.int64):
+  def dsl(A:T.Tensor((K,S),(1,K),dtype=memory),O:T.Tensor((P,),dtype=T.int8,access='output'),
+          D:T.Tensor((DS,),dtype=T.int32,access='output'),repeat:T.int64):
     assert D.shape[0]==A.shape[1], 'compensation sidecar length mismatch'
     for iteration in T.serial(repeat,unroll=1):
       value=T.load(A)
       if transform:
         value=value*4
-      native=T.cast(value,'int8')
+      native=T.cast(value,T.int8)
       if CompensationMode == 2:
         T.library.pack_b_compensated(native,O,D,zero_point=3,format=format_)
       else:
-        T.pack(native,O,side='B',format=format_,dtype='int8')
-        sums=T.reduce_add(T.bitcast(T.cast(native,'int32'),'uint32'),axis=0)
-        correction=T.bitcast(T.cast(0,'uint32')-sums*T.cast(3,'uint32'),'int32')
+        T.pack(native,O,side='B',format=format_,dtype=T.int8)
+        sums=T.reduce_add(T.bitcast(T.cast(native,T.int32),T.uint32),axis=0)
+        correction=T.bitcast(T.cast(0,T.uint32)-sums*T.cast(3,T.uint32),T.int32)
         T.store(D,correction)
       T.compiler_fence()
 
   @T.template(source=ROOT/'benchmarks/dsl_matmul_supplemental_compensation_reference.cpp')
-  def cpp(A:T.Tensor((K,S),(1,K),dtype=memory),O:T.Tensor((P,),dtype='int8',access='output'),
-          D:T.Tensor((DS,),dtype='int32',access='output'),repeat:T.int64):
+  def cpp(A:T.Tensor((K,S),(1,K),dtype=memory),O:T.Tensor((P,),dtype=T.int8,access='output'),
+          D:T.Tensor((DS,),dtype=T.int32,access='output'),repeat:T.int64):
     CompensationMode,Transform,LogicalN,LogicalK  # noqa: B018
   return dsl,cpp
 
@@ -258,12 +258,12 @@ def main():
           else:
             from dsl_matmul_artifact_ab import template_contract
             from dsl_matmul_repair_suite import compile_cpp_source, compile_prelowered
-            from vecops.language._compiler.driver import _sme_grid_compiler, _strict_dsl_compiler
+            from vecops.language._compiler.driver import _strict_dsl_compiler
             selected=compiler.snapshot()
             proof_path=path/'prelower'/hashlib.sha256(repr(key).encode()).hexdigest()
             if args.build_only:
               lowered=T.lower(pair_templates[0],target=args.target,pass_options={'_vector_state':selected.vector_state})
-              effective=_sme_grid_compiler(_strict_dsl_compiler(selected),lowered.artifact)
+              effective=_strict_dsl_compiler(selected)
               proof_path.mkdir(parents=True,exist_ok=True)
               source=proof_path/'kernel.cpp';source.write_text(lowered.artifact.source)
               contract,_=template_contract(pair_templates[0])

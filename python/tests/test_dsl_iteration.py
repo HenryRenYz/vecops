@@ -30,7 +30,7 @@ def test_custom_moments_order_and_native_loop(compiler, associative):
   n = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((n,), dtype="float32"), C: T.Tensor((2,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((2,), dtype=T.float32, access="output")):
     x = T.load(A)
     result = T.reduce((x, x * x), reducer=sums, unroll=7)
     C[0] = result[0] * 2
@@ -52,7 +52,7 @@ def test_custom_moments_order_and_native_loop(compiler, associative):
 
 def test_nested_reductions_expose_one_shared_fold():
   @T.template
-  def kernel(A: T.Tensor((257,), dtype="float32"), C: T.Tensor((1,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((257,), dtype=T.float32), C: T.Tensor((1,), dtype=T.float32, access="output")):
     x = T.load(A)
     C[0] = T.reduce_add(x) / 257 + T.reduce_add(x * x) / 257
 
@@ -67,7 +67,7 @@ def test_non_neutral_custom_initial_value_is_not_discarded(compiler):
     return a + b
 
   @T.template
-  def kernel(A: T.Tensor((17,), dtype="float32"), C: T.Tensor((1,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((17,), dtype=T.float32), C: T.Tensor((1,), dtype=T.float32, access="output")):
     C[0] = T.reduce(T.load(A), reducer=sum_)
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -80,8 +80,8 @@ def test_non_neutral_custom_initial_value_is_not_discarded(compiler):
 
 def test_fused_axis_reductions(compiler):
   @T.template
-  def kernel(A: T.Tensor((19, 37), dtype="float16"), C: T.Tensor((19,), dtype="float32", access="output")):
-    x = T.load(A, dtype="float32")
+  def kernel(A: T.Tensor((19, 37), dtype=T.float16), C: T.Tensor((19,), dtype=T.float32, access="output")):
+    x = T.load(A, dtype=T.float32)
     T.store(C, T.reduce_add(x, axis=1, unroll=7) + T.reduce_max(x, axis=1, unroll=7))
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -96,14 +96,14 @@ def test_fused_axis_reductions(compiler):
 @pytest.mark.parametrize("fixed", [False, True])
 @pytest.mark.parametrize("size", [37, 4096])
 def test_simd_unroll_and_loop_fusion(compiler, fixed, size):
-  vector = T.Vector("float32", N=16) if fixed else T.Vector("float32")
+  vector = T.Vector(T.float32, N=16) if fixed else T.Vector(T.float32)
   N = T.Const(size)
 
   @T.template
   def kernel(
-    A: T.Tensor((N,), dtype="float32"),
-    B: T.Tensor((N,), dtype="float32", access="inout"),
-    C: T.Tensor((N,), dtype="float32", access="output"),
+    A: T.Tensor((N,), dtype=T.float32),
+    B: T.Tensor((N,), dtype=T.float32, access="inout"),
+    C: T.Tensor((N,), dtype=T.float32, access="output"),
   ):
     for i in T.simd(N, vector=vector, unroll=3):
       T.scatter(B, i, T.gather(A, i) * 2, unique=True)
@@ -131,7 +131,7 @@ def test_simd_unroll_and_loop_fusion(compiler, fixed, size):
 @pytest.mark.parametrize("exclusive", [False, True])
 def test_scan_consumer_fusion_and_alias_fallback(compiler, exclusive):
   @T.template
-  def kernel(A: T.Tensor((37,), dtype="float32"), C: T.Tensor((37,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((37,), dtype=T.float32), C: T.Tensor((37,), dtype=T.float32, access="output")):
     T.store(C, T.scan(T.load(A) * 2, exclusive=exclusive) * 3 + 1)
 
   compiled = T.compile(kernel, compiler=compiler)

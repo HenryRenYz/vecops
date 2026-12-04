@@ -3,7 +3,7 @@
 """Framework-neutral graph facts and resource-backed memory compilation."""
 from collections import defaultdict
 from vecops.graph import AccessKind, ExecutionGraph
-from .compiler import GraphMemoryCompiler, requirements_from_graph, _event_weights, _metadata_only_event
+from .compiler import GraphMemoryCompiler, requirements_from_graph, _event_weights
 
 
 def graph_digest(graph):
@@ -15,11 +15,9 @@ def storage_traffic(graph):
   result=defaultdict(float)
   weights=_event_weights(graph)
   for event in graph.events:
-    if _metadata_only_event(graph,event):
-      continue
     touched={}
     for use in event.uses:
-      if use.access in {AccessKind.alias,AccessKind.allocate}:
+      if event.payload_access(use) == AccessKind.alias:
         continue
       tensor=graph.tensors[use.tensor_id]
       size=tensor.metadata.logical_bytes

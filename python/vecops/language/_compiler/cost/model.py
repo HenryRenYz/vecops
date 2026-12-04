@@ -11,7 +11,9 @@ import math
 from dataclasses import dataclass, field
 from functools import lru_cache
 
+from ... import _dtype as DT
 from ..operations import Trait
+from ..operations.pointwise import PointwiseOptions
 
 
 @dataclass(frozen=True)
@@ -34,13 +36,19 @@ class OperationCost:
 class CostQuery:
   operation: str
   family: str
-  dtype: str
-  input_dtype: str = ""
+  dtype: DT.DType
+  input_dtype: DT.DType | None = None
   accuracy: str = "strict"
   implementation: str = "vector"
   words: int = 1
   masked: bool = False
   access: str = "none"
+
+  def __post_init__(self):
+    if not isinstance(self.dtype, DT.DType):
+      object.__setattr__(self, "dtype", DT.DType(self.dtype))
+    if self.input_dtype is not None and not isinstance(self.input_dtype, DT.DType):
+      object.__setattr__(self, "input_dtype", DT.DType(self.input_dtype))
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,13 @@ class CostRule:
   cost: OperationCost
   match: tuple[tuple[str, object], ...] = ()
   priority: int = 0
+
+  def __post_init__(self):
+    normalized = tuple(
+      (key, DT.DType(value) if key in {"dtype", "input_dtype"} and value is not None else value)
+      for key, value in self.match
+    )
+    object.__setattr__(self, "match", normalized)
 
   def matches(self, query):
     return all(getattr(query, key) == value for key, value in self.match)
@@ -98,6 +113,8 @@ class CostModel:
       input_dtype = expr.data.dtype
       access = "contiguous" if expr.data.strides and getattr(expr.data.strides[-1], "data", None) == 1 else "strided"
     accuracy = expr.data if definition.traits & Trait.ACCURACY else "strict"
+    if isinstance(accuracy, PointwiseOptions):
+      accuracy = accuracy.accuracy
     return CostQuery(
       expr.op,
       definition.family,

@@ -222,10 +222,7 @@ mkdir -p -- "$(dirname -- "${task_envfile}")"
   echo '# Generated for this project only. Source in a scheduled job, never from global bashrc.'
   printf 'export CC=%q\n' "${task_cc}"
   printf 'export CXX=%q\n' "${task_cxx}"
-  # af3 may retain an older GNU bridge override. Private GCC14 headers are
-  # selected for this Clang toolchain, not for that unrelated GCC executable.
-  printf 'export VECOPS_TORCH_BRIDGE_CC=%q\n' "${task_cc}"
-  printf 'export VECOPS_TORCH_BRIDGE_CXX=%q\n' "${task_cxx}"
+  # Kernel and Torch adapter builds use the same Clang and private headers.
   printf 'export CXXFLAGS=%q\n' "${task_private_cxxflags}"
   printf 'export LD_LIBRARY_PATH=%q\n' "${LD_LIBRARY_PATH}"
 } >"${task_envfile}"

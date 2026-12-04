@@ -38,7 +38,7 @@ graph(%input : Tensor):
   %product : Tensor = aten::mul_(%sum, %two)
   %output : (Tensor) = prim::TupleConstruct(%product)
   return (%output)
-""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value, 0, 0, [])
+""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value, 0, 0, [], False)
   output, = executor.run([tensor])
   assert observed == [(2.0,) * 4, (4.0,) * 4]
   assert torch.equal(output, torch.full_like(tensor, 4))
@@ -273,8 +273,8 @@ def test_native_vecops_out_side_effects_and_bridge_owner_survive(tmp_path, monke
   @T.jit(out_idx=-1, compiler=compiler)
   def factory():
     @T.template
-    def kernel(A:T.Tensor((8,), dtype='float32'), C:T.Tensor((8,), dtype='float32')):
-      for i in T.grid(8, parallel='require'):
+    def kernel(A:T.Tensor((8,), dtype=T.float32), C:T.Tensor((8,), dtype=T.float32)):
+      for i in T.grid(8):
         T.store(C[i], T.load(A[i]) * 3)
     return kernel
   kernel=factory()
@@ -578,15 +578,6 @@ def test_cpp_entry_rejects_wrapper_keys_before_virtual_metadata_or_python():
   wrapper=Wrapper()
   with pytest.raises(RuntimeError,match='unsupported.*dispatch key'):
     replay._executor.run([wrapper])
-
-
-def test_legacy_registration_module_owner_list_is_supported(monkeypatch):
-  import vecops._schema_bridge as bridge
-  owner=object()
-  monkeypatch.setattr(bridge,'_loaded_bridge_modules',[owner])
-  _,replay,expected=_compile(lambda x:x+1,torch.ones(8))
-  assert owner in replay._owners
-  assert torch.equal(replay(torch.ones(8)),expected)
 
 
 def test_ordinary_data_property_is_dispatcher_visible_and_keeps_dynamic_alias():

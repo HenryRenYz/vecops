@@ -12,6 +12,9 @@ from .memory import scoped_scalar_geometry
 
 
 class ControlEmitter:
+  def serial_loop_header(self, target, start, stop, step, comparison="<"):
+    self.opening(f"for (vecops::nint_t {target} = {start}; {target} {comparison} ({stop}); {target} += {step})")
+
   def serial_block(self, block):
     """Track serial repetition without moving any first-use evaluation."""
     previous = getattr(self, "serial_guard_depth", 0)
@@ -141,14 +144,8 @@ class ControlEmitter:
 
   def versioned_loop(self, plan):
     """Consume prepared root facts; both branches retain the ordinary loop."""
-    from ..capabilities import CPP_TYPES
-
     roots = {view.storage: view for view in plan.roots}
-    def descriptor(view):
-      shape = ", ".join(self.scalar(x) for x in view.shape)
-      strides = ", ".join(self.scalar(x) for x in view.strides)
-      return f"{view.storage}.data(), {{{shape}}}, {{{strides}}}, sizeof({CPP_TYPES[view.dtype]})"
-    guards = [f"vecops_dsl::try_disjoint_roots({descriptor(roots[a])}, {descriptor(roots[b])}, {self.scalar(roots[a].offset)}, {self.scalar(roots[b].offset)})" for a, b in plan.pairs]
+    guards = [self.try_disjoint_roots(roots[a], roots[b]) for a, b in plan.pairs]
     guards.insert(0, f"vecops_dsl::full_group({self.scalar(plan.loop.start)}, {self.scalar_inline(plan.loop.stop)}, {self.scalar(plan.loop.step)}, {plan.minimum_iterations})")
     previous = getattr(self, "disjoint_roots", {})
     proofs = dict(previous)
@@ -168,14 +165,34 @@ class ControlEmitter:
       self.disjoint_roots = previous
       self.active_loop_versions.remove(subject)
 
+  def alias_proofs(self, condition):
+    """Extract root disjointness facts from a dominating true condition."""
+    previous = getattr(self, "disjoint_roots", {})
+    if condition.op not in {"and", "view_disjoint"}:
+      return previous
+    pending, proofs = [condition], dict(previous)
+    while pending:
+      value = pending.pop()
+      if value.op == "and":
+        pending.extend(value.args)
+      elif value.op == "view_disjoint":
+        a, b = value.data
+        proofs[tuple(sorted((a.storage, b.storage)))] = (a, b)
+    return proofs
+
   def block(self, block):
     before_active, before_snapshots = dict(self.active_loads), dict(self.snapshots)
+    before_disjoint = getattr(self, "disjoint_roots", {})
     before_materialized = dict(self.materialized)
+    # Vector temporaries emitted in one branch or loop do not dominate a
+    # sibling body, even when both specialize the same IR expression.
+    before_chunk_cache, self.chunk_cache = self.chunk_cache, {}
     consumed = set()
     for index, statement in enumerate(block.statements):
       if index in consumed:
         continue
       if isinstance(statement, I.Team):
+        self.protect_region(statement.body, self.expression_loads(I.Block(block.statements[index + 1 :])))
         self.emit_team(statement)
       elif isinstance(statement, I.Print):
         self.emit_print(statement)
@@ -186,7 +203,7 @@ class ControlEmitter:
       elif isinstance(statement, I.Prefetch):
         self.prefetch(statement)
       elif isinstance(statement, I.Grid):
-        phases = self.prepared.grid_regions[id(statement)] if not self.parallel_depth else (statement,)
+        phases = self.prepared.grid_regions[id(statement)]
         consumed.update(range(index + 1, index + len(phases)))
         self.protect_region(I.Block(phases), self.expression_loads(I.Block(block.statements[index + len(phases) :])))
         self.grid_region(phases)
@@ -199,20 +216,7 @@ class ControlEmitter:
       elif isinstance(statement, I.ExitRegion):
         self.protect_region(statement.body, self.expression_loads(I.Block(block.statements[index + 1 :])))
         if statement.outlined:
-          plan = self.prepared.private_captures.get(id(statement))
-          captures = []
-          if plan is not None and self.hardware_scope is None and not self.hardware_scalar_bindings:
-            captures.extend(plan.scalars)
-            captures.extend(self.parameter_metadata[name] for name in plan.metadata if name in self.parameter_metadata)
-            captures.extend(self.parameter_pointers[name] for name in plan.pointers if name in self.parameter_pointers)
-            # protect_region has already established these const bool
-            # conditions. Resolve planned read identities, never recompute a
-            # guard or copy its resizable snapshot Buffer owner.
-            captures.extend(self.snapshots[id(read)][1] for read in plan.snapshot_reads if id(read) in self.snapshots)
-          # The plan names existing immutable values only. Owners, mutable
-          # results and any unplanned emission binding stay by reference.
-          capture = ", ".join(("&", *dict.fromkeys(captures)))
-          self.opening(f"vecops_dsl::private_call([{capture}]()")
+          self.opening(f"vecops_dsl::private_call([{self.value_capture(statement)}]()")
         self.opening("/* inlined helper exit region */")
         self.block(statement.body)
         self.close()
@@ -237,17 +241,12 @@ class ControlEmitter:
             tuple(a.value.args[0] for a in statement.assignments) + (store.value,),
           )
           self.protect_store(I.Store(store.destination, combined, store.mask), future)
-        name = self.unique("reductions")
         reduced = self.reductions(
           tuple(a.value for a in statement.assignments),
           plan=self.vector_ir.plans.get(id(statement)),
           stores=statement.stores,
         )
-        # A single reduction with an independent side output still returns a
-        # scalar; multi-reductions use a tuple.
-        self.line(f"auto {name} = {reduced};")
-        for axis, assignment in enumerate(statement.assignments):
-          value = f"std::get<{axis}>({name})" if len(statement.assignments) > 1 else name
+        for assignment, value in zip(statement.assignments, reduced, strict=True):
           self.line(f"{'auto ' if assignment.declare else ''}{assignment.target} = {value};")
         self.materialized.update(self.reduction_materialized)
         self.reduction_materialized.clear()
@@ -278,45 +277,25 @@ class ControlEmitter:
           self.line(f"#pragma GCC unroll {statement.unroll}")
           self.line("#endif")
         comparison = "<" if I.constant(statement.step) is None or I.constant(statement.step) > 0 else ">"
-        self.opening(
-          f"for (vecops::nint_t {statement.target} = {self.scalar(statement.start)}; {statement.target} {comparison} ({self.scalar_inline(statement.stop)}); {statement.target} += {self.scalar(statement.step)})"
-        )
+        self.serial_loop_header(statement.target, self.scalar(statement.start), self.scalar_inline(statement.stop),
+                                self.scalar(statement.step), comparison)
         self.serial_block(statement.body)
         self.close()
       elif isinstance(statement, I.If):
         self.protect_region(I.Block([statement]), self.expression_loads(I.Block(block.statements[index + 1 :])))
-        feature = statement.condition.data if statement.condition.op == "compile_feature" else None
-        if feature:
-          self.line(f"#if {feature}")
-          self.opening("/* target instruction recipe */")
-        else:
-          self.opening(f"if ({self.scalar(statement.condition)})")
+        scratch_guard = self.scratch_geometry.branch_guard(statement.condition)
+        self.opening(f"if ({self.scalar(statement.condition)})")
         old_proofs = getattr(self, "disjoint_roots", {})
-        proofs = dict(old_proofs)
-
-        def collect(condition, proofs=proofs):
-          if condition.op == "and":
-            for operand in condition.args:
-              collect(operand)
-          elif condition.op == "view_disjoint":
-            a, b = condition.data
-            proofs[tuple(sorted((a.storage, b.storage)))] = (a, b)
-
-        collect(statement.condition)
-        self.disjoint_roots = proofs
-        self.branch_block(statement.body)
+        self.disjoint_roots = self.alias_proofs(statement.condition)
+        with self.scratch_branch(scratch_guard, True):
+          self.branch_block(statement.body)
         self.disjoint_roots = old_proofs
         self.close()
         if statement.otherwise.statements:
-          if feature:
-            self.line("#else")
-            self.opening("/* target instruction fallback */")
-          else:
-            self.opening("else")
-          self.branch_block(statement.otherwise)
+          self.opening("else")
+          with self.scratch_branch(scratch_guard, False):
+            self.branch_block(statement.otherwise)
           self.close()
-        if feature:
-          self.line("#endif")
       elif isinstance(statement, I.While):
         self.protect_region(statement.body, self.expression_loads(I.Block(block.statements[index + 1 :])))
         if self.scalar_has_statements(statement.condition):
@@ -340,30 +319,26 @@ class ControlEmitter:
         self.active_loads.update({id(load): load for load in I.loads(statement.value)})
       elif isinstance(statement, I.WorkspaceAllocate):
         self.storage_views[statement.view.storage] = statement.view
-        shape = ", ".join(self.scalar(v) for v in statement.view.shape)
-        self.line(f"(void){self.checked_shape(shape)};")
-        from ..capabilities import CPP_TYPES
-
-        self.line(
-          f'auto {statement.view.storage} = dsl_workspace.tensor<{CPP_TYPES[statement.view.dtype]}>("{statement.view.storage}", vecops::tensor::make_shape({shape}));'
-        )
+        self.workspace_tensor(statement.view, statement.view.storage)
       elif isinstance(statement, I.Allocate):
-        self.storage_views[statement.view.storage] = statement.view
-        # Promoted scratch sites have no Store/Load using their storage.
+        view = statement.view
+        self.storage_views[view.storage] = view
         if self.referenced_storage is None:
           self.referenced_storage = self.used_storage(self.ir.body)
-        if statement.view.storage in self.referenced_storage:
-          count = ", ".join(self.scalar(v) for v in statement.view.shape)
-          self.allocate_buffer(statement.view.dtype, statement.view.storage, self.checked_shape(count))
+        if view.storage in self.referenced_storage:
+          self.allocate_buffer(view.dtype, view.storage, view.shape)
       elif isinstance(statement, I.Pack):
         raise TypeError("packing requires the cpu-expand-packing-recipes pass")
       elif isinstance(statement, I.Assert):
         self.line(
           f"if (!({self.scalar(statement.condition)})) throw std::invalid_argument({json.dumps(statement.message)});"
         )
+        self.disjoint_roots = self.alias_proofs(statement.condition)
       elif isinstance(statement, I.Control):
         self.line(statement.kind + ";")
       else:
         raise TypeError(f"unhandled IR statement {type(statement).__name__}")
     self.active_loads, self.snapshots = before_active, before_snapshots
+    self.disjoint_roots = before_disjoint
     self.materialized = before_materialized
+    self.chunk_cache = before_chunk_cache

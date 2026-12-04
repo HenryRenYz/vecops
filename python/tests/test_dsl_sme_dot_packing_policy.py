@@ -19,12 +19,12 @@ def public_dot_template(dtype="float32", *, repeated=False, fused=False):
   ):
     if repeated:
       for repeat in T.serial(2):
-        T.dot((A, B), C, implementation="sme")
+        T.store(C, T.dot(A, B, implementation="sme"))
     elif fused:
-      value = T.dot((A, B), C, implementation="sme")
+      value = T.dot(A, B, implementation="sme")
       T.store(C, T.max(value * 0.5 + 1, 0))
     else:
-      T.dot((A, B), C, implementation="sme")
+      T.store(C, T.dot(A, B, implementation="sme"))
 
   return kernel
 
@@ -97,11 +97,11 @@ def test_native_matmul_selects_optional_raw_packing_only_for_auto(monkeypatch, p
 
   @T.template
   def kernel(
-    A: T.Tensor((64, 128), dtype="float32"),
-    B: T.Tensor((128, 64), (1, 128), "float32"),
-    C: T.Tensor((64, 64), dtype="float32", access="output"),
+    A: T.Tensor((64, 128), dtype=T.float32),
+    B: T.Tensor((128, 64), (1, 128), T.float32),
+    C: T.Tensor((64, 64), dtype=T.float32, access="output"),
   ):
-    T.matmul((A, B), C, implementation="sme", packing=packing, swap=False)
+    T.store(C, T.matmul(A, B, implementation="sme", packing=packing))
 
   source(kernel)
   assert policies == [optional]

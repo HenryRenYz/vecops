@@ -24,8 +24,8 @@ def grouped_template(a_dtype="bfloat16", b_dtype="bfloat16", dtype="float32", *,
   ):
     a, b = T.load(A), T.load(B)
     if transformed:
-      a = T.cast(T.cast(a, "float32") + 1, "bfloat16")
-      b = T.cast(T.cast(b, "float32") + 2, "bfloat16")
+      a = T.cast(T.cast(a, T.float32) + 1, T.bfloat16)
+      b = T.cast(T.cast(b, T.float32) + 2, T.bfloat16)
     T.store(C, T.widening_dot(a, b, dtype=dtype))
 
   return kernel
@@ -37,6 +37,66 @@ def test_grouped_dot_codegen_uses_public_typed_primitive():
     assert "vecops::vec::widening_dot" in artifact.source
     assert "vecops::vec::ViewAs<vecops::bfloat16_t" in artifact.source
     assert_no_vec_mask_arrays(artifact.source)
+
+
+def test_same_type_dot_reuses_pointwise_fma():
+  @T.template
+  def kernel(
+    a: T.Tensor((19,), dtype=T.float32),
+    b: T.Tensor((19,), dtype=T.float32),
+    c: T.Tensor((19,), dtype=T.float32, access="inout"),
+  ):
+    T.store(c, T.widening_dot(T.load(a), T.load(b), T.load(c)))
+
+  for target in ("AVX512", "SVE"):
+    source = T.lower(kernel, target=target).artifact.source
+    assert "vecops::vec::fmadd(" in source
+    assert "vecops::vec::widening_dot(" not in source
+
+
+def test_bf16_subnormal_policy_is_local_to_grouped_dot():
+  @T.template
+  def kernel(
+    a: T.Tensor((33,), dtype=T.bfloat16),
+    b: T.Tensor((33,), dtype=T.bfloat16),
+    c: T.Tensor((17,), dtype=T.float32, access="output"),
+  ):
+    T.store(c, T.widening_dot(T.load(a), T.load(b), preserve_subnormals=True))
+
+  for target in ("AVX512", "SVE"):
+    source = T.lower(kernel, target=target).artifact.source
+    assert "vecops::vec::opt::fp::preserve_subnormals" in source
+
+
+@pytest.mark.parametrize("a_dtype,b_dtype,dtype,group", (
+  ("float16", "bfloat16", "float32", 2),
+  ("int8", "uint8", "int64", 8),
+))
+def test_extended_grouped_dot_accumulates_partial_group(a_dtype, b_dtype, dtype, group, tmp_path):
+  if b_dtype == "bfloat16":
+    b_numpy = pytest.importorskip("ml_dtypes").bfloat16
+  else:
+    b_numpy = b_dtype
+  n = T.dynamic(lower=0)
+  m = (n + group - 1) // group
+
+  @T.template
+  def kernel(
+    a: T.Tensor((n,), dtype=a_dtype),
+    b: T.Tensor((n,), dtype=b_dtype),
+    c: T.Tensor((m,), dtype=dtype, access="inout"),
+  ):
+    T.store(c, T.widening_dot(T.load(a), T.load(b), dtype=dtype, acc=T.load(c)))
+
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  for count in (0, 1, group - 1, group, group + 1, 129):
+    a = (np.arange(count) % 17 - 8).astype(a_dtype)
+    b = (np.arange(count) % 31 + 1).astype(b_numpy)
+    c = (np.arange((count + group - 1) // group) - 4).astype(dtype)
+    expected = c + np.pad(a.astype(dtype) * b.astype(dtype), (0, (-count) % group)).reshape(-1, group).sum(axis=1)
+    compiled.operator.native(a, b, c, **compiled._core.specialization_values)
+    np.testing.assert_array_equal(c, expected)
 
 
 @pytest.mark.parametrize(
@@ -138,7 +198,7 @@ def test_byte_grouped_dot_signedness_and_padding(a_dtype, b_dtype, dtype, tmp_pa
 
 @pytest.mark.parametrize(
   "a_dtype,b_dtype,dtype",
-  (("float16", "float16", "float32"), ("bfloat16", "bfloat16", "int32"), ("int8", "uint8", "float32")),
+  (("float16", "float32", "float64"), ("bfloat16", "bfloat16", "int32"), ("int8", "uint8", "float32")),
 )
 def test_grouped_dot_rejects_unsupported_type_combinations(a_dtype, b_dtype, dtype):
   with pytest.raises((TypeError, ValueError), match="widening_dot supports"):
@@ -150,12 +210,12 @@ def test_integer_inner_dot_reduction_wraps_without_signed_overflow(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((1, k), dtype="uint8"),
-    B: T.Tensor((k, 1), dtype="uint8"),
-    D: T.Tensor((1, 1), dtype="int32"),
-    C: T.Tensor((1, 1), dtype="int32", access="output"),
+    A: T.Tensor((1, k), dtype=T.uint8),
+    B: T.Tensor((k, 1), dtype=T.uint8),
+    D: T.Tensor((1, 1), dtype=T.int32),
+    C: T.Tensor((1, 1), dtype=T.int32, access="output"),
   ):
-    T.dot((A, B), C, acc=T.load(D), acc_dtype="int32", implementation="vector")
+    T.store(C, T.dot(A, B, acc=T.load(D), acc_dtype=T.int32, implementation="vector"))
 
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -174,11 +234,11 @@ def test_independent_dynamic_lengths_are_checked_in_native_and_debug(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((k,), dtype="uint8"),
-    B: T.Tensor((l,), dtype="int8"),
-    C: T.Tensor(((k + 3) // 4,), dtype="int32", access="output"),
+    A: T.Tensor((k,), dtype=T.uint8),
+    B: T.Tensor((l,), dtype=T.int8),
+    C: T.Tensor(((k + 3) // 4,), dtype=T.int32, access="output"),
   ):
-    T.store(C, T.widening_dot(T.load(A), T.load(B), dtype="int32"))
+    T.store(C, T.widening_dot(T.load(A), T.load(B), dtype=T.int32))
 
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)

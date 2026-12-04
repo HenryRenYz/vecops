@@ -5,10 +5,67 @@
 import math
 from dataclasses import replace
 
+from ... import _dtype as DT
 from .. import ir as I
-from ..dtypes import ELEMENT_BYTES
 from ..ir import vector as V
+from ..operations import register_intrinsics
+from ..operations.pointwise import PointwiseOptions
+from ..operations.register_intrinsics import RegisterCall, RegisterResult
 from .manager import register_pass
+
+
+_TRIG_PAIRS = {"sin": ("sincos", 0), "cos": ("sincos", 1), "sinpi": ("sincospi", 0), "cospi": ("sincospi", 1)}
+
+
+def _trig_operand(value):
+  if isinstance(value.type, I.ScalarType):
+    if value.op == "cast" and value.args[0].op == "literal":
+      return (value.type, _trig_operand(value.args[0]))
+    if value.op == "literal":
+      literal = value.data
+      if not isinstance(literal, float):
+        return (value.type, literal)
+      if not math.isnan(literal):
+        return (value.type, literal.hex())
+  return id(value)
+
+
+@register_pass("pair-vector-trig", stage="vector", before=("unroll-vector-operations",))
+def pair_vector_trig(region, context):
+  """Share the native principal-interval reducer for exactly matching operands."""
+  pending = {}
+  pairs = {}
+  for operation in region.operations:
+    value = operation.expression
+    spec = _TRIG_PAIRS.get(value.op)
+    if operation.opaque or spec is None or value.type.dtype not in {DT.float32, DT.float64}:
+      continue
+    options = value.data
+    if not isinstance(options, PointwiseOptions):
+      continue
+    name, result = spec
+    # The native general-range repair and some single-fold policies can
+    # select a different polynomial or round the other component differently.
+    # All native backends share the principal case over these closed ranges.
+    bound = 0.25 if name == "sincospi" else math.pi / 4
+    if not any(isinstance(fact, tuple) and -bound <= fact[0] <= fact[1] <= bound for fact in options.assumptions):
+      continue
+    operands = tuple(map(_trig_operand, value.args))
+    key = (name, value.type.dtype, operands, options)
+    pending.setdefault(key, {}).setdefault(result, []).append(operation)
+  for (name, _, _, options), results in pending.items():
+    if len(results) != 2:
+      continue
+    first = min((op for group in results.values() for op in group), key=lambda op: op.index)
+    call = RegisterCall(register_intrinsics.REGISTER_INTRINSICS[name], f"paired_trig_{first.index}", options)
+    for index, group in results.items():
+      for operation in group:
+        value = operation.expression
+        replacement = I.Expr(value.type, "intrinsic_result", first.expression.args, RegisterResult(call, index))
+        pairs[operation.index] = replace(operation, expression=replacement)
+  if pairs:
+    region.operations = [pairs.get(op.index, op) for op in region.operations]
+  return region
 
 
 @register_pass("unroll-vector-operations", stage="vector")
@@ -37,7 +94,7 @@ def coalesce_groups(region, context):
 
 @register_pass("legalize-vector-types", stage="vector", after=("coalesce-vector-groups",))
 def legalize_types(region, context):
-  base = ELEMENT_BYTES[region.dtype]
+  base = region.dtype.itemsize
 
   # Lane-changing primitives evaluate their producers at a different width.
   # A U8 grouped dot has four input lanes per I32 result: an FP32 producer
@@ -52,15 +109,19 @@ def legalize_types(region, context):
       continue
     seen.add((id(value), lane_shift))
     if isinstance(value.type, I.TileType):
-      maximum = max(maximum, int(math.log2(ELEMENT_BYTES[value.type.dtype])) + lane_shift)
+      maximum = max(maximum, int(math.log2(value.type.dtype.itemsize)) + lane_shift)
       if value.op == "load":
-        maximum = max(maximum, int(math.log2(ELEMENT_BYTES[value.data.dtype])) + lane_shift)
-    for argument in value.args:
+        maximum = max(maximum, int(math.log2(value.data.dtype.itemsize)) + lane_shift)
+    for index, argument in enumerate(value.args):
       shift = lane_shift
-      if value.op == "widening_dot":
-        shift += int(math.log2(value.data))
+      if value.op == "widening_dot" and index < 2:
+        shift += int(math.log2(value.data[0]))
+      elif value.op in {"even", "odd", "concat_even", "concat_odd"}:
+        shift += 1
+      elif value.op == "convert_lane":
+        shift += int(math.log2(value.type.dtype.itemsize)) - int(math.log2(argument.type.dtype.itemsize))
       elif value.op == "bitreinterpret":
-        shift += int(math.log2(ELEMENT_BYTES[value.type.dtype])) - int(math.log2(ELEMENT_BYTES[argument.type.dtype]))
+        shift += int(math.log2(value.type.dtype.itemsize)) - int(math.log2(argument.type.dtype.itemsize))
       pending.append((argument, shift))
   region.rebind_headroom = max(0, maximum - int(math.log2(base)))
   region.operations = [

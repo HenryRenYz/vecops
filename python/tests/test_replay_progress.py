@@ -75,7 +75,7 @@ def test_native_replay_scope_balanced_on_success_and_error():
   pointer = lambda f: ctypes.cast(f, ctypes.c_void_p).value
   executor = _load_executor()("""graph(%x : Tensor):
     %output : (Tensor) = prim::TupleConstruct(%x)
-    return (%output)""", [tensor], address, 0, pointer(enter), pointer(leave), [])
+    return (%output)""", [tensor], address, 0, pointer(enter), pointer(leave), [], False)
   expected = [(phase, threading.get_native_id(), address) for phase in ('enter', 'leave')]
   output, = executor.run([tensor])
   assert torch.equal(output, tensor)

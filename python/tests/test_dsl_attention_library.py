@@ -17,12 +17,11 @@ def compiler(tmp_path_factory):
   )
 
 
-@pytest.mark.parametrize("algorithm", ["exp", "polynomial"])
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
-def test_stable_sigmoid(compiler, algorithm, dtype):
+def test_sigmoid(compiler, dtype):
   @T.template
-  def kernel(A: T.Tensor((37,), dtype=dtype), C: T.Tensor((37,), dtype="float32", access="output")):
-    T.store(C, T.library.stable_sigmoid(A, accuracy="strict", algorithm=algorithm))
+  def kernel(A: T.Tensor((37,), dtype=dtype), C: T.Tensor((37,), dtype=T.float32, access="output")):
+    T.store(C, T.library.sigmoid(A, accuracy="strict"))
 
   a = np.linspace(-80, 80, 37).astype(dtype)
   c = np.empty(37, dtype=np.float32)
@@ -33,7 +32,7 @@ def test_stable_sigmoid(compiler, algorithm, dtype):
 
 def test_rmsnorm_silu(compiler):
   @T.template
-  def kernel(A: T.Tensor((3, 19), dtype="float32"), C: T.Tensor((3, 19), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3, 19), dtype=T.float32), C: T.Tensor((3, 19), dtype=T.float32, access="output")):
     x = T.library.rmsnorm(A, eps=0.0001)
     T.store(C, T.library.silu(x, accuracy="strict"))
 
@@ -48,9 +47,9 @@ def test_rmsnorm_silu(compiler):
 def test_masked_softmax(compiler, width):
   @T.template
   def kernel(
-    A: T.Tensor((3, width), dtype="float32"),
-    Mask: T.Tensor((3, width), dtype="int32"),
-    C: T.Tensor((3, width), dtype="float32", access="output"),
+    A: T.Tensor((3, width), dtype=T.float32),
+    Mask: T.Tensor((3, width), dtype=T.int32),
+    C: T.Tensor((3, width), dtype=T.float32, access="output"),
   ):
     T.store(C, T.library.masked_softmax(A, Mask, accuracy="strict"))
 
@@ -86,9 +85,9 @@ def attention_reference(q, k, v, bias, qm, km, causal, query_offset=0):
 def test_masked_softmax_row_predicate(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((3, 7), dtype="float32"),
-    Mask: T.Tensor((3,), dtype="int32"),
-    C: T.Tensor((3, 7), dtype="float32", access="output"),
+    A: T.Tensor((3, 7), dtype=T.float32),
+    Mask: T.Tensor((3,), dtype=T.int32),
+    C: T.Tensor((3, 7), dtype=T.float32, access="output"),
   ):
     predicate = T.expand_dims(T.load(Mask) != 0, 1)
     T.store(C, T.library.masked_softmax(A, predicate, accuracy="strict"))
@@ -107,15 +106,15 @@ def test_masked_softmax_row_predicate(compiler):
 def test_online_attention_masks_epilogue(compiler, keys, causal):
   @T.template
   def kernel(
-    Q: T.Tensor((3, 8), dtype="float32"),
-    K: T.Tensor((keys, 8), dtype="float32"),
-    V: T.Tensor((keys, 5), dtype="float32"),
-    Bias: T.Tensor((3, keys), dtype="float32"),
-    QM: T.Tensor((3,), dtype="int32"),
-    KM: T.Tensor((keys,), dtype="int32"),
-    C: T.Tensor((3, 5), dtype="float32", access="output"),
+    Q: T.Tensor((3, 8), dtype=T.float32),
+    K: T.Tensor((keys, 8), dtype=T.float32),
+    V: T.Tensor((keys, 5), dtype=T.float32),
+    Bias: T.Tensor((3, keys), dtype=T.float32),
+    QM: T.Tensor((3,), dtype=T.int32),
+    KM: T.Tensor((keys,), dtype=T.int32),
+    C: T.Tensor((3, 5), dtype=T.float32, access="output"),
   ):
-    scratch = T.alloc((3, 5), dtype="float32")
+    scratch = T.alloc((3, 5), dtype=T.float32)
     result = T.library.scaled_dot_product_attention(
       Q,
       K,
@@ -153,10 +152,10 @@ def test_online_attention_bfloat16(compiler):
 
   @T.template
   def kernel(
-    Q: T.Tensor((2, 16), dtype="bfloat16"),
-    K: T.Tensor((9, 16), dtype="bfloat16"),
-    V: T.Tensor((9, 7), dtype="bfloat16"),
-    C: T.Tensor((2, 7), dtype="float32", access="output"),
+    Q: T.Tensor((2, 16), dtype=T.bfloat16),
+    K: T.Tensor((9, 16), dtype=T.bfloat16),
+    V: T.Tensor((9, 7), dtype=T.bfloat16),
+    C: T.Tensor((2, 7), dtype=T.float32, access="output"),
   ):
     T.library.scaled_dot_product_attention(Q, K, V, C, block_k=8, accuracy="strict", probability_dtype="float32")
 

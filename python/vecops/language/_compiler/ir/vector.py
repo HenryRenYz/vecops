@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ... import _dtype as DT
 from . import kernel as I
 
 
@@ -23,7 +24,7 @@ class RegisterProgram:
   outputs: tuple[I.Expr, ...]
   # Permutations commute with a sole boundary conversion; a backend may
   # retain narrow bits through the program and widen at its output boundary.
-  dtype: str | None = None
+  dtype: DT.DType | None = None
 
   @property
   def rows(self):
@@ -85,7 +86,7 @@ class VectorEffect:
   index: int = 0
   value_root: int = -1
   mask_root: int = -1
-  dtype: str = ""
+  dtype: DT.DType | None = None
   store: I.Store | None = None
 
 
@@ -105,7 +106,7 @@ def group_vectors(unroll, base_power=0, max_power=5):
 @dataclass
 class VectorRegion:
   shape: tuple[I.Expr, ...]
-  dtype: str
+  dtype: DT.DType
   unroll: int
   roots: tuple[I.Expr, ...]
   operations: list[VectorOp]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 
+from ... import _dtype as DT
 from .. import ir as I
 from ..ir.iteration import domain
 from ..ir.traversal import nodes, values, walk
@@ -24,10 +25,10 @@ def unsigned_loop_distance(first, last, step):
   64 bits even though both endpoints and every induction value are int64.
   """
   def unsigned(value):
-    if value.type.dtype != "int64":
-      value = I.Expr(I.ScalarType("int64"), "cast", (value,))
+    if value.type.dtype != DT.int64:
+      value = I.Expr(I.ScalarType(DT.int64), "cast", (value,))
     # Numeric casts saturate in this DSL; preserve the endpoint bits instead.
-    return I.Expr(I.ScalarType("uint64"), "bitreinterpret", (value,))
+    return I.Expr(I.ScalarType(DT.uint64), "bitreinterpret", (value,))
 
   a, b = unsigned(first), unsigned(last)
   return I.binary("sub", b, a) if step > 0 else I.binary("sub", a, b)
@@ -46,11 +47,11 @@ def guarded_loop_lookahead(loop, distance=1):
   magnitude = abs(step) * distance
   if magnitude > (1 << 64) - 1:
     return None
-  index = I.Expr(I.ScalarType("int64"), "local", data=loop.target)
-  advance = I.literal(magnitude, "uint64")
-  unsigned = I.Expr(I.ScalarType("uint64"), "bitreinterpret", (index,))
+  index = I.Expr(I.ScalarType(DT.int64), "local", data=loop.target)
+  advance = I.literal(magnitude, DT.uint64)
+  unsigned = I.Expr(I.ScalarType(DT.uint64), "bitreinterpret", (index,))
   future = I.binary("add" if step > 0 else "sub", unsigned, advance)
-  future = I.Expr(I.ScalarType("int64"), "bitreinterpret", (future,))
+  future = I.Expr(I.ScalarType(DT.int64), "bitreinterpret", (future,))
   remaining = unsigned_loop_distance(index, loop.stop, step)
   return future, I.binary("lt", advance, remaining)
 
@@ -58,7 +59,7 @@ def guarded_loop_lookahead(loop, distance=1):
 @dataclass(frozen=True)
 class Access:
   view: I.View
-  indices: I.Expr | None = None
+  indices: tuple[I.Expr, ...] | None = None
   node: object | None = None
 
 
@@ -191,7 +192,9 @@ def rename(value, old, new):
 
 def _partition(access, loop):
   if access.indices is not None:
-    index = access.indices
+    if len(access.indices) != 1:
+      return False
+    (index,) = access.indices
     if index.op != "arange" or index.args[0].op != "local" or index.args[0].data != loop.target:
       return False
     width = index.type.shape[0]
@@ -233,17 +236,23 @@ def _same_access(a, b):
       and b.indices is None
       or a.indices is not None
       and b.indices is not None
-      and I.same_expr(a.indices, b.indices)
+      and len(a.indices) == len(b.indices)
+      and all(I.same_expr(x, y) for x, y in zip(a.indices, b.indices))
     )
   )
 
 
 def _root(access):
-  view, region = access.view, access.view.region
-  if region is None:
+  view = access.view
+  # An alias guard is evaluated outside both fused loops. Use the enclosing
+  # storage coordinates when a checked reindexing changed the local origin.
+  while view.region is not None and view.region.span_source is not None:
+    view = view.region.span_source
+  region = view.region
+  if region is None or region.root_offset is None:
     return None
   return I.View(
-    view.storage, view.dtype, region.root_shape, region.root_strides, I.literal(0), view.writable, view.owned
+    view.storage, view.dtype, region.root_shape, region.root_strides, region.root_offset, view.writable, view.owned
   )
 
 
@@ -286,7 +295,7 @@ def fusion_guard(left, right, catalog):
       key = (root.storage, root.storage)
       if key not in seen:
         if not nonoverlap_proven(root):
-          guards.append(I.Expr(I.ScalarType("bool"), "view_nonoverlap", data=root))
+          guards.append(I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=root))
         seen.add(key)
     elif not (x.view.owned or y.view.owned):
       rx, ry = _root(x), _root(y)
@@ -294,7 +303,7 @@ def fusion_guard(left, right, catalog):
         return None
       key = tuple(sorted((rx.storage, ry.storage)))
       if key not in seen:
-        guards.append(I.Expr(I.ScalarType("bool"), "view_disjoint", data=(rx, ry)))
+        guards.append(I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(rx, ry)))
         seen.add(key)
   replacements = {}
   for read in b.reads:

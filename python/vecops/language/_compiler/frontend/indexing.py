@@ -99,7 +99,7 @@ class IndexingFrontend:
           self.error(node, "logical value windows currently require unit slice steps; use gather for explicit indices")
         start = self.value(self.expression(item.lower), node) if item.lower else I.literal(0)
         stop = self.value(self.expression(item.upper), node) if item.upper else extent
-        if any(not isinstance(v.type, I.ScalarType) or "int" not in v.type.dtype for v in (start, stop)):
+        if any(not isinstance(v.type, I.ScalarType) or not v.type.dtype.is_integer for v in (start, stop)):
           self.error(node, "slice bounds must be scalar integers")
         # Region slices clip to bounds. Negative Python indices are normalized.
         if I.constant(start) is not None and I.constant(start) < 0:
@@ -133,7 +133,7 @@ class IndexingFrontend:
         strides.append(I.binary("mul", stride, step))
       else:
         index = self.value(self.expression(item), node)
-        if not isinstance(index.type, I.ScalarType) or "int" not in index.type.dtype:
+        if not isinstance(index.type, I.ScalarType) or not index.type.dtype.is_integer:
           self.error(node, "view indices must be scalar integers; use strided regions for vector access")
         if I.constant(index) is not None and I.constant(index) < 0:
           index = I.binary("add", extent, index)

@@ -24,7 +24,7 @@ struct Queue {
   void wait(Pending* target);
   void drain();
   bool provision_capacity(bool allow_growth);
-  bool preparation_consensus(bool local_success);
+  bool preparation_consensus(bool local_success,uint64_t signature=0);
 private:
   void execute_front_locked();
   void drain_locked();
@@ -57,7 +57,8 @@ public:
     if (!prepared->distributed) return;
     std::lock_guard lock(prepared->mutex);
     prepared->bind_tensors(outputs, inputs);
-    distributed = prepared->distributed->start(prepared->out_pointers.data(),prepared->in_pointers.data());
+    distributed = prepared->distributed->start(prepared->out_pointers.data(),prepared->in_pointers.data(),
+                                                Prepared::default_cpu_output_storage(outputs));
   }
   ~Pending() override { distributed.reset(); }
   bool wait(std::chrono::milliseconds timeout=kNoTimeout) override {
@@ -117,35 +118,25 @@ inline bool Queue::provision_capacity(bool allow_growth) {
   drain_locked();
   return communicator->provision_registered_capacity(allow_growth);
 }
-inline bool Queue::preparation_consensus(bool local_success) {
+inline bool Queue::preparation_consensus(bool local_success,uint64_t signature) {
   std::lock_guard lock(mutex);
   drain_locked();
-  return communicator->preparation_consensus(local_success);
+  return communicator->preparation_consensus(local_success,signature);
 }
-inline bool exchange_preparation_flag(DistributedContext& context,int tag,bool local) {
+inline bool exchange_preparation_flag(DistributedContext& context,int tag,bool local,uint64_t signature=0) {
   const auto& owners=context.representatives;
   if (std::binary_search(owners.begin(),owners.end(),context.rank))
-    local=context.remote->agree(owners,tag,local);
+    local=context.remote->agree(owners,tag,local,signature);
   return local;
 }
-inline bool group_preparation_consensus(DistributedContext& context,Queue& queue,bool local) {
+inline bool group_preparation_consensus(DistributedContext& context,Queue& queue,bool local,uint64_t signature=0) {
   if (!context.remote) return local;
   struct TagLease {
     DistributedContext& context;
     int tag=context.reserve_tag();
     ~TagLease() {context.release_tag(tag);}
   } lease{context};
-  return queue.preparation_consensus(exchange_preparation_flag(context,lease.tag,local));
-}
-inline void check_prepared_owner(const Prepared& prepared,Queue& queue) {
-  const auto context=prepared.context.lock();
-  if ((!prepared.distributed && !prepared.reduction) || prepared.specification.operation==vc::Operation::Barrier ||
-      !context || !context->mixed() || !context->progress->dedicated()) return;
-  const auto qualified=prepared.reduction ? reduction_owner_payload_qualified(*prepared.reduction)
-                                          : prepared.distributed->owner_payload_qualified();
-  const auto local=queue.preparation_consensus(qualified);
-  TORCH_CHECK(group_preparation_consensus(*context,queue,local),
-              "mixed resident collective requires a qualified copy-free MPI owner or a caller-owned transport");
+  return queue.preparation_consensus(exchange_preparation_flag(context,lease.tag,local,signature),signature);
 }
 inline void drain_queue(const std::weak_ptr<Queue>& weak) {
   auto queue=weak.lock();TORCH_CHECK(queue,"prepared communication queue owner expired");
@@ -158,20 +149,34 @@ class PointToPointWork final : public c10d::Work {
   std::shared_ptr<vc::Communicator> communicator_;
   at::Tensor tensor_;
   std::function<void()> operation_;
+  std::function<bool()> progress_;
   std::mutex wait_mutex_;
   int source_;
 public:
   PointToPointWork(int rank,int source,std::shared_ptr<vc::Communicator> communicator,
-                   at::Tensor tensor,std::function<void()> operation,bool sending)
+                   at::Tensor tensor,std::function<void()> operation,std::function<bool()> progress,bool sending)
       :Work(rank,sending?c10d::OpType::SEND:c10d::OpType::RECV),
        communicator_(std::move(communicator)),tensor_(std::move(tensor)),
-       operation_(std::move(operation)),source_(source) {}
+       operation_(std::move(operation)),progress_(std::move(progress)),source_(source) {}
+  bool isCompleted() override {
+    std::lock_guard guard(wait_mutex_);
+    if(progress_) {
+      try {
+        if(!progress_())return false;
+        finish();
+      } catch(...) {finish(std::current_exception());}
+      operation_={};
+      progress_={};
+    }
+    return Work::isCompleted();
+  }
   bool wait(std::chrono::milliseconds timeout=kNoTimeout) override {
     TORCH_CHECK(timeout==kNoTimeout,"point-to-point Work uses the communicator timeout");
     std::lock_guard guard(wait_mutex_);
     if(operation_) {
       try {operation_();finish();} catch(...) {finish(std::current_exception());}
       operation_={};
+      progress_={};
     }
     if(auto error=exception())std::rethrow_exception(error);
     return true;

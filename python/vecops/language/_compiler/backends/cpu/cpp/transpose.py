@@ -20,6 +20,7 @@ class TransposeEmitter:
     loads = tuple(I.loads(statement.value))
     guards = [f"({self.scalar(statement.destination.strides[-1])}) == 1"]
     guards.extend(f"({self.scalar(load.data.strides[plan.source_axis])}) == 1" for load in loads)
+    guards.extend(f"({self.scalar(a)}) == ({self.scalar(b)})" for a, b in plan.shape_guards)
     self.opening("if (" + " && ".join(dict.fromkeys(guards)) + ") /* register layout transpose */")
     self.emitted_regions.append(plan)
     snapshots = self.snapshots
@@ -61,7 +62,7 @@ class TransposeEmitter:
     if aliases:
       self.close()
     self.close()
-    self.opening("else /* unsupported strides: preserve gather/scatter */")
+    self.opening("else /* general layout or broadcast */")
     stream()
     self.close()
     return True

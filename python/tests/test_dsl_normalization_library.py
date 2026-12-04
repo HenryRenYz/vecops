@@ -11,10 +11,26 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 ALGORITHMS = (("layernorm", "centered"), ("layernorm", "moments"), ("softmax", "n/a"))
 DTYPES = ("float32", "float64", "float16", "bfloat16")
+
+
+@pytest.mark.parametrize("target", ["AVX512", "SME"])
+@pytest.mark.parametrize("width", [15, 16, 17])
+def test_reduction_uses_an_exact_native_word_without_tail_banks(target, width):
+  @T.template
+  def kernel(A: T.Tensor((width,), dtype=T.float32),
+             C: T.Tensor((1,), dtype=T.float32, access="output")):
+    C[0] = T.reduce_add(T.load(A), unroll=2)
+
+  source = CPUBackend().lower(kernel.ir, (), target=target,
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert ("exact native-word extent" in source) == (width == 16)
+  if width == 16:
+    assert "tail_acc" not in source and "masked vector tail" not in source
 
 
 def direct_template(operation, variance="centered", dtype="float32"):
@@ -99,18 +115,25 @@ def test_library_benchmark_collects_full_row_and_cpp_independently(library_bench
   assert_no_vec_mask_arrays(full_source)
 
 
-@pytest.mark.parametrize("operation", ("layernorm", "softmax"))
 @pytest.mark.parametrize("rank", (3, 4))
-def test_current_higher_rank_library_limit_is_a_located_diagnostic(operation, rank):
+def test_higher_rank_layernorm_lowers_to_vector_reductions(rank):
   shape = (2,) * (rank - 1) + (37,)
 
   @T.template
-  def kernel(A: T.Tensor(shape, dtype="float32"), C: T.Tensor(shape, dtype="float32", access="output")):
-    x = T.load(A)
-    if operation == "layernorm":
-      T.store(C, T.library.layernorm(x))
-    else:
-      T.store(C, T.library.softmax(x))
+  def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
+    T.store(C, T.library.layernorm(A))
+
+  source = CPUBackend().lower(kernel.ir, (), target="SVE").source
+  assert "vecops::vec::rsqrt" in source
+
+
+@pytest.mark.parametrize("rank", (3, 4))
+def test_higher_rank_softmax_library_limit_is_a_located_diagnostic(rank):
+  shape = (2,) * (rank - 1) + (37,)
+
+  @T.template
+  def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
+    T.store(C, T.library.softmax(T.load(A)))
 
   with pytest.raises(TypeError, match=r"library.py:\d+:.*static_assert"):
     CPUBackend().lower(kernel.ir, (), target="SVE")
@@ -135,7 +158,7 @@ def test_layernorm_full_reduction_omits_inactive_lane_mask_but_keeps_tail():
   N = T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((N,), dtype="float32"), C: T.Tensor((N,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((N,), dtype=T.float32), C: T.Tensor((N,), dtype=T.float32, access="output")):
     T.store(C, T.library.layernorm(T.load(A), variance="moments"))
 
   source = CPUBackend().lower(kernel.ir, (), target="SVE").source

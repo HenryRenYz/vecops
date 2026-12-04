@@ -11,9 +11,9 @@ from vecops.language._compiler.backends.cpu.backend import CPUBackend
 def test_row_statistics_are_hoisted_out_of_elementwise_consumers():
   @T.template
   def kernel(
-    A: T.Tensor((17, 65), dtype="float32"),
-    Mask: T.Tensor((17, 65), dtype="int32"),
-    C: T.Tensor((17, 65), dtype="float32", access="output"),
+    A: T.Tensor((17, 65), dtype=T.float32),
+    Mask: T.Tensor((17, 65), dtype=T.int32),
+    C: T.Tensor((17, 65), dtype=T.float32, access="output"),
   ):
     T.store(C, T.library.masked_softmax(A, Mask) * 2 + 1)
 
@@ -27,10 +27,10 @@ def test_row_statistics_are_hoisted_out_of_elementwise_consumers():
 def test_streamed_attention_keeps_named_vectors_and_inline_callbacks():
   @T.template
   def kernel(
-    Q: T.Tensor((3, 16), dtype="bfloat16"),
-    K: T.Tensor((13, 16), dtype="bfloat16"),
-    V: T.Tensor((13, 7), dtype="bfloat16"),
-    C: T.Tensor((3, 7), dtype="float32", access="output"),
+    Q: T.Tensor((3, 16), dtype=T.bfloat16),
+    K: T.Tensor((13, 16), dtype=T.bfloat16),
+    V: T.Tensor((13, 7), dtype=T.bfloat16),
+    C: T.Tensor((3, 7), dtype=T.float32, access="output"),
   ):
     T.library.scaled_dot_product_attention(Q, K, V, C, block_k=4, causal=True)
 
@@ -47,7 +47,7 @@ def test_streamed_attention_keeps_named_vectors_and_inline_callbacks():
 
 def test_executor_only_kernels_keep_lightweight_source_contract():
   @T.template
-  def kernel(C: T.Tensor((11,), dtype="int64", access="output")):
+  def kernel(C: T.Tensor((11,), dtype=T.int64, access="output")):
     for i in T.grid(11):
       C[i] = i
 
@@ -63,7 +63,7 @@ def test_constant_helper_returns_keep_compile_time_identity():
     return count == 7
 
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="int64", access="output"), stop: int):
+  def kernel(C: T.Tensor((1,), dtype=T.int64, access="output"), stop: int):
     T.static_assert(constant())
     value = 0
     for i in T.serial(stop):
@@ -78,8 +78,8 @@ def test_constant_helper_returns_keep_compile_time_identity():
 def test_constant_between_grids_needs_no_publication_barrier():
   @T.template
   def kernel(
-    C: T.Tensor((11,), dtype="float32", access="output"),
-    D: T.Tensor((11,), dtype="float32", access="output"),
+    C: T.Tensor((11,), dtype=T.float32, access="output"),
+    D: T.Tensor((11,), dtype=T.float32, access="output"),
   ):
     for i in T.grid(11):
       C[i] = float(i)
@@ -87,6 +87,6 @@ def test_constant_between_grids_needs_no_publication_barrier():
     for i in T.grid(11):
       D[i] = float(i) * scale
 
-  source = CPUBackend().lower(kernel.ir, (), options={"cpu_grid_regions": "template"}).source
+  source = CPUBackend().lower(kernel.ir, ()).source
   assert "shared grid team" in source
   assert "publish single-worker scalar" not in source

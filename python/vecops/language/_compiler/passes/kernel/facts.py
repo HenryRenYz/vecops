@@ -9,6 +9,7 @@ denote different local values at different use sites.
 
 from dataclasses import fields, replace
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.affine import canonical_integer
 from ...analysis.effects import ValueEffects
@@ -85,7 +86,7 @@ def propagate_value_facts(ir, context):
                           LoopSchedule, ReductionSpec))
 
   def unknown_metadata(value):
-    if type(value) is I.Expr or type(value) in (type(None), bool, int, float, str, bytes):
+    if type(value) is I.Expr or type(value) in (type(None), bool, int, float, str, bytes, DT.DType):
       return False
     identity = id(value)
     if identity in metadata_containers:
@@ -108,7 +109,7 @@ def propagate_value_facts(ir, context):
       type(value) is I.Expr and value.op == "cached_value" and len(value.args) == 1
       and type(value.data) is tuple and len(value.data) == 2
       and type(value.data[0]) is I.View and type(value.data[1]) is I.Expr
-      and type(value.data[1].type) is I.ScalarType and value.data[1].type.dtype == "bool"
+      and type(value.data[1].type) is I.ScalarType and value.data[1].type.dtype == DT.bool_
       and value.args[0].type == value.type
     ):
       return value.data
@@ -189,7 +190,7 @@ def propagate_value_facts(ir, context):
         assignment_targets.setdefault(value.value, set()).add(value.target)
       for field in fields(value):
         scan(getattr(value, field.name))
-    elif type(value) not in (type(None), bool, int, float, str, bytes):
+    elif type(value) not in (type(None), bool, int, float, str, bytes, DT.DType):
       # A plugin descriptor/container can hide a selector that this pass
       # cannot enumerate. Preserve allocation predicates before reaching its
       # use; do not execute arbitrary iteration or attribute access to inspect
@@ -218,7 +219,7 @@ def propagate_value_facts(ir, context):
 
   def blocked_predicate(value):
     return value in blocked_expressions or (
-      preserve_boolean_conditions and isinstance(value.type, I.ScalarType) and value.type.dtype == "bool"
+      preserve_boolean_conditions and isinstance(value.type, I.ScalarType) and value.type.dtype == DT.bool_
     )
 
   def opaque(value):
@@ -278,7 +279,7 @@ def propagate_value_facts(ir, context):
       if not ScalarAliases.bounded(value):
         return False
       for node in walk_unique(value):
-        if type(node.type) is not I.ScalarType or node.type.dtype not in {"int64", "bool"}:
+        if type(node.type) is not I.ScalarType or node.type.dtype not in {DT.int64, DT.bool_}:
           return False
         if node.op in references:
           if node.args or type(node.data) is not str or self.facts.infer(node) is None:
@@ -293,15 +294,15 @@ def propagate_value_facts(ir, context):
         elif node.data is not None:
           return False
         elif node.op in arithmetic:
-          if (len(node.args) != (1 if node.op == "neg" else 2) or node.type.dtype != "int64"
-              or any(a.type.dtype != "int64" for a in node.args)):
+          if (len(node.args) != (1 if node.op == "neg" else 2) or node.type.dtype != DT.int64
+              or any(a.type.dtype != DT.int64 for a in node.args)):
             return False
         elif node.op in comparisons:
-          if len(node.args) != 2 or node.type.dtype != "bool" or any(a.type.dtype != "int64" for a in node.args):
+          if len(node.args) != 2 or node.type.dtype != DT.bool_ or any(a.type.dtype != DT.int64 for a in node.args):
             return False
         elif node.op in logical:
-          if (len(node.args) != (1 if node.op == "not" else 2) or node.type.dtype != "bool"
-              or any(a.type.dtype != "bool" for a in node.args)):
+          if (len(node.args) != (1 if node.op == "not" else 2) or node.type.dtype != DT.bool_
+              or any(a.type.dtype != DT.bool_ for a in node.args)):
             return False
         else:
           return False
@@ -376,17 +377,13 @@ def propagate_value_facts(ir, context):
       if self.safe(value):
         fact = self.facts.infer(result)
         if fact is not None and fact.constant is not None:
-          data = bool(fact.constant) if value.type.dtype == "bool" else fact.constant
+          data = bool(fact.constant) if value.type.dtype == DT.bool_ else fact.constant
           result = I.Expr(value.type, "literal", data=data)
         else:
           candidate = result
-          if result.op in {"min", "max"}:
-            left, right = (self.facts.infer(argument) for argument in result.args)
-            if left is not None and right is not None:
-              if left.upper <= right.lower:
-                candidate = result.args[result.op == "max"]
-              elif right.upper <= left.lower:
-                candidate = result.args[result.op == "min"]
+          selected = self.facts.ordered_operand(result)
+          if selected is not None:
+            candidate = result.args[selected]
           # Only cancel integers if the original AND candidate have total,
           # representable intermediates. Never reassociate floating values.
           try:
@@ -395,7 +392,7 @@ def propagate_value_facts(ir, context):
             candidate = result
           constant = I.constant(candidate)
           if type(constant) in (int, bool) and limits.lower <= constant <= limits.upper:
-            data = bool(constant) if value.type.dtype == "bool" else constant
+            data = bool(constant) if value.type.dtype == DT.bool_ else constant
             candidate = I.Expr(value.type, "literal", data=data)
           if candidate.type == value.type and self.safe(candidate):
             result = result if I.same_expr(candidate, result) else candidate

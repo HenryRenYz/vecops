@@ -1,12 +1,11 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Explicit grouped runtime quantization preserves conversion and modular sums."""
+"""Per-row quantization preserves conversion and modular matrix sums."""
 
 import numpy as np
 import vecops.language as T
 from dsl_test_utils import make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._library.runtime_quant_int8 import dot_into, quantize
 
 
 def template():
@@ -14,21 +13,21 @@ def template():
   a0, a1 = T.dynamic(), T.dynamic()
 
   @T.template
-  def kernel(A: T.Tensor((m, k), (a0, a1), "float32"), BP: T.Tensor((capacity,), dtype="int8"),
-             R: T.Tensor((m, 1), dtype="float32"), Z: T.Tensor((1,), dtype="int32"),
-             D: T.Tensor((1, n), dtype="int32"), C: T.Tensor((m, n), dtype="int32", access="output")):
-    q = quantize(T.load(A), T.load(R), T.element_at(T.load(Z), (0,)))
-    b = T.packed(BP, (k, n), side="B", format="sme")
-    dot_into((q, b), C, packed_b=BP, acc=T.load(D), panel=32)
+  def kernel(A: T.Tensor((m, k), (a0, a1), T.float32), BP: T.Tensor((capacity,), dtype=T.int8),
+             R: T.Tensor((m, 1), dtype=T.float32), Z: T.Tensor((1,), dtype=T.int32),
+             D: T.Tensor((1, n), dtype=T.int32), C: T.Tensor((m, n), dtype=T.int32, access="output")):
+    q = T.library.quantize_per_row_u8(T.load(A), T.load(R), T.element_at(T.load(Z), (0,)))
+    b = T.packed_view(BP, (k, n), side="B", format="dense")
+    T.store(C, T.dot(q, b, acc=T.load(D)))
 
   return kernel
 
 
-def test_runtime_quant_source_is_grouped_dot_without_quantized_matrix():
+def test_runtime_quantization_can_feed_a_portable_grouped_dot():
   source = CPUBackend().lower(template().ir, (), target="AVX512").source
   assert "vecops::vec::widening_dot" in source
   assert ".with_resources(" not in source
-  assert "runtime quant packed B capacity too small" in source
+  assert "packed input buffer too small" in source
 
 
 def test_native_runtime_quant_tail_poison_nonfinite_modulo_and_alias(tmp_path):
@@ -39,11 +38,7 @@ def test_native_runtime_quant_tail_poison_nonfinite_modulo_and_alias(tmp_path):
     scales = np.ones((m, 1), np.float32)
     zp = np.asarray([3], np.int32)
     weights = ((np.arange(k * n).reshape(k, n) % 11) - 5).astype(np.int8)
-    groups, panels = (k + 3) // 4, (n + 31) // 32
-    packed = np.full((panels, groups, 32, 4), 127, np.int8)
-    for col in range(n):
-      for kk in range(k):
-        packed[col // 32, kk // 4, col % 32, kk % 4] = weights[kk, col]
+    packed = np.concatenate((weights.T.copy().ravel(), np.full((32,), 127, dtype=np.int8)))
     initial = np.full((1, n), 0x7FFFFFFF, np.int32)
     output = np.empty((m, n), np.int32)
     output[0] = initial[0]

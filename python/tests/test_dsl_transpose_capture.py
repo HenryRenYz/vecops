@@ -18,8 +18,8 @@ def test_native_transpose_retains_original_read_after_write(helper, tmp_path):
   m, n = T.dynamic(lower=0), T.dynamic(lower=0)
 
   @T.template
-  def kernel(A: T.Tensor((m, n), dtype="float32", access="inout"),
-             C: T.Tensor((n, m), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((m, n), dtype=T.float32, access="inout"),
+             C: T.Tensor((n, m), dtype=T.float32, access="output")):
     old = T.load(A)
     T.store(A, T.zeros(A.shape, dtype=A.dtype))
     if helper:
@@ -48,14 +48,14 @@ def test_native_matmul_shape_rebinding_retains_captured_read(tmp_path):
   m, q, n, k = (T.dynamic(lower=0) for _ in range(4))
 
   @T.template
-  def kernel(A: T.Tensor((m, k), dtype="bfloat16"),
-             D: T.Tensor((q, k), dtype="bfloat16"),
-             B: T.Tensor((k, n), dtype="bfloat16", access="inout"),
-             C: T.Tensor((m, n), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((m, k), dtype=T.bfloat16),
+             D: T.Tensor((q, k), dtype=T.bfloat16),
+             B: T.Tensor((k, n), dtype=T.bfloat16, access="inout"),
+             C: T.Tensor((m, n), dtype=T.float32, access="output")):
     a = T.load(A) + T.load(D)
     old_b = T.load(B)
     T.store(B, T.zeros(B.shape, dtype=B.dtype))
-    T.dot((a, old_b), C, implementation=family)
+    T.store(C, T.dot(a, old_b, implementation=family))
 
   compiled = T.compile(kernel, compiler=make_compiler(
     jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"))

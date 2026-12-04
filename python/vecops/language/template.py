@@ -13,12 +13,13 @@ from types import MappingProxyType
 from typing import Any, Callable
 
 from ._debug.report import DebugInfo, InspectionMixin
-from .expr import Const, DType, Dynamic, IntExpr
+from ._dtype import DType
+from .expr import Const, Dynamic, IntExpr
 from .types import TensorType, normalize_tensor_annotation
 
 
 def _bind_names(value: Any, name: str) -> None:
-  if isinstance(value, (Const, Dynamic, DType)):
+  if isinstance(value, (Const, Dynamic)):
     value.bind_name(name)
   elif isinstance(value, tuple):
     for index, item in enumerate(value):
@@ -37,15 +38,13 @@ def _expression_leaves(value: Any):
     for constraint in (value.alignment, value.lower, value.upper):
       if isinstance(constraint, Const):
         yield constraint
-  elif isinstance(value, (Const, DType)):
+  elif isinstance(value, Const):
     yield value
 
 
 def _tensor_leaves(tensor: TensorType):
   for dimension in (*tensor.shape, *tensor.concrete_strides):
     yield from _expression_leaves(dimension)
-  if isinstance(tensor.dtype, DType):
-    yield tensor.dtype
 
 
 @dataclass(frozen=True)
@@ -58,16 +57,27 @@ class _CaptureAlias:
   """
 
   name: str
-  value: Const | DType
+  value: Const
 
   def canonical(self):
     return ("source-capture-alias", self.name, self.value.canonical())
 
 
+@dataclass(frozen=True, slots=True)
+class _DTypeBinding:
+  """Export an immutable dtype under a C++ specialization symbol."""
+
+  name: str
+  dtype: DType
+
+  def canonical(self):
+    return ("source-dtype", self.name, self.dtype.canonical())
+
+
 def _bind_annotation_symbols(annotations: Mapping[str, Any], captures: list[Any]) -> None:
   """Give anonymous annotation leaves stable names before schema/IR capture.
 
-  TensorType-only factories need not keep dimension/dtype variables in the
+  TensorType-only factories need not keep dimensions in the
   decorator's Python frame. Traverse parameters in signature order, preserving
   object aliases, and reserve explicit capture names. Never use object IDs in
   the names or cache identity: equivalent fresh factories must share artifacts.
@@ -81,10 +91,9 @@ def _bind_annotation_symbols(annotations: Mapping[str, Any], captures: list[Any]
   ]
   reserved = {leaf.name for leaf in (*leaves, *captures) if getattr(leaf, "name", None)}
   for index, leaf in enumerate(leaves):
-    if not isinstance(leaf, (Dynamic, DType)) or leaf.name is not None:
+    if not isinstance(leaf, Dynamic) or leaf.name is not None:
       continue
-    kind = "dynamic" if isinstance(leaf, Dynamic) else "dtype"
-    stem = f"__dsl_{kind}_{index}"
+    stem = f"__dsl_dynamic_{index}"
     name, suffix = stem, 0
     while name in reserved:
       suffix += 1
@@ -98,8 +107,11 @@ def _evaluate_annotations(function: Callable[..., Any], local_scope: Mapping[str
   namespace = dict(function.__globals__)
   namespace.update(local_scope)
   for name, value in function.__annotations__.items():
+    if name == "return":
+      continue
     evaluated = eval(value, namespace, namespace) if isinstance(value, str) else value
-    result[name] = normalize_tensor_annotation(evaluated)
+    annotation = normalize_tensor_annotation(evaluated)
+    result[name] = annotation if isinstance(annotation, TensorType) else DType(annotation)
   return result
 
 
@@ -152,7 +164,7 @@ class TemplateIR:
           )
         )
       else:
-        parameters.append((parameter.name, "scalar", repr(annotation), repr(parameter.default), parameter.kind.name))
+        parameters.append((parameter.name, "scalar", _canonical_value(annotation), repr(parameter.default), parameter.kind.name))
     canonical = (
       self.name,
       tuple(parameters),
@@ -212,8 +224,8 @@ def template(
 ):
   """Capture a kernel without executing it: C++ source or source-parsed DSL.
 
-  Explicit body references to aliased Const/DType values export every referenced
-  name to source kernels, without renaming the shared annotation symbol.
+  Source templates export referenced Const and DType values under their lexical
+  names. Concrete tensor dtypes keep their own type identity.
   With explicit C++ source, translation_units are additional files compiled
   beside the adapter and linked into the same kernel artifact. Like dependencies,
   relative paths are resolved beside the main source.
@@ -243,7 +255,7 @@ def template(
         for item in value.values():
           add(item)
         return
-      if not isinstance(value, (Const, Dynamic, DType)):
+      if not isinstance(value, (Const, Dynamic)):
         return
       identity = id(value)
       if identity not in seen:
@@ -261,7 +273,9 @@ def template(
       elif isinstance(value, dict):
         for key, item in value.items():
           add_named(item, str(key))
-      elif isinstance(value, (Const, DType)) and value.name != name:
+      elif isinstance(value, DType):
+        captures.append(_DTypeBinding(name, value))
+      elif isinstance(value, Const) and value.name != name:
         identity = (id(value), name)
         if identity not in aliases:
           aliases.add(identity)

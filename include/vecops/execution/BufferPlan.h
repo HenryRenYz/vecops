@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -409,6 +410,13 @@ struct BoundBufferSlot {
   }
 };
 
+/** A mapping supplied by a planner. The caller retains the backing owner. */
+struct ExternalBufferBinding {
+  std::string_view name;
+  void* address;
+  std::uint64_t bytes, replica_stride;
+};
+
 class BoundBufferPlan {
 public:
   BoundBufferPlan() = default;
@@ -422,7 +430,16 @@ public:
     bind_tier(BufferTier::Slow, slow_, slow_capacity, placement.slow_bytes);
   }
 
+  /** Validate a complete externally placed plan without allocating backing storage. */
+  BoundBufferPlan(const LogicalBufferPlan& logical, std::span<const ExternalBufferBinding> bindings);
+
   [[nodiscard]] BoundBufferSlot find(BufferSiteId site, nint_t actual_bytes = -1) const {
+    if (logical_) {
+      const auto index = external_index(site);
+      const auto& slot = external_[index];
+      VECOPS_CHECK(actual_bytes <= slot.bytes, "workspace replay request exceeds its planned capacity");
+      return slot;
+    }
     VECOPS_CHECK(placement_ != nullptr, "workspace plan is not bound");
     for (const auto& entry : placement_->entries) {
       if (entry.site == site) {
@@ -439,17 +456,17 @@ public:
 
   /** Resolve a replay site while validating its complete allocation contract. */
   [[nodiscard]] BoundBufferSlot find(BufferSiteId site, const BufferAllocationRequest& request) const {
+    if (logical_) {
+      const auto index = external_index(site);
+      const auto& expected = logical_->allocations[index].request;
+      verify_request(request, expected.bytes, expected.alignment, expected.replicas, expected.domain,
+                     expected.placement);
+      return external_[index];
+    }
     VECOPS_CHECK(placement_ != nullptr, "workspace plan is not bound");
     for (const auto& entry : placement_->entries) {
       if (entry.site == site) {
-        VECOPS_CHECK(request.bytes <= entry.bytes, "workspace replay request exceeds its planned capacity");
-        VECOPS_CHECK(request.alignment == entry.request_alignment,
-                      "workspace replay alignment differs from the recorded contract");
-        VECOPS_CHECK(request.replicas <= entry.replicas,
-                      "workspace replay replica count exceeds its planned capacity");
-        VECOPS_CHECK(request.domain == entry.domain, "workspace replay domain differs from the recorded contract");
-        VECOPS_CHECK(request.placement == entry.placement,
-                      "workspace replay placement policy differs from the recorded contract");
+        verify_request(request, entry.bytes, entry.request_alignment, entry.replicas, entry.domain, entry.placement);
         auto* tier = entry.tier == BufferTier::Fast ? fast_ : slow_;
         return {tier == nullptr ? nullptr : tier + entry.offset, entry.bytes, entry.replica_stride, entry.replicas};
       }
@@ -459,6 +476,14 @@ public:
   }
 
   [[nodiscard]] bool accepts(DecisionFingerprint fingerprint, const std::vector<nint_t>& actual_axes) const {
+    if (logical_) {
+      if (logical_->fingerprint != fingerprint || logical_->axes.size() != actual_axes.size())
+        return false;
+      for (std::size_t i = 0; i < actual_axes.size(); ++i)
+        if (!logical_->axes[i].accepts(actual_axes[i]))
+          return false;
+      return true;
+    }
     if (placement_ == nullptr || placement_->fingerprint != fingerprint ||
         placement_->axes.size() != actual_axes.size()) {
       return false;
@@ -472,9 +497,9 @@ public:
 
   /** Validate one observed axis in trace order, including its Meta contract. */
   [[nodiscard]] bool accepts_axis(std::size_t index, const AxisContract& actual) const {
-    if (placement_ == nullptr || index >= placement_->axes.size())
+    if (index >= axis_count())
       return false;
-    const auto& expected = placement_->axes[index];
+    const auto& expected = logical_ ? logical_->axes[index] : placement_->axes[index];
     if (expected.kind != actual.kind || expected.alignment != actual.alignment || expected.lower != actual.lower ||
         expected.upper != actual.upper)
       return false;
@@ -482,10 +507,27 @@ public:
   }
 
   [[nodiscard]] std::size_t axis_count() const {
-    return placement_ == nullptr ? 0 : placement_->axes.size();
+    return logical_ ? logical_->axes.size() : placement_ ? placement_->axes.size() : 0;
   }
 
 private:
+  [[nodiscard]] std::size_t external_index(BufferSiteId site) const {
+    const auto& allocations = logical_->allocations;
+    auto found = std::find_if(allocations.begin(), allocations.end(),
+                              [&](const auto& item) { return item.site == site; });
+    VECOPS_CHECK(found != allocations.end(), "workspace site is absent from the bound plan");
+    return static_cast<std::size_t>(found - allocations.begin());
+  }
+
+  static void verify_request(const BufferAllocationRequest& actual, nint_t bytes, nint_t alignment, nint_t replicas,
+                             BufferDomain domain, BufferPlacementPolicy placement) {
+    VECOPS_CHECK(actual.bytes <= bytes, "workspace replay request exceeds its planned capacity");
+    VECOPS_CHECK(actual.alignment == alignment, "workspace replay alignment differs from the recorded contract");
+    VECOPS_CHECK(actual.replicas <= replicas, "workspace replay replica count exceeds its planned capacity");
+    VECOPS_CHECK(actual.domain == domain, "workspace replay domain differs from the recorded contract");
+    VECOPS_CHECK(actual.placement == placement, "workspace replay placement policy differs from the recorded contract");
+  }
+
   void bind_tier(BufferTier tier, std::byte*& base, nint_t capacity, nint_t required) const {
     VECOPS_CHECK(capacity >= 0, "workspace arena capacity is negative");
     VECOPS_CHECK(required == 0 || base != nullptr, "workspace arena is null");
@@ -508,6 +550,8 @@ private:
   const BufferPlacement* placement_ = nullptr;
   std::byte* fast_ = nullptr;
   std::byte* slow_ = nullptr;
+  const LogicalBufferPlan* logical_ = nullptr;
+  std::vector<BoundBufferSlot> external_;
 };
 
 namespace buffer_plan_details {
@@ -579,6 +623,46 @@ inline nint_t place_in_tier(const LogicalBufferPlan& logical, const PlacementCan
 }
 
 } // namespace buffer_plan_details
+
+inline BoundBufferPlan::BoundBufferPlan(const LogicalBufferPlan& logical,
+                                        std::span<const ExternalBufferBinding> bindings)
+  : logical_(&logical) {
+  const auto& allocations = logical.allocations;
+  VECOPS_CHECK(bindings.size() == allocations.size(), "workspace binding count differs from requirements");
+  external_.reserve(allocations.size());
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
+  ranges.reserve(allocations.size());
+  std::vector<bool> matched(bindings.size(), false);
+  for (std::size_t i = 0; i < allocations.size(); ++i) {
+    const auto& allocation = allocations[i];
+    const auto found = std::find_if(bindings.begin(), bindings.end(),
+                                    [&](const auto& item) { return item.name == allocation.canonical_path; });
+    VECOPS_CHECK(found != bindings.end(), "workspace binding name is missing");
+    const auto index = static_cast<std::size_t>(found - bindings.begin());
+    VECOPS_CHECK(!matched[index], "workspace binding name is repeated");
+    matched[index] = true;
+    const auto geometry = buffer_plan_details::candidate(logical, i);
+    const auto required = buffer_plan_details::checked_add(
+      buffer_plan_details::checked_mul(geometry.stride, allocation.request.replicas - 1), allocation.request.bytes);
+    const auto begin = reinterpret_cast<std::uintptr_t>(found->address);
+    VECOPS_CHECK(found->replica_stride == static_cast<std::uint64_t>(geometry.stride) &&
+                   found->bytes >= static_cast<std::uint64_t>(required) &&
+                   (!required || found->address) && begin % static_cast<std::uintptr_t>(geometry.alignment) == 0 &&
+                   found->bytes <= static_cast<std::uint64_t>(std::numeric_limits<nint_t>::max()) &&
+                   found->bytes <= std::numeric_limits<std::uintptr_t>::max() - begin,
+                 "workspace binding violates capacity, alignment or replica stride");
+    const auto end = begin + static_cast<std::uintptr_t>(required);
+    for (std::size_t j = 0; j < ranges.size(); ++j) {
+      const auto [other_begin, other_end] = ranges[j];
+      VECOPS_CHECK(begin == end || other_begin == other_end || begin >= other_end || other_begin >= end ||
+                     !buffer_plan_details::overlaps(allocation, allocations[j]),
+                   "live workspace buffer mappings overlap");
+    }
+    ranges.emplace_back(begin, end);
+    external_.push_back({static_cast<std::byte*>(found->address), allocation.request.bytes,
+                         geometry.stride, allocation.request.replicas});
+  }
+}
 
 /** Deterministically color logical lifetimes into fast and slow arenas. */
 inline BufferPlacement place_buffers(const LogicalBufferPlan& logical,

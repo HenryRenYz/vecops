@@ -10,35 +10,24 @@
 
 namespace vecops::comm::torch_bridge {
 
-enum class PayloadDirection { send, receive };
-enum class PayloadBacking { external, compute_staging, shared_staging };
-
-// An obligation names the contiguous wire range after any compute-side
-// packing or reduction. A null address asks for coverage of every compatible
-// binding of the backing class. An address asks for coverage of that precise
-// range and its current registration, including any transport fragments.
-struct GraphPayload {
-  int peer;
-  std::size_t bytes;
-  PayloadDirection direction;
-  PayloadBacking backing;
-  const void* address = nullptr;
-};
-
 // A transfer describes a physical edge, in logical group rank order. One
-// address is set on this process. The plan owns the backing until completion.
+// address names a contiguous wire range. The plan owns it until completion.
 struct RemoteTransfer {
   int peer;
   int tag;
   std::size_t bytes;
   const void* source;
   void* destination;
-  PayloadBacking backing = PayloadBacking::external;
+};
 
-  GraphPayload payload() const noexcept {
-    return {peer, bytes, source ? PayloadDirection::send : PayloadDirection::receive,
-            backing, source ? source : destination};
-  }
+// Point-to-point operates on an ordered contiguous sequence of elements.
+// Shape is local metadata; byte count and scalar type must match at the peer.
+struct UserEndpoint {
+  int peer;
+  int tag;
+  std::size_t bytes;
+  std::uint64_t scalar_type;
+  bool sending;
 };
 
 class RemoteRequest {
@@ -46,6 +35,9 @@ public:
   virtual ~RemoteRequest() = default;
   virtual bool ready() const noexcept = 0;
   virtual bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept = 0;
+  // Called by the compute caller after transport completion. A rejected
+  // endpoint may need to drain wire data before an error is observable.
+  virtual void check() const {}
 };
 
 class RemoteTransport {
@@ -56,15 +48,19 @@ public:
   virtual ~RemoteTransport() = default;
   virtual int tag_upper_bound() const noexcept = 0;
   virtual Profile profile() const noexcept = 0;
-  // True requires provider-backed transfer-only execution for this direction,
-  // including an enforceable prohibition on CPU fallback.
-  virtual bool graph_payload_qualified(const GraphPayload&) const noexcept = 0;
-  // Small control messages have their own entry point so data cannot reach
-  // the owner by being relabeled as control, even when it is a single byte.
-  virtual bool agree(std::span<const int> representatives, int tag, bool value) = 0;
+  // Cold, group-wide agreement for preparation metadata.
+  virtual bool agree(std::span<const int> representatives, int tag, bool value,
+                     uint64_t signature) = 0;
   virtual std::shared_ptr<RemoteRequest> start(std::span<const RemoteTransfer>,
-                                               std::shared_ptr<void> lifetime = {},
-                                               bool user_message = false) = 0;
+                                               std::shared_ptr<void> lifetime = {}) = 0;
+  // Cold, group-wide setup pairs the complete typed endpoint roster. Once
+  // agreed, an edge can use the prepared payload path on either frontend.
+  virtual bool agree_user_endpoints(std::span<const UserEndpoint>, int control_tag,
+                                    bool graph_payloads) = 0;
+  virtual std::shared_ptr<RemoteRequest> start_user(const RemoteTransfer&,
+      std::uint64_t scalar_type, std::shared_ptr<void> lifetime) = 0;
+  virtual std::shared_ptr<RemoteRequest> start_prepared_user(
+      const RemoteTransfer&, std::shared_ptr<void> lifetime) = 0;
   // Owner-side DAG admission may fail transiently when its ingress is full.
   // It must not pump the executor or wait for the calling thread.
   virtual std::shared_ptr<RemoteRequest> try_start(const RemoteTransfer&) = 0;

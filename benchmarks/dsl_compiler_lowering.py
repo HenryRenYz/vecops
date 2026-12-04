@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Measure fixed dot/matmul source lowering, including outlined SIMD fallbacks.
+"""Measure fixed dot/matmul source lowering.
 
 Each sample starts with a fresh TemplateIR. Native compilation and execution
 are excluded. This is a compiler regression benchmark, not a configuration
@@ -22,14 +22,14 @@ def declaration(T, tiled):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), "bfloat16"),
-    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), "bfloat16"),
-    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), "float32", access="output"),
+    A: T.Tensor((m, k), (T.dynamic(), T.dynamic()), T.bfloat16),
+    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), T.bfloat16),
+    C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), T.float32, access="output"),
   ):
     if tiled:
-      value = T.matmul((A, B), C)
+      value = T.matmul(A, B)
     else:
-      value = T.dot((A, B), C)
+      value = T.dot(A, B)
     T.store(C, value)
 
   return kernel.ir
@@ -39,9 +39,8 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--snapshot", type=Path)
   parser.add_argument("--output", type=Path)
-  parser.add_argument("--target", default="AVX512", choices=("AVX512", "SME", "Native"))
+  parser.add_argument("--target", default="Native", choices=("AVX512", "SME", "Native"))
   parser.add_argument("--case", default="dot", choices=("dot", "matmul"))
-  parser.add_argument("--outline-vector-fallback", action=argparse.BooleanOptionalAction, default=True)
   parser.add_argument("--repeat", type=int, default=1)
   parser.add_argument("--cpu", type=int, help="pin lowering to one allowed CPU")
   args = parser.parse_args()
@@ -70,12 +69,11 @@ def main():
   for _ in range(args.repeat):
     template = declaration(T, args.case == "matmul")
     begin = time.perf_counter_ns()
-    artifact = CPUBackend().lower(template, (), target=args.target,
-                                  options={"cpu_outline_vector_fallback": args.outline_vector_fallback})
+    artifact = CPUBackend().lower(template, (), target=args.target)
     elapsed = time.perf_counter_ns() - begin
     source = artifact.source.encode()
     samples.append(dict(lowering_ns=elapsed, source_bytes=len(source), source_sha256=hashlib.sha256(source).hexdigest()))
-  result = dict(case=args.case, target=args.target, outline_vector_fallback=args.outline_vector_fallback,
+  result = dict(case=args.case, target=args.target,
                 machine=platform.machine(), affinity=affinity, implementation=identity,
                 frequency_before=frequency_before, frequency_after=frequency(), native_compilation=False,
                 median_lowering_ns=statistics.median(row["lowering_ns"] for row in samples), samples=samples)

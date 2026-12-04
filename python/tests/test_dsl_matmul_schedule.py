@@ -30,11 +30,14 @@ def _pipeline_template(dtype):
   def kernel(
     A: T.Tensor((m, k), dtype=dtype),
     B: T.Tensor((k, n), dtype=dtype),
-    D: T.Tensor((1, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    D: T.Tensor((1, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     value = T.dot(
-      (T.cast(affine(T.load(A, dtype="float32")), dtype), T.load(B)), C, acc=T.load(D), implementation=implementation
+      T.cast(affine(T.load(A, dtype=T.float32)), dtype),
+      T.load(B),
+      acc=T.load(D),
+      implementation=implementation,
     )
     T.store(C, T.max(value * 0.5 + 1, 0))
 
@@ -104,11 +107,11 @@ def test_cache_pipeline_phased_fusion(compiler, mode):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="float32"),
-    B: T.Tensor((k, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="inout"),
+    A: T.Tensor((m, k), dtype=T.float32),
+    B: T.Tensor((k, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="inout"),
   ):
-    result = T.matmul((A, B), C, acc=T.load(C), BM=8, BN=16, BK=16, implementation="vector")
+    result = T.matmul(A, B, acc=T.load(C), BM=8, BN=16, BK=16, implementation="vector")
     T.store(C, T.max(result * 0.5, 0))
 
   compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_matmul_pipeline": mode})

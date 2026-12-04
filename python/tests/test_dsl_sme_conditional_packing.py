@@ -21,17 +21,17 @@ def library_template(dtype="bfloat16", *, captured=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (AS, AK), "float32"),
-    B: T.Tensor((K, N), (BKs, BS), "float32"),
-    C: T.Tensor((M, N), (CS, CN), "float32", access="output"),
-    D: T.Tensor((M, N), (DS, DN), "float32"),
+    A: T.Tensor((M, K), (AS, AK), T.float32),
+    B: T.Tensor((K, N), (BKs, BS), T.float32),
+    C: T.Tensor((M, N), (CS, CN), T.float32, access="output"),
+    D: T.Tensor((M, N), (DS, DN), T.float32),
   ):
     a = T.load(A)
     if captured:
       T.store(C, T.broadcast_to(T.expand_dims(T.reduce_add(a, axis=1), 1), (M, N)))
     left = T.cast(a * 0.5 + 0.125, dtype)
     right = T.cast(T.load(B), dtype)
-    result = T.library.matmul((left, right), C, acc=T.load(D), BM=16, BN=4, BK=3, packing="AB", swap=False)
+    result = T.matmul(left, right, acc=T.load(D), BM=16, BN=4, BK=3, packing="AB")
     T.store(C, T.max(result * 0.5, 0.0))
 
   return kernel

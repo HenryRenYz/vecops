@@ -14,7 +14,7 @@ from pathlib import Path
 from .._compiler import ir as I
 from .._compiler.ir.traversal import nodes
 from .._compiler.ir.vector import VectorRegion
-from .evaluate import bind, itemsize, scalar
+from .evaluate import bind, scalar
 
 
 def execution_environment():
@@ -89,9 +89,9 @@ def layouts(owner, args=(), kwargs=None):
     result[name] = {
       "shape": shape,
       "strides": strides,
-      "dtype": dtype,
-      "logical_bytes": math.prod(shape) * itemsize(dtype),
-      "storage_span_bytes": (hi - lo) * itemsize(dtype),
+      "dtype": dtype.name,
+      "logical_bytes": math.prod(shape) * dtype.itemsize,
+      "storage_span_bytes": (hi - lo) * dtype.itemsize,
       "dense_row_major": dense,
       "unit_stride_axes": tuple(i for i, s in enumerate(strides) if s == 1),
       "nonoverlapping": nonoverlapping(shape, strides),
@@ -128,8 +128,6 @@ def _liveness(region):
 
 
 def analyze(owner, args=(), kwargs=None):
-  from ... import _C
-
   if not hasattr(owner, "kernel_ir"):
     owner = owner.lower()
   if owner.kernel_ir is None:
@@ -148,12 +146,11 @@ def analyze(owner, args=(), kwargs=None):
     "register_estimates": [],
     "notes": [
       "not GPU occupancy; costs are profile estimates",
-      "nested/external executors and runtime alias guards can change worker selection",
+      "external executor capacity can change worker selection",
     ],
   }
   backend = owner.backend_ir
   compiler_environment = backend.vectors.manager.options["_compiler_environment"]
-  costs = compiler_environment.costs
   environment["__debug_cpu_target"] = compiler_environment.target
   environment["__debug_vector_state"] = compiler_environment.vector_state
   capacity = report["environment"]["native_executor_capacity"]
@@ -164,32 +161,24 @@ def analyze(owner, args=(), kwargs=None):
         "kind": "grid",
         "schedule": "dynamic" if node.schedule == "dynamic" else "static",
         "chunk": node.chunk,
-        "ownership_proven": plan.safe,
-        "reason": plan.reason,
-        "conditional_on_runtime_guards": bool(plan.guards),
+        "program_batch": plan.program_batch,
       }
       try:
         count = math.prod(int(scalar(n, environment)) for n in node.extents)
-        cycles = float(scalar(plan.cycles, environment))
-        workers = (
-          _C.grid_workers_available(capacity, 0, count, cycles, costs.policy("grid_worker_cycles", 2000))
-          if plan.safe and node.parallel != "serial"
-          else min(1, count)
-        )
+        workers = min(capacity, max(0, count))
         phase.update(
           programs=count,
           selected_workers=workers,
-          estimated_program_cycles=cycles,
           worker_coverage=workers / capacity if capacity else 0,
           equal_cost_wave_efficiency=count / (workers * math.ceil(count / workers)) if workers else 1,
         )
       except (ValueError, KeyError):
-        phase["unknown"] = "data-dependent domain or scalable vector length"
+        phase["unknown"] = "data-dependent domain"
       report["phases"].append(phase)
     view = node.view if isinstance(node, I.Allocate) else None
     if view:
       try:
-        size = math.prod(int(scalar(n, environment)) for n in view.shape) * itemsize(view.dtype)
+        size = math.prod(int(scalar(n, environment)) for n in view.shape) * view.dtype.itemsize
       except (ValueError, KeyError):
         size = None
       slot = backend.storage.slots.get(view.storage, view.storage) if backend.storage is not None else view.storage

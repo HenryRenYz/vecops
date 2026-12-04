@@ -8,7 +8,6 @@ from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import expand_definitions
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.dtypes import ELEMENT_BYTES
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._compiler.ir.traversal import children, nodes
 from vecops.language._debug.interpreter import Interpreter
@@ -31,13 +30,13 @@ def test_prepared_a_has_chunk_padded_private_shape(dtype, acc_dtype, k):
 
   def value(expression):
     if expression.op == "streaming_lanes":
-      return 64 // ELEMENT_BYTES[expression.data]
+      return 64 // T.DType(expression.data).itemsize
     return original(expression)
 
   interpreter.value = value
   shape = tuple(value(expand_definitions(extent, definitions)) for extent in packed.shape)
-  width, chunk = 64 // ELEMENT_BYTES[acc_dtype], 64 // ELEMENT_BYTES[dtype]
-  group = ELEMENT_BYTES[acc_dtype] // ELEMENT_BYTES[dtype]
+  width, chunk = 64 // T.DType(acc_dtype).itemsize, 64 // T.DType(dtype).itemsize
+  group = T.DType(acc_dtype).itemsize // T.DType(dtype).itemsize
   assert shape == ((17 + 2 * width - 1) // (2 * width), (k + chunk - 1) // chunk * (chunk // group), 2 * width * group)
 
 
@@ -45,10 +44,10 @@ def test_prepared_a_has_chunk_padded_private_shape(dtype, acc_dtype, k):
 @pytest.mark.parametrize("transformed", [False, True])
 def test_prepared_a_is_created_before_n_loop_and_consumed_without_repair(both, transformed):
   @T.template
-  def kernel(A: T.Tensor((17, 19), (-41, -2), "bfloat16"),
-             B: T.Tensor((19, 35), dtype="bfloat16"),
-             C: T.Tensor((17, 35), dtype="float32", access="output")):
-    a = T.cast(T.load(A, dtype="float32") * 0.5, "bfloat16") if transformed else T.load(A)
+  def kernel(A: T.Tensor((17, 19), (-41, -2), T.bfloat16),
+             B: T.Tensor((19, 35), dtype=T.bfloat16),
+             C: T.Tensor((17, 35), dtype=T.float32, access="output")):
+    a = T.cast(T.load(A, dtype=T.float32) * 0.5, T.bfloat16) if transformed else T.load(A)
     left = prepare_a(a, "float32", raw=None if transformed else A)
     for ni in T.serial(0, 35, 17):
       right = B[:, ni:ni + 17]
@@ -78,7 +77,7 @@ def test_prepared_a_is_created_before_n_loop_and_consumed_without_repair(both, t
 
 def test_prepared_a_rejects_incompatible_accumulator_layout():
   @T.template
-  def kernel(A: T.Tensor((17, 19), dtype="int16")):
+  def kernel(A: T.Tensor((17, 19), dtype=T.int16)):
     prepare_a(T.load(A), "int64")
 
   with pytest.raises(Exception, match="static_assert"):

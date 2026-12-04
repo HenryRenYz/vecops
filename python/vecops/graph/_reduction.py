@@ -20,7 +20,7 @@ def kernel(a_shape,a_strides,a_dtype,output_shape,output_strides,output_dtype,pa
 
 
 def select(schema,arguments,result,metadata):
-  if schema.name!='aten::sum' or schema.overload_name!='dim_IntList':return None
+  if schema.name!='aten::sum' or schema.overload_name not in {'dim_IntList','IntList_out'}:return None
   if not hasattr(result,'id') or not hasattr(arguments[0],'id'):return None
   a=metadata(arguments[0]);out=metadata(result)
   floating={'torch.float32','torch.bfloat16','torch.float16'}

@@ -320,13 +320,71 @@ def test_explicit_resource_program_binds_factory_output_before_native_replay(run
     prepared=program.prepare(runtime,view)
     borrowed={req.id:torch.ones(16) for req in requirements if not req.allocated}
     prepared.materialize(external=borrowed)
-    executable=capture.compile_torch(runtime=runtime,memory_program=prepared)
+    executable=capture.compile_torch(runtime=runtime,memory_program=prepared,borrow_outputs=True)
     output=executable(torch.arange(16,dtype=torch.float32))
     torch.testing.assert_close(output,torch.arange(16,dtype=torch.float32),rtol=0,atol=0)
     assert executable.planned_factory_count>0
     prepared.close()
     del prepared,executable
     assert torch.equal(output,torch.arange(16,dtype=torch.float32))
+
+
+def test_dsl_workspace_description_binds_nested_scratch_without_running_kernel(runtime, tmp_path):
+  import vecops.language as T
+  from dsl_test_utils import make_compiler
+  from vecops import _schema_bridge
+  from vecops.graph.torch import tensor_metadata
+  from vecops.workspace_observer import drain, tracking
+
+  @T.template
+  def kernel(A: T.Tensor((128,), dtype=T.float32), Y: T.Tensor((128,), dtype=T.float32, access="output")):
+    full = T.workspace((128,), dtype=T.float32)
+    T.store(full, T.load(A) + 1)
+    T.compiler_fence()
+    for half in T.serial(2, unroll=1):
+      local = T.alloc((64,), dtype=T.float32)
+      T.store(local, T.load(full[half * 64 : (half + 1) * 64]) * 2)
+      T.compiler_fence()
+      T.store(Y[half * 64 : (half + 1) * 64], T.load(local))
+
+  compiler = make_compiler(target="Native", jobs=1, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler, out_idx=[1], pass_options={"private_store_forwarding": False})
+  invoke = compiled.explicit_torch_function()
+  x, y = torch.arange(128, dtype=torch.float32), torch.full((128,), -1.0)
+  # The bridge exists before the observer is enabled.
+  invoke(x, y)
+  with tracking():
+    drain()
+    invoke(x, y)
+    eager = drain()
+  assert {record["bytes"] for record in eager} >= {256, 512}
+  assert all(record["tier"] == 3 for record in eager)
+
+  raw, specs = compiled.explicit_torch_binding()
+  y.fill_(-1)
+  lease, *_ = _schema_bridge.prepare_replay_plan(raw, (x, y, *specs), tensor_metadata, describe_only=True)
+  assert sorted(item["bytes"] for item in lease.buffer_requirements) == [256, 512]
+  assert torch.all(y == -1)
+
+  def function(source, destination):
+    temp = torch.empty_like(source)
+    invoke(source, temp)
+    invoke(temp, destination)
+    return destination
+
+  capture = GraphCapture("dsl-workspace-planning")
+  capture.capture_torch(function, x, y)
+  replay = capture.compile_torch(runtime=runtime)
+  program = replay.native_memory_program.program
+  requirements = [r for r in program.requirements if r.id.startswith("kernel:")]
+  assert sorted(r.bytes for r in requirements) == [256, 256, 512, 512]
+  for size in (256, 512):
+    bindings = [program.bindings[r.id] for r in requirements if r.bytes == size]
+    assert (bindings[0].slot, bindings[0].view_offset_bytes) == (bindings[1].slot, bindings[1].view_offset_bytes)
+  for shift in (3, -5):
+    out = torch.empty_like(y)
+    replay(x + shift, out)
+    torch.testing.assert_close(out, ((x + shift + 1) * 2 + 1) * 2, rtol=0, atol=0)
 
 
 def test_model_program_call_maps_local_tensor_ids_and_reuses_serial_storage(runtime):

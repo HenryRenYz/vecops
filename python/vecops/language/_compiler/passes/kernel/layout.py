@@ -10,7 +10,7 @@ can use the registered transpose plan once, rather than gather every row.
 from dataclasses import fields, replace
 
 from ... import ir as I
-from ...ir.traversal import children, walk
+from ...ir.traversal import children, map_expression_arguments, walk
 from ...operations import Trait
 from ..manager import register_pass
 
@@ -61,7 +61,9 @@ def normalize_reduction_layout(ir, context):
           if id(value) in replacements:
             return replacements[id(value)]
           if id(value) not in memo:
-            memo[id(value)] = replace(value, args=tuple(rewrite(a) for a in value.args))
+            # A read that is unrelated to the staged reduction can still
+            # carry historical bytes from a binding before this statement.
+            memo[id(value)] = map_expression_arguments(value, rewrite)
           return memo[id(value)]
         if isinstance(value, tuple):
           return tuple(rewrite(v) for v in value)

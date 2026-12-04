@@ -4,8 +4,8 @@
 
 import math
 
+from ... import _dtype as DT
 from .. import ir as I
-from ..dtypes import ELEMENT_BYTES
 from ..ir import vector as V
 from ..ir.traversal import walk_unique
 from ..operations import Trait, snapshot
@@ -44,8 +44,8 @@ def lower_region(shape, dtype, roots, *, unroll=2, opaque=(), manager=None, run_
     # subsequently stream through smaller physical vectors on a chosen target.
     region.base_power = max(
       typ.tag.pow
-      + int(math.log2(ELEMENT_BYTES[dtype]))
-      - int(math.log2(ELEMENT_BYTES[typ.tag.basis_dtype or typ.dtype]))
+      + int(math.log2(dtype.itemsize))
+      - int(math.log2((typ.tag.basis_dtype or typ.dtype).itemsize))
       for typ in tagged
     )
   return (manager or PassManager(stage="vector")).run(region) if run_passes else region
@@ -53,7 +53,15 @@ def lower_region(shape, dtype, roots, *, unroll=2, opaque=(), manager=None, run_
 
 def store_value(store):
   value = store.value
-  return value.args[0] if value.op == "cast" and value.type.dtype == store.destination.dtype else value
+  if value.op == "cast" and value.type.dtype == store.destination.dtype:
+    value = value.args[0]
+  # A weak integer zero is exact in every numeric storage dtype. Its
+  # splat need not inherit an artificial int64 lane domain.
+  if (isinstance(value.type, I.ScalarType) and value.type.weak
+      and type(I.constant(value)) is int and I.constant(value) == 0
+      and store.destination.dtype != DT.bool_):
+    return I.literal(0, store.destination.dtype)
+  return value
 
 
 def store_roots(stores):
@@ -107,7 +115,8 @@ def lower_reduction(expressions, *, stores=(), manager=None):
 
 def lower_stores(stores, *, opaque=(), manager=None):
   dtype = store_value(stores[0]).type.dtype
-  dtype = stores[0].destination.dtype if dtype == "bool" else dtype
+  if dtype == DT.bool_:
+    dtype = DT.uint8 if stores[0].destination.dtype == DT.bool_ else stores[0].destination.dtype
   region = lower_region(
     stores[0].destination.shape,
     dtype,

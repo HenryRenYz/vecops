@@ -28,12 +28,12 @@ def test_empty_dynamic_amx_and_zero_k_bias(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (K, 1), "bfloat16"),
-    B: T.Tensor((K, N), (N, 1), "bfloat16"),
-    D: T.Tensor((1, N), dtype="float32"),
-    C: T.Tensor((M, N), dtype="float32", access="output"),
+    A: T.Tensor((M, K), (K, 1), T.bfloat16),
+    B: T.Tensor((K, N), (N, 1), T.bfloat16),
+    D: T.Tensor((1, N), dtype=T.float32),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
   ):
-    value = T.dot((A, B), C, acc=T.load(D), implementation="amx")
+    value = T.dot(A, B, acc=T.load(D), implementation="amx")
     T.store(C, value + 1)
 
   compiler = make_compiler(target="Native", jobs=6, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")

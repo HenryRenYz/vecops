@@ -21,18 +21,18 @@ from dsl_transpose import aligned_empty, measure
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def kernel(compiler, width, operation, schedule="static", mode="auto", parallel="auto"):
+def kernel(compiler, width, operation, schedule="static", serial=False):
   M = T.dynamic(lower=0)
 
   @T.template
   def compute(
-    A: T.Tensor((M, width), dtype="float32"),
-    B: T.Tensor((M, width), dtype="float32", access="inout"),
-    C: T.Tensor((M, width), dtype="float32", access="output"),
+    A: T.Tensor((M, width), dtype=T.float32),
+    B: T.Tensor((M, width), dtype=T.float32, access="inout"),
+    C: T.Tensor((M, width), dtype=T.float32, access="output"),
     repeat: int,
   ):
     for iteration in T.serial(repeat, unroll=1):
-      for row in T.grid(M, schedule=schedule, chunk=2, parallel=parallel):
+      for row in (T.serial(M, unroll=1) if serial else T.grid(M, schedule=schedule, chunk=2)):
         x = T.load(A[row, :])
         if operation == "imbalance":
           if row < M // 4:
@@ -49,13 +49,13 @@ def kernel(compiler, width, operation, schedule="static", mode="auto", parallel=
           T.store(B[row, :], y)
       if operation == "multigrid":
         scale = 3.0
-        for row in T.grid(M, schedule=schedule, chunk=2, parallel=parallel):
+        for row in (T.serial(M, unroll=1) if serial else T.grid(M, schedule=schedule, chunk=2)):
           T.store(C[row, :], T.load(B[row, :]) * scale)
-        for row in T.grid(M, schedule=schedule, chunk=2, parallel=parallel):
+        for row in (T.serial(M, unroll=1) if serial else T.grid(M, schedule=schedule, chunk=2)):
           T.store(B[row, :], T.load(C[row, :]) - 2)
       T.compiler_fence()
 
-  return T.compile(compute, compiler=compiler, pass_options={"cpu_grid_regions": mode})
+  return T.compile(compute, compiler=compiler)
 
 
 def reference(a, operation):
@@ -169,15 +169,10 @@ def main():
     with vecops.collect_compile_requests() as collector:
       for operation in args.operation:
         variants = [
-          ("serial", kernel(compiler, args.width, operation, parallel="serial")),
+          ("serial", kernel(compiler, args.width, operation, serial=True)),
           ("static", kernel(compiler, args.width, operation)),
           ("dynamic", kernel(compiler, args.width, operation, schedule="dynamic")),
         ]
-        if operation == "multigrid":
-          variants += [
-            (mode, kernel(compiler, args.width, operation, mode=mode))
-            for mode in ("individual", "adjacent", "template")
-          ]
         prepared[operation] = variants
         shape = (max(args.rows), args.width)
         meta = (

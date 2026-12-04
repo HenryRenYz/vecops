@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 """CPU C++ type spelling and target representation capabilities."""
 
+from .... import _dtype as DT
+
+
 CPP_TYPES = {
-  "float16": "vecops::float16_t",
-  "bfloat16": "vecops::bfloat16_t",
-  "float32": "float",
-  "float64": "double",
-  "bool": "bool",
-  **{f"{sign}int{bits}": f"std::{sign}int{bits}_t" for sign in ("", "u") for bits in (8, 16, 32, 64)},
+  DT.float16: "vecops::float16_t",
+  DT.bfloat16: "vecops::bfloat16_t",
+  DT.float32: "float",
+  DT.float64: "double",
+  DT.bool_: "bool",
+  **{dtype: f"std::{dtype.name}_t" for dtype in DT.DTYPE_CONSTANTS.values() if dtype.is_integer},
 }

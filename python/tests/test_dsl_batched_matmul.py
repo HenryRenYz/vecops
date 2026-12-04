@@ -11,70 +11,15 @@ from vecops.language._debug.interpreter import Interpreter
 from vecops.language._library.batched_matmul import batched_matmul
 
 
-@pytest.mark.parametrize("read_output", [False, True])
-def test_captured_batch_result_eliminates_redundant_output_store(read_output):
-  from vecops.language._compiler.frontend.parser import lower
-  from vecops.language._compiler.passes.kernel.matmul import fuse_dot_epilogue
-  from vecops.language._compiler import ir as I
-
-  @T.template
-  def kernel(A: T.Tensor((2, 3, 7), dtype="float32"), B: T.Tensor((7, 5), dtype="float32"),
-             C: T.Tensor((2, 3, 5), dtype="float32", access="output")):
-    value = T.library.batched_matmul((A, B), C, strategy="rows", implementation="vector")
-    if read_output:
-      T.store(C, value * 2 + T.load(C))
-    else:
-      T.store(C, value * 2 + 1)
-
-  ir = lower(kernel.ir)
-  before = [s for s in ir.body.statements if isinstance(s, I.Store) and s.destination.storage == "C"]
-  fuse_dot_epilogue(ir, None)
-  after = [s for s in ir.body.statements if isinstance(s, I.Store) and s.destination.storage == "C"]
-  assert len(before) == 2
-  assert len(after) == (2 if read_output else 1)
-
-
-def test_external_captured_load_keeps_first_output_store():
-  from vecops.language._compiler.passes.kernel.matmul import fuse_dot_epilogue
-
-  @T.template
-  def kernel(B: T.Tensor((2, 3, 5), dtype="float32"),
-             C: T.Tensor((2, 3, 5), dtype="float32", access="output")):
-    value = T.load(B)
-    T.store(C, value)
-    T.store(C, value * 2 + 1)
-
-  ir = lower(kernel.ir)
-  fuse_dot_epilogue(ir, None)
-  # External B can alias C at runtime. Only private/workspace captured loads
-  # carry the disjoint storage promise used by the batched optimization.
-  assert len([s for s in ir.body.statements if isinstance(s, I.Store)]) == 2
-
-
-def test_fresh_external_epilogue_read_keeps_batch_output_store():
-  from vecops.language._compiler.passes.kernel.matmul import fuse_dot_epilogue
-
-  @T.template
-  def kernel(A: T.Tensor((2, 3, 7), dtype="float32"), B: T.Tensor((7, 5), dtype="float32"),
-             Bias: T.Tensor((2, 3, 5), dtype="float32"),
-             C: T.Tensor((2, 3, 5), dtype="float32", access="output")):
-    value = T.library.batched_matmul((A, B), C, strategy="rows", implementation="vector")
-    T.store(C, value + T.load(Bias))
-
-  ir = lower(kernel.ir)
-  fuse_dot_epilogue(ir, None)
-  # Bias can alias C, so this fresh read observes the helper's output write.
-  assert len([s for s in ir.body.statements if isinstance(s, I.Store) and s.destination.storage == "C"]) == 2
-
-
-def test_batch_fresh_alias_epilogue_observes_helper_store(tmp_path):
+def test_batch_fresh_alias_epilogue_observes_explicit_store(tmp_path):
   from dsl_test_utils import make_compiler
 
   @T.template
-  def kernel(A: T.Tensor((2, 3, 4), dtype="float32"), B: T.Tensor((4, 5), dtype="float32"),
-             Bias: T.Tensor((2, 3, 5), dtype="float32"),
-             C: T.Tensor((2, 3, 5), dtype="float32", access="output")):
-    value = T.library.batched_matmul((A, B), C, strategy="rows", implementation="vector")
+  def kernel(A: T.Tensor((2, 3, 4), dtype=T.float32), B: T.Tensor((4, 5), dtype=T.float32),
+             Bias: T.Tensor((2, 3, 5), dtype=T.float32),
+             C: T.Tensor((2, 3, 5), dtype=T.float32, access="output")):
+    value = T.library.batched_matmul(A, B, strategy="rows", implementation="vector", batch_size=C.shape[0])
+    T.store(C, value)
     T.store(C, value + T.load(Bias))
 
   compiled = T.compile(kernel, compiler=make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"))
@@ -91,14 +36,14 @@ def test_batch_fresh_alias_epilogue_observes_helper_store(tmp_path):
 def template(shape_a, shape_b, shape_c, strategy, hints, seed=True, return_ir=False):
   @T.template
   def kernel(
-    A: T.Tensor(shape_a, tuple(T.dynamic() for _ in shape_a), "float32"),
-    B: T.Tensor(shape_b, tuple(T.dynamic() for _ in shape_b), "float32"),
-    Prior: T.Tensor((1, 1, shape_c[2]), dtype="float32"),
-    C: T.Tensor(shape_c, tuple(T.dynamic() for _ in shape_c), "float32", access="output"),
+    A: T.Tensor(shape_a, tuple(T.dynamic() for _ in shape_a), T.float32),
+    B: T.Tensor(shape_b, tuple(T.dynamic() for _ in shape_b), T.float32),
+    Prior: T.Tensor((1, 1, shape_c[2]), dtype=T.float32),
+    C: T.Tensor(shape_c, tuple(T.dynamic() for _ in shape_c), T.float32, access="output"),
   ):
     result = batched_matmul(
-      (T.load(A) * 2 + 1, T.load(B) - 1),
-      C,
+      T.load(A) * 2 + 1,
+      T.load(B) - 1,
       acc=T.load(Prior) if seed else None,
       strategy=strategy,
       raw_inputs=(A, B) if hints else None,
@@ -106,6 +51,7 @@ def template(shape_a, shape_b, shape_c, strategy, hints, seed=True, return_ir=Fa
       BM=2,
       BN=3,
       BK=4,
+      batch_size=C.shape[0],
     )
     T.store(C, T.max(result * 2 - 1, 0))
 
@@ -214,101 +160,25 @@ def test_batch_empty_domains_and_zero_k(batch, m, n, k, strategy, seed):
   np.testing.assert_array_equal(output, expected)
 
 
-def workspace_template(overlap):
-  read_workspace = overlap == "producer"
-
-  @T.template
-  def kernel(
-    A: T.Tensor((4, 3, 3), dtype="float32"),
-    B: T.Tensor((3, 3), dtype="float32"),
-    Prior: T.Tensor((1, 1, 3), dtype="float32"),
-    Scratch: T.Tensor((4, 3, 3), dtype="float32", access="output"),
-    C: T.Tensor((4, 3, 3), dtype="float32", access="output"),
-  ):
-    result = T.library.batched_matmul(
-      (T.load(A) * 2 + T.load(Scratch) if read_workspace else T.load(A), B),
-      C,
-      acc=T.load(Prior),
-      workspace=Scratch,
-      raw_inputs=(A, B),
-    )
-    T.store(C, result + 1)
-
-  return lower(kernel.ir)
-
-
-@pytest.mark.parametrize("overlap", [None, "A", "B", "C", "Prior", "producer"])
-def test_explicit_workspace_reuse_checks_all_read_dependencies_before_writes(overlap):
-  a = np.arange(36, dtype=np.float32).reshape(4, 3, 3) % 5
-  b = np.arange(9, dtype=np.float32).reshape(3, 3) % 3
-  prior = np.arange(3, dtype=np.float32).reshape(1, 1, 3)
-  scratch = np.full((4, 3, 3), -111, np.float32)
-  c = np.full_like(scratch, -222)
-  if overlap == "A":
-    scratch = a
-  elif overlap == "B":
-    b = scratch[0]
-  elif overlap == "C":
-    c = scratch
-  elif overlap == "Prior":
-    prior = scratch[:1, :1]
-  before_scratch, before_c = scratch.copy(), c.copy()
-  program = workspace_template(overlap)
-  runner = BatchInterpreter(program, {"A": a, "B": b, "Prior": prior, "Scratch": scratch, "C": c})
-  if overlap is not None:
-    with pytest.raises(AssertionError, match="workspace overlaps"):
-      runner.block(program.body)
-    np.testing.assert_array_equal(scratch, before_scratch)
-    np.testing.assert_array_equal(c, before_c)
-  else:
-    runner.block(program.body)
-    np.testing.assert_array_equal(c, a @ b + prior + 1)
-    np.testing.assert_array_equal(scratch, a @ b + prior)
-    # Reuse the same capacity with changed payload, proving there is no
-    # implicit packed-content cache keyed only on shapes or pointers.
-    a[:] = a + 2
-    BatchInterpreter(program, {"A": a, "B": b, "Prior": prior, "Scratch": scratch, "C": c}).block(program.body)
-    np.testing.assert_array_equal(c, a @ b + prior + 1)
-
-
-def test_public_batch_workspace_uses_existing_runtime_workspace_authority():
-  from vecops.language._compiler.backends.cpu.backend import CPUBackend
-
-  @T.template
-  def kernel(
-    A: T.Tensor((4, 3, 7), dtype="float32"),
-    B: T.Tensor((7, 5), dtype="float32"),
-    C: T.Tensor((4, 3, 5), dtype="float32", access="output"),
-  ):
-    scratch = T.workspace(C.shape, dtype="float32")
-    for repeat in T.serial(2):
-      T.library.batched_matmul((A, B), C, raw_inputs=(A, B), workspace=scratch, implementation="vector")
-
-  source = CPUBackend().lower(kernel.ir, (), target="AVX512").source
-  assert "vecops::execution::WorkspaceContext& dsl_workspace" in source
-  assert "dsl_workspace.tensor<float>" in source
-
-
-def test_native_public_batch_workspace_folds_and_replays_changed_payload(tmp_path):
+def test_native_batch_fold_recomputes_changed_payload(tmp_path):
   from dsl_test_utils import make_compiler
 
   batch, m, n, k = (T.dynamic(lower=0) for _ in range(4))
 
   @T.template
   def kernel(
-    A: T.Tensor((batch, m, k), (T.dynamic(), T.dynamic(), T.dynamic()), "float32"),
-    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), "float32"),
-    Prior: T.Tensor((1, 1, n), (T.dynamic(), T.dynamic(), T.dynamic()), "float32"),
-    C: T.Tensor((batch, m, n), (T.dynamic(), T.dynamic(), T.dynamic()), "float32", access="output"),
+    A: T.Tensor((batch, m, k), (T.dynamic(), T.dynamic(), T.dynamic()), T.float32),
+    B: T.Tensor((k, n), (T.dynamic(), T.dynamic()), T.float32),
+    Prior: T.Tensor((1, 1, n), (T.dynamic(), T.dynamic(), T.dynamic()), T.float32),
+    C: T.Tensor((batch, m, n), (T.dynamic(), T.dynamic(), T.dynamic()), T.float32, access="output"),
   ):
-    scratch = T.workspace(C.shape, dtype="float32")
     value = T.library.batched_matmul(
-      (T.load(A) * 2 + 1, T.load(B) - 1),
-      C,
+      T.load(A) * 2 + 1,
+      T.load(B) - 1,
       acc=T.load(Prior),
       raw_inputs=(A, B),
-      workspace=scratch,
       implementation="vector",
+      batch_size=C.shape[0],
     )
     T.store(C, T.max(value * 2 - 1, 0))
 
@@ -355,18 +225,19 @@ def parallel_template(shared="B", *, packed=False, native=False):
 
   @T.template
   def kernel(
-    A: T.Tensor(shape_a, tuple(T.dynamic() for _ in shape_a), "float32"),
-    B: T.Tensor(shape_b, tuple(T.dynamic() for _ in shape_b), "float32"),
-    Prior: T.Tensor((1, 1, n), (T.dynamic(), T.dynamic(), T.dynamic()), "float32"),
-    C: T.Tensor((batch, m, n), (T.dynamic(), T.dynamic(), T.dynamic()), "float32", access="output"),
+    A: T.Tensor(shape_a, tuple(T.dynamic() for _ in shape_a), T.float32),
+    B: T.Tensor(shape_b, tuple(T.dynamic() for _ in shape_b), T.float32),
+    Prior: T.Tensor((1, 1, n), (T.dynamic(), T.dynamic(), T.dynamic()), T.float32),
+    C: T.Tensor((batch, m, n), (T.dynamic(), T.dynamic(), T.dynamic()), T.float32, access="output"),
   ):
     value = T.library.batched_matmul(
-      (T.load(A) * 2 + 1, T.load(B) - 1),
-      C,
+      T.load(A) * 2 + 1,
+      T.load(B) - 1,
       acc=T.load(Prior),
-      parallel="require",
+      strategy="grid",
       shared_packing=packed,
       implementation="vector",
+      batch_size=C.shape[0],
     )
     T.store(C, value * 2 + 1)
 
@@ -375,7 +246,7 @@ def parallel_template(shared="B", *, packed=False, native=False):
 
 @pytest.mark.parametrize("shared", ["A", "B"])
 @pytest.mark.parametrize("packed", [False, True])
-def test_explicit_parallel_grid_and_shared_pack_have_proven_ownership(shared, packed):
+def test_grid_strategy_keeps_shared_pack_outside_the_launch(shared, packed):
   from vecops.language._compiler.backends.cpu.backend import CPUBackend
   from vecops.language._compiler.ir.traversal import nodes
 
@@ -386,8 +257,7 @@ def test_explicit_parallel_grid_and_shared_pack_have_proven_ownership(shared, pa
   assert len(packs) == int(packed)
   assert all(s.destination.side == shared for s in packs)
   source = CPUBackend().lower(kernel.ir, (), target="AVX512").source
-  assert "verified grid ownership" in source
-  assert "grid_lanes" in source
+  assert "vecops::execution::grid_lanes" in source
 
 
 def test_native_explicit_parallel_batch_uses_two_and_four_workers_and_shared_pack(tmp_path):

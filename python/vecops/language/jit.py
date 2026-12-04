@@ -107,6 +107,7 @@ def jit(
             pipeline=pipeline,
             pass_options=selected_options,
             debug=debug,
+            _declare=True,
           )
         elif callable(result):
           from ._debug.report import attach_composite

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import vecops.language as T
+from dsl_test_utils import matrix_test_target
 from dsl_state_consumer_utils import assert_closed_store_consumers, state_consumers
 from dsl_test_utils import cpp_compile_command, make_compiler, x86_target_available_for_test
 from vecops.language._compiler import ir as I
@@ -26,8 +27,8 @@ class ProjectionEmitter(StateEmitter):
   def __init__(self, bits=512):
     self.environment = SimpleNamespace(codegen_target=SimpleNamespace(architecture="x86", vector_bits=bits))
     self.hardware_scope = None
-    shape = (I.Expr(I.ScalarType("int64"), "raw", data="extent"),)
-    self.state = I.TileState("saved", I.TileType("uint8", shape))
+    shape = (I.Expr(I.ScalarType(T.int64), "raw", data="extent"),)
+    self.state = I.TileState("saved", I.TileType(T.uint8, shape))
     self.value = I.Expr(self.state.type, "state_ref", data=self.state)
     self.plan = StatePlan(self.state, state_view(self.state), (StatePiece((0,), 0, scalable=True, power=0),))
     self.prepared = SimpleNamespace(states={"saved": self.plan})
@@ -177,22 +178,22 @@ def packing_template():
 
   @T.template
   def kernel(
-    A: T.Tensor((64, 32), (1, 64), dtype="uint8"),
-    O: T.Tensor((P,), dtype="int8", access="output"),
-    D: T.Tensor((DS,), dtype="int32", access="output"),
+    A: T.Tensor((64, 32), (1, 64), dtype=T.uint8),
+    O: T.Tensor((P,), dtype=T.int8, access="output"),
+    D: T.Tensor((DS,), dtype=T.int32, access="output"),
   ):
     assert D.shape[0] == A.shape[1]
-    native = T.cast(T.load(A), "int8")
-    T.pack(native, O, side="B", format="amx", dtype="int8")
-    sums = T.reduce_add(T.bitcast(T.cast(native, "int32"), "uint32"), axis=0)
-    T.store(D, T.bitcast(T.cast(0, "uint32") - sums * T.cast(3, "uint32"), "int32"))
+    native = T.cast(T.load(A), T.int8)
+    T.pack(native, O, side="B", format="amx", dtype=T.int8)
+    sums = T.reduce_add(T.bitcast(T.cast(native, T.int32), T.uint32), axis=0)
+    T.store(D, T.bitcast(T.cast(0, T.uint32) - sums * T.cast(3, T.uint32), T.int32))
 
   return kernel
 
 
 def test_public_packing_and_compensation_reaches_runtime_wide_prefix():
   with state_consumers() as records:
-    artifact = CPUBackend().lower(packing_template().ir, (), target="AVX512")
+    artifact = CPUBackend().lower(packing_template().ir, (), target=matrix_test_target("AVX512"))
   assert_closed_store_consumers(artifact.backend_ir, artifact.source, records, resized=True)
 
 

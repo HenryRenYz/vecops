@@ -48,7 +48,7 @@ def blocked_template(dtype="float32", *, packing="none", seed=True):
     D: T.Tensor((1, n), dtype=acc_dtype),
     C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), acc_dtype, access="output"),
   ):
-    value = T.library.matmul((A, B), C, acc=T.load(D) if seed else None, BM=8, BN=16, BK=7, packing=packing)
+    value = T.matmul(A, B, acc=T.load(D) if seed else None, BM=8, BN=16, BK=7, packing=packing)
     T.store(C, T.max(value, 0))
 
   return kernel
@@ -125,8 +125,8 @@ def test_native_source_packing_uses_saturating_scalar_conversion(tmp_path):
   from dsl_test_utils import make_compiler
 
   @T.template
-  def kernel(A: T.Tensor((3, 5), dtype="float32"), C: T.Tensor((3, 5), dtype="int8", access="output")):
-    packed = T.pack(T.cast(T.load(A), "int8"), side="A", format="auto")
+  def kernel(A: T.Tensor((3, 5), dtype=T.float32), C: T.Tensor((3, 5), dtype=T.int8, access="output")):
+    packed = T.pack(T.cast(T.load(A), T.int8), side="A", format="auto")
     T.store(C, packed)
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")

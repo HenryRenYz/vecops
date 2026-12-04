@@ -103,7 +103,7 @@ def declaration(case, width):
       if Kind == "invariant-metadata":
         for row in T.serial(N, unroll=1):
           metadata = N * 3 + Width
-          T.store(C[row, :], T.load(A[row, :]) + T.cast(metadata, "float32"))
+          T.store(C[row, :], T.load(A[row, :]) + T.cast(metadata, T.float32))
           T.store(D[row, :], T.load(A[row, :]) * 2)
       elif Kind == "invariant-branch":
         for row in T.serial(N, unroll=1):
@@ -115,11 +115,11 @@ def declaration(case, width):
             T.store(D[row, :], T.load(A[row, :]) * 3)
       elif Kind == "scratch-lifetimes":
         for row in T.serial(N, unroll=1):
-          first = T.alloc((Width,), dtype="float32")
+          first = T.alloc((Width,), dtype=T.float32)
           T.store(first, T.load(A[row, :]) + 1)
           T.store(C[row, :], T.load(first) * 2)
         for row in T.serial(N, unroll=1):
-          second = T.alloc((Width,), dtype="float32")
+          second = T.alloc((Width,), dtype=T.float32)
           T.store(second, T.load(A[row, :]) - 1)
           T.store(D[row, :], T.load(second) * 3)
       elif Kind == "reshape-suffix":
@@ -131,8 +131,8 @@ def declaration(case, width):
       elif Kind == "dead-store":
         for row in T.serial(N, unroll=1):
           original = T.load(A[row, :])
-          temporary = T.alloc((Width,), dtype="float32")
-          T.store(temporary, T.zeros((Width,), dtype="float32"))
+          temporary = T.alloc((Width,), dtype=T.float32)
+          T.store(temporary, T.zeros((Width,), dtype=T.float32))
           T.store(temporary, original + 1)
           T.store(C[row, :], T.load(temporary) * 2)
           T.store(D[row, :], T.load(A[row, :]) * 3)

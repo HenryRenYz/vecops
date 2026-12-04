@@ -11,11 +11,13 @@ from vecops.language._compiler.backends.cpu.planning import PreparedKernel
 from vecops.language._compiler.backends.cpu.storage import plan_storage
 from vecops.language._compiler.ir.vector import VectorKernel
 from vecops.language._compiler.backends.cpu.verification import verify_prepared
+from vecops.language._compiler.environment import freeze
 from vecops.language._compiler.passes.manager import PassContext
+from vecops.language._compiler.pipeline import cpu_vector_pipeline
 
 
 def storage(name, width=17, dtype="float32", *, owned=True):
-  return I.View(name, dtype, (I.literal(width),), (I.literal(1),), I.literal(0), owned=owned)
+  return I.View(name, T.DType(dtype), (I.literal(width),), (I.literal(1),), I.literal(0), owned=owned)
 
 
 def read(view):
@@ -24,7 +26,8 @@ def read(view):
 
 def prepared(body):
   kernel = I.KernelIR(I.Block(body), {}, {})
-  return PreparedKernel(VectorKernel(kernel), {}, {}, {}, {}, {})
+  manager = cpu_vector_pipeline(options={"_compiler_environment": freeze({})})
+  return PreparedKernel(VectorKernel(kernel, manager=manager), {}, {}, {}, {}, {})
 
 
 def test_nonoverlapping_compatible_buffers_share_capacity_without_rewriting_views():
@@ -59,10 +62,11 @@ def test_incompatible_owners_and_types_never_share_slots(kind):
   if kind == "worker":
     body = [I.Grid(("program",), (I.literal(4),), I.Block(body))]
   elif kind == "branch":
-    flag = I.Expr(I.ScalarType("bool"), "raw", data="flag")
+    flag = I.Expr(I.ScalarType(T.bool_), "raw", data="flag")
     body = [I.If(flag, I.Block(body[:2]), I.Block()), *body[2:]]
   result = plan_storage(prepared(body), PassContext("cpu-memory", {"cpu_scratch_reuse": kind != "disabled"}))
-  assert result.storage.slots.get("first", "first") != result.storage.slots.get("second", "second")
+  same_slot = result.storage.slots.get("first", "first") == result.storage.slots.get("second", "second")
+  assert same_slot == (kind == "worker")
 
 
 def template(width):
@@ -71,17 +75,17 @@ def template(width):
 
   @T.template
   def program(
-    A: T.Tensor((N, width), (S0, S1), "float32"),
-    C: T.Tensor((N, width), dtype="float32", access="output"),
-    D: T.Tensor((N, width), dtype="float32", access="output"),
+    A: T.Tensor((N, width), (S0, S1), T.float32),
+    C: T.Tensor((N, width), dtype=T.float32, access="output"),
+    D: T.Tensor((N, width), dtype=T.float32, access="output"),
   ):
     for row in T.serial(N, unroll=1):
-      first = T.alloc((width,), dtype="float32")
+      first = T.alloc((width,), dtype=T.float32)
       T.store(first, T.load(A[row, :]) + 1)
       T.store(C[row, :], T.load(first) * 2)
     T.compiler_fence()
     for row in T.serial(N, unroll=1):
-      second = T.alloc((width,), dtype="float32")
+      second = T.alloc((width,), dtype=T.float32)
       T.store(second, T.load(A[row, :]) - 1)
       T.store(D[row, :], T.load(second) * 3)
 
@@ -89,6 +93,8 @@ def template(width):
 
 
 def test_native_scratch_reuse_and_independent_historical_reads(tmp_path):
+  from vecops.workspace_observer import drain, drain_memory, tracking
+
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   for reuse in (False, True):
     compiled = T.compile(
@@ -106,5 +112,10 @@ def test_native_scratch_reuse_and_independent_historical_reads(tmp_path):
       compiled(a, c, d)
       np.testing.assert_array_equal(c, (a + 1) * 2)
       np.testing.assert_array_equal(d, (a - 1) * 3)
-    profile = compiled.profile(a, c, d, warmup=0, repeat=1, memory=True, mode="native")
-    assert profile.memory_summary["instrumented_peak_bytes"] == 17 * 4 * (1 if reuse else 2)
+    with tracking():
+      drain()
+      drain_memory()
+      compiled(a, c, d)
+      events = [event for event in drain() if event["site"] in slots.values()]
+      assert sum(event["bytes"] for event in events) == 17 * 4 * (1 if reuse else 2)
+      assert not drain_memory()

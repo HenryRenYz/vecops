@@ -47,8 +47,8 @@ def test_raw_za_packing_keeps_checks_outside_owner_and_only_named_words(dtype, s
 
 def test_transformed_pack_does_not_claim_raw_za_bitwise_route():
   @T.template
-  def kernel(X: T.Tensor((19, 17), dtype="float32"), P: T.Tensor((4096,), dtype="bfloat16", access="output")):
-    T.pack(T.load(X) + 1, P, dtype="bfloat16", format="sme")
+  def kernel(X: T.Tensor((19, 17), dtype=T.float32), P: T.Tensor((4096,), dtype=T.bfloat16, access="output")):
+    T.pack(T.load(X) + 1, P, dtype=T.bfloat16, format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   assert "raw K-contiguous SME ZA packing" not in source

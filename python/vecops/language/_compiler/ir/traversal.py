@@ -90,43 +90,64 @@ def values(block):
       yield from values(I.Block([*statement.assignments, *statement.stores]))
     if isinstance(statement, I.ElementwiseGroup):
       yield from values(I.Block(list(statement.stores)))
-    for name in ("value", "condition", "mask", "indices"):
+    for name in ("value", "condition", "mask"):
       value = getattr(statement, name, None)
       if isinstance(value, I.Expr):
         yield value
+    if isinstance(statement, I.IndexedStore):
+      yield from statement.indices
     for child in children(statement):
       yield from values(child)
 
 
-def rewrite_expressions(ir, rewrite, *, with_original=False):
+def map_expression_arguments(value, visit):
+  """Rewrite argument edges while retaining the identity of an unchanged read."""
+  args = tuple(visit(argument) for argument in value.args)
+  # Structural equality would discard replacements between equal-valued DAG
+  # nodes, such as a CSE substitution or a different lexical memory capture.
+  return value if all(a is b for a, b in zip(args, value.args)) else replace(value, args=args)
+
+
+def rewrite_expressions(ir, rewrite, *, with_original=False, rewrite_owned=None):
   """Rewrite the shared DAG, optionally exposing its pre-rewrite identity.
 
   ``with_original`` calls ``rewrite(changed, original)``. Identity-sensitive
   passes can then distinguish lexical captures even when rewriting an argument
   has already cloned the current expression. The default callback contract is
   unchanged; all references to one original still share the memoized result.
+  An owned-node rewrite also visits expression-owned descriptors, including
+  storage shape, layout and backing provenance.
   """
   memo = {}
 
   def visit(value):
     if isinstance(value, I.Expr):
       if id(value) not in memo:
-        args = tuple(visit(a) for a in value.args)
-        # CSE substitutes identity even when dataclass values compare equal.
-        # Structural equality here would silently discard the shared DAG edge.
-        same_arguments = all(a is b for a, b in zip(args, value.args))
-        changed = value if same_arguments else replace(value, args=args)
+        changed = map_expression_arguments(value, visit)
+        if rewrite_owned is not None:
+          data = visit(changed.data)
+          if data is not changed.data:
+            changed = replace(changed, data=data)
         memo[id(value)] = rewrite(changed, value) if with_original else rewrite(changed)
       return memo[id(value)]
     if isinstance(value, tuple):
       changed = tuple(visit(v) for v in value)
       return value if all(a is b for a, b in zip(value, changed)) else changed
     if isinstance(value, I.Block):
+      if rewrite_owned is not None and id(value) in memo:
+        return memo[id(value)]
+      if rewrite_owned is not None:
+        memo[id(value)] = value
       value.statements = [visit(s) for s in value.statements]
       return value
     if is_dataclass(value) and isinstance(value, I.Node):
+      if rewrite_owned is not None and id(value) in memo:
+        return memo[id(value)]
       changed = {f.name: visit(getattr(value, f.name)) for f in fields(value)}
-      return value if all(item is getattr(value, name) for name, item in changed.items()) else replace(value, **changed)
+      result = value if all(item is getattr(value, name) for name, item in changed.items()) else replace(value, **changed)
+      if rewrite_owned is not None:
+        result = memo[id(value)] = rewrite_owned(result)
+      return result
     return value
 
   visit(ir.body)

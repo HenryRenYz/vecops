@@ -26,7 +26,7 @@ def test_automatic_bfloat16_output_from_string_annotation(tmp_path, strides):
       A: T.Tensor((2, 37), dtype="bfloat16"),
       C: T.Tensor((2, 37), strides, dtype="bfloat16"),
     ):
-      T.store(C, T.load(A, dtype="float32") + 1)
+      T.store(C, T.load(A, dtype=T.float32) + 1)
 
     return kernel
 
@@ -94,7 +94,7 @@ def test_numpy_bfloat16_extension_automatic_output(tmp_path):
   def factory(dtype):
     @T.template
     def kernel(A: T.Tensor((37,), dtype=dtype), C: T.Tensor((37,), (2,), dtype=dtype)):
-      T.store(C, T.load(A, dtype="float32") + 1)
+      T.store(C, T.load(A, dtype=T.float32) + 1)
 
     return kernel
 
@@ -111,7 +111,7 @@ def test_numpy_bfloat16_extension_automatic_output(tmp_path):
 def test_debug_metadata_unwraps_captured_dtype(name):
   from vecops._dtype import dtype_itemsize
 
-  dtype = T.DType(name, name="dtype")
+  dtype = T.DType(name)
 
   @T.template
   def kernel(A: T.Tensor((5,), dtype=dtype), C: T.Tensor((5,), (2,), dtype=dtype)):

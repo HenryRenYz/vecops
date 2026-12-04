@@ -18,7 +18,7 @@ _BUILTIN_MODULES = (
   "passes.kernel.regions",
   "passes.kernel.transforms",
   "passes.kernel.layout",
-  "passes.kernel.matmul",
+  "backends.cpu.matrix_orientation",
   "passes.kernel.iteration",
   "passes.kernel.indexed",
   "passes.kernel.consumers",
@@ -34,7 +34,6 @@ _BUILTIN_MODULES = (
   "backends.cpu.passes",
   "backends.cpu.transpose",
   "backends.cpu.grid_pass",
-  "backends.cpu.workspace",
   "backends.cpu.state",
   "backends.cpu.register_layout",
   "backends.cpu.registers",
@@ -97,6 +96,10 @@ def kernel_pipeline(pipeline=None, *, options=None, _registry_snapshot=None):
       if spec.name == "expression-cse":
         sequence.append(cleanup("normalize-cleanup"))
       elif spec.name == "cpu-expand-layout-recipes":
+        # Recipes can introduce checked lane accesses after source normalization.
+        # Apply the same proof before vector lowering consumes their geometry.
+        if any(item.name == "normalize-simd-access" for item in registry):
+          sequence.append("normalize-simd-access")
         sequence.extend(
           (
             cleanup("recipe-cleanup"),

@@ -25,10 +25,10 @@ def template(packing, *, dynamic=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="float32"),
-    B: T.Tensor((k, n), dtype="float32"),
-    D: T.Tensor((1, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), dtype=T.float32),
+    B: T.Tensor((k, n), dtype=T.float32),
+    D: T.Tensor((1, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     a = T.load(A) * 0.5 - 1
     b = T.load(B) * 0.25 + 1
@@ -121,12 +121,12 @@ def packed_template(*, configured=False, packing="auto", sme=False):
 
   @T.template
   def kernel(
-    AP: T.Tensor((4096,), dtype="float32"),
-    BP: T.Tensor((4096,), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    AP: T.Tensor((4096,), dtype=T.float32),
+    BP: T.Tensor((4096,), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    a = T.packed(AP, (m, k), side="A", format="sme")
-    b = T.packed(BP, (k, n), side="B", format="sme")
+    a = T.packed_view(AP, (m, k), side="A", format="sme")
+    b = T.packed_view(BP, (k, n), side="B", format="sme")
     blocked_matrix(
       (a, b), C, leaf, packed_a=AP, packed_b=BP, BM=4 if configured else None, packing=packing, pack_raw_inputs=sme
     )

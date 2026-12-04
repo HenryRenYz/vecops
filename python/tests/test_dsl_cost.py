@@ -39,8 +39,8 @@ from vecops.language._compiler.pipeline import kernel_pipeline
 
 def input_value(dtype="float32", memory_dtype=None):
   shape = (I.literal(257),)
-  view = I.View("A", memory_dtype or dtype, shape, (I.literal(1),), I.literal(0))
-  return I.Expr(I.TileType(dtype, shape), "load", data=view)
+  view = I.View("A", T.DType(memory_dtype or dtype), shape, (I.literal(1),), I.literal(0))
+  return I.Expr(I.TileType(T.DType(dtype), shape), "load", data=view)
 
 
 def chain(count):
@@ -69,7 +69,7 @@ def test_shared_dag_roots_conversion_and_boundaries():
   assert cost.compute_cycles == 2 and cost.memory_cycles == 1
   assert estimate(y, model, boundaries=(id(shared),)).compute_cycles == 1
   assert estimate(input_value(memory_dtype="bfloat16"), model).compute_cycles == 1
-  reduction = I.Expr(I.ScalarType("float32"), "reduce_add", (chain(10),), 2)
+  reduction = I.Expr(I.ScalarType(T.float32), "reduce_add", (chain(10),), 2)
   assert estimate(I.binary("add", y, reduction), model).compute_cycles == 3
 
 
@@ -120,7 +120,7 @@ def test_explicit_cross_target_never_probes_local_machine(monkeypatch):
   sve = freeze({"cpu_cost_target": "SVE"})
   assert sve.target.architecture == "arm" and sve.target.isa == "sve"
   assert [p.name for p in sve.costs.profiles] == ["default", "cpu", "sve"]
-  query = CostQuery("rcp", "math", "float32", accuracy="estimate")
+  query = CostQuery("rcp", "math", T.float32, accuracy="estimate")
   assert sve.costs.lookup(query).throughput_cycles == 1
   assert freeze({"cpu_cost_target": "AVX512"}).costs.lookup(query).throughput_cycles == 16
   unknown_cpu = freeze({"cpu_cost_target": CPUTarget("x86", "avx512", "unknown-processor", 512)})
@@ -198,9 +198,9 @@ def test_profile_changes_invalidate_decorator_cache():
 def test_long_affine_reduction_source_can_be_materialized():
   @T.template
   def kernel(
-    A: T.Tensor((257,), dtype="float32"),
-    B: T.Tensor((257,), dtype="float32", access="output"),
-    C: T.Tensor((1,), dtype="float32", access="output"),
+    A: T.Tensor((257,), dtype=T.float32),
+    B: T.Tensor((257,), dtype=T.float32, access="output"),
+    C: T.Tensor((1,), dtype=T.float32, access="output"),
   ):
     x = T.load(A)
     x = ((((x * 2 + 1) * 3 + 2) * 4 + 3) * 5 + 4) * 6 + 5
@@ -214,7 +214,7 @@ def test_long_affine_reduction_source_can_be_materialized():
 
 def test_scalar_conditional_does_not_add_both_arms():
   model = freeze().costs
-  condition = I.Expr(I.ScalarType("bool"), "raw", data="condition")
+  condition = I.Expr(I.ScalarType(T.bool_), "raw", data="condition")
   value = I.literal(2.0)
   a = I.Expr(value.type, "sqrt", (value,))
   b = I.Expr(value.type, "exp", (value,))
@@ -241,7 +241,7 @@ def test_environment_is_shared_by_all_pipeline_stages_and_threads():
     return ir
 
   @T.template
-  def kernel(A: T.Tensor((257,), dtype="float32"), C: T.Tensor((257,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((257,), dtype=T.float32), C: T.Tensor((257,), dtype=T.float32, access="output")):
     T.store(C, T.exp(T.load(A)))
 
   try:
@@ -265,12 +265,12 @@ def test_chunk_policy_uses_whole_region_and_live_value_budget():
   from vecops.language._compiler.pipeline import cpu_vector_pipeline
 
   value = chain(10)
-  region = lower_region(value.type.shape, "float32", (value,), manager=cpu_vector_pipeline())
+  region = lower_region(value.type.shape, T.float32, (value,), manager=cpu_vector_pipeline())
   assert region.base_power == 1
   assert region.cost.compute_cycles == 20  # two physical words
   x = input_value()
   roots = tuple(I.binary("add", x, I.literal(index)) for index in range(10))
-  wide = lower_region(x.type.shape, "float32", roots, manager=cpu_vector_pipeline())
+  wide = lower_region(x.type.shape, T.float32, roots, manager=cpu_vector_pipeline())
   assert wide.base_power == 0  # independent outputs exceed the wider live budget
   assert wide.cost.live_vectors >= 10
 
@@ -283,8 +283,8 @@ def test_chunk_policy_recognizes_an_unfolded_constant_grouped_extent():
   environment = freeze(target="AVX512")
   context = PassContext("vector", {"backend": "cpu", "_compiler_environment": environment})
   for length in (32, 256):
-    extent = I.Expr(I.ScalarType("int64"), "ceildiv", (I.literal(length * 2), I.literal(2)))
-    region = VectorRegion((extent,), "float32", 2, (), [], ())
+    extent = I.Expr(I.ScalarType(T.int64), "ceildiv", (I.literal(length * 2), I.literal(2)))
+    region = VectorRegion((extent,), T.float32, 2, (), [], ())
     region.initializations = (I.literal(0.0),)
     choose_vector_chunk(region, context)
     assert region.base_power == (0 if length == 32 else 1)
@@ -306,7 +306,7 @@ def test_registry_changes_during_a_pass_do_not_change_its_ir_contract():
     return ir
 
   @T.template
-  def kernel(A: T.Tensor((17,), dtype="float32"), C: T.Tensor((17,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((17,), dtype=T.float32), C: T.Tensor((17,), dtype=T.float32, access="output")):
     T.store(C, T.load(A) + 1)
 
   try:

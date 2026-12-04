@@ -36,22 +36,22 @@ def controlled_template(inputs=3, dtype="float16", *, width=129, mode="plain", u
     D: T.Tensor((width,), dtype=dtype),
     C: T.Tensor((3, width), (T.dynamic(), inner_output), dtype, access="output"),
   ):
-    x = T.load(A, dtype="float32")
+    x = T.load(A, dtype=T.float32)
     if mode == "historical":
       T.store(A, 42)
     if mode == "rounding":
-      x = T.cast(T.cast(x, dtype="float16"), dtype="float32")
+      x = T.cast(T.cast(x, dtype=T.float16), dtype=T.float32)
     y = (x - 0.25) * 0.5
     if inputs >= 2:
-      g = T.load(G, dtype="float32")
+      g = T.load(G, dtype=T.float32)
       y = y * g
     if inputs >= 3:
       if mode == "repeated":
         y = y + g
       else:
-        y = y + T.load(B, dtype="float32")
+        y = y + T.load(B, dtype=T.float32)
     if inputs >= 4:
-      y = y * T.load(D, dtype="float32")
+      y = y * T.load(D, dtype=T.float32)
     T.store(C, y)
 
   return kernel
@@ -134,7 +134,7 @@ def test_central_policy_can_conservatively_reject_a_legal_region(policy, value):
 
 
 def test_cost_rules_are_implementation_scoped_and_pointwise_costs_are_central():
-  ordinary = CostQuery("load", "memory", "float32", "float16", access="contiguous")
+  ordinary = CostQuery("load", "memory", T.float32, T.float16, access="contiguous")
   before = freeze({"cpu_cost_target": "generic"}).costs.lookup(ordinary)
   sve = freeze({"cpu_cost_target": "SVE"}).costs
   assert sve.lookup(ordinary) == before

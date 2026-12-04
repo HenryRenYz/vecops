@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Experimental AMX stream hint changes only physical B tile loads."""
+"""AMX stream hints preserve operand identity and matrix semantics."""
 
 import platform
 
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import matrix_test_target, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import children
-from vecops.language._library.amx_matmul import _tiles, streamed_dot_into
+from vecops.language._library.amx_matmul import _tiles, dot_into
 
 
 def _nodes(block):
@@ -25,9 +25,9 @@ def _nodes(block):
 def test_stream_hint_never_changes_a_or_accumulator_loads(enabled):
   @T.template
   def kernel(
-    A: T.Tensor((3, 2, 16, 32), dtype="bfloat16"),
-    B: T.Tensor((3, 2, 16, 32), dtype="bfloat16"),
-    C: T.Tensor((48, 48), dtype="float32", access="output"),
+    A: T.Tensor((3, 2, 16, 32), dtype=T.bfloat16),
+    B: T.Tensor((3, 2, 16, 32), dtype=T.bfloat16),
+    C: T.Tensor((48, 48), dtype=T.float32, access="output"),
   ):
     _tiles(A, B, C, initial=True, kr=32, stream_b=enabled)
 
@@ -43,6 +43,26 @@ def test_stream_hint_never_changes_a_or_accumulator_loads(enabled):
   assert any(call.operation == "amx.load" and call.view.storage == "C" for call in calls)
 
 
+@pytest.mark.parametrize("reduction,streamed", [(32, False), (257, True)])
+def test_resident_amx_streaming_uses_dot_geometry(reduction, streamed):
+  columns = 64
+  storage = ((reduction + 31) // 32) * 32 * columns
+
+  @T.template
+  def kernel(A: T.Tensor((64, reduction), dtype=T.bfloat16),
+             B: T.Tensor((storage,), dtype=T.bfloat16),
+             C: T.Tensor((64, columns), dtype=T.float32, access="output")):
+    rhs = T.packed_view(B, (reduction, columns), side="B", format="amx")
+    T.store(C, T.dot(A, rhs, implementation="amx"))
+
+  artifact = CPUBackend().lower(
+    kernel.ir, (2,), target=matrix_test_target("AVX512"),
+    options={"cost_profiles": ("sapphire-rapids",)},
+  )
+  assert any(isinstance(node, I.ArchitectureCall) and node.operation == "amx.stream_load"
+             for node in _nodes(artifact.kernel.body)) == streamed
+
+
 def template(dtype):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
   ad, bd, cd = ("bfloat16", "bfloat16", "float32") if dtype == "bf16" else ("uint8", "int8", "int32")
@@ -54,7 +74,7 @@ def template(dtype):
     Prior: T.Tensor((1, n), (T.dynamic(), T.dynamic()), cd),
     C: T.Tensor((m, n), (T.dynamic(), T.dynamic()), cd, access="output"),
   ):
-    streamed_dot_into((T.load(A), T.load(B)), C, acc=T.load(Prior), acc_dtype=cd)
+    dot_into((T.load(A), T.load(B)), C, acc=T.load(Prior), acc_dtype=cd, stream_b=True)
 
   return kernel
 

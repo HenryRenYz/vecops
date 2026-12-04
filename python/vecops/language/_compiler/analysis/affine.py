@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import fields, replace
 from functools import wraps
 
+from ... import _dtype as DT
 from .. import ir as I
 from .facts import type_range
 
@@ -35,10 +36,12 @@ def _query_cached(kind):
         token = _metadata_query.set(state)
       try:
         endpoints = tuple((name, pair[0], pair[1]) for name, pair in bounds.items())
-        key = (id(value), tuple((name, id(lo), id(hi)) for name, lo, hi in endpoints), options.get("_ordered", True))
+        key = (id(value), tuple((name, id(lo), id(hi)) for name, lo, hi in endpoints), tuple(sorted(options.items())))
         cache = state[kind]
         if key in cache:
           return cache[key][2]
+        if kind == "interval" and len(cache) >= 65536:
+          return None
         result = function(value, bounds, **options)
         if len(cache) < 65536:
           cache[key] = value, endpoints, result
@@ -82,7 +85,21 @@ def positive_extent(value, catalog, names=frozenset()):
     and any(positive_extent(v, catalog, names) for v in value.args)
     or value.op == "min"
     and all(positive_extent(v, catalog, names) for v in value.args)
+    or value.op == "where"
+    and all(positive_extent(v, catalog, names) for v in value.args[1:])
   )
+
+
+def nonnegative_extent(value, catalog):
+  """Prove the sign of an invariant size factor without a numeric lower bound."""
+  literal = I.constant(value)
+  if type(literal) is int:
+    return literal >= 0
+  if positive_extent(value, catalog):
+    return True
+  if value.op in {"floordiv", "ceildiv"}:
+    return nonnegative_extent(value.args[0], catalog) and positive_extent(value.args[1], catalog)
+  return False
 
 
 def expand_definitions(value, definitions, seen=frozenset()):
@@ -199,20 +216,32 @@ def _affine_contains_nonleaf(value, variables, definitions, seen, memo):
   return result
 
 
-@_query_cached("interval")
 def interval(value, bounds, *, _ordered=True):
   """Inclusive bounds in loop-invariant metadata, or None if unproved."""
+  lo = interval_endpoint(value, bounds, upper=False, _ordered=_ordered)
+  hi = interval_endpoint(value, bounds, upper=True, _ordered=_ordered)
+  return None if lo is None or hi is None else (lo, hi)
+
+
+@_query_cached("interval")
+def interval_endpoint(value, bounds, *, upper, _ordered=True):
+  """Prove one endpoint, eliminating nested induction variables in scope order."""
   value = canonical_integer(simplify_ordered(value, bounds) if _ordered else value)
+  if not bounds or not affine_contains(value, bounds, {}):
+    return value
 
-  def bound(operand, ranges):
-    return interval(operand, ranges, _ordered=_ordered)
+  def bound(operand, ranges=bounds, *, high=upper):
+    return interval_endpoint(operand, ranges, upper=high, _ordered=_ordered)
 
-  # Push monotone affine arithmetic through min/max before bounding. This
-  # retains relationships such as i + min(width, M - i) <= M; separately
-  # bounding the two operands would lose that cancellation at clipped tails.
+  # Distribute through a clip only if both operands may vary. Translating a
+  # bound by an invariant and scaling by a constant (handled below) are exact
+  # monotone transforms on an endpoint. Distributing them before taking the
+  # bound duplicates the clamp at every nested loop substitution.
   if value.op in {"add", "sub"}:
     for index, operand in enumerate(value.args):
-      if operand.op not in {"min", "max"}:
+      if (operand.op not in {"min", "max"}
+          or not affine_contains(operand, bounds, {})
+          or not affine_contains(value.args[1 - index], bounds, {})):
         continue
       operation = operand.op
       if value.op == "sub" and index == 1:
@@ -221,80 +250,64 @@ def interval(value, bounds, *, _ordered=True):
       for arm in operand.args:
         arguments = list(value.args)
         arguments[index] = arm
-        alternatives.append(bound(I.binary(value.op, *arguments), bounds))
-      if any(v is None for v in alternatives):
-        return None
-      return tuple(I.binary(operation, alternatives[0][i], alternatives[1][i]) for i in (0, 1))
-  if value.op == "mul":
-    for literal, operand in (value.args, value.args[::-1]):
-      factor = I.constant(literal)
-      if type(factor) is not int or operand.op not in {"min", "max"}:
-        continue
-      operation = operand.op if factor >= 0 else "max" if operand.op == "min" else "min"
-      alternatives = [bound(I.binary("mul", literal, arm), bounds) for arm in operand.args]
-      if any(v is None for v in alternatives):
-        return None
-      return tuple(I.binary(operation, alternatives[0][i], alternatives[1][i]) for i in (0, 1))
-  # Eliminate innermost induction variables first. Their endpoints may depend
-  # on enclosing indices; substituting all endpoints at once is not sound
-  # interval arithmetic for correlated nested domains.
-  for name in reversed(bounds):
-    linear = affine(value, {name}, {})
-    if linear is None or name not in linear[0]:
-      continue
-    coefficient = linear[0][name]
-    rest = {key: pair for key, pair in bounds.items() if key != name}
-    endpoints = bounds[name] if coefficient >= 0 else bounds[name][::-1]
-    lo = bound(I.binary("add", linear[1], I.binary("mul", I.literal(coefficient), endpoints[0])), rest)
-    hi = bound(I.binary("add", linear[1], I.binary("mul", I.literal(coefficient), endpoints[1])), rest)
-    return None if lo is None or hi is None else (lo[0], hi[1])
+        alternatives.append(bound(I.binary(value.op, *arguments)))
+      return None if any(v is None for v in alternatives) else I.binary(operation, *alternatives)
+
+  # A linear form over independent intervals needs one substitution per
+  # coefficient. Correlated endpoints must be substituted from inner to
+  # outer and only for the requested direction.
   linear = affine(value, bounds, {})
   if linear is not None:
-    coefficients, lower = linear
-    upper = lower
-    for name, factor in coefficients.items():
-      lo, hi = bounds[name]
-      if factor < 0:
-        lo, hi = hi, lo
-      lower = I.binary("add", lower, I.binary("mul", I.literal(factor), lo))
-      upper = I.binary("add", upper, I.binary("mul", I.literal(factor), hi))
-    return lower, upper
-  operands = [bound(a, bounds) for a in value.args]
-  if any(v is None for v in operands):
-    return None
-  if value.op in {"min", "max"}:
-    return tuple(I.binary(value.op, operands[0][i], operands[1][i]) for i in (0, 1))
-  if value.op in {"add", "sub"}:
-    a, b = operands
-    return (I.binary(value.op, a[0], b[value.op == "sub"]), I.binary(value.op, a[1], b[value.op != "sub"]))
-  if value.op == "floordiv" and type(I.constant(value.args[1])) is int and I.constant(value.args[1]) > 0:
-    return tuple(I.binary("floordiv", v, value.args[1]) for v in operands[0])
-  if value.op in {"floordiv", "mod", "mul"}:
+    coefficients, result = linear
+    if not any(affine_contains(endpoint, bounds, {}) for pair in bounds.values() for endpoint in pair):
+      for name, factor in coefficients.items():
+        result = I.binary("add", result, I.binary("mul", I.literal(factor), bounds[name][upper != (factor < 0)]))
+      return result
+  for name in reversed(bounds):
+    if linear is None:
+      partial = affine(value, {name}, {})
+      if partial is None or name not in partial[0]:
+        continue
+      coefficient, rest = partial[0][name], partial[1]
+    else:
+      if name not in linear[0]:
+        continue
+      coefficient = linear[0][name]
+      _, rest = affine(value, {name}, {})
+    endpoint = bounds[name][upper != (coefficient < 0)]
+    scopes = {key: pair for key, pair in bounds.items() if key != name}
+    return bound(I.binary("add", rest, I.binary("mul", I.literal(coefficient), endpoint)), scopes)
+  if linear is not None:
+    return linear[1]
+
+  if value.op == "where":
+    endpoints = tuple(bound(arm) for arm in value.args[1:])
+    if all(endpoint is not None for endpoint in endpoints):
+      return I.binary("max" if upper else "min", *endpoints)
+  if value.op in {"min", "max", "add", "sub"}:
+    lhs = bound(value.args[0])
+    rhs = bound(value.args[1], high=upper != (value.op == "sub"))
+    return None if lhs is None or rhs is None else I.binary(value.op, lhs, rhs)
+  if value.op in {"floordiv", "ceildiv", "mod", "mul"}:
     from ..operations import current
 
-    # A positive native extent is invariant within these loops, even when
-    # its process-specific value was not captured by a cross-build.
-    if value.op in {"floordiv", "mod"}:
-      divisor = value.args[1]
+    if value.op in {"floordiv", "ceildiv", "mod"}:
+      arg, divisor = value.args
       if not affine_contains(divisor, bounds, {}) and positive_extent(divisor, current()):
-        return (
-          tuple(I.binary("floordiv", v, divisor) for v in operands[0])
-          if value.op == "floordiv"
-          else (I.literal(0), I.binary("sub", divisor, I.literal(1)))
-        )
+        endpoint = bound(arg)
+        if endpoint is None:
+          return None
+        if value.op == "mod":
+          return I.binary("sub", divisor, I.literal(1)) if upper else I.literal(0)
+        return I.binary(value.op, endpoint, divisor)
     else:
       for index, factor in enumerate(value.args):
-        if not affine_contains(factor, bounds, {}) and positive_extent(factor, current()):
-          return tuple(I.binary("mul", factor, endpoint) for endpoint in operands[1 - index])
-  if value.op == "mod" and type(I.constant(value.args[1])) is int and I.constant(value.args[1]) > 0:
-    # DSL floor division/remainder is Euclidean, including signed operands.
-    return I.literal(0), I.literal(I.constant(value.args[1]) - 1)
-  if value.op == "mul":
-    for index, literal in enumerate(value.args):
-      factor = I.constant(literal)
-      if type(factor) is int:
-        endpoints = operands[1 - index] if factor >= 0 else operands[1 - index][::-1]
-        return tuple(I.binary("mul", literal, endpoint) for endpoint in endpoints)
+        literal = I.constant(factor)
+        if type(literal) is int or (
+          not affine_contains(factor, bounds, {}) and nonnegative_extent(factor, current())
+        ):
+          endpoint = bound(value.args[1 - index], high=upper != (type(literal) is int and literal < 0))
+          return None if endpoint is None else I.binary("mul", factor, endpoint)
   return None
 
 
@@ -312,30 +325,14 @@ def simplify_ordered(value, bounds):
     value = replace(value, args=arguments)
   if value.op not in {"min", "max"} or not bounds:
     return value
-  endpoints = []
-  for upper in (False, True):
-    endpoint = I.binary("sub", *value.args)
-    for name in reversed(bounds):
-      linear = affine(endpoint, {name}, {})
-      if linear is None:
-        break
-      factor = linear[0].get(name, 0)
-      endpoint = canonical_integer(
-        I.binary("add", linear[1], I.binary("mul", I.literal(factor), bounds[name][upper != (factor < 0)]))
-      )
-    constant = I.constant(endpoint)
-    if constant is None:
-      # Affine substitution can end at a bounded nonlinear remainder, e.g.
-      # -(K % chunk). Use the same interval rules without recursively asking
-      # this clamp-ordering routine to prove its own premise.
-      span = interval(endpoint, bounds, _ordered=False)
-      constant = None if span is None else I.constant(span[upper])
-    endpoints.append(constant)
-  lower, upper = endpoints
-  if type(upper) is int and upper <= 0:
-    return value.args[value.op == "max"]
-  if type(lower) is int and lower >= 0:
-    return value.args[value.op == "min"]
+  difference = I.binary("sub", *value.args)
+  # Test one direction at a time. Successful ordering proofs do not need
+  # the opposite endpoint, and share the same directional solver as ranges.
+  for high in (True, False):
+    endpoint = interval_endpoint(difference, bounds, upper=high, _ordered=False)
+    limit = I.constant(canonical_integer(endpoint)) if endpoint is not None else None
+    if type(limit) is int and (limit <= 0 if high else limit >= 0):
+      return value.args[value.op == ("max" if high else "min")]
   return value
 
 
@@ -406,7 +403,7 @@ def canonical_integer(value, *, _memo=None):
 
 
 def _canonical_integer(value, memo):
-  if not isinstance(value.type, I.ScalarType) or not (value.type.dtype.startswith("int") or value.type.dtype == "bool"):
+  if not isinstance(value.type, I.ScalarType) or not (value.type.dtype.is_signed_integer or value.type.dtype == DT.bool_):
     return value
   arguments = tuple(canonical_integer(a, _memo=memo) for a in value.args)
   if any(a is not b for a, b in zip(arguments, value.args)):
@@ -421,7 +418,7 @@ def _canonical_integer(value, memo):
         candidate = I.binary(value.op, *arguments)
         if value.op == "broadcast_dim":
           limits = type_range(value.type.dtype)
-          if (candidate.op == "literal" and limits is not None and value.type.dtype != "bool"
+          if (candidate.op == "literal" and limits is not None and value.type.dtype != DT.bool_
               and candidate.type.dtype == value.type.dtype and type(candidate.data) is int
               and limits.lower <= candidate.data <= limits.upper):
             candidate = I.Expr(value.type, "literal", data=candidate.data)
@@ -432,7 +429,7 @@ def _canonical_integer(value, memo):
         # Keep invalid arithmetic/shape checks for their original path. A
         # dead branch is not permission to raise its runtime failure early.
         pass
-  if value.type.dtype == "bool":
+  if value.type.dtype == DT.bool_:
     return value
   if value.op == "sub" and value.args[0].op in {"min", "max"}:
     first, second = value.args
@@ -466,7 +463,7 @@ def _canonical_integer(value, memo):
       terms[identity] = previous, coefficient + factor
 
   collect(value, 1)
-  bits = int(value.type.dtype[3:])
+  bits = value.type.dtype.bits
   minimum, maximum = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
   if not minimum <= constants <= maximum or any(not minimum <= factor <= maximum for _, factor in terms.values()):
     # MAX - (positive_width - 1) is representable. Reassociating it into
@@ -539,7 +536,7 @@ def branch_bounds(condition, bounds, *, taken=True):
   if not taken:
     operation = {"lt": "ge", "le": "gt", "gt": "le", "ge": "lt", "eq": "ne", "ne": "eq"}[operation]
   if operation == "ne" or any(
-    not isinstance(v.type, I.ScalarType) or not v.type.dtype.startswith("int") for v in condition.args
+    not isinstance(v.type, I.ScalarType) or not v.type.dtype.is_signed_integer for v in condition.args
   ):
     return bounds
   # ABI metadata is invariant outside every induction domain. Place its
@@ -551,7 +548,7 @@ def branch_bounds(condition, bounds, *, taken=True):
   for argument in condition.args:
     for value in walk_unique(argument):
       reference = metadata_reference(value)
-      if isinstance(reference, tuple) and value.type.dtype == "int64":
+      if isinstance(reference, tuple) and value.type.dtype == DT.int64:
         result.setdefault(reference, (I.literal(-(1 << 63)), I.literal((1 << 63) - 1)))
   result.update({name: pair for name, pair in bounds.items() if not isinstance(name, tuple)})
   names = tuple(result)
@@ -626,12 +623,12 @@ def simplify_loop_metadata(block, bounds=None, *, streaming_bytes=None, _constan
       if (
         type(I.constant(literal)) is int
         and isinstance(expression.type, I.ScalarType)
-        and expression.type.dtype.startswith("int")
+        and expression.type.dtype.is_signed_integer
         and isinstance(literal.type, I.ScalarType)
-        and literal.type.dtype.startswith("int")
+        and literal.type.dtype.is_signed_integer
         and all(
           isinstance(value.type, I.ScalarType)
-          and value.type.dtype in {"bool", "int32", "int64"}
+          and value.type.dtype in {DT.bool_, DT.int32, DT.int64}
           and current().get(value).effects == "none"
           for value in walk_unique(expression)
         )
@@ -695,12 +692,11 @@ def simplify_loop_metadata(block, bounds=None, *, streaming_bytes=None, _constan
           if changed.op in {"local", "frozen"} and changed.data in constants:
             changed = constants[changed.data]
           elif changed.op == "streaming_lanes" and streaming_bytes is not None:
-            from ..dtypes import ELEMENT_BYTES
 
-            changed = I.literal(streaming_bytes // ELEMENT_BYTES[changed.data])
+            changed = I.literal(streaming_bytes // changed.data.itemsize)
         if isinstance(changed, I.Expr):
           changed = canonical_integer(simplify_ordered(changed, bounds))
-          if isinstance(changed.type, I.ScalarType) and changed.type.dtype.startswith("int"):
+          if isinstance(changed.type, I.ScalarType) and changed.type.dtype.is_signed_integer:
             changed = next((literal for expression, literal in equalities if I.same_expr(changed, expression)), changed)
         memo[id(value)] = changed
       return memo[id(value)]

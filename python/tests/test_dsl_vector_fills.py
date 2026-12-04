@@ -35,7 +35,8 @@ def test_vector_fill_retains_geometry_and_has_no_dummy_memory_load(power):
   assert not any(isinstance(node, I.Expr) and node.op == "load" for node in nodes(artifact.lowered.kernel.body))
   assert_no_vec_mask_arrays(artifact.source)
   if power <= 2:
-    assert "load_convert(" not in artifact.source
+    kernel = artifact.source.split("void __kernel__(", 1)[1]
+    assert "load_convert(" not in kernel
     assert all(plan.pieces for plan in artifact.backend_ir.states.values())
 
 
@@ -44,15 +45,15 @@ def test_vector_fill_rejects_invalid_geometry(case):
   @T.template
   def kernel():
     if case == "conflicting_dtype":
-      T.zeros(T.Vector("float32", N=16), dtype="float64")
+      T.zeros(T.Vector(T.float32, N=16), dtype=T.float64)
     elif case == "invalid_active":
-      T.full(T.Vector("float32", N=16), 1, active=17)
+      T.full(T.Vector(T.float32, N=16), 1, active=17)
     elif case == "tile_active":
       T.zeros((16,), active=3)
     elif case == "boolean_active":
-      T.zeros(T.Vector("float32", N=16), active=True)
+      T.zeros(T.Vector(T.float32, N=16), active=True)
     else:
-      T.full(T.Vector("float32", N=16), T.zeros((16,)))
+      T.full(T.Vector(T.float32, N=16), T.zeros((16,)))
 
   with pytest.raises(TypeError, match="dtype conflicts|active prefix|scalar fill"):
     lower(kernel.ir)
@@ -125,8 +126,8 @@ def test_native_vector_fill_prefix_carried_state_and_canaries(compiler, dtype, f
 @pytest.mark.parametrize("fma", [False, True])
 def test_tile_first_update_retains_accumulator_vector_tag(compiler, fma):
   @T.template
-  def kernel(A: T.Tensor((16,), dtype="float32"), C: T.Tensor((16,), dtype="float32", access="output")):
-    value = T.full(T.Vector("float32", N=16), 2)
+  def kernel(A: T.Tensor((16,), dtype=T.float32), C: T.Tensor((16,), dtype=T.float32, access="output")):
+    value = T.full(T.Vector(T.float32, N=16), 2)
     for _ in T.serial(3):
       if fma:
         value = T.fma(T.load(A), 0.5, value)
@@ -144,10 +145,10 @@ def test_tile_first_update_retains_accumulator_vector_tag(compiler, fma):
 
 def test_widened_scalable_state_uses_one_word_per_piece(compiler):
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="float32", access="output")):
-    value = T.full(T.Vector("float32"), 2, active=1)
+  def kernel(C: T.Tensor((1,), dtype=T.float32, access="output")):
+    value = T.full(T.Vector(T.float32), 2, active=1)
     for _ in T.serial(3):
-      value = value + T.cast(T.cast(value, "float64") * 0.5, "float32")
+      value = value + T.cast(T.cast(value, T.float64) * 0.5, T.float32)
     T.store(C, value)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
@@ -164,12 +165,12 @@ def test_widened_scalable_state_uses_one_word_per_piece(compiler):
 def test_as_vector_clip_convert_preserves_historical_load(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((37,), dtype="float16", access="inout"),
-    C: T.Tensor((16,), dtype="float32", access="output"),
+    A: T.Tensor((37,), dtype=T.float16, access="inout"),
+    C: T.Tensor((16,), dtype=T.float32, access="output"),
   ):
     old = T.load(A) * 2 + 1
-    T.store(A, T.full((37,), 99, dtype="float16"))
-    T.store(C, T.as_vector(old, T.Vector("float32", N=16)))
+    T.store(A, T.full((37,), 99, dtype=T.float16))
+    T.store(C, T.as_vector(old, T.Vector(T.float32, N=16)))
 
   compiled = T.compile(kernel, compiler=compiler)
   a = np.arange(37, dtype=np.float16) / 16

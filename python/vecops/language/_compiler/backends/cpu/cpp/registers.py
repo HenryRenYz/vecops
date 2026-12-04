@@ -6,14 +6,21 @@ Algorithms are staged T.func expression DAGs. This printer does not choose a
 butterfly, loop order or tile size, and never represents values as Vec arrays.
 """
 
+from ..... import _dtype as DT
 from .... import ir as I
 from ....analysis.effects import read_accesses
-from ....dtypes import ELEMENT_BYTES
 from ..capabilities import CPP_TYPES
+from ..registers import register_element_dtype
 
 
 class RegistersEmitter:
   def register_instruction(self, value, tag, arguments, argument_tags, *, native_bits=False):
+    if value.op == "convert_lane":
+      suffix = ", vecops::vec::cvt::wrap" if value.data.wrap else ""
+      return (
+        f"vecops::vec::convert({tag}{{}}, {argument_tags[0]}{{}}, {arguments[0]}, "
+        f"vecops::vec::cvt::lane<{value.data.phase}>{suffix})"
+      )
     if value.op in {"bitcast", "bitreinterpret"}:
       if native_bits:
         # SVE prefix placement can cross fixed/scalable descriptor domains.
@@ -23,7 +30,7 @@ class RegistersEmitter:
         source = f"vecops::vec::ScalableTag<{CPP_TYPES[value.args[0].type.dtype]}, 0>"
         return f"vecops::vec::bitcast({target}{{}}, {source}{{}}, {arguments[0]})"
       return f"vecops::vec::bitcast({tag}{{}}, {argument_tags[0]}{{}}, {arguments[0]})"
-    if value.op in {"lower", "upper"}:
+    if value.op in {"lower", "upper", "even", "odd"}:
       return f"vecops::vec::{value.op}({argument_tags[0]}{{}}, {arguments[0]})"
     if value.op == "block_shuffle":
       # One physical 512-bit dword word; larger logical vectors are legalized
@@ -31,7 +38,7 @@ class RegistersEmitter:
       immediates = {(0, 2, 4, 6): "0x88", (1, 3, 5, 7): "0xdd"}
       immediate = immediates.get(value.data)
       if (
-        value.type.dtype == "uint32"
+        value.type.dtype == DT.uint32
         and I.constant(value.type.shape[0]) == 16
         and immediate is not None
         and self.environment.codegen_target.architecture != "arm"
@@ -39,7 +46,7 @@ class RegistersEmitter:
         return (
           f"vecops::vec::Vec<{tag}>{{_mm512_shuffle_i32x4({arguments[0]}.value, {arguments[1]}.value, {immediate})}}"
         )
-      block = 16 // ELEMENT_BYTES[value.type.dtype]
+      block = 16 // value.type.dtype.itemsize
       blocks = I.constant(value.type.shape[0]) // block
       name = self.unique("block_shuffle")
       self.line(f"auto {name}=vecops::vec::zeros({tag}{{}});")
@@ -55,7 +62,7 @@ class RegistersEmitter:
     names, tags = {}, {}
 
     def tag(value):
-      own_dtype = value.type.dtype
+      own_dtype = register_element_dtype(value.type)
       lanes = I.constant(value.type.shape[0])
       descriptor = value.type.tag if physical_tags is None else physical_tags[id(value)]
       key = own_dtype, lanes, descriptor.pow, descriptor.basis_dtype
@@ -89,12 +96,12 @@ class RegistersEmitter:
         names[id(value)] = load(ordinals[id(value)], own)
       else:
         name = self.unique(prefix + "_vec")
-        arguments = tuple(names[id(a)] for a in value.args)
+        arguments = tuple(self.scalar(a) if isinstance(a.type, I.ScalarType) else names[id(a)] for a in value.args)
         expression = self.register_instruction(
           value,
           own,
           arguments,
-          tuple(tag(a) for a in value.args),
+          tuple(None if isinstance(a.type, I.ScalarType) else tag(a) for a in value.args),
           native_bits=physical_tags is not None and self.environment.codegen_target.architecture == "arm",
         )
         self.line(f"auto {name} = {expression};")
@@ -133,12 +140,14 @@ class RegistersEmitter:
       options = f", vecops::vec::opt::first({active})"
       if I.constant(stride) != 1:
         options += f", vecops::vec::opt::strided({self.scalar(stride)})"
-      self.line(f"vecops::vec::store_convert({tag}{{}}, {self.pointer(statement.destination)}, {values[0]}{options});")
+      self.write_register_value(statement, program.outputs[0], tag, values[0], options)
       return True
     finally:
       self.full_vector, self.chunk_cache = previous_full, cache
 
   def register_group_store(self, group, future):
+    if any(store.destination.memory_hints is not None for store in group.stores):
+      return False
     plan = self.prepared.register_programs.get(id(group))
     if plan is None:
       return False
@@ -176,7 +185,7 @@ class RegistersEmitter:
       options = f", vecops::vec::opt::first({active})"
       if I.constant(stride) != 1:
         options += f", vecops::vec::opt::strided({self.scalar(stride)})"
-      self.line(f"vecops::vec::store_convert({tag}{{}}, {self.pointer(store.destination)}, {value}{options});")
+      self.write_register_value(store, output, tag, value, options)
 
     try:
       self.register_program(
@@ -197,3 +206,15 @@ class RegistersEmitter:
       self.close()
     self.close()
     return True
+
+  def write_register_value(self, statement, output, tag, value, options):
+    pointer = self.pointer(statement.destination)
+    predicate = output.type.mask or output.type.dtype == DT.bool_
+    if statement.destination.dtype == DT.bool_:
+      pointer = f"reinterpret_cast<unsigned char*>({pointer})"
+      if not predicate:
+        value = self.value_predicate(tag, value)
+        predicate = True
+    if predicate:
+      value = self.predicate_value(tag, value)
+    self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {value}{options});")

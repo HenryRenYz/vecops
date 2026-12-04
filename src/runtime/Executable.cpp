@@ -9,7 +9,9 @@
  */
 
 #include "vecops/runtime/Executable.h"
+#include "vecops/execution/WorkspaceArena.h"
 #include <atomic>
+#include <algorithm>
 
 #include <array>
 #include <bit>
@@ -23,6 +25,74 @@
 
 namespace vecops::runtime {
 namespace {
+
+// The cache keeps the artifact loaded until its scratch destructor has run.
+// One slot holds at most one placement; resource scope changes retire all slots.
+struct EagerWorkspaceSlot {
+  std::shared_ptr<LoadedModule> module;
+  std::shared_ptr<execution::WorkspaceArenaProvider> local_provider;
+  std::shared_ptr<const VecopsWorkspaceArenaProvider> local_provider_abi;
+  uint64_t provider_identity;
+  const VecopsThreadPoolV1* pool;
+  uint64_t last_use;
+  VecopsWorkspaceReplaySlotV1 abi{sizeof(abi), nullptr, nullptr};
+
+  ~EagerWorkspaceSlot() {
+    if (abi.destroy) abi.destroy(abi.state);
+  }
+};
+thread_local std::array<std::shared_ptr<EagerWorkspaceSlot>, 4> eager_workspace_slots;
+thread_local uint64_t eager_workspace_clock = 0;
+
+class EagerWorkspaceCall {
+public:
+  EagerWorkspaceCall(const std::shared_ptr<LoadedModule>& module, const VecopsCall& call)
+    : call_(call) {
+    const auto* context = call.context;
+    if (call.workspace || call.workspace_size || !context ||
+        context->struct_size < offsetof(VecopsExecutionContext, enable_workspace_replay) +
+                                 sizeof(context->enable_workspace_replay) ||
+        !context->enable_workspace_replay || context->workspace_replay)
+      return;
+    std::memcpy(&context_, context, std::min<std::size_t>(context->struct_size, sizeof(context_)));
+    const auto* provider = context_.workspace_provider;
+    if (provider && provider->struct_size < offsetof(VecopsWorkspaceArenaProvider, context)) return;
+    auto local_provider = provider ? nullptr : execution::default_workspace_arena_provider();
+    const auto identity = provider ? provider->identity : 0;
+    auto* replacement = &eager_workspace_slots.front();
+    for (auto& slot : eager_workspace_slots) {
+      if (slot && slot->module == module && slot->provider_identity == identity &&
+          slot->local_provider == local_provider && slot->pool == context_.thread_pool) {
+        owner_ = slot;
+        break;
+      }
+      if (!slot || (*replacement && slot->last_use < (*replacement)->last_use)) replacement = &slot;
+    }
+    if (!owner_) {
+      owner_ = std::make_shared<EagerWorkspaceSlot>();
+      owner_->module = module;
+      if (local_provider) {
+        owner_->local_provider_abi = execution::workspace_arena_provider_to_abi(local_provider);
+        owner_->local_provider = std::move(local_provider);
+      }
+      owner_->provider_identity = identity;
+      owner_->pool = context_.thread_pool;
+      *replacement = owner_;
+    }
+    owner_->last_use = ++eager_workspace_clock;
+    context_.struct_size = sizeof(context_);
+    if (owner_->local_provider_abi) context_.workspace_provider = owner_->local_provider_abi.get();
+    context_.workspace_replay = &owner_->abi;
+    call_.context = &context_;
+  }
+
+  const VecopsCall& abi() const { return call_; }
+
+private:
+  VecopsCall call_;
+  VecopsExecutionContext context_{};
+  std::shared_ptr<EagerWorkspaceSlot> owner_;
+};
 
 constexpr std::size_t kErrorCapacity = 1024;
 
@@ -322,6 +392,10 @@ Status Executable::invoke(const ArgumentMetadata& arguments, void* workspace, st
   return invoke_unchecked(frame.abi());
 }
 
+void clear_workspace_replay_cache() noexcept {
+  for (auto& slot : eager_workspace_slots) slot.reset();
+}
+
 Status Executable::invoke_unchecked(const VecopsCall& call) const {
   std::array<char, kErrorCapacity> message{};
   VecopsError error{
@@ -331,7 +405,17 @@ Status Executable::invoke_unchecked(const VecopsCall& call) const {
     .message_capacity = message.size(),
     .message_required = 0,
   };
-  const auto result = module_->descriptor().run(&call, &error);
+  std::optional<EagerWorkspaceCall> workspace;
+  if (module_->descriptor().flags & VECOPS_KERNEL_WORKSPACE_REPLAY_V1) {
+    try {
+      workspace.emplace(module_, call);
+    } catch (const std::exception&) {
+      // Cache setup precedes all tensor work. Let the regular adapter take
+      // the call and report any allocation failure of its own.
+    }
+  }
+  const auto& invocation = workspace ? workspace->abi() : call;
+  const auto result = module_->descriptor().run(&invocation, &error);
   message.back() = '\0';
   return kernel_status(result, error, "kernel execution failed");
 }
@@ -360,10 +444,10 @@ PreparedKernelLease::PreparedKernelLease(std::shared_ptr<PreparedKernel> kernel)
   abi.replay = [](void* p, VecopsError* e) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); return inner.replay(inner.context, e);
   };
-  abi.enter = [](void* p, VecopsError* e) {
+  if (abi.enter) abi.enter = [](void* p, VecopsError* e) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); return inner.enter(inner.context, e);
   };
-  abi.run_lane = [](void* p, const VecopsTeamContextV1* team, VecopsError* e) {
+  if (abi.run_lane) abi.run_lane = [](void* p, const VecopsTeamContextV1* team, VecopsError* e) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); return inner.run_lane(inner.context, team, e);
   };
   if (abi.run_lane_after_team_join) abi.run_lane_after_team_join = [](
@@ -371,7 +455,7 @@ PreparedKernelLease::PreparedKernelLease(std::shared_ptr<PreparedKernel> kernel)
     const auto& inner = static_cast<Record*>(p)->kernel->abi();
     return inner.run_lane_after_team_join(inner.context, team, e);
   };
-  abi.leave = [](void* p, uint32_t ok) {
+  if (abi.leave) abi.leave = [](void* p, uint32_t ok) {
     const auto& inner = static_cast<Record*>(p)->kernel->abi(); inner.leave(inner.context, ok);
   };
   abi.destroy = [](void* p) {
@@ -412,16 +496,17 @@ Result<std::shared_ptr<PreparedKernel>> Executable::prepare(const ArgumentMetada
 }
 Result<std::shared_ptr<PreparedKernel>> Executable::prepare_prevalidated(const VecopsCall& call) const {
   const auto* descriptor = module_->plan_descriptor();
-  if (!descriptor) return make_status(StatusCode::NotApplicable, "artifact has no recordable grids");
+  if (!descriptor) return make_status(StatusCode::NotApplicable, "artifact has no prepared kernel plan");
   VecopsPreparedKernelV1 result{};
   result.struct_size = sizeof(result);
   std::array<char, kErrorCapacity> message{};
   VecopsError error{sizeof(VecopsError), 0, message.data(), message.size(), 0};
   auto status = kernel_status(descriptor->prepare(&call, &result, &error), error, "kernel plan preparation failed");
   if (!status.ok()) return status;
-  if (result.struct_size < offsetof(VecopsPreparedKernelV1, inplace_count) || result.abi_major != 1 || !result.context || !result.bind ||
-      !result.bind_prevalidated || !result.replay ||
-      !result.enter || !result.run_lane || !result.leave || !result.destroy || result.workers == 0) {
+  const bool has_lanes = result.enter || result.run_lane || result.leave;
+  if (result.struct_size < offsetof(VecopsPreparedKernelV1, inplace_count) || result.abi_major != 1 ||
+      !result.context || !result.bind || !result.bind_prevalidated || !result.replay || !result.destroy ||
+      result.workers == 0 || (has_lanes && (!result.enter || !result.run_lane || !result.leave))) {
     if (result.context && result.destroy) result.destroy(result.context);
     return make_status(StatusCode::AbiMismatch, "invalid prepared kernel ABI");
   }

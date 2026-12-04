@@ -5,7 +5,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import matrix_test_target, make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
@@ -20,7 +20,7 @@ def template(dtype="bf16", packed=False, m=8, n=64, k=128, implementation="auto"
       a = T.pack(a, side="A")
     if packed:
       b = T.pack(b, side="B")
-    value = T.dot((a, b), C, acc=T.load(D), implementation=implementation)
+    value = T.dot(a, b, acc=T.load(D), implementation=implementation)
     T.store(C, T.max(value * 2 + 1, 0))
 
   return kernel
@@ -50,7 +50,7 @@ def template(dtype="bf16", packed=False, m=8, n=64, k=128, implementation="auto"
 def test_small_native_shape_policy(target, dtype, packed, m, n, k, native):
   if target == "SME" and not packed and dtype == "byte":
     native = m >= 16 and n >= 16
-  artifact = CPUBackend().lower(template(dtype, packed, m, n, k).ir, (), target=target)
+  artifact = CPUBackend().lower(template(dtype, packed, m, n, k).ir, (), target=matrix_test_target(target))
   diagnostics = "\n".join(artifact.lowered.kernel.diagnostics)
   assert ("matrix instruction recipe" in diagnostics) == native
 
@@ -89,35 +89,35 @@ def test_small_native_dynamic_boundaries(compiled, m, n, k):
 @pytest.mark.parametrize("target", ["AVX512", "SME"])
 @pytest.mark.parametrize("m,n,k,native", [(1, 8, 64, True), (15, 15, 127, True), (128, 1, 1024, True)])
 def test_paired_packed_small_policy(target, m, n, k, native):
-  artifact = CPUBackend().lower(template("bf16", True, m, n, k, packed_a=True).ir, (), target=target)
+  artifact = CPUBackend().lower(template("bf16", True, m, n, k, packed_a=True).ir, (), target=matrix_test_target(target))
   assert ("matrix instruction recipe" in "\n".join(artifact.lowered.kernel.diagnostics)) == native
 
 
 @pytest.mark.parametrize("fresh", [False, True])
 def test_small_packed_selection_requires_current_physical_capture(fresh):
   @T.template
-  def kernel(A: T.Tensor((1, 64), dtype="bfloat16"), B: T.Tensor((64, 8), dtype="bfloat16"),
-             C: T.Tensor((1, 8), dtype="float32", access="output")):
-    AP = T.alloc((1024,), dtype="bfloat16")
-    BP = T.alloc((1024,), dtype="bfloat16")
+  def kernel(A: T.Tensor((1, 64), dtype=T.bfloat16), B: T.Tensor((64, 8), dtype=T.bfloat16),
+             C: T.Tensor((1, 8), dtype=T.float32, access="output")):
+    AP = T.alloc((1024,), dtype=T.bfloat16)
+    BP = T.alloc((1024,), dtype=T.bfloat16)
     T.pack(A, AP, side="A", format="amx")
     T.pack(B, BP, side="B", format="amx")
     if not fresh:
-      a = T.packed(AP, (1, 64), side="A", format="amx")
-      b = T.packed(BP, (64, 8), side="B", format="amx")
+      a = T.packed_view(AP, (1, 64), side="A", format="amx")
+      b = T.packed_view(BP, (64, 8), side="B", format="amx")
     for repeat in T.serial(2):
       if fresh:
-        a = T.packed(AP, (1, 64), side="A", format="amx")
-        b = T.packed(BP, (64, 8), side="B", format="amx")
-      T.dot((a, b), C)
+        a = T.packed_view(AP, (1, 64), side="A", format="amx")
+        b = T.packed_view(BP, (64, 8), side="B", format="amx")
+      T.store(C, T.dot(a, b))
       T.compiler_fence()
 
-  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
+  artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("AVX512"))
   assert ("matrix instruction recipe" in "\n".join(artifact.lowered.kernel.diagnostics)) == fresh
 
 
 @pytest.mark.parametrize("target", ["AVX512", "SME"])
-def test_static_native_choice_expands_only_one_feature_fallback(monkeypatch, target):
+def test_static_native_choice_expands_without_a_vector_recipe(monkeypatch, target):
   from vecops.language._compiler.backends.cpu import recipes
 
   calls = []
@@ -128,8 +128,9 @@ def test_static_native_choice_expands_only_one_feature_fallback(monkeypatch, tar
     return expand(helper, *args, **kwargs)
 
   monkeypatch.setattr(recipes, "expand_helper", record)
-  CPUBackend().lower(template("bf16", True, 1, 256, 256).ir, (), target=target)
-  assert calls.count("vector_dot_into") == 1
+  CPUBackend().lower(template("bf16", True, 1, 256, 256).ir, (), target=matrix_test_target(target))
+  assert calls.count("vector_dot_into") == 0
+  assert calls.count("dot_into") == 1
 
 
 @pytest.mark.parametrize("target", ["AVX512", "SME"])
@@ -137,7 +138,7 @@ def test_static_native_choice_expands_only_one_feature_fallback(monkeypatch, tar
 def test_raw_bf16_known_small_axis_prunes_native_symmetrically(target, small_axis):
   shape = [T.dynamic(lower=1), T.dynamic(lower=1)]
   shape[small_axis] = 1
-  artifact = CPUBackend().lower(template("bf16", False, *shape, 64).ir, (), target=target)
+  artifact = CPUBackend().lower(template("bf16", False, *shape, 64).ir, (), target=matrix_test_target(target))
   assert "matrix instruction recipe" not in "\n".join(artifact.lowered.kernel.diagnostics)
   assert "vecops::vec::widening_dot" in artifact.source
 
@@ -155,7 +156,7 @@ def test_raw_bf16_known_small_axis_prunes_native_symmetrically(target, small_axi
   ("bf16", True, None, 1, 64, True),
   ("bf16", True, 1, None, 31, False),
   ("bf16", True, None, 1, 31, False),
-  ("byte", False, None, 8, 256, False),
+  ("byte", False, None, 8, 256, True),
   ("byte", False, 1, None, 256, False),
   ("byte", False, 4, None, 256, True),
   ("byte", False, None, 16, 256, True),
@@ -178,7 +179,7 @@ def test_partial_metadata_selects_possible_owner_without_dead_expansion(monkeypa
   with pytest.raises(RecipeSelected):
     CPUBackend().lower(template(dtype, packed,
                                T.dynamic(lower=0) if m is None else m,
-                               T.dynamic(lower=0) if n is None else n, k).ir, (), target=target)
+                               T.dynamic(lower=0) if n is None else n, k).ir, (), target=matrix_test_target(target))
   assert any(module.endswith(("amx_matmul", "sme_matmul")) for module in selected) == native
 
 
@@ -188,17 +189,18 @@ def test_small_shared_packed_product_current_and_historical(monkeypatch, target,
   from vecops.language._compiler.backends.cpu import recipes
 
   @T.template
-  def kernel(AP: T.Tensor((1024,), dtype="bfloat16"), BP: T.Tensor((1024,), dtype="bfloat16"),
-             C: T.Tensor((1, 8), dtype="float32", access="output"),
-             E: T.Tensor((1, 8), dtype="float32", access="output")):
+  def kernel(AP: T.Tensor((1024,), dtype=T.bfloat16), BP: T.Tensor((1024,), dtype=T.bfloat16),
+             C: T.Tensor((1, 8), dtype=T.float32, access="output"),
+             E: T.Tensor((1, 8), dtype=T.float32, access="output")):
     if not fresh:
-      a = T.packed(AP, (1, 64), side="A", format=format_)
-      b = T.packed(BP, (64, 8), side="B", format=format_)
+      a = T.packed_view(AP, (1, 64), side="A", format=format_)
+      b = T.packed_view(BP, (64, 8), side="B", format=format_)
     for repeat in T.serial(2):
       if fresh:
-        a = T.packed(AP, (1, 64), side="A", format=format_)
-        b = T.packed(BP, (64, 8), side="B", format=format_)
-      value = T.dot((a, b), C)
+        a = T.packed_view(AP, (1, 64), side="A", format=format_)
+        b = T.packed_view(BP, (64, 8), side="B", format=format_)
+      value = T.dot(a, b)
+      T.store(C, value)
       if multiple:
         # The product is captured once for sibling output sinks; the second
         # consumer reads its result rather than rereading physical operands.
@@ -215,5 +217,5 @@ def test_small_shared_packed_product_current_and_historical(monkeypatch, target,
 
   monkeypatch.setattr(recipes, "expand_helper", record)
   with pytest.raises(RecipeSelected):
-    CPUBackend().lower(kernel.ir, (), target=target)
+    CPUBackend().lower(kernel.ir, (), target=matrix_test_target(target))
   assert any(module.endswith(("amx_matmul", "sme_matmul")) for module in selected) == native

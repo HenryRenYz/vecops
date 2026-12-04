@@ -16,13 +16,13 @@ def test_print_flush_accepts_boolean_literals_and_runtime_scalars(operation, flu
   emit = getattr(T, operation)
 
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="float32", access="output"), *, flush: bool = False):
+  def kernel(C: T.Tensor((1,), dtype=T.float32, access="output"), *, flush: bool = False):
     if flush_kind == "default":
       emit("weak-bool-ok")
     elif flush_kind == "weak":
       emit("weak-bool-ok", flush=True)
     elif flush_kind == "typed":
-      emit("weak-bool-ok", flush=T.cast(False, "bool"))
+      emit("weak-bool-ok", flush=T.cast(False, T.bool_))
     else:
       emit("weak-bool-ok", flush=flush)
     T.store(C, T.full((1,), 0))
@@ -38,13 +38,13 @@ def test_print_flush_accepts_boolean_literals_and_runtime_scalars(operation, flu
     assert capsys.readouterr().out == "weak-bool-ok\n"
   else:
     statement = next(item for item in nodes(result.body) if isinstance(item, I.Print))
-    assert isinstance(statement.flush.type, I.ScalarType) and statement.flush.type.dtype == "bool"
+    assert isinstance(statement.flush.type, I.ScalarType) and statement.flush.type.dtype == T.bool_
 
 
 @pytest.mark.parametrize("kind", ("integer", "tile"))
 def test_print_flush_still_rejects_non_boolean_scalar_storage(kind):
   @T.template
-  def kernel(A: T.Tensor((3,), dtype="bool")):
+  def kernel(A: T.Tensor((3,), dtype=T.bool_)):
     if kind == "integer":
       T.print("invalid", flush=1)
     else:
@@ -67,7 +67,7 @@ def _loop_helper_kernel(dtype, one, zero, first_weak):
     return zero
 
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="float32"), C: T.Tensor((1,), dtype=dtype, access="output")):
+  def kernel(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((1,), dtype=dtype, access="output")):
     T.store(C[0], choose(A))
 
   return kernel
@@ -108,10 +108,10 @@ def test_loop_helper_return_dtype_changes_are_still_rejected():
     for i in T.serial(1):
       if T.load(A[0]) > 0:
         return 1
-    return T.cast(0, "int32")
+    return T.cast(0, T.int32)
 
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="float32"), C: T.Tensor((1,), dtype="int64", access="output")):
+  def kernel(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((1,), dtype=T.int64, access="output")):
     T.store(C[0], choose(A))
 
   with pytest.raises(TypeError, match="T.func return dtype changes"):

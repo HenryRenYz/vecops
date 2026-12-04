@@ -29,7 +29,7 @@ def template(dtype="float32", *, library=False, fused=False, packed=False):
   def kernel(
     A: T.Tensor((M, K), (AS0, AS1), dtype),
     B: T.Tensor((K, N), (BS0, BS1), dtype),
-    C: T.Tensor((M, N), (CS0, CS1), "float32", access="inout"),
+    C: T.Tensor((M, N), (CS0, CS1), T.float32, access="inout"),
   ):
     if packed:
       a = T.pack(A, side="A", format="dense")
@@ -38,11 +38,10 @@ def template(dtype="float32", *, library=False, fused=False, packed=False):
       a = T.load(A)
       b = T.load(B)
     if library:
-      value = T.matmul((a, b), C, acc=T.load(C) if fused else None)
+      value = T.matmul(a, b, acc=T.load(C) if fused else None)
     else:
-      value = T.dot((a, b), C, acc=T.load(C) if fused else None)
-    if fused:
-      T.store(C, T.max(value * 0.75 + 1, 0))
+      value = T.dot(a, b, acc=T.load(C) if fused else None)
+    T.store(C, T.max(value * 0.75 + 1, 0) if fused else value)
 
   return kernel
 
@@ -71,7 +70,7 @@ def test_product_layouts_and_fusion(compiler, library, fused, packed):
 
 def test_reduction_layout_uses_automatic_transpose(compiler):
   @T.template
-  def kernel(A: T.Tensor((17, 19), (1, 17), "float32"), C: T.Tensor((17,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((17, 19), (1, 17), T.float32), C: T.Tensor((17,), dtype=T.float32, access="output")):
     T.store(C, T.reduce_add(T.load(A), axis=1))
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -94,37 +93,37 @@ def test_reduction_layout_uses_automatic_transpose(compiler):
 def test_invalid_shapes_and_packing():
   @T.template
   def bad(
-    A: T.Tensor((3, 7), dtype="float32"),
-    B: T.Tensor((6, 5), dtype="float32"),
-    C: T.Tensor((3, 5), dtype="float32", access="output"),
+    A: T.Tensor((3, 7), dtype=T.float32),
+    B: T.Tensor((6, 5), dtype=T.float32),
+    C: T.Tensor((3, 5), dtype=T.float32, access="output"),
   ):
-    T.dot((A, B), C)
+    T.store(C, T.dot(A, B))
 
   source = CPUBackend().lower(bad.ir, ()).source
   assert "incompatible dot matrix extents" in source
 
   @T.template
-  def bad_pack(A: T.Tensor((3, 7), dtype="float32")):
+  def bad_pack(A: T.Tensor((3, 7), dtype=T.float32)):
     T.pack(A, format="amx")
 
   with pytest.raises(TypeError, match="AMX packing supports"):
     CPUBackend().lower(bad_pack.ir, ())
 
 
-def test_dynamic_source_cache_packing_has_one_algorithm_without_legacy_dispatch():
+def test_dynamic_source_cache_packing_has_one_algorithm():
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), (k, 1), "bfloat16"),
-    B: T.Tensor((k, n), (1, k), "bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), (k, 1), T.bfloat16),
+    B: T.Tensor((k, n), (1, k), T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    a = T.cast(T.load(A, dtype="float32") * 2 + 1, "bfloat16")
-    b = T.cast(T.load(B, dtype="float32") * 2 + 1, "bfloat16")
-    T.library.matmul((a, b), C)
+    a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, T.bfloat16)
+    b = T.cast(T.load(B, dtype=T.float32) * 2 + 1, T.bfloat16)
+    T.store(C, T.matmul(a, b))
 
-  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_amx_shared_cache_dispatch": True})
+  artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
   source = artifact.source
   assert "dsl_recipe_dot_" in source
   assert "packed-layout recipe" in "\n".join(artifact.kernel.diagnostics)
@@ -132,10 +131,6 @@ def test_dynamic_source_cache_packing_has_one_algorithm_without_legacy_dispatch(
   # Bound code growth for a fully dynamic transformed-input problem. This
   # is a structural budget, not a timing shortcut or a compiler flag change.
   assert len(source) < 16_000_000
-
-  automatic = CPUBackend().lower(kernel.ir, (), target="AVX512").source
-  assert source == automatic  # Retired knob cannot resurrect another route.
-
 
 @pytest.mark.parametrize("ad,bd", [("bfloat16", "bfloat16"), ("int8", "int8"), ("uint8", "int8")])
 @pytest.mark.parametrize("packed", [False, True])
@@ -154,7 +149,7 @@ def test_amx_tails_packed_fusion(compiler, ad, bd, packed):
     else:
       a = T.load(A)
       b = T.load(B)
-    value = T.dot((a, b), C, acc=T.load(C))
+    value = T.dot(a, b, acc=T.load(C))
     T.store(C, T.max(value, 0))
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -189,12 +184,12 @@ def nested_epilogue(x):
 def test_nested_func_normalization_fusion(compiler, packing):
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, 19), dtype="float32"),
-    C: T.Tensor((17, 19), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, 19), dtype=T.float32),
+    C: T.Tensor((17, 19), dtype=T.float32, access="output"),
   ):
     a = nested_normalize(A)
-    result = T.library.matmul((a, T.load(B)), C, packing=packing)
+    result = T.matmul(a, T.load(B), packing=packing)
     T.store(C, nested_epilogue(result))
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -231,9 +226,9 @@ def test_nested_func_normalization_fusion(compiler, packing):
 def test_pure_dot_return(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((3, 7), dtype="float32"),
-    B: T.Tensor((7, 5), dtype="float32"),
-    C: T.Tensor((3, 5), dtype="float32", access="output"),
+    A: T.Tensor((3, 7), dtype=T.float32),
+    B: T.Tensor((7, 5), dtype=T.float32),
+    C: T.Tensor((3, 5), dtype=T.float32, access="output"),
   ):
     value = T.dot(T.load(A) * 2, T.load(B) + 1)
     T.store(C, T.max(value, 0))
@@ -256,12 +251,12 @@ def test_panel_phases_conversions_and_padding(compiler, ad, bd):
     A: T.Tensor((M, K), (K, 1), ad),
     B: T.Tensor((K, N), (1, K), bd),
     D: T.Tensor((1, N), dtype=acc),
-    C: T.Tensor((M, N), dtype="float64", access="output"),
+    C: T.Tensor((M, N), dtype=T.float64, access="output"),
   ):
-    a = T.cast(T.load(A, dtype="float32") * 2 + 1, ad)
-    b = T.cast(T.load(B, dtype="float32") * 2 + 1, bd)
-    value = T.library.matmul((a, b), C, acc=T.load(D), BM=32, BN=64, BK=64)
-    T.store(C, T.cast(value, "float64") * 0.25 + 2)
+    a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, ad)
+    b = T.cast(T.load(B, dtype=T.float32) * 2 + 1, bd)
+    value = T.matmul(a, b, acc=T.load(D), BM=32, BN=64, BK=64)
+    T.store(C, T.cast(value, T.float64) * 0.25 + 2)
 
   compiled = T.compile(kernel, compiler=compiler)
   dtype = lambda name: np.dtype(__import__("ml_dtypes").bfloat16) if name == "bfloat16" else np.dtype(name)
@@ -283,11 +278,11 @@ def test_panel_phases_conversions_and_padding(compiler, ad, bd):
 def test_column_output_swaps_full_fused_graph(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), dtype="float32"),
-    B: T.Tensor((33, 19), dtype="float32"),
-    C: T.Tensor((17, 19), (1, 17), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), dtype=T.float32),
+    B: T.Tensor((33, 19), dtype=T.float32),
+    C: T.Tensor((17, 19), (1, 17), dtype=T.float32, access="output"),
   ):
-    result = T.library.matmul((T.load(A) * 2 + 1, T.load(B) - 1), C)
+    result = T.matmul(T.load(A) * 2 + 1, T.load(B) - 1)
     T.store(C, T.max(result * 0.5, 0))
 
   compiled = T.compile(kernel, compiler=compiler)
@@ -311,7 +306,7 @@ def test_nested_module_capture_is_frozen(monkeypatch):
   monkeypatch.setattr(T.library, "captured_test", original, raising=False)
 
   @T.template
-  def kernel(A: T.Tensor((3,), dtype="float32"), C: T.Tensor((3,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((3,), dtype=T.float32), C: T.Tensor((3,), dtype=T.float32, access="output")):
     T.store(C, T.library.captured_test(T.load(A)))
 
   old = kernel.ir.body.identity
@@ -325,10 +320,10 @@ def test_nested_module_capture_is_frozen(monkeypatch):
 def test_dependent_functional_dots(compiler):
   @T.template
   def kernel(
-    A: T.Tensor((3, 7), dtype="float32"),
-    B: T.Tensor((7, 5), dtype="float32"),
-    D: T.Tensor((5, 4), dtype="float32"),
-    C: T.Tensor((3, 4), dtype="float32", access="output"),
+    A: T.Tensor((3, 7), dtype=T.float32),
+    B: T.Tensor((7, 5), dtype=T.float32),
+    D: T.Tensor((5, 4), dtype=T.float32),
+    C: T.Tensor((3, 4), dtype=T.float32, access="output"),
   ):
     result = T.dot(T.dot(T.load(A), T.load(B)) + 1, T.load(D))
     T.store(C, T.max(result, 0))
@@ -346,13 +341,13 @@ def test_dependent_functional_dots(compiler):
 def test_noncontiguous_layernorm_tail_fuses_through_func(compiler, fusion):
   @T.template
   def kernel(
-    A: T.Tensor((17, 33), (1, 17), dtype="float32"),
-    B: T.Tensor((33, 19), dtype="float32"),
-    C: T.Tensor((17, 19), dtype="float32", access="output"),
+    A: T.Tensor((17, 33), (1, 17), dtype=T.float32),
+    B: T.Tensor((33, 19), dtype=T.float32),
+    C: T.Tensor((17, 19), dtype=T.float32, access="output"),
   ):
-    a = T.cast(nested_normalize(A) * 2 + 1, "bfloat16")
-    b = T.load(B, dtype="bfloat16")
-    result = T.library.matmul((a, b), C, BM=32, BN=32, BK=32)
+    a = T.cast(nested_normalize(A) * 2 + 1, T.bfloat16)
+    b = T.load(B, dtype=T.bfloat16)
+    result = T.matmul(a, b, BM=32, BN=32, BK=32)
     T.store(C, nested_epilogue(result))
 
   compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_matmul_fusion": fusion})

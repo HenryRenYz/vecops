@@ -16,12 +16,12 @@ from vecops.language._compiler.environment import freeze
 
 
 def view(name, dtype="float32"):
-  return I.View(name, dtype, (I.literal(17),), (I.literal(1),), I.literal(0), owned=True)
+  return I.View(name, T.DType(dtype), (I.literal(17),), (I.literal(1),), I.literal(0), owned=True)
 
 
 def load(name, dtype="float32"):
   value = view(name, dtype)
-  return I.Expr(I.TileType(dtype, value.shape), "load", data=value)
+  return I.Expr(I.TileType(T.DType(dtype), value.shape), "load", data=value)
 
 
 def query(block):
@@ -37,19 +37,22 @@ def test_declarations_are_dead_but_historical_reads_keep_their_provenance():
 
 def test_view_payloads_shapes_and_packed_operands_are_uses():
   packed = I.PackedView(view("packed"), (I.literal(17),), "A", "test-format")
-  metadata = I.Expr(I.ScalarType("int64"), "shape_proof", data=view("metadata"))
-  expression = I.Expr(I.TileType("float32", (metadata,)), "payload", data=(packed,))
+  metadata = I.Expr(I.ScalarType(T.int64), "shape_proof", data=view("metadata"))
+  expression = I.Expr(I.TileType(T.float32, (metadata,)), "payload", data=(packed,))
   block = I.Block([I.Store(view("output"), expression)])
   assert query(block) == frozenset({"packed", "metadata", "output"})
 
 
 def test_structured_regions_masks_indices_and_architecture_views_are_retained():
   grouped = I.ElementwiseGroup((I.Store(view("one"), load("A")), I.Store(view("two"), load("B"))))
-  fold = I.ReductionGroup((I.Assign("sum", I.Expr(I.ScalarType("float32"), "reduce_add", (load("C"),), 2)),))
-  indexed = I.IndexedStore(view("indexed"), load("indices", "int64"), load("values"), load("mask", "bool"))
+  fold = I.ReductionGroup((I.Assign("sum", I.Expr(I.ScalarType(T.float32), "reduce_add", (load("C"),), 2)),))
+  indexed_view = view("indexed")
+  indexed = I.IndexedStore(
+    indexed_view, (load("indices", "int64"),), indexed_view.shape, load("values"), load("mask", "bool")
+  )
   loop = I.For("i", I.literal(0), I.literal(2), I.literal(1), I.Block([fold]))
   unrolled = I.UnrolledFor(loop, I.Block([grouped]))
-  condition = I.Expr(I.ScalarType("int64"), "load", data=view("condition", "int64"))
+  condition = I.Expr(I.ScalarType(T.int64), "load", data=view("condition", "int64"))
   block = I.Block(
     [I.If(condition, I.Block([unrolled, indexed]), I.Block([I.ArchitectureCall("read", view=view("architecture"))]))]
   )
@@ -101,10 +104,10 @@ def test_planned_storage_is_verified_and_the_printer_never_rewalks_allocations(m
 
 def test_unused_promoted_scratch_still_has_no_buffer():
   @T.template
-  def kernel(A: T.Tensor((17,), dtype="float32"), O: T.Tensor((17,), dtype="float32", access="output")):
-    _unused = T.alloc((17,), dtype="float32")
+  def kernel(A: T.Tensor((17,), dtype=T.float32), O: T.Tensor((17,), dtype=T.float32, access="output")):
+    _unused = T.alloc((17,), dtype=T.float32)
     T.store(O, T.load(A) + 1)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="Scalar")
   assert artifact.backend_ir.storage.referenced == frozenset({"A", "O"})
-  assert re.search(r"Buffer<float> \w*unused", artifact.source) is None
+  assert re.search(r"auto \w*unused = vecops_dsl::scratch<float>", artifact.source) is None

@@ -75,7 +75,9 @@ def _payload_runtime():
 
 def register_backend():
   import torch.distributed as dist
+  from ._build import load
   if 'vecops' not in dist.Backend.backend_list:
+    load()
     dist.Backend.register_backend('vecops', _create, extended_api=True, devices=['cpu'])
 
 
@@ -167,8 +169,7 @@ def _create(dist_options, pg_options=None):
   modes=[0]*len(levels)
   # Use the identical process-local provider as source kernels when opting
   # into Torch resident teams; pointer identity is part of island composition.
-  if (os.environ.get("VECOPS_THREAD_POOL", "native").strip().lower() == "torch"
-      and os.environ.get("VECOPS_TORCH_RESIDENT_TEAM", "0") == "1"):
+  if os.environ.get("VECOPS_THREAD_POOL", "native").strip().lower() == "torch-resident":
     from vecops._torch_pool import address
     pool_address = int(address().value)
   else:
@@ -179,7 +180,7 @@ def _create(dist_options, pg_options=None):
   sdma_configured = sdma_min_bytes != 0 and any(
       binding.backend == 'linux_sdma' and binding.object in runtime.view().executable_agents
       for binding in runtime.native.describe_bindings())
-  progress = progress_context(comm_cpu) if sdma_configured or remote else None
+  progress = progress_context(comm_cpu) if comm_cpu >= 0 or sdma_configured or remote else None
   band = policy.get('small_copy')
   small_copy = None if band is None else (band['max_bytes'], band['chunk_bytes'])
   backend = extension.Backend(local_exchange, rank, size, timeout, threads,
@@ -280,10 +281,12 @@ def prepare_point_to_point(max_payload_bytes, slots, *, group=None):
 def prepare_point_to_point_edges(edges, *, group=None, graph_payloads=False):
   """Pair ordered (source, destination, tag, byte count, dtype) descriptors.
 
-  Endpoints are group-relative. Ranks on each host prepare their local list
-  collectively. Preparation maps bounded snapshots on the two endpoints.
-  A prepared edge can be re-used after both requests complete.
+  This is collective across the group. Endpoints are group-relative and
+  both peers must describe matching cross-host edges. A prepared edge fixes
+  the dtype and byte count for subsequent sends and receives at that tag.
+  Pass an empty edge list collectively to remove the prepared contracts.
   Enable graph payloads to bind producer and read-only consumer graphs.
+  Finish previous requests before changing the list.
   """
   backend(group).prepare_point_to_point_edges(list(edges), graph_payloads)
 
@@ -293,19 +296,28 @@ class _PointToPointRequest:
     self._work = work
     self._tensor = tensor
 
+  def is_completed(self):
+    """Test completion and advance caller-owned work without waiting."""
+    return self._work.is_completed()
+
   def wait(self):
     self._work.wait()
     return self._tensor
 
 
 def send(tensor, dst, *, tag=0, group=None, async_op=False):
-  """Submit a point-to-point send to a group-relative peer."""
+  """Submit a contiguous typed sequence of elements to a group-relative peer."""
   work = _PointToPointRequest(backend(group).point_to_point([tensor], dst, tag, True), tensor)
   return work if async_op else work.wait()
 
 
 def recv(tensor, src, *, tag=0, group=None, async_op=False):
-  """Submit a point-to-point receive into the supplied CPU tensor."""
+  """Receive into a contiguous CPU tensor with the wire dtype and byte count.
+
+  A dynamic cross-host dtype or size mismatch is reported at wait without
+  modifying the destination. Rejection drains at most 64 MiB. The MPI group
+  stops if draining would exceed this limit.
+  """
   work = _PointToPointRequest(backend(group).point_to_point([tensor], src, tag, False), tensor)
   return work if async_op else work.wait()
 
@@ -315,7 +327,21 @@ def seal(group=None):
   backend(group).seal()
 
 
+class _GraphOperatorOwners(dict):
+  """Operator owners plus the caller-declared collective preparation group."""
+
+  def __init__(self, group, owners):
+    super().__init__(owners)
+    self.preparation_group = group
+
+
 def native_operators(group=None):
+  """Return native operator owners for a declared graph preparation group.
+
+  Pass this mapping directly to graph compilation when all members compile
+  together. The group also coordinates cold binding failures and must contain
+  every collective group captured by that graph.
+  """
   from ._build import load
   import torch.distributed as dist
   group = group or dist.distributed_c10d._get_default_group()
@@ -324,19 +350,22 @@ def native_operators(group=None):
     return {name:(torch._C, group) for name in (
         '_c10d_functional::all_gather_into_tensor',
         '_c10d_functional::all_to_all_single', '_c10d_functional::wait_tensor')}
-  return {f'vecops_comm::{name}': (load(), group) for name in (
-      'run', 'consume', 'exchange', 'start_publication', 'wait_publication')}
+  return _GraphOperatorOwners(group,{f'vecops_comm::{name}': (load(), group) for name in (
+      'run', 'consume', 'exchange', 'start_publication', 'wait_publication')})
 
 
 def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits=(), root=0,
-           group=None, async_op=False, copy_levels=None):
+           group=None, async_op=False, copy_levels=None, publish_source=False):
   """Capture a prebound native plan and, when eligible, a separate publication.
 
   Used by a graph adapter only. Preparing the handle allocates layout state but
   does not communicate or inspect Tensor addresses (including FakeTensor).
   Replay executes the native operator without Python/c10d Work allocation.
+  A source publication can precede peer readiness on host CPU AllGather.
   """
   import torch
+  if publish_source and (not async_op or kind != 'all_gather'):
+    raise ValueError('source publication requires asynchronous list AllGather')
   if copy_levels is not None:
     if kind != 'all_gather' or root or output_splits or input_splits:
       raise ValueError('per-operation replica hints currently require list AllGather')
@@ -357,9 +386,7 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
   ticket = None
   if (async_op and capture is not None and tape is not None
       and kind in {'all_to_all', 'all_to_all_single', 'all_gather', 'all_gather_into_tensor', 'all_gatherv', 'scatter'}):
-    from ._build import load
-    if load().qualifies_deferred(handle):
-      ticket = torch.ops.vecops_comm.start_publication.default(list(outputs), list(inputs), handle)
+    ticket = torch.ops.vecops_comm.start_publication.default(list(outputs), list(inputs), handle)
   class Work:
     def __init__(self):
       self.complete = False
@@ -520,26 +547,33 @@ __all__ = ['Hints', 'initialize_mpi', 'Options', 'Policy', 'all_gatherv_into_ten
            'launch', 'native_operators', 'register_backend', 'seal', 'statistics']
 
 
-def consume_all_gather(source, output, operator_name, specs=(), *, group=None, owners=()):
+def consume_all_gather(source, output, operator_name, specs=(), *, group=None, owners=(),
+                       read_passes=0):
   """Publish contiguous rank snapshots and run one synchronous native consumer.
 
   The registered CPU operator receives an int64 address table and mutable output,
   followed by integer specialization values. It must finish all source reads
   before returning and must not retain addresses or communicate recursively.
   Only output escapes this effect. Caller retains all compiled operator owners
-  for the graph lifetime. This explicit API grants borrowing; Hints never do.
+  for the graph lifetime. This explicit API grants borrowing. When the
+  registered kernel has a known number of full reads per shard, pass that
+  number to let the planner compare read-only views with local copies. Zero
+  leaves the consumption cost unknown.
   """
   import torch
   from ._template import record_deferred_consumer
-  if record_deferred_consumer(source,output,operator_name,specs,group,owners):
+  if type(read_passes) is not int or not 0 <= read_passes < 2**32:
+    raise ValueError('read_passes must be a nonnegative 32-bit count')
+  if record_deferred_consumer(source,output,operator_name,specs,group,owners,read_passes):
     return output
   # Preparing owns an internal address table, not part of the captured program.
   # Do not let its allocation become a graph factory or inspect its storage
   # through the capture's TorchFunction escape guard.
   with torch._C.DisableTorchFunction(), torch._C._DisableTorchDispatch():
-    handle = backend(group).prepare_consumer(source, output, operator_name, list(specs))
+    handle = backend(group).prepare_consumer(source, output, operator_name, list(specs), read_passes)
   from ._template import remember
-  remember('vecops_comm::consume', handle, group, operator_name=operator_name, specs=list(specs))
+  remember('vecops_comm::consume', handle, group, operator_name=operator_name, specs=list(specs),
+           read_passes=read_passes)
   from vecops.graph.capture import current_capture
   capture = current_capture()
   tape = getattr(capture, '_torch_replay_tape', None) if capture else None

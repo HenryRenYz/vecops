@@ -2,14 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Lexical integer range proofs, independent of any operator recipe."""
 
+import vecops.language as T
 import pytest
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import branch_bounds, canonical_integer, interval, simplify_loop_metadata
+from vecops.language._compiler.analysis.scoped_geometry import ScopedGeometry
 from vecops.language._debug.interpreter import Interpreter
 
 
 def local(name):
-  return I.Expr(I.ScalarType("int64"), "local", data=name)
+  return I.Expr(I.ScalarType(T.int64), "local", data=name)
 
 
 @pytest.mark.parametrize("operation", ("lt", "le", "gt", "ge", "eq", "ne"))
@@ -58,12 +60,20 @@ def test_inner_index_cannot_become_an_outer_index_bound():
   assert I.same_expr(refined["inner"][0], canonical_integer(I.binary("add", outer, I.literal(1))))
 
 
+def test_shared_branch_has_only_dominating_geometry():
+  shared = I.Block([I.Assign("selected", local("i"))])
+  branch = I.If(I.binary("lt", local("i"), I.literal(4)), shared, shared)
+  loop = I.For("i", I.literal(0), I.literal(16), I.literal(1), I.Block([branch]))
+  geometry = ScopedGeometry(I.KernelIR(I.Block([loop]), {}, {}))
+  assert tuple(map(I.constant, geometry.at(shared, 0).bounds["i"])) == (0, 15)
+
+
 def test_disjunction_and_floating_comparison_do_not_invent_integer_facts():
   index = local("i")
   bounds = {"i": (I.literal(0), I.literal(20))}
   left, right = I.binary("lt", index, I.literal(4)), I.binary("gt", index, I.literal(16))
   assert branch_bounds(I.binary("or", left, right), bounds) is bounds
-  floating = I.Expr(I.ScalarType("float32"), "local", data="x")
+  floating = I.Expr(I.ScalarType(T.float32), "local", data="x")
   assert branch_bounds(I.binary("lt", floating, I.literal(4.0)), bounds) is bounds
 
 
@@ -81,7 +91,7 @@ def test_exact_clipped_extent_facts_are_branch_local(operation):
 
 
 def test_exact_equality_does_not_fold_floating_or_disjunctive_payloads():
-  value = I.Expr(I.ScalarType("float32"), "local", data="value")
+  value = I.Expr(I.ScalarType(T.float32), "local", data="value")
   condition = I.binary("eq", value, I.literal(1.0))
   result = simplify_loop_metadata(I.Block([I.If(condition, I.Block([I.Assign("copy", value)]), I.Block([]))]))
   assert result.statements[0].body.statements[0].value.op == "local"
@@ -92,7 +102,7 @@ def test_exact_equality_does_not_fold_floating_or_disjunctive_payloads():
 
 
 def test_exact_equality_does_not_substitute_an_opaque_integer_read():
-  read = I.Expr(I.ScalarType("int64"), "unknown_read")
+  read = I.Expr(I.ScalarType(T.int64), "unknown_read")
   condition = I.binary("eq", read, I.literal(16))
   result = simplify_loop_metadata(I.Block([I.If(condition, I.Block([I.Assign("copy", read)]), I.Block([]))]))
   assert result.statements[0].body.statements[0].value.op == "unknown_read"
@@ -116,7 +126,7 @@ def test_branch_and_loop_scopes_do_not_capture_outer_literal_bindings():
 
 @pytest.mark.parametrize("svl", (16, 32, 128, 256))
 def test_only_captured_streaming_geometry_propagates_through_literal_ssa(svl):
-  lanes = I.Expr(I.ScalarType("int64"), "streaming_lanes", data="float32")
+  lanes = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.float32)
   runtime = local("runtime")
   program = I.Block([I.Assign("width", lanes), I.Assign("query", runtime), I.Assign("end", local("width"))])
   original = simplify_loop_metadata(program)
@@ -129,7 +139,7 @@ def test_only_captured_streaming_geometry_propagates_through_literal_ssa(svl):
 
 
 def test_geometry_specialization_folds_trip_counts_and_branch_comparisons():
-  width = I.Expr(I.ScalarType("int64"), "streaming_lanes", data="float32")
+  width = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.float32)
   trips = I.binary("floordiv", I.literal(256), local("width"))
   condition = I.binary("ge", local("trips"), I.literal(4))
   program = I.Block([I.Assign("width", width), I.Assign("trips", trips), I.If(condition, I.Block([]), I.Block([]))])
@@ -137,7 +147,7 @@ def test_geometry_specialization_folds_trip_counts_and_branch_comparisons():
   assert I.constant(optimized.statements[1].value) == 8
   assert I.constant(optimized.statements[2].condition) is True
   # Runtime, floating and potentially undefined arithmetic is not evaluated.
-  zero_division = I.Expr(I.ScalarType("int64"), "floordiv", (I.literal(1), I.literal(0)))
+  zero_division = I.Expr(I.ScalarType(T.int64), "floordiv", (I.literal(1), I.literal(0)))
   assert canonical_integer(zero_division).op == "floordiv"
 
 
@@ -146,13 +156,13 @@ def test_pure_stride_products_cancel_without_merging_opaque_reads():
   second = I.binary("mul", local("row"), local("pitch"))
   value = I.binary("sub", I.binary("add", first, I.literal(32)), second)
   assert I.constant(canonical_integer(value)) == 32
-  read = lambda: I.Expr(I.ScalarType("int64"), "unknown_read", (local("row"),))
+  read = lambda: I.Expr(I.ScalarType(T.int64), "unknown_read", (local("row"),))
   opaque = canonical_integer(I.binary("sub", read(), read()))
   assert I.constant(opaque) is None
 
 
 def test_runtime_shape_guards_and_full_chunk_floor_relation():
-  size = I.Expr(I.ScalarType("int64"), "raw", data="shape.k")
+  size = I.Expr(I.ScalarType(T.int64), "raw", data="shape.k")
   index = local("chunk")
   guard = I.binary("ge", size, I.literal(32))
   bounds = branch_bounds(guard, {})
@@ -177,7 +187,7 @@ def test_runtime_shape_guards_and_full_chunk_floor_relation():
 
 
 def test_new_abi_metadata_remains_outer_to_existing_induction_bounds():
-  size = I.Expr(I.ScalarType("int64"), "raw", data="shape.m")
+  size = I.Expr(I.ScalarType(T.int64), "raw", data="shape.m")
   index = local("i")
   bounds = {"i": (I.literal(0), I.binary("sub", size, I.literal(1)))}
   refined = branch_bounds(I.binary("ge", I.binary("sub", size, index), I.literal(32)), bounds)
@@ -197,7 +207,7 @@ def test_overflow_guards_do_not_create_unrepresentable_metadata_literals():
 
   maximum = (1 << 63) - 1
   interpreter = Interpreter(I.KernelIR(I.Block([]), {}, {}), {})
-  width = I.Expr(I.ScalarType("int64"), "raw", data="streaming.width")
+  width = I.Expr(I.ScalarType(T.int64), "raw", data="streaming.width")
   for factor in (1, 2):
     padding = I.binary("sub", I.binary("mul", I.literal(factor), width), I.literal(1))
     guarded_limit = canonical_integer(I.binary("sub", I.literal(maximum), padding))
@@ -218,7 +228,7 @@ def test_dynamic_interior_nested_slice_and_dense_reshape_keep_exact_coordinates(
   Model the checked reshape's fresh region instead of claiming original-root
   grid ownership; captured reads must keep their identity across both paths.
   """
-  size = I.Expr(I.ScalarType("int64"), "raw", data="shape.m")
+  size = I.Expr(I.ScalarType(T.int64), "raw", data="shape.m")
   origin, row = local("origin"), local("row")
   tile_start = I.binary("max", I.literal(0), I.binary("min", origin, size))
   tile_end = I.binary("max", tile_start, I.binary("min", I.binary("add", origin, I.literal(32)), size))
@@ -230,7 +240,7 @@ def test_dynamic_interior_nested_slice_and_dense_reshape_keep_exact_coordinates(
   absolute = I.binary("add", tile_start, nested_start)
   reshaped = I.View(
     "A",
-    "float32",
+    T.float32,
     (nested_width, I.literal(1)),
     (I.literal(1), I.literal(1)),
     absolute,
@@ -246,7 +256,7 @@ def test_dynamic_interior_nested_slice_and_dense_reshape_keep_exact_coordinates(
     ),
   )
   row_address = I.binary("add", absolute, row)
-  read = I.Expr(I.TileType("float32", reshaped.shape), "load", data=reshaped)
+  read = I.Expr(I.TileType(T.float32, reshaped.shape), "load", data=reshaped)
   payload = I.Block(
     [
       I.BindTile(read),
@@ -290,7 +300,7 @@ def test_affine_membership_visits_shared_dag_once_per_definition_scope(monkeypat
   depth = 24
   for _ in range(depth):
     # Non-affine metadata commonly shares both arms after helper expansion.
-    value = I.Expr(I.ScalarType("int64"), "min", (value, value))
+    value = I.Expr(I.ScalarType(T.int64), "min", (value, value))
   visits = []
   original = module.metadata_reference
 
@@ -311,11 +321,11 @@ def test_affine_membership_preserves_definition_cycles_and_owned_metadata():
   a, b, target = local("a"), local("b"), local("index")
   definitions = {"a": b, "b": a}
   assert not affine_contains(a, {"index"}, definitions)
-  definitions["b"] = I.Expr(I.ScalarType("int64"), "min", (a, target))
+  definitions["b"] = I.Expr(I.ScalarType(T.int64), "min", (a, target))
   assert affine_contains(a, {"index"}, definitions)
   assert not affine_contains(a, {"index"}, definitions, seen=frozenset({"a"}))
-  view = I.View("A", "float32", (target,), (I.literal(1),), I.literal(0))
-  metadata = I.Expr(I.ScalarType("int64"), "metadata_wrapper", data=view)
+  view = I.View("A", T.float32, (target,), (I.literal(1),), I.literal(0))
+  metadata = I.Expr(I.ScalarType(T.int64), "metadata_wrapper", data=view)
   assert affine_contains(metadata, {"index"}, {})
 
 
@@ -325,7 +335,7 @@ def test_affine_membership_visits_ssa_definition_diamond_once(monkeypatch):
   value, definitions, depth = local("unrelated"), {}, 24
   for level in range(depth):
     definitions[f"a{level}"] = definitions[f"b{level}"] = value
-    value = I.Expr(I.ScalarType("int64"), "min", (local(f"a{level}"), local(f"b{level}")))
+    value = I.Expr(I.ScalarType(T.int64), "min", (local(f"a{level}"), local(f"b{level}")))
   visits = []
   original = module.metadata_reference
 
@@ -342,13 +352,13 @@ def test_affine_membership_visits_ssa_definition_diamond_once(monkeypatch):
 def test_affine_membership_handles_owned_data_cycles_and_seeded_exclusions():
   from vecops.language._compiler.analysis.affine import affine_contains
 
-  cycle = I.Expr(I.ScalarType("int64"), "metadata_wrapper")
+  cycle = I.Expr(I.ScalarType(T.int64), "metadata_wrapper")
   object.__setattr__(cycle, "data", cycle)
   assert not affine_contains(cycle, {"index"}, {})
   object.__setattr__(cycle, "args", (local("index"),))
   assert affine_contains(cycle, {"index"}, {})
   a, b = local("a"), local("b")
-  definitions = {"a": I.Expr(I.ScalarType("int64"), "min", (b, local("index"))), "b": a}
+  definitions = {"a": I.Expr(I.ScalarType(T.int64), "min", (b, local("index"))), "b": a}
   assert affine_contains(b, {"index"}, definitions)
   assert not affine_contains(b, {"index"}, definitions, seen=frozenset({"a"}))
   assert affine_contains(a, {"a"}, definitions, seen=frozenset({"a"}))
@@ -373,13 +383,13 @@ def test_affine_membership_matches_recursive_oracle_on_small_definition_graphs()
   rng, names = random.Random(317), ("a", "b", "c", "index", "other")
   for _ in range(300):
     pool = [local(name) for name in names] + [I.literal(1)]
-    pool.append(I.Expr(I.ScalarType("int64"), "local", (local("index"),), data="a"))
+    pool.append(I.Expr(I.ScalarType(T.int64), "local", (local("index"),), data="a"))
     for index in range(5):
       if rng.randrange(2):
-        pool.append(I.Expr(I.ScalarType("int64"), "min", (rng.choice(pool), rng.choice(pool))))
+        pool.append(I.Expr(I.ScalarType(T.int64), "min", (rng.choice(pool), rng.choice(pool))))
       else:
-        view = I.View(f"A{index}", "float32", (rng.choice(pool),), (I.literal(1),), I.literal(0))
-        pool.append(I.Expr(I.ScalarType("int64"), "metadata_wrapper", data=view))
+        view = I.View(f"A{index}", T.float32, (rng.choice(pool),), (I.literal(1),), I.literal(0))
+        pool.append(I.Expr(I.ScalarType(T.int64), "metadata_wrapper", data=view))
     definitions = {name: rng.choice(pool) for name in names[:3]}
     variables = set(rng.sample(names, rng.randrange(3)))
     seen = frozenset(rng.sample(names[:3], rng.randrange(4)))
@@ -394,7 +404,7 @@ def test_canonical_memo_retains_temporary_inputs_and_is_query_catalog_local():
   from vecops.language._compiler.operations import OpDef, snapshot, use_catalog
   from vecops.language._compiler.operations.registry import OperationCatalog
 
-  value = I.Expr(I.ScalarType("int64"), "add", (local("i"), I.literal(5)))
+  value = I.Expr(I.ScalarType(T.int64), "add", (local("i"), I.literal(5)))
   reference, memo = weakref.ref(value), {}
   canonical_integer(value, _memo=memo)
   del value
@@ -404,7 +414,7 @@ def test_canonical_memo_retains_temporary_inputs_and_is_query_catalog_local():
   gc.collect()
   assert reference() is None
 
-  source = I.Expr(I.ScalarType("int64"), "memo_probe", (I.literal(1), I.literal(2)))
+  source = I.Expr(I.ScalarType(T.int64), "memo_probe", (I.literal(1), I.literal(2)))
   base = snapshot()
   for result in (41, -7):
     definitions = dict(base.definitions)
@@ -496,7 +506,7 @@ def test_query_cache_restores_outer_catalog_after_nested_catalog():
     definitions = dict(base.definitions)
     definitions["nested_memo_probe"] = OpDef("nested_memo_probe", "metadata", fold=lambda a, b, result=result: result)
     catalogs.append(OperationCatalog(definitions, f"nested-probe-{result}"))
-  source = I.Expr(I.ScalarType("int64"), "nested_memo_probe", (I.literal(1), I.literal(2)))
+  source = I.Expr(I.ScalarType(T.int64), "nested_memo_probe", (I.literal(1), I.literal(2)))
 
   @analysis._query_cached("ordered")
   def query(value, bounds):
@@ -585,7 +595,7 @@ def test_integer_term_numbering_preserves_symbol_namespaces_and_effects():
   from vecops.language._compiler.operations import OpDef, snapshot, use_catalog
   from vecops.language._compiler.operations.registry import OperationCatalog
 
-  kind = I.ScalarType("int64")
+  kind = I.ScalarType(T.int64)
   first = I.Expr(kind, "term_probe", (local("i"),))
   second = I.Expr(kind, "term_probe", (local("i"),))
   difference = I.Expr(kind, "sub", (first, second))

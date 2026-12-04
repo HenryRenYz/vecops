@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from . import _C
 from ._compiler import Compiler, _CACHE_MODES
 from ._identity import compiler_identity
-from ._operator import Operator, _declarations
+from ._operator import DeferredOperator, Operator, declaration_for
 from ._prepare_exchange import _definition_key, _encode_argument, _decode_argument
 
 
@@ -38,9 +38,13 @@ def export_requests(collector):
   for request in collector.requests:
     handle=request.operator._handle
     if handle not in handles:
-      declaration=_declarations.get(handle)
+      declaration=declaration_for(request.operator)
       if declaration is None:
         raise ValueError('raw operator declaration is not persistently relocatable')
+      if isinstance(declaration, DeferredOperator):
+        if declaration._resolved is None:
+          raise ValueError('cannot publish a discovery recipe before lowering')
+        declaration=declaration._resolved
       record=dict(source=str(declaration.source),definition=_definition_key(declaration.kernel_def),
           compiler=_compiler_record(declaration.compiler),recipe_id=declaration._recipe_id,
           dependencies=list(map(str,declaration._dependencies)),source_identity=declaration._source_identity,
@@ -48,14 +52,13 @@ def export_requests(collector):
       if declaration._translation_units:
         record['translation_units'] = list(map(str, declaration._translation_units))
       for registration in bridge._registrations.values():
-        if registration.operator._handle!=handle:continue
+        if (registration.operator._handle != handle
+            and registration.declaration is not request.operator):continue
         # Every entry here is attached to the validated, persistently
         # reconstructible source Operator above. Namespace spelling is not an
         # ownership proof (AF3 peer kernels have their own namespace).
         record['bridges'].append(dict(library=registration.library,name=registration.name,
-            source=registration.source,build_directory=None if registration.build_directory is None
-              else str(registration.build_directory),verbose=registration.verbose,
-            extra_cflags=registration.extra_cflags,return_outputs=registration.return_outputs,
+            source=registration.source,return_outputs=registration.return_outputs,
             spec_order=registration.spec_order))
       handles[handle]=len(operators);operators.append(record)
     values=[(name,('dtype',int(value)) if isinstance(value,_C.DType) else ('int',value))
@@ -63,7 +66,7 @@ def export_requests(collector):
     requests.append(dict(operator=handles[handle],name=request.name,source=request.source,
         signature=request.key[1],values=values,
         arguments=[_encode_argument(x) for x in request.call.arguments.values]))
-  return dict(version=1,operators=operators,requests=requests)
+  return dict(version=2,operators=operators,requests=requests)
 
 
 def _restore_definition(record):
@@ -110,7 +113,7 @@ def restore_requests(collector,payload):
   from pathlib import Path
   from ._precompile import CompileRequest
   from ._schema_bridge import register_torch_operator
-  if payload['version']!=1:raise ValueError('unsupported discovery recipe version')
+  if payload['version']!=2:raise ValueError('unsupported discovery recipe version')
   import json
   declarations=[]
   compilers={}

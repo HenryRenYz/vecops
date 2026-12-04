@@ -5,8 +5,7 @@
 import math
 import re
 
-from ..._dtype import dtype_itemsize as itemsize
-from ..._dtype import dtype_name
+from .. import _dtype as DT
 from .._compiler import ir as I
 
 
@@ -19,13 +18,13 @@ def scalar(expression, environment):
     state = environment.get("__debug_vector_state")
     if state is None or state.sme_bytes is None:
       raise ValueError("streaming vector length is not known for this compilation")
-    return state.sme_bytes // itemsize(expression.data)
+    return state.sme_bytes // expression.data.itemsize
   if expression.op == "lanes":
     dtype, power = expression.data
     target = environment.get("__debug_cpu_target")
     if target is None or target.vector_bits is None:
       raise ValueError("scalable vector length is not known for this target")
-    native = 1 if target.isa == "scalar" else target.vector_bits // (itemsize(dtype) * 8)
+    native = 1 if target.isa == "scalar" else target.vector_bits // dtype.bits
     if power < 0:
       divisor = 1 << -power
       if native < divisor or native % divisor:
@@ -54,7 +53,7 @@ def scalar(expression, environment):
   if expression.op == "broadcast_dim":
     return args[1] if args[0] == 1 else args[0]
   if expression.op == "cast":
-    return float(args[0]) if "float" in expression.type.dtype else int(args[0])
+    return float(args[0]) if expression.type.dtype.is_floating else int(args[0])
   if expression.op == "numel":
     return math.prod(args)
   raise ValueError(f"cannot evaluate metadata operation {expression.op}")
@@ -95,7 +94,7 @@ def bind(owner, args, kwargs):
     descriptor = {
       "shape": tuple(shape),
       "strides": tuple(strides),
-      "dtype": dtype_name(dtype),
+      "dtype": DT.DType(dtype),
       "value": value,
       "annotation": annotation,
     }
@@ -110,7 +109,6 @@ def bind(owner, args, kwargs):
         if not tensors:
           raise ValueError("cannot infer dtype for an automatically allocated output")
         dtype = next(iter(tensors.values()))["dtype"]
-      dtype = dtype_name(dtype)
       descriptor = {"shape": shape, "strides": strides, "dtype": dtype, "value": None, "annotation": annotation}
       environment[parameter.name] = tensors[parameter.name] = descriptor
   kernel = getattr(owner, "kernel_ir", None)

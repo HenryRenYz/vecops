@@ -8,6 +8,7 @@ retain ordered prefetch scheduling; data reads are never moved without proof.
 
 from dataclasses import fields, replace
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.loops import guarded_loop_lookahead, unsigned_loop_distance
 from ...ir.traversal import values, walk
@@ -55,7 +56,7 @@ def buffer_loop(ir, loop, context, identity):
         loads[id(e)] = e
   if not loads or not stores or any(s.destination.region is None or s.destination.owned for s in stores):
     return None
-  index = I.Expr(I.ScalarType("int64"), "local", data=loop.target)
+  index = I.Expr(I.ScalarType(DT.int64), "local", data=loop.target)
   allocations, prime, lookahead, substitutes, guards = [], [], [], {}, []
 
   def root(view):
@@ -80,16 +81,16 @@ def buffer_loop(ir, loop, context, identity):
     allocations.append(I.Allocate(full))
     step = I.constant(loop.step)
     travelled = unsigned_loop_distance(loop.start, index, step)
-    ordinal = I.binary("floordiv", travelled, I.literal(abs(step), "uint64"))
-    bank = I.binary("mod", ordinal, I.literal(2, "uint64"))
-    phase = I.Expr(I.ScalarType("int64"), "cast", (bank,))
+    ordinal = I.binary("floordiv", travelled, I.literal(abs(step), DT.uint64))
+    bank = I.binary("mod", ordinal, I.literal(2, DT.uint64))
+    phase = I.Expr(I.ScalarType(DT.int64), "cast", (bank,))
     current = I.View(name, load.type.dtype, logical_shape, tuple(strides), I.binary("mul", phase, count), owned=True)
     following = replace(current, offset=I.binary("mul", I.binary("sub", I.literal(1), phase), count))
     prime.append(I.Store(replace(current, offset=I.literal(0)), expand(load, loop.start)))
     lookahead.append(I.Store(following, expand(load, next_index)))
     substitutes[id(load)] = I.Expr(I.TileType(load.type.dtype, logical_shape), "load", data=current)
     guards.extend(
-      I.Expr(I.ScalarType("bool"), "view_disjoint", data=(root(load.data), root(s.destination))) for s in stores
+      I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(root(load.data), root(s.destination))) for s in stores
     )
   memo = {}
 

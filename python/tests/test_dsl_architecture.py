@@ -89,15 +89,13 @@ def test_builtin_loading_is_idempotent_and_order_stable():
     "fold-value-transforms",
     "canonicalize-memory",
     "expression-cse",
-    "fuse-dot-epilogue",
-    "materialize-dependent-dots",
+    "cpu-stage-matrix-values",
     "orient-matmul",
     "normalize-simd-access",
     "normalize-iteration-regions",
     "plan-computation-reuse",
     "fuse-reductions",
     "fuse-reduction-elementwise",
-    "cpu-stage-matrix-values",
     "cpu-expand-dot-recipes",
     "cpu-expand-packing-recipes",
     "cpu-expand-layout-recipes",
@@ -144,12 +142,12 @@ def test_emission_runs_no_passes_or_lowering(monkeypatch):
 
 def test_ir_rewriting_does_not_depend_on_dataclass_module_names():
   extent = I.literal(17)
-  view = I.View("A", "float32", (extent,), (I.literal(1),), I.literal(0))
-  value = I.Expr(I.TileType("float32", view.shape), "load", data=view)
+  view = I.View("A", T.float32, (extent,), (I.literal(1),), I.literal(0))
+  value = I.Expr(I.TileType(T.float32, view.shape), "load", data=view)
   ir = I.KernelIR(I.Block([I.Store(view, value)]), {}, {})
   rewrite_expressions(ir, lambda e: replace(e, data=19) if e is extent else e)
   assert I.constant(ir.body.statements[0].destination.shape[0]) == 19
-  assert I.VectorType("float32", (extent,)) == I.VectorType("float32", (extent,))
+  assert I.VectorType(T.float32, (extent,)) == I.VectorType(T.float32, (extent,))
 
 
 def test_backend_contract_has_no_cpu_lowering_requirement():

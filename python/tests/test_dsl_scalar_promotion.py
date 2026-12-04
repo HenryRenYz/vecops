@@ -34,21 +34,21 @@ from vecops.language._compiler.operations import current
 
 def _value(dtype="int32", *, vector=False):
   shape = (I.literal(19),)
-  typ = I.VectorType(dtype, shape, tag=I.VectorTag(pow=1)) if vector else I.TileType(dtype, shape)
+  typ = I.VectorType(T.DType(dtype), shape, tag=I.VectorTag(pow=1)) if vector else I.TileType(T.DType(dtype), shape)
   return I.Expr(typ, "raw", data="value")
 
 
 @pytest.mark.parametrize(
   "scalar,expected",
   (
-    (0.5, "float32"),
-    (-0.0, "float32"),
-    (math.inf, "float32"),
-    (math.nan, "float32"),
-    (F32_MIN_SUBNORMAL, "float32"),
-    (F32_MIN_SUBNORMAL / 2, "float64"),
-    (F32_MAX, "float32"),
-    (F32_MAX * 2, "float64"),
+    (0.5, T.float32),
+    (-0.0, T.float32),
+    (math.inf, T.float32),
+    (math.nan, T.float32),
+    (F32_MIN_SUBNORMAL, T.float32),
+    (F32_MIN_SUBNORMAL / 2, T.float64),
+    (F32_MAX, T.float32),
+    (F32_MAX * 2, T.float64),
   ),
 )
 def test_integer_plus_weak_float_uses_minimum_nonzero_range(scalar, expected):
@@ -62,15 +62,15 @@ def test_integer_plus_weak_float_uses_minimum_nonzero_range(scalar, expected):
 def test_floating_vector_retains_dtype_tag_and_weak_literal_source(dtype):
   value, scalar = _value(dtype, vector=True), I.literal(0.5)
   result = I.binary("mul", value, scalar)
-  assert result.type.dtype == dtype and isinstance(result.type, I.VectorType)
+  assert result.type.dtype == T.DType(dtype) and isinstance(result.type, I.VectorType)
   assert result.type.tag == value.type.tag
   assert result.args == (value, scalar)
   comparison = I.binary("gt", value, scalar)
-  assert comparison.type.mask and comparison.type.dtype == dtype
+  assert comparison.type.mask and comparison.type.dtype == T.DType(dtype)
   assert comparison.type.tag == value.type.tag
 
 
-@pytest.mark.parametrize("left,right,expected", (("bfloat16", "float16", "float32"), ("float32", "float64", "float64")))
+@pytest.mark.parametrize("left,right,expected", ((T.bfloat16, T.float16, T.float32), (T.float32, T.float64, T.float64)))
 def test_strong_floating_operands_select_shared_computation_type(left, right, expected):
   result = I.binary("add", _value(left), I.Expr(I.ScalarType(right), "raw", data="scale"))
   assert result.type.dtype == expected
@@ -78,46 +78,46 @@ def test_strong_floating_operands_select_shared_computation_type(left, right, ex
 
 
 def test_strong_weak_identity_and_constant_folding_keep_dtype():
-  weak, strong = I.literal(0.5), I.literal(0.5, "float64")
+  weak, strong = I.literal(0.5), I.literal(0.5, T.float64)
   assert not I.same_expr(weak, strong)
   assert asdict(weak.type) != asdict(strong.type)
   assert repr(weak) != repr(strong)
   result = I.binary("min", weak, strong)
-  assert result.type == I.ScalarType("float64")
-  assert I.binary("mul", _value("float32"), weak).type.dtype == "float32"
-  assert I.binary("mul", _value("float32"), strong).type.dtype == "float64"
-  folded = I.binary("add", I.literal(16777216.0, "float32"), I.literal(1.0))
-  assert folded.type == I.ScalarType("float32") and folded.data == 16777216.0
+  assert result.type == I.ScalarType(T.float64)
+  assert I.binary("mul", _value("float32"), weak).type.dtype == T.float32
+  assert I.binary("mul", _value("float32"), strong).type.dtype == T.float64
+  folded = I.binary("add", I.literal(16777216.0, T.float32), I.literal(1.0))
+  assert folded.type == I.ScalarType(T.float32) and folded.data == 16777216.0
   assert I.binary("add", I.literal(1.0), I.literal(2.0)).type.weak
 
 
 def test_integer_only_width_and_division_keep_existing_policy():
   for dtype in ("int8", "uint8", "int32", "uint32", "int64"):
     tile = _value(dtype)
-    assert I.binary("add", tile, I.literal(2)).type.dtype == dtype
-    assert I.binary("div", tile, I.literal(2)).type.dtype == "float64"
-    folded = I.binary("add", I.literal(1, dtype), I.literal(2, dtype))
-    assert folded.type == I.ScalarType("int64") and folded.data == 3
-    assert I.binary("div", I.literal(1, dtype), I.literal(2, dtype)).type == I.ScalarType("float64")
+    assert I.binary("add", tile, I.literal(2)).type.dtype == T.DType(dtype)
+    assert I.binary("div", tile, I.literal(2)).type.dtype == T.float64
+    folded = I.binary("add", I.literal(1, T.DType(dtype)), I.literal(2, T.DType(dtype)))
+    assert folded.type == I.ScalarType(T.int64) and folded.data == 3
+    assert I.binary("div", I.literal(1, T.DType(dtype)), I.literal(2, T.DType(dtype))).type == I.ScalarType(T.float64)
 
 
 def test_strong_literal_cpp_type_and_scalar_operand_coercion():
   emitter = ExpressionsEmitter()
   emitter.environment = SimpleNamespace(operations=current())
-  assert emitter.scalar(I.literal(0.1, "float32")).startswith("static_cast<float>(")
+  assert emitter.scalar(I.literal(0.1, T.float32)).startswith("static_cast<float>(")
   for dtype in ("float16", "bfloat16"):
-    assert emitter.scalar(I.literal(0.1, dtype)).startswith("static_cast<vecops::")
-  result = I.binary("mul", I.Expr(I.ScalarType("float32"), "raw", data="x"), I.literal(0.1))
-  assert result.type.dtype == "float32" and result.args[1].op == "cast"
-  assert result.args[1].type == I.ScalarType("float32")
+    assert emitter.scalar(I.literal(0.1, T.DType(dtype))).startswith("static_cast<vecops::")
+  result = I.binary("mul", I.Expr(I.ScalarType(T.float32), "raw", data="x"), I.literal(0.1))
+  assert result.type.dtype == T.float32 and result.args[1].op == "cast"
+  assert result.args[1].type == I.ScalarType(T.float32)
 
 
 @pytest.mark.parametrize("dtype,value", (("float16", 1.0001), ("bfloat16", 1.001)))
 def test_strong_half_literals_round_before_constant_folding(dtype, value):
-  strong = I.literal(value, dtype)
+  strong = I.literal(value, T.DType(dtype))
   assert strong.data == 1.0
-  result = I.binary("add", strong, I.literal(0.25, "float32"))
-  assert result.type == I.ScalarType("float32") and result.data == 1.25
+  result = I.binary("add", strong, I.literal(0.25, T.float32))
+  assert result.type == I.ScalarType(T.float32) and result.data == 1.25
 
 
 def _pointwise(dtype="int32"):
@@ -138,14 +138,14 @@ def _pointwise(dtype="int32"):
 
 def _scalar_precision():
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="float32"), C: T.Tensor((5,), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((5,), dtype=T.float32, access="output")):
     x = T.load(A[0])
     T.store(C[0], x * 0.1 + 0.2)
     T.store(C[1], T.fma(x, 0.1, 0.2))
     T.store(C[2], T.where(x > 0, x * 0.1 + 0.2, x * 0.3 + 0.4))
-    a = T.cast(16777216.0, "float32")
+    a = T.cast(16777216.0, T.float32)
     T.store(C[3], -(a + 1.0))
-    T.store(C[4], T.cast(x, "float16") * 0.1 + 0.2)
+    T.store(C[4], T.cast(x, T.float16) * 0.1 + 0.2)
 
   return kernel
 
@@ -157,9 +157,9 @@ def test_frontend_where_fma_and_mask_basis_use_promoted_dtype():
   for store in stores:
     for value in walk_unique(store.value):
       if value.op in {"mul", "add", "fma", "where", "max"}:
-        assert value.type.dtype == "float32"
+        assert value.type.dtype == T.float32
       if value.op in {"gt", "ge"}:
-        assert value.type.mask and value.type.dtype == "float32"
+        assert value.type.mask and value.type.dtype == T.float32
   source = CPUBackend().lower(_pointwise().ir, (), target="AVX512").source
   assert "ScalableTag<float, 0>" in source
   assert "vecops::vec::fmadd(" in source
@@ -169,7 +169,7 @@ def test_frontend_where_fma_and_mask_basis_use_promoted_dtype():
 
 def test_frontend_scalar_control_local_is_strong_and_unary_keeps_type():
   @T.template
-  def kernel(C: T.Tensor((1,), dtype="float32", access="output"), *, count: int = 2):
+  def kernel(C: T.Tensor((1,), dtype=T.float32, access="output"), *, count: int = 2):
     scale = 0.5
     for i in T.serial(count):
       scale = scale + 0.25
@@ -180,14 +180,14 @@ def test_frontend_scalar_control_local_is_strong_and_unary_keeps_type():
   local = next(v for v in walk_unique(store.value) if v.op == "frozen")
   assert isinstance(local.type, I.ScalarType) and not local.type.weak
   frontend = Frontend(kernel.ir)
-  frontend.env["typed"] = I.binary("add", I.literal(16777216.0, "float32"), I.literal(1.0))
+  frontend.env["typed"] = I.binary("add", I.literal(16777216.0, T.float32), I.literal(1.0))
   unary = frontend.expression(ast.parse("-typed", mode="eval").body)
-  assert unary.type == I.ScalarType("float32") and unary.data == -16777216.0
+  assert unary.type == I.ScalarType(T.float32) and unary.data == -16777216.0
   scalar = lower(_scalar_precision().ir)
   store = [s for s in nodes(scalar.body) if isinstance(s, I.Store)][3]
-  assert store.value.type == I.ScalarType("float32")
+  assert store.value.type == I.ScalarType(T.float32)
   assignment = next(s for s in nodes(scalar.body) if isinstance(s, I.Assign) and s.target == store.value.data)
-  assert assignment.value.op == "neg" and assignment.value.type == I.ScalarType("float32")
+  assert assignment.value.op == "neg" and assignment.value.type == I.ScalarType(T.float32)
 
 
 def _fmaf(a, b, c):
@@ -256,8 +256,8 @@ def test_native_strong_runtime_scalar_selects_compute_width_for_vector_where_fma
 
   @T.template
   def kernel(
-    A: T.Tensor((19,), dtype="float32"),
-    C: T.Tensor((3, 19), dtype="float64", access="output"),
+    A: T.Tensor((19,), dtype=T.float32),
+    C: T.Tensor((3, 19), dtype=T.float64, access="output"),
     *,
     scale: scalar_type = 0.1,
   ):
@@ -290,7 +290,7 @@ def test_native_strong_runtime_scalar_selects_compute_width_for_vector_where_fma
 
 def test_native_strong_f32_literal_codegen_not_late_double_rounding(compiler):
   @T.template
-  def typed_literal_gate(A: T.Tensor((1,), dtype="float32"), C: T.Tensor((1,), dtype="float32", access="output")):
+  def typed_literal_gate(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((1,), dtype=T.float32, access="output")):
     T.store(C[0], T.load(A[0]) * 0.1 + 0.2)
 
   # Compiler-created typed literals are a supported IR entry, not public
@@ -302,8 +302,8 @@ def test_native_strong_f32_literal_codegen_not_late_double_rounding(compiler):
     assert ir.name == typed_literal_gate.ir.name
 
     def typed(value):
-      if value.op == "cast" and value.type.dtype == "float32" and value.args[0].op == "literal":
-        return I.literal(value.args[0].data, "float32")
+      if value.op == "cast" and value.type.dtype == T.float32 and value.args[0].op == "literal":
+        return I.literal(value.args[0].data, T.float32)
       return value
 
     rewrite_expressions(ir, typed)
@@ -328,19 +328,23 @@ def _matmul(level="dot", *, strong=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), dtype="int8"),
-    B: T.Tensor((K, N), dtype="int8"),
-    D: T.Tensor((M, N), (D0, D1), "int32"),
+    A: T.Tensor((M, K), dtype=T.int8),
+    B: T.Tensor((K, N), dtype=T.int8),
+    D: T.Tensor((M, N), (D0, D1), T.int32),
     C: T.Tensor((M, N), (C0, C1), output, access="output"),
     *,
     scale: float = 0.5,
   ):
     value = (
-      T.dot((T.load(A), T.load(B)), C, acc=T.load(D))
+      T.dot(T.load(A), T.load(B), acc=T.load(D))
       if level == "dot"
-      else T.library.matmul(
-        (T.load(A), T.load(B)), C, acc=T.load(D), BK=3 if level == "blocked" else None, packing="none", swap=False
-      )
+      else T.matmul(
+             T.load(A),
+             T.load(B),
+             acc=T.load(D),
+             BK=3 if level == "blocked" else None,
+             packing="none",
+           )
     )
     if strong:
       T.store(C, T.max(value * scale + 0.125, 0))
@@ -391,7 +395,7 @@ def _wrapper(source, strong=False):
 
 def test_native_integer_scalar_minmax_signed_extremes(compiler):
   @T.template
-  def kernel(C: T.Tensor((3,), dtype="int64", access="output"), left: int, right: int):
+  def kernel(C: T.Tensor((3,), dtype=T.int64, access="output"), left: int, right: int):
     T.store(C[0], T.min(left, right))
     T.store(C[1], T.max(left, right))
     T.store(C[2], T.min(T.max(left, -7), 13))
@@ -408,7 +412,7 @@ def test_native_integer_scalar_minmax_signed_extremes(compiler):
 @pytest.mark.parametrize("divisor", [1, 2, 3, 32, (1 << 63) - 1])
 def test_native_positive_constant_division_signed_extremes(compiler, divisor):
   @T.template
-  def kernel(C: T.Tensor((3,), dtype="int64", access="output"), value: int):
+  def kernel(C: T.Tensor((3,), dtype=T.int64, access="output"), value: int):
     T.store(C[0], value // divisor)
     T.store(C[1], value % divisor)
     T.store(C[2], T.ceildiv(value, divisor))
@@ -424,7 +428,7 @@ def test_native_positive_constant_division_signed_extremes(compiler, divisor):
 
 def test_native_runtime_divisor_keeps_signed_semantics_and_errors(compiler):
   @T.template
-  def kernel(C: T.Tensor((3,), dtype="int64", access="output"), value: int, divisor: int):
+  def kernel(C: T.Tensor((3,), dtype=T.int64, access="output"), value: int, divisor: int):
     T.store(C[0], value // divisor)
     T.store(C[1], value % divisor)
     T.store(C[2], T.ceildiv(value, divisor))
@@ -472,7 +476,7 @@ def test_real_cross_promoted_integer_epilogue_inline_owners_no_register_arrays(v
   assert any(
     isinstance(node, I.Expr) and node.op == "cast"
     and node.type.dtype == ("float64" if strong else "float32")
-    and node.args[0].type.dtype == "int32"
+    and node.args[0].type.dtype == T.int32
     for node in nodes(artifact.kernel.body)
   )
   assert "vecops::vec::convert(" in source

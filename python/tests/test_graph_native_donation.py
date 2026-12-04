@@ -122,7 +122,7 @@ def test_native_donation_resolves_an_unhoisted_view_at_its_use(native_call, monk
   def function(x):
     internal = x + 1
     # This view is deliberately absent from the static-view hoisting list.
-    view = torch.ops.aten._reshape_alias.default(internal,[37],[1])
+    view = internal.as_strided((37,), (1,))
     output = torch.empty_like(view)
     native_call(view,output)
     return output

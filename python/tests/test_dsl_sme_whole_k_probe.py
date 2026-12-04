@@ -14,14 +14,14 @@ from vecops.language._library.matrix_recipe import _cache_matrix, _whole_k_matri
 
 @T.func
 def prepare_a(value, acc_dtype, raw=None):
-  result = T.alloc((1, 1), dtype="int16")
+  result = T.alloc((1, 1), dtype=T.int16)
   T.store(result, 71)
   return result
 
 
 @T.func
 def prepare_b(value, acc_dtype, raw=None):
-  result = T.alloc((1, 1), dtype="int8")
+  result = T.alloc((1, 1), dtype=T.int8)
   T.store(result, 23)
   return result
 
@@ -74,8 +74,8 @@ def template(
   def kernel(
     A: T.Tensor((m, k), a_strides, dtype),
     B: T.Tensor((k, n), b_strides, dtype),
-    D: T.Tensor((1, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    D: T.Tensor((1, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     if direct:
       _whole_k_matrix(

@@ -4,6 +4,7 @@
 
 import json
 
+from ..... import _dtype as DT
 from .... import ir as I
 
 
@@ -29,9 +30,9 @@ class PrintEmitter:
 
     def scalar(value):
       expression = self.scalar(value)
-      if value.type.dtype == "bool":
+      if value.type.dtype == DT.bool_:
         return f'(({expression}) ? "True" : "False")'
-      if value.type.dtype.startswith(("float", "bfloat")):
+      if value.type.dtype.is_floating:
         return f"static_cast<double>({expression})"
       return expression
 
@@ -67,7 +68,7 @@ class PrintEmitter:
         is_mask = value.type.mask
         # GetOp has a public mask-lane overload. Avoid converting predicates
         # through uint8 vectors (unnecessary work and problematic SVE subwords).
-        append_text(f"{'bool' if is_mask else value.type.dtype}[")
+        append_text(f"{DT.bool_ if is_mask else value.type.dtype}[")
         count = self.unique("print_count")
         index = self.unique("print_index")
         shape = [self.scalar(n) for n in value.type.shape]
@@ -79,8 +80,8 @@ class PrintEmitter:
         for extent in reversed(shape):
           coordinates.append(f"(({remainder}) % ({extent}))")
           remainder = f"(({remainder}) / ({extent}))"
-        points = tuple(I.Expr(I.ScalarType("int64"), "raw", data=c) for c in reversed(coordinates))
-        element = I.Expr(I.ScalarType("bool" if is_mask else value.type.dtype), "element_at", (value, *points))
+        points = tuple(I.Expr(I.ScalarType(DT.int64), "raw", data=c) for c in reversed(coordinates))
+        element = I.Expr(I.ScalarType(DT.bool_ if is_mask else value.type.dtype), "element_at", (value, *points))
         self.chunk_cache = {}
         self.line(f"{record}.append({json.dumps(format_)}, {scalar(element)});")
         self.close()

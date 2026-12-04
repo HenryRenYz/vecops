@@ -91,7 +91,7 @@ def main():
   from dsl_matmul_source_catalog import source_metadata
   from dsl_matmul_supplemental_catalog import supplemental_cases
   from dsl_matmul_supplemental_lifecycle import scenario_for, templates
-  from vecops.language._compiler.driver import _sme_grid_compiler, _strict_dsl_compiler
+  from vecops.language._compiler.driver import _strict_dsl_compiler
 
   def template_pair(row):
     if args.suite=='packing':
@@ -123,7 +123,7 @@ def main():
     row=group['rows'][0];pair=template_pair(row)
     selected=vecops.Compiler(target=args.target,cc=args.cc,cxx=args.cxx,cache_dir=directory/'policy-cache').snapshot()
     lowered=T.lower(pair[0],target=args.target,pass_options={'_vector_state':selected.vector_state})
-    effective=_sme_grid_compiler(_strict_dsl_compiler(selected),lowered.artifact)
+    effective=_strict_dsl_compiler(selected)
     text=lowered.artifact.source.encode();path=directory/'kernel.cpp';path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(text)
     contract,_=template_contract(pair[0])
     save(directory/'proof.json',{'source':str(path),'raw_sha256':digest(text),'contract':contract,

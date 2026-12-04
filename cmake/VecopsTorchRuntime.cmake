@@ -6,12 +6,14 @@
 execute_process(
     COMMAND "${Python_EXECUTABLE}" -c [=[
 import json
+import sysconfig
 import torch
 from torch.utils.cpp_extension import include_paths, library_paths
 print(json.dumps({
     'torch': str(torch.__version__),
     'git': torch.version.git_version,
     'cxx11_abi': int(torch.compiled_with_cxx11_abi()),
+    'python_soabi': sysconfig.get_config_var('SOABI'),
     'include': include_paths('cpu'),
     'lib': library_paths('cpu'),
 }))
@@ -69,6 +71,12 @@ target_include_directories(vecops_torch_replay PRIVATE "${VECOPS_SOURCE_DIR}/inc
 target_compile_definitions(vecops_torch_replay PRIVATE VECOPS_GRAPH_REPLAY_NAMESPACE=${_namespace})
 target_compile_options(vecops_torch_replay PRIVATE
     "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-O2>")
+
+if(TARGET vecops::memory)
+    _vecops_torch_module(vecops_torch_allocator _allocator
+        "${VECOPS_SOURCE_DIR}/python/vecops/memory/TorchAllocator.cpp")
+    target_link_libraries(vecops_torch_allocator PRIVATE vecops::memory pybind11::module)
+endif()
 
 set(_mpi_wrapper "")
 set(_communication_built false)

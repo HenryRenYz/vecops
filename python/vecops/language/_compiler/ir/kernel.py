@@ -7,9 +7,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ... import _dtype as DT
 from ..operations import Trait
 from ..operations import current as operation_snapshot
-from .promotion import FLOAT_DTYPES, cast_operands, floating_dtype, rounded_float, weak_literal
+from .conversion import MemoryHints
+from .promotion import cast_operands, floating_dtype, rounded_float, weak_literal
 from .types import Node, ScalarType, TileType, VectorTag, VectorType
 
 
@@ -37,8 +39,9 @@ class ViewRegion(Node):
 
   Address generation still uses offset/strides. Losing this provenance is
   legal, but requires conservative scheduling rather than assumed no-alias.
-  Physical span proofs require an explicit root origin and immutable metadata;
-  a reshape alone never establishes affine grid independence.
+  Physical span proofs require an explicit root origin and immutable metadata.
+  A bounded reindexing has its own logical root and may retain an enclosing
+  span in the original coordinates for scheduling and alias analysis.
   """
 
   root_shape: tuple[Expr, ...]
@@ -53,9 +56,9 @@ class ViewRegion(Node):
   # from a previously clamped origin or discard all bounds provenance.
   exact_starts: tuple[Expr, ...] | None = None
   affine_partition: bool = True
-  # A checked dense, dtype-preserving reshape keeps the source byte span.
-  # Slices/transposes preserve this enclosing span; arbitrary new roots do not.
-  # The retained source has no region, avoiding recursive provenance chains.
+  # A checked reindexing (e.g. dense reshape or a packed prefix) retains its
+  # enclosing source. Subviews need a containment proof in their local root
+  # before borrowing its source footprint.
   span_source: View | None = None
   # Physical origin of this logical root. None means provenance is unavailable.
   # It is independent of offsets captured later by a tile load.
@@ -65,13 +68,14 @@ class ViewRegion(Node):
 @dataclass(frozen=True)
 class View(Node):
   storage: str
-  dtype: str
+  dtype: DT.DType
   shape: tuple[Expr, ...]
   strides: tuple[Expr, ...]
   offset: Expr
   writable: bool = True
   owned: bool = False
   region: ViewRegion | None = None
+  memory_hints: MemoryHints | None = None
 
 
 @dataclass
@@ -127,6 +131,7 @@ class For(Node):
   associative: bool = False
   # Reduction/scan legality metadata; the combiner remains executable body IR.
   reducers: tuple = ()
+  explicit_unroll: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,9 +139,9 @@ class Grid(Node):
   targets: tuple[str, ...]
   extents: tuple[Expr, ...]
   body: Block
-  schedule: str = "auto"
+  schedule: str = "static"
   chunk: int = 1
-  parallel: str = "auto"
+  workers: Expr = field(default_factory=lambda: literal(0))
 
 
 @dataclass(frozen=True)
@@ -173,7 +178,8 @@ class Store(Node):
 @dataclass(frozen=True)
 class IndexedStore(Node):
   destination: View
-  indices: Expr
+  indices: tuple[Expr, ...]
+  shape: tuple[Expr, ...]
   value: Expr
   mask: Expr | None = None
   unique: bool = False
@@ -215,14 +221,14 @@ class ArchitectureCall(Node):
 @dataclass(frozen=True)
 class AMXTile(Node):
   index: int
-  dtype: str
+  dtype: DT.DType
   region: int
 
 
 @dataclass(frozen=True)
 class SMEVector(Node):
   name: str
-  dtype: str
+  dtype: DT.DType
   extent: Expr
   region: int
 
@@ -230,7 +236,7 @@ class SMEVector(Node):
 @dataclass(frozen=True)
 class SMEMask(Node):
   name: str
-  dtype: str
+  dtype: DT.DType
   extent: Expr
   region: int
 
@@ -250,8 +256,8 @@ class KernelIR(Node):
 
 def literal(value, dtype=None):
   weak = dtype is None
-  dtype = dtype or ("bool" if isinstance(value, bool) else "int64" if isinstance(value, int) else "float64")
-  if not weak and dtype in FLOAT_DTYPES:
+  dtype = dtype or (DT.bool_ if isinstance(value, bool) else DT.int64 if isinstance(value, int) else DT.float64)
+  if not weak and dtype.is_floating:
     value = rounded_float(value, dtype)
   return Expr(ScalarType(dtype, weak=weak), "literal", data=value)
 
@@ -265,7 +271,7 @@ def binary(op, left, right):
   if (
     op in {"mod", "floordiv"}
     and isinstance(left.type, TileType)
-    and "int" in left.type.dtype
+    and left.type.dtype.is_integer
     and isinstance(divisor, int)
     and divisor > 0
     and divisor & (divisor - 1) == 0
@@ -286,8 +292,8 @@ def binary(op, left, right):
   if (
     isinstance(left.type, ScalarType)
     and isinstance(right.type, ScalarType)
-    and left.type.dtype.startswith("int")
-    and right.type.dtype.startswith("int")
+    and left.type.dtype.is_signed_integer
+    and right.type.dtype.is_signed_integer
   ):
     if op in {"add", "sub"} and constant(right) == 0:
       return left
@@ -309,7 +315,7 @@ def binary(op, left, right):
       if dtype is not None:
         result = fold(rounded_float(left.data, dtype), rounded_float(right.data, dtype))
         comparison = operation_snapshot().has(op, Trait.COMPARISON)
-        return literal(result if comparison else rounded_float(result, dtype), dtype="bool" if comparison else dtype)
+        return literal(result if comparison else rounded_float(result, dtype), dtype=DT.bool_ if comparison else dtype)
       # Integer-only folding retains its pre-existing Python-result width.
       # Preserve strong provenance without adding signed/width promotion here.
       result = literal(fold(left.data, right.data))
@@ -338,11 +344,11 @@ def binary(op, left, right):
       typ,
     )
     comparison = operation_snapshot().has(op, Trait.COMPARISON)
-    dtype = promoted or ("float64" if op == "div" else typ.dtype)
+    dtype = promoted or (DT.float64 if op == "div" else typ.dtype)
     typ = shaped_type(dtype, shape, typ, comparison)
   else:
-    dtype = promoted or ("float64" if op == "div" else left.type.dtype)
-    typ = ScalarType("bool" if operation_snapshot().has(op, Trait.COMPARISON) else dtype)
+    dtype = promoted or (DT.float64 if op == "div" else left.type.dtype)
+    typ = ScalarType(DT.bool_ if operation_snapshot().has(op, Trait.COMPARISON) else dtype)
   return Expr(typ, op, (left, right))
 
 
@@ -356,7 +362,7 @@ def same_expr(a, b):
     return False
   if (
     isinstance(a.type, ScalarType)
-    and "int" in a.type.dtype
+    and a.type.dtype.is_integer
     and a.op == b.op
     and a.op in {"min", "max"}
     and len(a.args) == len(b.args) == 2
@@ -383,12 +389,12 @@ def same_extent(a, b):
     if (
       type(value) is not Expr
       or type(value.type) is not ScalarType
-      or value.type.dtype.removeprefix("u") not in {"int8", "int16", "int32", "int64"}
+      or not value.type.dtype.is_integer
     ):
       return False
     if value.op == "literal":
-      unsigned = value.type.dtype.startswith("u")
-      bits = int(value.type.dtype.removeprefix("u")[3:])
+      unsigned = value.type.dtype.is_unsigned_integer
+      bits = value.type.dtype.bits
       lower, upper = (0, (1 << bits) - 1) if unsigned else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
       if value.args or type(value.data) is not int or not lower <= value.data <= upper:
         return False
@@ -409,7 +415,7 @@ def broadcast_shape(a, b):
     else:
       if x.op == y.op == "literal":
         raise TypeError("tile shapes are not broadcast-compatible")
-      result.append(Expr(ScalarType("int64"), "broadcast_dim", (x, y)))
+      result.append(Expr(ScalarType(DT.int64), "broadcast_dim", (x, y)))
   return tuple(reversed(result))
 
 
@@ -418,7 +424,7 @@ def boolean_literal(expr):
   if (
     type(expr) is Expr
     and type(expr.type) is ScalarType
-    and expr.type.dtype == "bool"
+    and expr.type.dtype == DT.bool_
     and expr.op == "literal"
     and not expr.args
     and type(expr.data) is bool

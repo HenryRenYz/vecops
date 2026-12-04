@@ -273,8 +273,6 @@ def prepare(
   env = dict(base_env)
   env["CC"] = compiler_paths["clang"]["path"]
   env["CXX"] = compiler_paths["clangxx"]["path"]
-  env["VECOPS_TORCH_BRIDGE_CC"] = env["CC"]
-  env["VECOPS_TORCH_BRIDGE_CXX"] = env["CXX"]
   env["CXXFLAGS"] = shlex.join(old_cxxflags + private_flags)
   env["LDFLAGS"] = shlex.join(old_ldflags + [f"-L{runtime_dir}", f"-Wl,-rpath,{runtime_dir}"])
   env["LD_PRELOAD"] = ":".join(
@@ -367,8 +365,6 @@ def prepare(
       for key in (
         "CC",
         "CXX",
-        "VECOPS_TORCH_BRIDGE_CC",
-        "VECOPS_TORCH_BRIDGE_CXX",
         "CXXFLAGS",
         "LDFLAGS",
         "LD_PRELOAD",

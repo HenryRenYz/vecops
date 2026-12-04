@@ -242,16 +242,16 @@ def templates(scenario):
     BT = T.Tensor((Batch, K, N), (0 if scenario.shared_b else K * N, *bstride), bd)
     CT = T.Tensor((Batch, M, N), (M * N, *cstride), cd, access="output")
     DT = T.Tensor((Batch, DM, N), (0 if scenario.shared_prior else DM * N, N, 1), dd)
-    RT = T.Tensor((Batch, M, 1), (0 if scenario.shared_a else M, 1, 1), "float32")
+    RT = T.Tensor((Batch, M, 1), (0 if scenario.shared_a else M, 1, 1), T.float32)
   else:
     AT, BT, CT = (
       T.Tensor((M, K), astride, ad),
       T.Tensor((K, N), bstride, bd),
       T.Tensor((M, N), cstride, cd, access="output"),
     )
-    DT, RT = T.Tensor((DM, N), dtype=dd), T.Tensor((M, 1), dtype="float32")
+    DT, RT = T.Tensor((DM, N), dtype=dd), T.Tensor((M, 1), dtype=T.float32)
   input_a, input_b, output = case.input_pipeline_a, case.input_pipeline_b, case.output_pipeline
-  prior, swap, level = scenario.has_prior, T.Const(scenario.swap), scenario.level
+  prior, level = scenario.has_prior, scenario.level
   quant_a, quant_b = input_a in INPUTS[1:4], input_b in INPUTS[1:4]
   azp = 3 if input_a != "Quantize4" and na == "uint8" else 0
   bzp = 5 if input_b == "AsymmetricQuantize4Zp3Zp5" else 0
@@ -279,31 +279,31 @@ def templates(scenario):
     D: T.Tensor((DM, N), (N, 1), dd),
     S: T.Tensor((1, 1), dtype=acc),
     SC: T.Tensor((1, N), dtype=acc),
-    SQ: T.Tensor((1, N), dtype="float32"),
-    RQ: T.Tensor((M, 1), dtype="float32"),
-    RD: T.Tensor((M, 1), dtype="float32"),
-    W: T.Tensor((1, N), dtype="float32"),
-    Z: T.Tensor((1, 1), dtype="int32"),
+    SQ: T.Tensor((1, N), dtype=T.float32),
+    RQ: T.Tensor((M, 1), dtype=T.float32),
+    RD: T.Tensor((M, 1), dtype=T.float32),
+    W: T.Tensor((1, N), dtype=T.float32),
+    Z: T.Tensor((1, 1), dtype=T.int32),
     repeat: int,
   ):
     for _iteration in T.serial(repeat, unroll=1):
       if input_a == "RuntimePerRowAsymmetricQuantize":
-        a = T.cast(T.load(A, dtype="float32") * T.load(RQ) + T.load(Z, dtype="float32"), na)
+        a = T.cast(T.load(A, dtype=T.float32) * T.load(RQ) + T.load(Z, dtype=T.float32), na)
       elif quant_a:
-        a = T.cast(T.load(A, dtype="float32") * 4 + azp, na)
+        a = T.cast(T.load(A, dtype=T.float32) * 4 + azp, na)
       else:
         a = T.load(A, dtype=na)
       if quant_b:
-        b = T.cast(T.load(B, dtype="float32") * 4 + bzp, nb)
+        b = T.cast(T.load(B, dtype=T.float32) * 4 + bzp, nb)
       else:
         b = T.load(B, dtype=nb)
       initial = T.load(D, dtype=acc) if prior else None
       if level == "dot":
-        result = T.dot((a, b), C, acc=initial, acc_dtype=acc)
+        result = T.dot(a, b, acc=initial, acc_dtype=acc)
       else:
-        result = T.library.matmul((a, b), C, acc=initial, acc_dtype=acc, swap=swap)
+        result = T.matmul(a, b, acc=initial, acc_dtype=acc)
       if float_epilogue:
-        result = T.cast(result, "float32")
+        result = T.cast(result, T.float32)
       if relu_epilogue:
         result = T.max(result, 0)
       if output == "Sigmoid":
@@ -327,7 +327,7 @@ def templates(scenario):
       elif column_quant_epilogue:
         result = result * T.load(SQ)
         if output == "BiasPerColumnRequantizeU8":
-          result = result + T.load(Z, dtype="float32")
+          result = result + T.load(Z, dtype=T.float32)
       elif output == "RuntimePerRowColumnDequantize":
         result = result * T.load(RD) * T.load(W)
       T.store(C, result)
@@ -341,11 +341,11 @@ def templates(scenario):
     D: DT,
     S: T.Tensor((1, 1), dtype=acc),
     SC: T.Tensor((1, N), dtype=acc),
-    SQ: T.Tensor((1, N), dtype="float32"),
+    SQ: T.Tensor((1, N), dtype=T.float32),
     RQ: RT,
     RD: RT,
-    W: T.Tensor((1, N), dtype="float32"),
-    Z: T.Tensor((1, 1), dtype="int32"),
+    W: T.Tensor((1, N), dtype=T.float32),
+    Z: T.Tensor((1, 1), dtype=T.int32),
     repeat: int,
   ):
     for _iteration in T.serial(repeat, unroll=1):
@@ -378,11 +378,11 @@ def templates(scenario):
     D: DT,
     S: T.Tensor((1, 1), dtype=acc),
     SC: T.Tensor((1, N), dtype=acc),
-    SQ: T.Tensor((1, N), dtype="float32"),
+    SQ: T.Tensor((1, N), dtype=T.float32),
     RQ: RT,
     RD: RT,
-    W: T.Tensor((1, N), dtype="float32"),
-    Z: T.Tensor((1, 1), dtype="int32"),
+    W: T.Tensor((1, N), dtype=T.float32),
+    Z: T.Tensor((1, 1), dtype=T.int32),
     repeat: int,
   ):
     NativeA, NativeB, InputPipelineA, InputPipelineB, OutputPipeline, HasPrior, BroadcastPrior, SwapAB  # noqa: B018
@@ -661,7 +661,8 @@ def main():
       key = scenario.compilation_key
       if key not in cache:
         dsl, cpp = templates(scenario)
-        pair = T.compile(dsl, compiler=compiler, pass_options=options), T.compile(cpp, compiler=compiler)
+        dsl_options = options if scenario.swap else {**options, "cpu_matmul_orientation": "none"}
+        pair = T.compile(dsl, compiler=compiler, pass_options=dsl_options), T.compile(cpp, compiler=compiler)
         for kernel in pair:
           kernel.operator(*metadata(scenario), 1, **kernel._core.specialization_values)
         cache[key] = pair

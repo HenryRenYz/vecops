@@ -2641,18 +2641,6 @@ class PreparedProgram:
             self._closed = True
 
 
-def _metadata_only_event(graph,event):
-    if 'state_summary_metadata_only' in event.attributes:
-        return event.attributes['state_summary_metadata_only']
-    if event.name.startswith(('prim.','aten.size','aten.sym_size','aten.stride',
-                              'aten.empty.','aten.empty_like.','aten.empty_strided.')):
-        return True
-    if not event.outputs or any(use.access in {'write','read_write','allocate'} for use in event.uses):
-        return False
-    inputs={graph.tensors[use.tensor_id].storage_id for use in event.uses}
-    return all(graph.tensors[identity].storage_id in inputs for identity in event.outputs)
-
-
 def _event_weights(graph):
     from vecops.graph import event_execution_weights
     weights=event_execution_weights(graph)
@@ -2732,11 +2720,9 @@ def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outp
         # quadratic in large captured graphs; aliases still count only the maximum
         # logical payload of each access mode within the event.
         for event in graph.events:
-            if _metadata_only_event(graph,event):
-                continue
             touched=defaultdict(lambda: [0,0])
             for use in event.uses:
-                mode=use.access
+                mode=event.payload_access(use)
                 if mode not in {'read','write','read_write'}:
                     continue
                 tensor=graph.tensors[use.tensor_id]

@@ -80,8 +80,8 @@ def test_dtype_shapes_and_layouts(compiler, ad, cd, compute):
 
 def test_batch_fusion_and_inplace(compiler):
   @T.template
-  def fused(A: T.Tensor((2, 17, 19), dtype="float16"), C: T.Tensor((2, 19, 17), dtype="float32", access="output")):
-    T.store(C, T.load(T.transpose(A, axes=(0, 2, 1)), dtype="float32") * 2 + 1)
+  def fused(A: T.Tensor((2, 17, 19), dtype=T.float16), C: T.Tensor((2, 19, 17), dtype=T.float32, access="output")):
+    T.store(C, T.load(T.transpose(A, axes=(0, 2, 1)), dtype=T.float32) * 2 + 1)
 
   k = T.compile(fused, compiler=compiler)
   a = np.arange(2 * 17 * 19, dtype=np.float16).reshape(2, 17, 19)
@@ -95,9 +95,32 @@ def test_batch_fusion_and_inplace(compiler):
   np.testing.assert_array_equal(a, expected)
 
 
+def test_transposed_store_versions_unproven_extents(compiler):
+  source_rows, output_rows = T.dynamic(lower=1), T.dynamic(lower=1)
+
+  @T.template
+  def copy(A: T.Tensor((source_rows, 32), (32, 1), T.float32),
+           C: T.Tensor((32, output_rows), (32, 1), T.float32, access="output")):
+    T.copy(T.transpose(A), C)
+
+  k = T.compile(copy, compiler=compiler)
+  plans = [region for region in k.vector_ir.regions if isinstance(region, TransposePlan)]
+  assert any(plan.shape_guards for plan in plans) or "dsl_layout_" in k.generated_source
+  a = np.arange(1024, dtype=np.float32).reshape(32, 32)
+  c = np.empty_like(a)
+  k(a, c)
+  np.testing.assert_array_equal(c, a.T)
+  k(a[:1], c)
+  np.testing.assert_array_equal(c, np.broadcast_to(a[:1].T, c.shape))
+  c.fill(-1)
+  with pytest.raises(RuntimeError, match="broadcast"):
+    k(a[:2], c)
+  np.testing.assert_array_equal(c, np.full_like(c, -1))
+
+
 def test_gather_override_and_hardware_validation(compiler):
   @T.template
-  def gathered(A: T.Tensor((17, 19), dtype="float32"), C: T.Tensor((19, 17), dtype="float32", access="output")):
+  def gathered(A: T.Tensor((17, 19), dtype=T.float32), C: T.Tensor((19, 17), dtype=T.float32, access="output")):
     T.transpose_copy(A, C, implementation="gather")
 
   k = T.compile(gathered, compiler=compiler)
@@ -131,7 +154,7 @@ def test_gather_override_and_hardware_validation(compiler):
 @pytest.mark.skipif(not amx_tile_available_for_test(), reason="AMX-TILE requires a selected x86 AMX target")
 def test_amx_tile_memory_and_release(compiler):
   @T.template
-  def amx_copy(A: T.Tensor((16, 16), dtype="int32"), C: T.Tensor((16, 16), dtype="int32", access="output")):
+  def amx_copy(A: T.Tensor((16, 16), dtype=T.int32), C: T.Tensor((16, 16), dtype=T.int32, access="output")):
     with T.amx.region(((16, 64),)):
       T.amx.load(0, A)
       T.amx.store(0, C)
@@ -153,11 +176,11 @@ def test_amx_tile_memory_and_release(compiler):
 def test_amx_materializes_scratch_and_preserves_prior_load(compiler):
   @T.template
   def moves(
-    A: T.Tensor((16, 16), dtype="int32"),
-    C: T.Tensor((16, 16), dtype="int32", access="inout"),
-    D: T.Tensor((16, 16), dtype="int32", access="output"),
+    A: T.Tensor((16, 16), dtype=T.int32),
+    C: T.Tensor((16, 16), dtype=T.int32, access="inout"),
+    D: T.Tensor((16, 16), dtype=T.int32, access="output"),
   ):
-    tmp = T.alloc((16, 16), dtype="int32")
+    tmp = T.alloc((16, 16), dtype=T.int32)
     T.store(tmp, T.load(A) + 1)
     original = T.load(C)
     with T.amx.region(((16, 64),)):
@@ -175,9 +198,9 @@ def test_amx_materializes_scratch_and_preserves_prior_load(compiler):
 
 def test_explicit_sme_source_and_no_vector_arrays():
   @T.template
-  def sme(A: T.Tensor((17, 19), dtype="float16"), C: T.Tensor((19, 17), dtype="float32", access="output")):
+  def sme(A: T.Tensor((17, 19), dtype=T.float16), C: T.Tensor((19, 17), dtype=T.float32, access="output")):
     with T.sme.region():
-      T.transpose_copy(A, C, compute_dtype="float32", implementation="sme")
+      T.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
 
   artifact = CPUBackend().lower(sme.ir, ())
   assert artifact.source.count(".with_resources(") == 1
@@ -232,12 +255,12 @@ def test_memory_pass_registration_and_layout_plans():
 
   @T.template
   def two_outputs(
-    A: T.Tensor((16, 16), dtype="float16"),
-    C: T.Tensor((16, 16), dtype="float64", access="output"),
-    D: T.Tensor((16, 16), dtype="float64", access="output"),
+    A: T.Tensor((16, 16), dtype=T.float16),
+    C: T.Tensor((16, 16), dtype=T.float64, access="output"),
+    D: T.Tensor((16, 16), dtype=T.float64, access="output"),
   ):
-    T.transpose_copy(A, C, compute_dtype="float64")
-    T.transpose_copy(A, D, compute_dtype="float64")
+    T.transpose_copy(A, C, compute_dtype=T.float64)
+    T.transpose_copy(A, D, compute_dtype=T.float64)
 
   artifact = CPUBackend().lower(two_outputs.ir, ())
   plans = [region for region in artifact.lowered.regions if isinstance(region, TransposePlan)]
@@ -265,7 +288,7 @@ def test_numpy_bfloat16_view_and_empty_strides():
 
 def test_unavailable_or_illegal_explicit_sme_does_not_silently_fallback():
   @T.template
-  def invalid(A: T.Tensor((17, 19), dtype="float32"), C: T.Tensor((19, 17), dtype="float32", access="output")):
+  def invalid(A: T.Tensor((17, 19), dtype=T.float32), C: T.Tensor((19, 17), dtype=T.float32, access="output")):
     T.store(C, T.load(T.transpose(A)) * 2, implementation="sme")
 
   with pytest.raises(TypeError, match="explicit SME transpose"):

@@ -37,7 +37,7 @@ def region_template(boundary="fresh", *, masked=False, scratch=False):
     for iteration in T.serial(repeat, unroll=1):
       value = original if boundary != "per_iteration" else T.load(A)
       if scratch:
-        temporary = T.alloc((M, N + iteration), dtype=T.float32)
+        temporary = T.alloc((M, N + T.min(iteration, 16)), dtype=T.float32)
         T.store(temporary[:, :N], value)
         value = T.load(temporary[:, :N])
       result = T.fma(value, T.cast(0.5, T.float32), T.load(B))
@@ -154,10 +154,11 @@ def test_capture_before_effect_or_outer_loop_remains_in_versioned_fast_region(bo
 
 def test_resizable_owned_scratch_is_live_and_never_a_global_pointer_snapshot():
   source = CPUBackend().lower(region_template(scratch=True).ir, (), target="SVE").source
-  fast, _ = next(pair for pair in versioned_regions(source) if "vecops::vec::fma" in pair[0])
-  assert re.search(r"dsl_f_\w+\.data\(\)", fast)
-  assert ".resize(" in source
-  assert not re.search(r"const auto dsl_c_parameter_\w+ = dsl_f_\w+\.data\(\)", source)
+  body = source.split("void __kernel__", 1)[1]
+  scratch = re.search(r"auto (dsl_f_scratch_\w+) = vecops_dsl::scratch<float>", body).group(1)
+  assert scratch + ".data()" in body
+  assert scratch + ".require(" in body
+  assert not re.search(rf"const auto dsl_c_parameter_\w+ = {scratch}\.data\(\)", body)
   assert_no_vec_mask_arrays(source)
 
 
@@ -212,7 +213,7 @@ def test_policy_switch_keeps_exact_old_scalar_alias_selection_and_checks_type():
 
 def eligibility_emitter(value):
   environment = freeze(target="SVE")
-  view = I.View("C", "float32", value.type.shape, (I.literal(1),), I.literal(0))
+  view = I.View("C", T.float32, value.type.shape, (I.literal(1),), I.literal(0))
   statement = I.Store(view, value)
   load = next(I.loads_unique(value))
   entry = (view, "current_alias")
@@ -227,8 +228,8 @@ def eligibility_emitter(value):
 @pytest.mark.parametrize("opcode", ("state_ref", "dot", "atomic_add", "scan", "unknown_plugin"))
 def test_effect_state_and_opaque_boundaries_are_never_versioned(opcode):
   shape = (I.literal(17),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   value = I.Expr(load.type, opcode, (load,))
   emitter, statement, plan, _, _ = eligibility_emitter(value)
   assert not emitter.fresh_store_snapshots(statement, plan)
@@ -236,8 +237,8 @@ def test_effect_state_and_opaque_boundaries_are_never_versioned(opcode):
 
 def test_exact_provenance_identity_and_historical_maps_cannot_be_released():
   shape = (I.literal(17),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   emitter, statement, plan, load, entry = eligibility_emitter(load)
   assert emitter.fresh_store_snapshots(statement, plan) == {id(load): entry}
   # A recapture or dictionary restoration to a different region's entry is
@@ -252,8 +253,8 @@ def test_exact_provenance_identity_and_historical_maps_cannot_be_released():
 
 def test_branch_locals_do_not_escape_or_replace_historical_materialization_maps():
   shape = (I.literal(17),)
-  view = I.View("A", "float32", shape, (I.literal(1),), I.literal(0))
-  load = I.Expr(I.TileType("float32", shape), "load", data=view)
+  view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
+  load = I.Expr(I.TileType(T.float32, shape), "load", data=view)
   emitter, statement, plan, _, fresh_entry = eligibility_emitter(load)
   historical = (view, "historical_alias")
   emitter.snapshots[904] = historical

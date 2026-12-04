@@ -11,7 +11,7 @@ import vecops.language as T
 from dsl_test_utils import cpp_compile_command, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.backends.cpu.cpp.support import _LOOP_VERSION_SUPPORT
+from vecops.language._compiler.backends.cpu.cpp.support import _ROOT_SPAN_SUPPORT
 from vecops.language._compiler.backends.cpu.loop_versioning import collect_loop_versions
 from vecops.language._compiler.backends.cpu.verification import verify_prepared
 
@@ -94,7 +94,7 @@ def test_shared_occurrences_opaque_and_execution_scopes():
   kernel = artifact.kernel
   environment = artifact.backend_ir.vectors.manager.options["_compiler_environment"]
   loop = plan.loop
-  opaque = I.Assign("opaque", I.Expr(I.ScalarType("int64"), "unknown_scalar"))
+  opaque = I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "unknown_scalar"))
   outer = I.For("outer", I.literal(0), I.literal(2), I.literal(1), I.Block([loop]), unroll=1)
   for body in [
     I.Block([loop, opaque, loop]),
@@ -165,7 +165,7 @@ template<class T> T max_value(T a, T b) { return std::max(a,b); }
 bool overlap(Span a, Span b) { return a.first < b.last && b.first < a.last && a.first != a.last && b.first != b.last; }
 }
 """
-    + _LOOP_VERSION_SUPPORT
+    + _ROOT_SPAN_SUPPORT
     + """
 int main() {
   using namespace vecops_dsl;
@@ -365,7 +365,7 @@ def test_shared_loop_intersects_normalized_root_origins():
   artifact = CPUBackend().lower(declaration().ir, (), target="AVX512")
   plan = next(iter(artifact.backend_ir.loop_versions.values()))
   environment = artifact.backend_ir.vectors.manager.options["_compiler_environment"]
-  origin = I.Expr(I.ScalarType("int64"), "local", data="root_base")
+  origin = I.Expr(I.ScalarType(T.int64), "local", data="root_base")
 
   def rewrite(value):
     if type(value) is I.View:
@@ -401,7 +401,7 @@ def test_bounded_numeric_metadata_capture_stays_inside_loop(tmp_path):
   def kernel(A: T.Tensor((N, 17), dtype=T.float32), C: T.Tensor((N, 17), dtype=T.float32, access="output")):
     for row in T.serial(N, unroll=1):
       metadata = N * 3 + 17
-      T.store(C[row, :], T.load(A[row, :]) + T.cast(metadata, "float32"))
+      T.store(C[row, :], T.load(A[row, :]) + T.cast(metadata, T.float32))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
   assert len(artifact.backend_ir.loop_versions) == 1

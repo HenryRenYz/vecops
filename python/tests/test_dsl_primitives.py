@@ -24,10 +24,10 @@ def test_indexed_conversion_mask_alias(compiler, dtype):
   def factory():
     @T.template
     def kernel(
-      A: T.Tensor((19,), dtype=dtype), Idx: T.Tensor((19,), dtype="int64"), C: T.Tensor((19,), dtype="float32")
+      A: T.Tensor((19,), dtype=dtype), Idx: T.Tensor((19,), dtype=T.int64), C: T.Tensor((19,), dtype=T.float32)
     ):
       indices = T.load(Idx)
-      T.store(C, T.gather(A, indices, dtype="float32", mask=indices >= 0, other=-3) + 1)
+      T.store(C, T.gather(A, indices, dtype=T.float32, mask=indices >= 0, other=-3) + 1)
 
     return kernel
 
@@ -50,9 +50,9 @@ def test_scatter(compiler, unique):
   def factory():
     @T.template
     def kernel(
-      A: T.Tensor((19,), dtype="float32"),
-      Idx: T.Tensor((19,), dtype="int64"),
-      C: T.Tensor((19,), dtype="float16", access="inout"),
+      A: T.Tensor((19,), dtype=T.float32),
+      Idx: T.Tensor((19,), dtype=T.int64),
+      C: T.Tensor((19,), dtype=T.float16, access="inout"),
     ):
       idx = T.load(Idx)
       T.scatter(C, idx, T.load(A) + 2, mask=idx >= 0, unique=unique)
@@ -77,7 +77,7 @@ def test_mask_queries_and_empty(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory(n):
     @T.template
-    def kernel(A: T.Tensor((n,), dtype="float32"), C: T.Tensor((6,), dtype="int64")):
+    def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((6,), dtype=T.int64)):
       mask = T.load(A) > 3
       C[0] = int(T.mask_all(mask))
       C[1] = int(T.mask_any(mask))
@@ -99,7 +99,7 @@ def test_value_transforms(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((3, 7), dtype="float32"), C: T.Tensor((7, 3), dtype="float32")):
+    def kernel(A: T.Tensor((3, 7), dtype=T.float32), C: T.Tensor((7, 3), dtype=T.float32)):
       x = T.load(A) * 2 + 1
       T.store(C, T.transpose(x))
 
@@ -113,7 +113,7 @@ def test_local_shuffle(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((32,), dtype="float32"), C: T.Tensor((32,), dtype="float32")):
+    def kernel(A: T.Tensor((32,), dtype=T.float32), C: T.Tensor((32,), dtype=T.float32)):
       T.store(C, T.local_shuf(T.load(A), (3, 2, 1, 0)))
 
     return kernel
@@ -126,7 +126,7 @@ def test_shuffle_state_and_scalar_consumer(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((7,), dtype="float32"), C: T.Tensor((7,), dtype="float32")):
+    def kernel(A: T.Tensor((7,), dtype=T.float32), C: T.Tensor((7,), dtype=T.float32)):
       x = T.load(A)
       for i in T.serial(1):
         x = T.local_shuf(x, (3, 2, 1, 0))
@@ -146,7 +146,7 @@ def test_value_reshape(compiler, strides):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((3, 7), strides, dtype="float32"), C: T.Tensor((7, 3), dtype="float32")):
+    def kernel(A: T.Tensor((3, 7), strides, dtype=T.float32), C: T.Tensor((7, 3), dtype=T.float32)):
       T.store(C, T.reshape(T.load(A) * 2 + 1, (7, 3)))
 
     return kernel
@@ -166,12 +166,12 @@ def test_native_rank_one_reshape_keeps_conversion_capture_stride_and_count_check
   count, stride, output_stride = T.dynamic(lower=0), T.dynamic(), T.dynamic()
 
   @T.template
-  def kernel(A: T.Tensor((count,), (stride,), "float32", access="inout"),
-             C: T.Tensor((16,), (output_stride,), "float32", access="output")):
-    original = T.load(A, dtype="bfloat16")
+  def kernel(A: T.Tensor((count,), (stride,), T.float32, access="inout"),
+             C: T.Tensor((16,), (output_stride,), T.float32, access="output")):
+    original = T.load(A, dtype=T.bfloat16)
     T.store(A, T.load(A) + 1)
     word = T.reshape(original[:16], (16,))
-    T.store(C, T.cast(word, "float32"))
+    T.store(C, T.cast(word, T.float32))
 
   compiled = T.compile(kernel, compiler=compiler)
   for reverse in (False, True):
@@ -197,9 +197,9 @@ def test_indexed_negative_stride_and_bounds(compiler):
   def factory():
     @T.template
     def kernel(
-      A: T.Tensor((19,), (stride,), dtype="float32"),
-      Idx: T.Tensor((19,), dtype="int32"),
-      C: T.Tensor((19,), dtype="float32"),
+      A: T.Tensor((19,), (stride,), dtype=T.float32),
+      Idx: T.Tensor((19,), dtype=T.int32),
+      C: T.Tensor((19,), dtype=T.float32),
     ):
       T.store(C, T.gather(A, T.load(Idx)))
 
@@ -217,7 +217,7 @@ def test_scalar_tuple_swap(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(C: T.Tensor((1,), dtype="int64")):
+    def kernel(C: T.Tensor((1,), dtype=T.int64)):
       a, b = 1, 2
       for i in T.serial(3):
         a, b = b, a
@@ -234,7 +234,7 @@ def test_word_shuffle(compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
-    def kernel(A: T.Tensor((7,), dtype="float32"), C: T.Tensor((7,), dtype="float32")):
+    def kernel(A: T.Tensor((7,), dtype=T.float32), C: T.Tensor((7,), dtype=T.float32)):
       x = T.load(A)
       for i in T.serial(3):
         x = T.shuf(x, 6 - T.arange(7))

@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from ... import _dtype as DT
 if TYPE_CHECKING:
   from .kernel import Expr
 
@@ -17,7 +18,7 @@ class Node:
 
 @dataclass(frozen=True)
 class ScalarType(Node):
-  dtype: str
+  dtype: DT.DType
   # Only untyped Python literals are weak. Explicit casts, ABI arguments and
   # typed compiler literals remain strong specialization/computation values.
   # This is promotion metadata, not a storage dtype qualifier: semantic dtype
@@ -27,7 +28,7 @@ class ScalarType(Node):
 
 @dataclass(frozen=True)
 class TileType(Node):
-  dtype: str
+  dtype: DT.DType
   shape: tuple[Expr, ...]
   mask: bool = False
 
@@ -39,7 +40,7 @@ class VectorTag(Node):
   N: int | None = None
   pow: int = 0
   domain: str = "simd"
-  basis_dtype: str | None = None
+  basis_dtype: DT.DType | None = None
 
 
 @dataclass(frozen=True)

@@ -239,12 +239,22 @@ struct EffectDependency {
   std::string action, phase;
   std::vector<int64_t> after;
 };
+void record_tensor_write(const c10::IValue& value) {
+  if (value.isTensor()) {
+    const auto& tensor = value.toTensor();
+    if (tensor.defined() && !tensor.is_inference()) tensor.unsafeGetTensorImpl()->bump_version();
+  } else if (value.isList()) {
+    for (const auto& item : value.toListRef()) record_tensor_write(item);
+  }
+}
+
 class PlanBinding {
  public:
   PlanBinding(int64_t address, std::vector<int64_t> flags, std::vector<int64_t> dtypes,
-              std::vector<int64_t> outputs,size_t arguments,EffectDependency effect={})
+              std::vector<int64_t> outputs,size_t arguments,EffectDependency effect,
+              std::vector<int64_t> version_targets)
       : flags_(std::move(flags)),dtypes_(std::move(dtypes)),outputs_(std::move(outputs)),
-        arguments_(arguments),effect_(std::move(effect)) {
+        arguments_(arguments),effect_(std::move(effect)),version_targets_(std::move(version_targets)) {
     TORCH_CHECK(address, "null native kernel plan");
     const auto* source = reinterpret_cast<const VecopsPreparedKernelV1*>(static_cast<uintptr_t>(address));
     TORCH_CHECK(source->struct_size >= offsetof(VecopsPreparedKernelV1, inplace_count) && source->abi_major == 1 &&
@@ -252,6 +262,8 @@ class PlanBinding {
         source->execution_context, "invalid retained native kernel plan");
     TORCH_CHECK(flags_.size() == dtypes_.size() && flags_.size() <= arguments_, "invalid native plan argument table");
     for (auto index : outputs_) TORCH_CHECK(index >= 0 && static_cast<size_t>(index) < flags_.size(), "invalid plan output");
+    for (auto index : version_targets_)
+      TORCH_CHECK(index >= 0 && static_cast<size_t>(index) < arguments_, "invalid plan version target");
     values_.resize(flags_.size()); results_.resize(outputs_.size());
     std::memcpy(&abi_, source, std::min<std::size_t>(source->struct_size, sizeof(abi_)));
     if (source->struct_size<offsetof(VecopsPreparedKernelV1,graph_action)+sizeof(abi_.graph_action))
@@ -282,6 +294,10 @@ class PlanBinding {
   const VecopsPreparedKernelV1& abi() const { return abi_; }
   size_t arguments() const { return arguments_; }
   const EffectDependency& effect() const noexcept {return effect_;}
+  bool records_writes() const noexcept { return !version_targets_.empty(); }
+  void record_writes(const torch::jit::Stack& stack, size_t offset) const {
+    for (auto index : version_targets_) record_tensor_write(stack[offset + index]);
+  }
   void bind(const torch::jit::Stack& stack, size_t base) {
     RECORD_FUNCTION("vecops::plan_bind", c10::ArrayRef<c10::IValue>());
     TORCH_CHECK(stack.size() >= base + arguments_, "native plan stack underflow");
@@ -322,7 +338,9 @@ class PlanBinding {
     TORCH_CHECK(!abi_.graph_action,"resident graph action escaped its compiled island");
     bind(stack, base);
     char message[1024]{}; VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
-    TORCH_CHECK(abi_.replay(abi_.context, &error) == VECOPS_STATUS_OK, "native plan execution failed: ", message);
+    const auto status = abi_.replay(abi_.context, &error);
+    record_writes(stack, base);
+    TORCH_CHECK(status == VECOPS_STATUS_OK, "native plan execution failed: ", message);
     for (size_t i = 0; i < outputs_.size(); ++i) results_[i] = stack[base + outputs_[i]];
     stack.resize(base);
     for (auto& output : results_) stack.push_back(std::move(output));
@@ -334,6 +352,7 @@ class PlanBinding {
   std::vector<VecopsValue> values_;
   std::vector<c10::IValue> results_;
   EffectDependency effect_;
+  std::vector<int64_t> version_targets_;
 };
 
 // A token can outlive one resident team when the graph contains an ordinary
@@ -512,6 +531,7 @@ class PlanSequenceBinding {
         markers_(std::move(markers)), progress_(progress) {
     bool joined = false;
     for (const auto& plan : plans_) {
+      if (plan->records_writes()) version_plans_.emplace_back(plan.get(), arguments_);
       arguments_ += plan->arguments();
       const auto& abi = plan->abi();
       workers_ = std::max(workers_, abi.workers);
@@ -557,6 +577,7 @@ class PlanSequenceBinding {
     TORCH_CHECK(stack.size() >= arguments_, "native sequence stack underflow");
     const auto base = stack.size() - arguments_;
     size_t offset = base, entered = 0;
+    bool submitted = false;
     char message[1024]{}; VecopsError error{sizeof(VecopsError), 0, message, sizeof(message), 0};
     try {
       for (const auto& plan : plans_) {
@@ -582,6 +603,7 @@ class PlanSequenceBinding {
       }
       TeamRun team_run{*this,(progress_.poll || has_actions_) ? std::this_thread::get_id() : std::thread::id{}};
       RECORD_FUNCTION("vecops::resident_team", c10::ArrayRef<c10::IValue>());
+      submitted = true;
       TORCH_CHECK(pool->team_executor->run(pool->context, workers_, &team_run,
           [](void* opaque, const VecopsTeamContextV1* team) {
             auto& invocation = *static_cast<TeamRun*>(opaque);
@@ -660,11 +682,13 @@ class PlanSequenceBinding {
       if (!team_run.caller_participated) progress_();
     } catch (...) {
       leave_local(entered,false);
+      if (submitted) for (const auto& [plan, offset] : version_plans_) plan->record_writes(stack, base + offset);
       throw;
     }
     leave_local(entered,true);
     for (const auto& stage:crossed_)
       if (stage.terminal) current_cross_actions->finish(stage);
+    for (const auto& [plan, offset] : version_plans_) plan->record_writes(stack, base + offset);
     stack.resize(base);
   }
   using ActionRow=std::tuple<int64_t,std::string,std::string,int64_t,bool,std::vector<int64_t>,
@@ -823,6 +847,7 @@ class PlanSequenceBinding {
   std::vector<LaneSample> lane_samples_;
   std::vector<std::string> operators_;
   std::vector<std::shared_ptr<PlanBinding>> plans_;
+  std::vector<std::pair<const PlanBinding*, size_t>> version_plans_;
   std::vector<decltype(VecopsPreparedKernelV1::run_lane)> run_lanes_;
   std::vector<Markers> markers_;
   ProgressPoint progress_;
@@ -1038,8 +1063,10 @@ class Executor : public torch::CustomClassHolder {
  public:
   Executor(std::string ir, std::vector<at::Tensor> examples,
            int64_t progress_context, int64_t progress_poll,
-           int64_t progress_enter, int64_t progress_leave, std::vector<int64_t> fixed_action_inputs)
+           int64_t progress_enter, int64_t progress_leave, std::vector<int64_t> fixed_action_inputs,
+           bool elides_empty)
       : fixed_action_inputs_(std::move(fixed_action_inputs)),
+        elides_empty_(elides_empty),
         progress_context_(reinterpret_cast<void*>(progress_context)),
         progress_enter_(reinterpret_cast<ProgressBoundary>(progress_enter)),
         progress_leave_(reinterpret_cast<ProgressBoundary>(progress_leave)) {
@@ -1230,13 +1257,20 @@ class Executor : public torch::CustomClassHolder {
           binding_inputs.push_back(value);if(end==std::string::npos)break;begin=end+1;
         }
       }
+      const auto version_targets_attr = c10::Symbol::attr("vecops_version_targets");
+      const auto version_targets = node->hasAttribute(version_targets_attr) ? node->s(version_targets_attr) : "";
       const auto key = signature + "|precision=" + precision + "|plan=" + std::to_string(plan_address)
-          + "|scan=" + scan_addresses + "|effect=" + std::to_string(effect.ordinal);
+          + "|scan=" + scan_addresses + "|effect=" + std::to_string(effect.ordinal) + "|versions=" + version_targets;
       auto found = bound_names.find(key);
       std::string bound_name;
       if (found == bound_names.end()) {
         bound_name = prefix + std::to_string(bound_names.size());
-        auto kernel = handle.getComputedKernelForDispatchKey(c10::DispatchKey::CPU);
+        auto keys = c10::DispatchKeySet(c10::DispatchKey::CPU);
+        // The generated ATen wrapper updates ordinary Tensor's version
+        // counter and constructs proper view aliases even in InferenceMode.
+        if (!plan_address && handle.hasKernelForDispatchKey(c10::DispatchKey::ADInplaceOrView))
+          keys = keys.add(c10::DispatchKey::ADInplaceOrView);
+        auto kernel = handle.getComputedKernelForDispatchKey(keys.highestPriorityTypeId());
         const auto& debug = kernel.debug();
         TORCH_CHECK(debug.find(".cpp:") != std::string::npos ||
                         debug.find(".cc:") != std::string::npos ||
@@ -1279,13 +1313,13 @@ class Executor : public torch::CustomClassHolder {
               TORCH_CHECK(compiled_effects.emplace(binding_effect.ordinal,binding_effect.after).second,
                           "duplicate compiled graph effect ID");
             plans.push_back(address ? std::make_shared<PlanBinding>(
-                address,flags,dtypes,outputs,arity,std::move(binding_effect)) : nullptr);
+                address,flags,dtypes,outputs,arity,std::move(binding_effect),plan_indices(version_targets)) : nullptr);
           }
           bound_plans.emplace(bound_name, plans);
         }
         torch::jit::registerOperator(torch::jit::Operator(
             bound.name(), bound.overload_name(), bound.arguments(), bound.returns(),
-            [kernel = std::move(kernel), handle = std::move(handle), signature, precision_code,
+            [kernel = std::move(kernel), handle = std::move(handle), keys, signature, precision_code,
              plans = std::move(plans), profile_name, arity, scan_plan, progress](torch::jit::Stack& stack) {
               size_t row = 0;
               if (scan_plan) { row = stack.back().toInt(); stack.pop_back(); }
@@ -1296,7 +1330,7 @@ class Executor : public torch::CustomClassHolder {
                   active_math_precision->set(static_cast<at::Float32MatmulPrecision>(precision_code));
                 }
                 if (plans.empty()) {
-                  kernel.callBoxed(handle, c10::DispatchKeySet(c10::DispatchKey::CPU), &stack);
+                  kernel.callBoxed(handle, keys, &stack);
                 } else if (const auto& plan = plan_at(plans,row)) {
                   plan->call(stack);
                 } else {
@@ -1605,6 +1639,9 @@ class Executor : public torch::CustomClassHolder {
     }
     TORCH_CHECK(!at::autocast::is_autocast_enabled(at::kCPU),
                 "graph replay rejects CPU autocast contexts");
+    TORCH_CHECK(!elides_empty_ || !at::globalContext().deterministicAlgorithms() ||
+                !at::globalContext().deterministicFillUninitializedMemory(),
+                "graph replay needs preparation with deterministic uninitialized-memory filling enabled");
     std::unique_lock<std::mutex> math_lock(replay_math_mutex, std::try_to_lock);
     TORCH_CHECK(math_lock.owns_lock(), "concurrent graph execution is unsupported");
     const ProgressReplayScope progress_scope(progress_context_, progress_enter_, progress_leave_);
@@ -1658,6 +1695,7 @@ class Executor : public torch::CustomClassHolder {
   std::unordered_map<int64_t,std::shared_ptr<PlanSequenceBinding::Timing>> shared_timings_;
   int64_t prologue_views_ = 0;
   std::vector<PoolEnd> pool_exits_;
+  bool elides_empty_;
   void* progress_context_;
   ProgressBoundary progress_enter_, progress_leave_;
 };
@@ -1709,7 +1747,7 @@ VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
   m.def("private_cpu_storage(Tensor tensor) -> bool",private_cpu_storage);
   m.class_<Executor>("Executor")
       .def(torch::init<std::string,std::vector<at::Tensor>,int64_t,int64_t,int64_t,int64_t,
-                       std::vector<int64_t>>())
+                       std::vector<int64_t>,bool>())
       .def("run", &Executor::run)
       .def("run_profiled", &Executor::run_profiled)
       .def("native_islands", &Executor::native_islands)

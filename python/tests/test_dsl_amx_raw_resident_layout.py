@@ -4,6 +4,7 @@
 
 import pytest
 import vecops.language as T
+from dsl_test_utils import matrix_test_target
 from vecops.language._compiler.backends.cpu import recipes
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -27,15 +28,15 @@ def template(
   def kernel(
     A: T.Tensor((m, k), dtype=a_memory),
     B: T.Tensor((k, n), (1, k), b_memory),
-    Prior: T.Tensor((1, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    Prior: T.Tensor((1, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    a, b = T.load(A, dtype="bfloat16"), T.load(B, dtype="bfloat16")
+    a, b = T.load(A, dtype=T.bfloat16), T.load(B, dtype=T.bfloat16)
     if transformed:
-      b = T.cast(b * 2 + 1, "bfloat16")
+      b = T.cast(b * 2 + 1, T.bfloat16)
     product = T.matmul(
-      (a, b),
-      C,
+      a,
+      b,
       acc=T.load(Prior) if seed else None,
       BM=BM,
       BN=BN,
@@ -43,8 +44,7 @@ def template(
       packing=packing,
       implementation=implementation,
     )
-    if fused:
-      T.store(C, T.max(product, 0))
+    T.store(C, T.max(product, 0) if fused else product)
 
   return kernel
 
@@ -62,7 +62,7 @@ def captured(monkeypatch, **options):
 
   monkeypatch.setattr(recipes, "expand_helper", capture)
   with pytest.raises(Captured):
-    CPUBackend().lower(template(**options).ir, (), target="AVX512")
+    CPUBackend().lower(template(**options).ir, (), target=matrix_test_target("AVX512"))
   return result
 
 

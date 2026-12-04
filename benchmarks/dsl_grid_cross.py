@@ -22,10 +22,10 @@ def source(dtype, dynamic):
     C: T.Tensor((M, N), dtype=dtype, access="output"),
   ):
     for i in T.grid(M, schedule="dynamic", chunk=3):
-      T.store(B[i, :], T.softmax(T.load(A[i, :], dtype="float32")))
+      T.store(B[i, :], T.softmax(T.load(A[i, :], dtype=T.float32)))
     scale = 2.0
     for i in T.grid(M):
-      T.store(C[i, :], T.load(B[i, :], dtype="float32") * scale)
+      T.store(C[i, :], T.load(B[i, :], dtype=T.float32) * scale)
 
   cpp = {"float32": "float", "bfloat16": "vecops::bfloat16_t"}[dtype]
   sizes = "meta::Any{37},meta::Any{257}" if dynamic else "meta::cint<37>,meta::cint<257>"

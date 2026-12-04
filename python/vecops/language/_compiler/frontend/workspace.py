@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Workspace sites are declared serially; storage contents are not persistent."""
 
+from ... import _dtype as DT
 from .. import ir as I
-from ..dtypes import dtype_name
 from ..ir.traversal import children, walk
 from ..operations import Trait
 
@@ -21,7 +21,7 @@ class WorkspaceFrontend:
     if not 1 <= len(args) <= 2 or len(args) == 2 and "dtype" in kwargs:
       self.error(node, "allocation expects a shape and optional dtype")
     shape = self.shape(args[0], node)
-    dtype = dtype_name(kwargs.get("dtype", args[1] if len(args) == 2 else "float32"))
+    dtype = DT.DType(kwargs.get("dtype", args[1] if len(args) == 2 else DT.float32))
     strides = [I.literal(1)] * len(shape)
     for axis in reversed(range(len(shape) - 1)):
       strides[axis] = I.binary("mul", strides[axis + 1], shape[axis + 1])
@@ -50,7 +50,7 @@ class WorkspaceFrontend:
     if operation == "worker_capacity":
       if args or kwargs:
         self.error(node, "worker_capacity takes no arguments")
-      return I.Expr(I.ScalarType("int64"), "worker_capacity")
+      return I.Expr(I.ScalarType(DT.int64), "worker_capacity")
     if operation != "workspace":
       return NotImplemented
     if self.loop_depth or self.control_depth or self.teams or self.hardware_regions:
@@ -82,10 +82,10 @@ class WorkspaceFrontend:
           self.error(node, "workspace extent must be derived from tensor metadata or worker capacity")
 
     for extent in shape:
-      if not isinstance(extent.type, I.ScalarType) or "int" not in extent.type.dtype:
+      if not isinstance(extent.type, I.ScalarType) or not extent.type.dtype.is_integer:
         self.error(node, "workspace extents must be scalar integers")
       check(extent)
-    dtype = dtype_name(kwargs.get("dtype", args[1] if len(args) == 2 else "float32"))
+    dtype = DT.DType(kwargs.get("dtype", args[1] if len(args) == 2 else DT.float32))
     strides, count = [None] * len(shape), I.literal(1)
     for axis in reversed(range(len(shape))):
       strides[axis], count = count, I.binary("mul", count, shape[axis])

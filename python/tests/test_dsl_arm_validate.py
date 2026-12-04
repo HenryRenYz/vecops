@@ -205,7 +205,6 @@ def test_scratch_basetemp_cannot_clear_root_or_existing_data(runner, private_scr
 @pytest.mark.parametrize("fails", [False, True])
 def test_validation_caches_are_private_fresh_and_restored(runner, private_scratch, monkeypatch, fails):
   monkeypatch.setenv("VECOPS_CACHE_DIR", "/application/cache")
-  monkeypatch.setenv("VECOPS_TORCH_BRIDGE_DIR", "/application/bridges")
   monkeypatch.delenv("VECOPS_BUILD_DIR", raising=False)
   basetemp = private_scratch / "pytest"
   caches = {}
@@ -223,7 +222,6 @@ def test_validation_caches_are_private_fresh_and_restored(runner, private_scratc
   except RuntimeError as error:
     assert fails and str(error) == "simulated compilation failure"
   assert os.environ["VECOPS_CACHE_DIR"] == "/application/cache"
-  assert os.environ["VECOPS_TORCH_BRIDGE_DIR"] == "/application/bridges"
   assert "VECOPS_BUILD_DIR" not in os.environ
   assert all(Path(path).is_dir() for path in caches.values())
   with pytest.raises(FileExistsError), runner.validation_cache_selection(basetemp):
@@ -331,7 +329,7 @@ def test_main_forwards_pytest_selectors_and_failure_without_native_build(
     assert runner.os.environ["CC"] == "/tool/clang"
     assert runner.os.environ["CXX"] == "/tool/clang++"
     assert runner.os.environ["VECOPS_TEST_TARGET"] == "Native"
-    for name in ("VECOPS_CACHE_DIR", "VECOPS_TORCH_BRIDGE_DIR", "VECOPS_BUILD_DIR"):
+    for name in ("VECOPS_CACHE_DIR", "VECOPS_BUILD_DIR"):
       assert Path(runner.os.environ[name]).parent == basetemp.with_name(basetemp.name + "-cache")
     return 1
 

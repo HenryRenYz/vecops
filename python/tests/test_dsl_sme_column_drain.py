@@ -28,8 +28,8 @@ def _template(dtype="bfloat16", *, static_n=None, seed=False, packed=True, trans
     D: T.Tensor((M, N), dtype=acc_dtype),
     C: T.Tensor((M, N), c_stride, dtype=acc_dtype, access="output"),
   ):
-    b = T.packed(P, (K, N), side="B", format="auto") if packed else T.load(B)
-    value = T.dot((T.load(A), b), C, acc=T.load(D) if seed else None, implementation="sme")
+    b = T.packed_view(P, (K, N), side="B", format="auto") if packed else T.load(B)
+    value = T.dot(T.load(A), b, acc=T.load(D) if seed else None, implementation="sme")
     T.store(C, T.max(value * 0.5 + 0.125, 0) if transformed else value)
 
   return kernel
@@ -49,7 +49,7 @@ def _lower(**kwargs):
 
 
 def _wrapper(source, dtype):
-  scalar = CPP_TYPES[dtype]
+  scalar = CPP_TYPES[T.DType(dtype)]
   return "\n".join(
     (
       '#include "vecops/Kernel.h"',

@@ -9,6 +9,7 @@ physical stride remains a memory-planner concern (load/store or gather).
 
 from dataclasses import fields, replace
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.loops import trivial_true
 from ...ir.traversal import children, nodes, walk
@@ -33,7 +34,7 @@ def normalize_simd_access(ir, context):
         if (
           isinstance(s, I.Assign)
           and s.declare
-          and s.value.type.dtype == "int64"
+          and s.value.type.dtype == DT.int64
           and all(
             catalog.get(e).effects == "none"
             and not catalog.has(e, Trait.REDUCTION)
@@ -55,13 +56,26 @@ def normalize_simd_access(ir, context):
           return None
         start, width = expand(index.args[0]), expand(index.type.shape[0])
         expected = I.binary(
-          "min", loop.step, I.binary("sub", loop.stop, I.Expr(I.ScalarType("int64"), "local", data=loop.target))
+          "min", loop.step, I.binary("sub", loop.stop, I.Expr(I.ScalarType(DT.int64), "local", data=loop.target))
         )
         if start.op != "local" or start.data != loop.target or not I.same_expr(width, expected):
           return None
         offset = I.binary("add", view.offset, I.binary("mul", start, view.strides[0]))
         root = view.region
-        region = replace(root, starts=(start,), widths=(width,)) if root else None
+        region = None
+        if root is not None:
+          axis = root.axes[0]
+          # A nested clipped view has exact physical coordinates but its
+          # requested window cannot be used as a partition certificate.
+          if root.clipped[axis]:
+            return None
+          starts, widths = list(root.starts), list(root.widths)
+          exact = list(root.exact_starts if root.exact_starts is not None else root.starts)
+          steps = I.literal(root.steps[axis])
+          starts[axis] = I.binary("add", starts[axis], I.binary("mul", start, steps))
+          exact[axis] = I.binary("add", exact[axis], I.binary("mul", start, steps))
+          widths[axis] = I.binary("mul", width, steps)
+          region = replace(root, starts=tuple(starts), widths=tuple(widths), exact_starts=tuple(exact))
         return replace(view, shape=(width,), offset=offset, region=region)
 
       def rewrite(value, memo=memo, metadata=metadata, definitions=definitions, project=project):
@@ -70,8 +84,12 @@ def normalize_simd_access(ir, context):
             if value.op == "frozen" and value.data in metadata:
               memo[id(value)] = rewrite(definitions[value.data])
               return memo[id(value)]
-            result = replace(
-              value, args=tuple(rewrite(a) for a in value.args), type=rewrite(value.type), data=rewrite(value.data)
+            args, typ, data = rewrite(value.args), rewrite(value.type), rewrite(value.data)
+            # An unchanged read belongs to its original lexical BindTile.
+            # Cloning it while traversing a later SIMD loop makes that
+            # historical capture disappear from the final use graph.
+            result = value if args is value.args and typ is value.type and data is value.data else replace(
+              value, args=args, type=typ, data=data
             )
             if result.op == "gather" and len(result.args) == 3:
               view = project(result.data, result.args[0])
@@ -82,10 +100,11 @@ def normalize_simd_access(ir, context):
             memo[id(value)] = result
           return memo[id(value)]
         if isinstance(value, tuple):
-          return tuple(rewrite(v) for v in value)
+          items = tuple(rewrite(v) for v in value)
+          return value if all(a is b for a, b in zip(items, value)) else items
         if isinstance(value, I.Block):
           return I.Block([rewrite(v) for v in value.statements])
-        if isinstance(value, I.IndexedStore) and (
+        if isinstance(value, I.IndexedStore) and len(value.indices) == 1 and (
           value.unique
           or len(value.destination.strides) == 1
           and I.constant(value.destination.strides[0]) not in {None, 0}
@@ -93,11 +112,15 @@ def normalize_simd_access(ir, context):
           # Exact unit-step SIMD induction is injective even without a user
           # hint. A known nonzero physical stride preserves that property;
           # unknown/overlapping layouts keep their ordered indexed fallback.
-          view = project(value.destination, value.indices)
+          (index,) = value.indices
+          view = project(value.destination, index)
           if view is not None:
-            return I.Store(view, rewrite(value.value), rewrite(value.mask), vector_extent=value.indices.type.tag)
+            return I.Store(view, rewrite(value.value), rewrite(value.mask), vector_extent=index.type.tag)
         if isinstance(value, I.Node):
-          return replace(value, **{f.name: rewrite(getattr(value, f.name)) for f in fields(value)})
+          changes = {f.name: rewrite(getattr(value, f.name)) for f in fields(value)}
+          return value if all(item is getattr(value, name) for name, item in changes.items()) else replace(
+            value, **changes
+          )
         return value
 
       loop.body.statements = [

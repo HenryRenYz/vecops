@@ -356,7 +356,10 @@ class SessionPolicy:
   dump_directory: Callable = lambda: None
   address_only_template_restore: bool = False
   phase_local_cache: Callable = lambda region, phase: False
+  phase_local_cache_pools: Callable = lambda region, phase, requirement, framework_pool: ()
   phase_local_output: Callable = lambda region, phase, requirement: False
+  phase_output_span: Callable = lambda region, phase, framework_pool: None
+  phase_working_pools: Callable = lambda pools, framework_pool, phases, regions: pools
 
 
 class PreparedSession:
@@ -619,12 +622,52 @@ class PreparedSession:
         bind_projected_sources, is_template_prototype, resolve_projected_functions,
     )
     from vecops.graph._replay import _Ref
+    from vecops.graph._preparation import GraphPreparation, preparation_phase
+    import torch.distributed as torch_dist
+
+    consensus = default_transport = graph_preparation = world = None
+    if torch_dist.is_initialized() and str(torch_dist.get_backend()).lower() == 'vecops':
+      from vecops.distributed import backend as communication_backend
+      default_transport = communication_backend()
+      consensus = default_transport.preparation_consensus
+      if (world := torch_dist.group.WORLD) is not None:
+        graph_preparation = GraphPreparation(world,('prepared-model',))
+
+    def declared_group(entry):
+      return getattr(entry['options'].get('native_operators'),'preparation_group',None)
+
+    graph_scopes = {}
+    if graph_preparation is not None:
+      graph_scopes[world] = graph_preparation
+      # Rank-local captures, such as receiver-only output materialization,
+      # may differ. Every rank checks the declared world-cohort sequence.
+      schedule = tuple((entry['name'],len(entry['captures'])) for entry in self.metadata_programs
+                       if declared_group(entry) is world)
+      graph_preparation.at(schedule).check('binding-schedule')
+    site_counts = {}
+
+    def graph_scope(entry):
+      group = declared_group(entry)
+      if group is None:
+        return None
+      if group not in graph_scopes:
+        graph_scopes[group] = GraphPreparation(group,('prepared-model',))
+      key = group,entry['name']
+      occurrence = site_counts.get(key,0)
+      site_counts[key] = occurrence+1
+      return graph_scopes[group].at((entry['name'],occurrence))
     prepare_resident_state, self._prepare_resident_state = self._prepare_resident_state, None
     runtime=memory.current_runtime() or memory.default_runtime()
     native=getattr(runtime,'native',runtime)
     view=native.view(native.current_scope())
     pools={pool.id:pool for pool in view.graph.pools if pool.id in view.allocatable_pools}
+    from vecops.memory.torch import cpu_storage_pools
+    managed_pools = cpu_storage_pools(runtime)
     framework_pool = self.policy.framework_pool()
+    if managed_pools:
+      if framework_pool is not None and framework_pool != managed_pools[0]:
+        raise ValueError('the framework budget must use the installed CPU allocator preference')
+      framework_pool = managed_pools[0]
     if framework_pool is None:
       if len(pools)!=1:
         raise ValueError('the session policy must name the pool budgeted for framework allocations')
@@ -635,7 +678,9 @@ class PreparedSession:
         if agent.id in view.executable_agents and 'host_load_store' in agent.capabilities)
     if not consumers:
       raise ValueError('CPU graph preparation requires an executable host_load_store agent')
-    working_pools = self.policy.working_pools(runtime, view)
+    phase_order=tuple(getattr(workspace_requests,'phase_order',()))
+    working_pools = self.policy.phase_working_pools(self.policy.working_pools(runtime, view),
+        framework_pool, phase_order, tuple(entry['name'] for entry in self.metadata_programs))
     from torch._subclasses.fake_tensor import is_fake
     identities={};sources={};records=[]
     def identity(capture,storage_id,call):
@@ -670,6 +715,7 @@ class PreparedSession:
             return identities.setdefault(token,logical)
       return logical
     for number,entry in enumerate(self.metadata_programs):
+      scope = graph_scope(entry)
       for stage,capture in zip(('initialize','steady'),entry['captures']):
         resolve_projected_functions(capture)
         tape=capture._torch_replay_tape
@@ -678,8 +724,9 @@ class PreparedSession:
           rebind(tape,capture._torch_execution_graph)
         capture._logical_recipe_enabled=bool(
             self.template_cache is not None and entry.get('cache_key'))
-        plan=capture.prepare_torch(**entry['options'])
         call='region:'+str(number)+':'+stage
+        preparation = None if scope is None else scope.at(stage)
+        plan=capture.prepare_torch(_preparation=preparation,**entry['options'])
         requirements=plan.memory_requirements(allowed_pools=working_pools,consumers=consumers)
         # Private native workspace has no Tensor storage to link across
         # calls. Let ProgramCall supply its default call-local identity.
@@ -692,7 +739,7 @@ class PreparedSession:
           if storage_id not in bindings:
             bindings[storage_id]=identity(capture,storage_id,call)
         records.append(dict(entry=entry,stage=stage,capture=capture,plan=plan,call=call,
-                            bindings=bindings,requirements=requirements))
+                            bindings=bindings,requirements=requirements,preparation=preparation))
     # Initializer/steady cache and input aliases are an explicit frontend
     # contract, including restored templates whose spans are synthetic offsets.
     cache_scopes = []
@@ -737,11 +784,12 @@ class PreparedSession:
             and not req.export_to and req.sharing_contract is None
         }
         cache_scopes.append((initial, steady, (cache_ids & owned_ids) - excluded))
-    phase_order=tuple(getattr(workspace_requests,'phase_order',()))
     if len(set(phase_order))!=len(phase_order):
       raise ValueError('model memory phases require unique ordered identifiers')
     phase_enabled=bool(phase_order) and all(record['entry'].get('phase') in phase_order for record in records)
     phase_local_ids = set()
+    phase_buffer_pools = {}
+    private_phase_outputs = set()
     phase_output_uses = {}
     if phase_enabled:
       for initial, steady, ids in cache_scopes:
@@ -755,27 +803,57 @@ class PreparedSession:
         for record in other_records:
           ids.difference_update(record['bindings'].values())
         phase_local_ids.update(ids)
+        for req in initial['requirements']:
+          identity = initial['bindings'].get(req.id)
+          if identity in ids and req.allocated:
+            required = tuple(self.policy.phase_local_cache_pools(
+                initial['entry']['name'], phase, req, framework_pool))
+            if required:
+              allowed = tuple(pool for pool in required if pool in req.allowed_pools)
+              if not allowed:
+                raise ValueError('phase-local cache has no feasible requested pool')
+              phase_buffer_pools[identity] = allowed
       for record in records:
         if record['stage'] != 'steady' or record['plan'].communication_providers():
           continue
         entry = record['entry']
         phase = entry['phase']
+        span = self.policy.phase_output_span(entry['name'], phase, framework_pool)
+        scoped_count = 0
         for req in record['requirements']:
           if (req.external_role != 'output' or not req.allocated or req.export_to
-              or req.sharing_contract is not None or req.independent_mapping
-              or not self.policy.phase_local_output(entry['name'], phase, req)):
+              or req.sharing_contract is not None or req.independent_mapping):
             continue
           identity = record['bindings'][req.id]
-          if any(identity in other['bindings'].values() for other in records if other is not record):
-            continue
+          last_phase = phase
+          if span is None:
+            if (not self.policy.phase_local_output(entry['name'], phase, req)
+                or any(identity in other['bindings'].values()
+                       for other in records if other is not record)):
+              continue
+          else:
+            last_phase, requested_pools = span
+            if last_phase not in phase_order or phase_order.index(last_phase) < phase_order.index(phase):
+              raise ValueError('scoped output ends before its producer or outside the phase order')
+            allowed = tuple(pool for pool in requested_pools if pool in req.allowed_pools)
+            if not allowed:
+              raise ValueError('scoped output has no feasible requested pool')
+            phase_buffer_pools[identity] = allowed
+            private_phase_outputs.add(identity)
+            scoped_count += 1
           phase_local_ids.add(identity)
-          # An uncaptured consumer runs after replay and before leaving this
-          # phase. A borrowed use keeps the owner's slot live across the gap.
-          uses = phase_output_uses.setdefault(phase, {})
+          # A borrowed use at the final eager consumer holds this slot across
+          # intervening phases. Linked captured consumers contribute their own uses.
+          uses = phase_output_uses.setdefault(last_phase, {})
           slot = str(len(uses))
           uses[slot] = (identity, planner.BufferRequirement(
               id=slot, bytes=req.bytes, boundary='external', external_role='input',
               ownership='borrowed', alignment=req.alignment))
+        if span is not None and scoped_count != 1:
+          raise ValueError('scoped output region must have exactly one owned private output')
+    elif any(self.policy.phase_output_span(record['entry']['name'],
+             record['entry'].get('phase'), framework_pool) is not None for record in records):
+      raise ValueError('scoped outputs require an ordered model memory phase schedule')
     # The seed is an explicit mutable input, owned by this model's resource plan.
     seed_ids=set()
     for record in records:
@@ -793,7 +871,10 @@ class PreparedSession:
         if identity in seed_ids:
           req = replace(req, ownership='runtime_owned', retained=True)
         elif identity in phase_local_ids:
-          req = replace(req, retained=False)
+          allowed = phase_buffer_pools.get(identity, req.allowed_pools)
+          backing = (memory.native.BackingMode.private_movable
+                     if identity in private_phase_outputs else req.backing)
+          req = replace(req, retained=False, allowed_pools=allowed, backing=backing)
         elif req.external_role == 'output' and req.allocated:
           req = replace(req, retained=True)
         requirements.append(req)
@@ -887,15 +968,8 @@ class PreparedSession:
         self._framework_budget_components.update(
             combination='maximum of phase bounds (synchronous frontend clock)',
             joint_bound=bound)
-    framework_pools = self.policy.framework_pools(runtime, framework_pool)
+    framework_pools = managed_pools or self.policy.framework_pools(runtime, framework_pool)
     self._framework_budget_components['eligible_pools']=list(framework_pools)
-    import torch.distributed as torch_dist
-    consensus=None;default_transport=None
-    backend_name = str(torch_dist.get_backend()).lower() if torch_dist.is_initialized() else None
-    if backend_name == 'vecops':
-      from vecops.distributed import backend as communication_backend
-      default_transport=communication_backend()
-      consensus=default_transport.preparation_consensus
     # Own metadata leases before either admission can fail. Cleanup must not
     # depend on collection of a traceback retaining preparation locals.
     self.native_metadata_plans=eager
@@ -995,6 +1069,11 @@ class PreparedSession:
     if budget_error is not None:raise budget_error
     self._framework_budget_components['reserved_by_pool']={
         request.pool:request.bytes for request in budget_recipe.backings}
+    if managed_pools:
+      # The joint admission includes the forecast while graph capacity is
+      # pending. Actual eager Storage will subsequently charge this same
+      # authority. Keeping the forecast alive would bill those pages twice.
+      budget_lease = None
     self.framework_budget_lease=budget_lease
     if prepare_resident_state is not None:
       state_error = None
@@ -1071,15 +1150,17 @@ class PreparedSession:
         prepared.materialize(external=external)
       else:
         workspaces.materialize(prepared,external=external)
-      scoped_ids={id(scope.lease) for scope,_first,_last in scoped}
-      for index,lease in enumerate(eager):
-        if id(lease) not in scoped_ids:
-          planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
+      with preparation_phase(graph_preparation, 'eager-bindings'):
+        scoped_ids={id(scope.lease) for scope,_first,_last in scoped}
+        for index,lease in enumerate(eager):
+          if id(lease) not in scoped_ids:
+            planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
       for record in records:
         capture=record['capture']
         capture._executor_recipe_enabled=bool(
             self.template_cache is not None and record['entry'].get('cache_key'))
-        executable=record['plan'].compile(runtime=native,view=view,memory_program=prepared,memory_call=record['call'])
+        executable=record['plan'].compile(runtime=native,view=view,memory_program=prepared,
+                                          memory_call=record['call'],_preparation=record['preparation'])
         program=record['entry']['program']
         if record['stage']=='initialize':
           program.initialize=executable
@@ -1466,9 +1547,34 @@ class PreparedSession:
         program.values = None
     self._invariants.pop((name, id(owner)), None)
 
+  def bind_call(self, name, owner, function, *args, dynamic_args, **policy):
+    """Bind invariant positional arguments for a single prepared invocation.
+
+    The returned callable accepts only replacement tensors for the specified
+    positional indices, in their supplied order. Binding retains the original
+    invariant leaves under the normal, read-only prepared graph contract.
+    """
+    if self.preparing or self.metadata_preparing:
+      raise RuntimeError('bind_call requires a prepared inference invocation')
+    dynamic_args = tuple(dynamic_args)
+    invariant_args = tuple(i for i in range(len(args)) if i not in dynamic_args)
+    if (not dynamic_args or not invariant_args or len(set(dynamic_args)) != len(dynamic_args)
+        or any(type(i) is not int or not 0 <= i < len(args) or not isinstance(args[i], torch.Tensor)
+               for i in dynamic_args)):
+      raise ValueError('bind_call requires distinct dynamic tensor arguments and invariant arguments')
+    return self.call(name, owner, function, *args, invariant_args=invariant_args,
+                     _bind_dynamic_args=dynamic_args, **policy)
+
+  def _execute_program(self, program, tensors):
+    with _without_dispatch_modes():
+      result = _run_program(program,tensors,self.policy.seed_position(),self.policy.advance_seed)
+    program.calls += 1
+    self.replays += 1
+    return result
+
   def call(self, name, owner, function, *args, native_operators=None,
            invariant_args=(), borrow_outputs=False, native_pointwise=True,
-           cache_read_only=False, initializer=None, auto_cache=False, **kwargs):
+           cache_read_only=False, initializer=None, auto_cache=False, _bind_dynamic_args=(), **kwargs):
     if current_session() is not self:
       raise RuntimeError('prepared graph calls require their owning invocation scope')
     if self.metadata_preparing:
@@ -1498,7 +1604,8 @@ class PreparedSession:
       previous = self._invariants.get(key)
       if previous is not None and previous[0] != signature:
         raise ValueError(f'prepared graph {name!r} invariant conditioning changed within an invocation')
-      self._invariants[key] = (signature, invariant_leaves)
+      if previous is None:
+        self._invariants[key] = (signature, invariant_leaves)
     tensors = tuple(x for x in leaves if isinstance(x, torch.Tensor))
     static = tuple((i, x) for i, x in enumerate(leaves) if not isinstance(x, torch.Tensor))
     for _, value in static:
@@ -1664,8 +1771,36 @@ class PreparedSession:
       self.variants.setdefault(name, []).append(program)
       self.policy.advance_seed(seed_position + initial_seed_count)
       return result
-    with _without_dispatch_modes():
-      result = _run_program(program,tensors,self.policy.seed_position(),self.policy.advance_seed)
-    program.calls += 1
-    self.replays += 1
-    return result
+    if not _bind_dynamic_args:
+      return self._execute_program(program, tensors)
+
+    if kwargs or not cache_read_only:
+      raise ValueError('bound prepared calls require positional inputs and read-only caching')
+    indices = tuple(sum(isinstance(x, torch.Tensor) for x in leaves[:starts[i]])
+                    for i in _bind_dynamic_args)
+    bound_inputs = list(tensors)
+    for i in indices:
+      bound_inputs[i] = None
+    binding = self._invariants[key]
+    phase = program.memory_phase
+
+    def run_bound(*new):
+      if current_session() is not self or self._invariants.get(key) is not binding:
+        raise RuntimeError('bound prepared call expired')
+      if phase is not None:
+        from .metadata_regions import current_phase
+        if self._active_phase != phase or current_phase() != phase:
+          raise RuntimeError('prepared graph executes outside its admitted memory phase')
+      if len(new) != len(indices):
+        raise ValueError('bound prepared call has the wrong number of dynamic arguments')
+      inputs = bound_inputs.copy()
+      for i, value in zip(indices, new, strict=True):
+        if not isinstance(value, torch.Tensor) or (
+            tuple(value.shape), tuple(value.stride()), value.dtype, value.device,
+            value.storage_offset(), value.untyped_storage().nbytes()
+        ) != metadata[i]:
+          raise ValueError('bound prepared call input metadata changed')
+        inputs[i] = value
+      return self._execute_program(program, tuple(inputs))
+
+    return run_bound

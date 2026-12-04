@@ -3,9 +3,11 @@
 """Inline matrix dispatch preserves native and SIMD tails, seeds and aliases."""
 
 import pytest
+import numpy as np
 import vecops.language as T
-from test_dsl_outline_vector_fallback import (
-  contains_disjoint_guard,
+from dsl_test_utils import matrix_test_target
+from test_dsl_matrix_recipe_selection import (
+  check_native_tail_seed_epilogue_and_alias,
   nodes,
   numeric_template,
   template,
@@ -14,19 +16,36 @@ from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
+@pytest.mark.parametrize("implementation", ["vector", "auto"])
+def test_dot_epilogue_broadcasts_dynamic_bias_on_both_axes(implementation, tmp_path):
+  import ml_dtypes
+  from dsl_test_utils import make_compiler
+
+  bias_rows, bias_cols = T.dynamic(lower=1), T.dynamic(lower=1)
+
+  @T.template
+  def kernel(
+    a: T.Tensor((32, 32), dtype=T.bfloat16),
+    b: T.Tensor((32, 32), dtype=T.bfloat16),
+    bias: T.Tensor((bias_rows, bias_cols), (32, 1), dtype=T.float32),
+    out: T.Tensor((32, 32), dtype=T.float32, access="output"),
+  ):
+    T.store(out, T.dot(a, b, implementation=implementation) + T.load(bias))
+
+  compiled = T.compile(kernel, compiler=make_compiler(jobs=1, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"))
+  a = np.ones((32, 32), dtype=ml_dtypes.bfloat16)
+  storage = np.arange(1024, dtype=np.float32).reshape(32, 32)
+  out = np.empty_like(storage)
+  for m, n in [(1, 32), (32, 1), (1, 1), (32, 32)]:
+    bias = storage[:m, :n]
+    compiled(a, a, bias, out)
+    np.testing.assert_array_equal(out, np.broadcast_to(32 + bias, out.shape))
+
+
 def test_inline_dispatch_keeps_architectural_owners_inside_the_kernel():
-  artifact = CPUBackend().lower(
-    template().ir, (), target="AVX512", options={"cpu_outline_vector_fallback": False},
-  )
-  walked = list(nodes(artifact.kernel.body))
-  assert any(isinstance(node, I.HardwareRegion) and node.kind == "amx" for node in walked)
-  calls = [node for node in walked if isinstance(node, I.ExitRegion) and node.outlined]
-  # The alias-preserving SIMD dispatcher has its own boundary. Native owners
-  # and the proven-disjoint branch remain in the caller.
-  assert calls
-  assert all(not contains_disjoint_guard(call.body) for call in calls)
-  assert all(not any(isinstance(node, I.HardwareRegion) for node in nodes(call.body)) for call in calls)
-  assert not any(isinstance(node, I.ExitRegion) and node.outlined for call in calls for node in nodes(call.body))
+  artifact = CPUBackend().lower(template().ir, (), target=matrix_test_target("AVX512"))
+  assert any(isinstance(node, I.HardwareRegion) and node.kind == "amx" for node in nodes(artifact.kernel.body))
+  assert "dsl_recipe_dot_fallback" not in artifact.source
 
 
 @pytest.fixture(scope="module")
@@ -40,7 +59,6 @@ def native_inline_dispatch(tmp_path_factory):
   compiled = T.compile(
     numeric_template(),
     compiler=make_compiler(jobs=2, cache_dir=root / "cache", build_dir=root / "build"),
-    pass_options={"cpu_outline_vector_fallback": False},
   )
   arguments = (
     vecops.TensorMeta((33, 65), dtype="bfloat16"),
@@ -71,13 +89,7 @@ def native_inline_dispatch(tmp_path_factory):
   ],
 )
 def test_native_inline_dispatch_preserves_tail_seed_epilogue_and_alias(native_inline_dispatch, m, n, k, alias):
-  from test_dsl_outline_vector_fallback import (
-    test_native_outlined_fallback_preserves_tail_seed_epilogue_and_alias as check_numeric,
-  )
-
-  # Retain the independent FP64 oracle, mutable aliased Prior, A/B shared
-  # storage and untouched-byte canaries for the explicitly inline boundary.
-  check_numeric(native_inline_dispatch, m, n, k, alias)
+  check_native_tail_seed_epilogue_and_alias(native_inline_dispatch, m, n, k, alias)
 
 
 def test_online_amx_packing_boundary_does_not_escape_to_standalone_packers(monkeypatch):
@@ -88,15 +100,15 @@ def test_online_amx_packing_boundary_does_not_escape_to_standalone_packers(monke
 
     @T.template
     def kernel(
-      A: T.Tensor((m, k), dtype="bfloat16"),
-      B: T.Tensor((k, n), dtype="bfloat16"),
-      P: T.Tensor((4096,), dtype="bfloat16", access="output"),
-      C: T.Tensor((m, n), dtype="float32", access="output"),
+      A: T.Tensor((m, k), dtype=T.bfloat16),
+      B: T.Tensor((k, n), dtype=T.bfloat16),
+      P: T.Tensor((4096,), dtype=T.bfloat16, access="output"),
+      C: T.Tensor((m, n), dtype=T.float32, access="output"),
     ):
       T.pack(B, P, side="B", format="amx")
       if compute:
-        b = T.packed(P, (k, n), side="B", format="amx")
-        T.dot((T.load(A), b), C, implementation="amx")
+        b = T.packed_view(P, (k, n), side="B", format="amx")
+        T.store(C, T.dot(T.load(A), b, implementation="amx"))
 
     return kernel
 
@@ -116,7 +128,7 @@ def test_online_amx_packing_boundary_does_not_escape_to_standalone_packers(monke
   monkeypatch.setattr(packing, "expand_helper", record)
   for compute in (False, True, False):
     with pytest.raises(PackingCaptured):
-      CPUBackend().lower(packed_template(compute).ir, (), target="AVX512")
+      CPUBackend().lower(packed_template(compute).ir, (), target=matrix_test_target("AVX512"))
   assert observed == [False, True, False]
 
 
@@ -132,14 +144,14 @@ def test_native_online_amx_pack_calls_preserve_layouts_aliases_padding_and_canar
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="bfloat16"),
-    B: T.Tensor((k, n), (rs, cs), dtype="bfloat16"),
-    P: T.Tensor((capacity,), dtype="bfloat16", access="output"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), dtype=T.bfloat16),
+    B: T.Tensor((k, n), (rs, cs), dtype=T.bfloat16),
+    P: T.Tensor((capacity,), dtype=T.bfloat16, access="output"),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     T.pack(B, P, side="B", format="amx")
-    packed = T.packed(P, (k, n), side="B", format="amx")
-    T.dot((T.load(A), packed), C, implementation="amx")
+    packed = T.packed_view(P, (k, n), side="B", format="amx")
+    T.store(C, T.dot(T.load(A), packed, implementation="amx"))
 
   compiled = T.compile(
     kernel,

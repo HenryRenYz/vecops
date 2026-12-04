@@ -41,7 +41,6 @@
 #include "vecops/execution/Parallel.h"
 #include "vecops/execution/BufferPlan.h"
 #include "vecops/execution/ResourceWorkspace.h"
-#include "vecops/execution/Grid.h"
 #include "vecops/execution/FloatControl.h"
 #include "vecops/execution/VectorLength.h"
 #include "vecops/kernel/Workspace.h"
@@ -729,6 +728,9 @@ public:
     memory_context.struct_size = sizeof(VecopsExecutionContext);
     memory_context.thread_pool = vecops_cpu_thread_pool_v1();
     memory_context.allocation_observer = active_allocation_observer();
+#ifdef VECOPS_PYTHON_HAS_MEMORY
+    memory_context.enable_workspace_replay = 1;
+#endif
     Status last(StatusCode::NotApplicable, "no registered recipe accepted the invocation");
     for (std::size_t index = 0; index < state_->operator_instances.size(); ++index) {
       auto values = state_->default_values[index];
@@ -1086,8 +1088,10 @@ static thread_local std::uint64_t hot_clock = 0;
 
 thread_local std::shared_ptr<vecops::execution::WorkspaceArenaProvider> ambient_workspace_provider;
 thread_local std::shared_ptr<const VecopsWorkspaceArenaProvider> ambient_workspace_abi;
+
 void clear_eager_workspace_cache() {
   for(auto& entry:hot_entries) entry.reset();
+  vecops::runtime::clear_workspace_replay_cache();
   ambient_workspace_abi.reset();
   ambient_workspace_provider.reset();
 }
@@ -1175,18 +1179,15 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
       std::memcpy(&resource_context,call->context,std::min<std::size_t>(call->context->struct_size,sizeof(resource_context)));
     resource_context.struct_size=sizeof(resource_context);
     resource_context.workspace_provider=current_workspace_abi();
+    resource_context.enable_workspace_replay=1;
     resource_call.context=&resource_context;
     call=&resource_call;
   }
 
-  // Generated Torch bridges use no external context or workspace.  Retain a
+  // Torch bridge calls use no external workspace.  Retain a
   // small per-thread set of exact metadata specializations so alternating AF3
   // operators can bypass registry locking, schema binding, provider lookup,
   // and owning metadata conversion after one successful slow invocation.
-  static const bool hot_path_enabled = [] {
-    const char* value = std::getenv("VECOPS_TORCH_PREPARED_CALL");
-    return value == nullptr || std::strcmp(value, "0") != 0;
-  }();
   const bool provider_context =
     call->context != nullptr && ((call->context->struct_size >= offsetof(VecopsExecutionContext, workspace_provider) +
                                                                   sizeof(call->context->workspace_provider) &&
@@ -1194,7 +1195,7 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
                                  (call->context->struct_size >= offsetof(VecopsExecutionContext, thread_pool) +
                                                                   sizeof(call->context->thread_pool) &&
                                   call->context->thread_pool != nullptr));
-  const bool cacheable = hot_path_enabled && (call->context == nullptr || provider_context) &&
+  const bool cacheable = (call->context == nullptr || provider_context) &&
                          call->workspace == nullptr && call->workspace_size == 0;
   if (cacheable) {
     for (std::size_t i = 0; i < bridge_hot_capacity(); ++i) {
@@ -1229,7 +1230,8 @@ Status invoke_registered_operator(std::uint64_t handle, const VecopsCall* call, 
           return bound;
         }
         if (bridge_hot_stats_enabled()) ++bridge_hot_stats.hits;
-        return slot->executable->invoke_prevalidated(*call);
+        auto executable = slot->executable;
+        return executable->invoke_prevalidated(*call);
       }
     }
   }
@@ -1360,6 +1362,7 @@ Status invoke(const Executable& executable, const PyArgumentMetadata& arguments)
   vecops::kernel::Workspace storage(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
   auto view = storage.view();
   void* workspace = view.allocate(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
+  context.enable_workspace_replay = 1;
   return executable.invoke(arguments.metadata(), workspace, bytes, &context);
 }
 
@@ -1581,7 +1584,7 @@ Most applications should use :mod:`vecops`, whose Python wrappers normalize
 dtypes, derive schemas, and own framework integration. This module mirrors C++
 value types for diagnostics, explicit build control, and wrapper implementation;
 its constructor-level interfaces intentionally expose native concepts.)doc";
-  module.attr("build_api_version") = 11;
+  module.attr("build_api_version") = 12;
   py::class_<vecops::runtime::PreparedKernelLease, std::shared_ptr<vecops::runtime::PreparedKernelLease>>(
       module, "PreparedKernelLease")
     .def_property_readonly("abi_address", [](const vecops::runtime::PreparedKernelLease& self) {
@@ -1748,9 +1751,6 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
   module.def("content_watch_epoch", [] { return content_watch.epoch(); });
   module.def("cpu_thread_limit", &vecops_cpu_thread_limit, py::arg("threads"),
              "Set the calling thread's direct CPU executor budget and return its previous value.");
-  module.def("grid_workers_available", &vecops::execution::grid_workers_available, py::arg("capacity"),
-             py::arg("requested"), py::arg("programs"), py::arg("program_cycles"), py::arg("worker_cycles"),
-             "Metadata-only access to the actual native grid worker selector.");
   module.def(
     "cpu_thread_pool_capacity",
     [] {
@@ -2172,7 +2172,6 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("include_directories", &compiler::KernelBuildRequest::include_directories)
     .def_readwrite("compile_definitions", &compiler::KernelBuildRequest::compile_definitions)
     .def_readwrite("compile_options", &compiler::KernelBuildRequest::compile_options)
-    .def_readwrite("precompiled_header", &compiler::KernelBuildRequest::precompiled_header)
     .def_readwrite("link_directories", &compiler::KernelBuildRequest::link_directories)
     .def_readwrite("link_libraries", &compiler::KernelBuildRequest::link_libraries)
     .def_readwrite("link_options", &compiler::KernelBuildRequest::link_options)

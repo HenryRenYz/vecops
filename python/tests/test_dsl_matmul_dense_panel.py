@@ -11,10 +11,9 @@ from vecops.language._compiler.ir.traversal import nodes
 def test_runtime_dense_panel_transpose_and_global_arithmetic(tmp_path):
   M,N,K=(T.dynamic(lower=0) for _ in range(3))
   @T.template
-  def kernel(A:T.Tensor((M,K),dtype='float32'),B:T.Tensor((K,N),dtype='float32'),
-             C:T.Tensor((M,N),dtype='float32',access='output')):
-    value=T.library.matmul((T.load(A)*2+1,T.load(B)*0.5-1),C,
-                           BM=16,BN=32,BK=32,implementation='vector')
+  def kernel(A:T.Tensor((M,K),dtype=T.float32),B:T.Tensor((K,N),dtype=T.float32),
+             C:T.Tensor((M,N),dtype=T.float32,access='output')):
+    value=T.matmul(T.load(A)*2+1, T.load(B)*0.5-1, BM=16, BN=32, BK=32, implementation='vector')
     T.store(C,T.max(value*0.25+1,0))
   compiler=make_compiler(target='Native',jobs=6,
                          cache_dir=tmp_path/'cache',build_dir=tmp_path/'build')

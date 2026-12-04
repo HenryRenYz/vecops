@@ -374,8 +374,7 @@ VECOPS_RUNTIME_EXPORT void vecops_native_thread_pool_end_active(void);
  *
  * String members are owned by the reporting context and remain valid only
  * for the duration of the observer callback; collectors must copy them.
- * `tier` reports where the bytes actually came from: 0 = fast arena,
- * 1 = slow arena, 2 = separately owned resource allocation.
+ * `tier` reports fast arena, slow arena, owned resource or a replay binding.
  */
 typedef struct VecopsWorkspaceAllocationV1 {
   /** Size of this record known to the reporter. */
@@ -396,7 +395,7 @@ typedef struct VecopsWorkspaceAllocationV1 {
   int32_t domain;
   /** `BufferPlacementPolicy` value. */
   int32_t placement;
-  /** Actual backing: 0 fast, 1 slow, 2 separate resource allocation. */
+  /** Actual backing: 0 fast, 1 slow, 2 separate resource, 3 replay binding. */
   int32_t tier;
   /** Reserved; zero. */
   int32_t reserved;
@@ -434,6 +433,16 @@ typedef struct VecopsAllocationObserverV1 {
   void (*on_memory_event)(void* user_context, const VecopsMemoryEventV1* record);
 } VecopsAllocationObserverV1;
 
+/** Optional synchronous, caller-owned storage for one artifact's workspace
+ * plan. Initialize state/destroy to null and call destroy before unloading the
+ * artifact or leaving the allocation scope. Do not share a slot across
+ * artifacts, providers or concurrently executing calls. */
+typedef struct VecopsWorkspaceReplaySlotV1 {
+  uint32_t struct_size;
+  void* state;
+  void (*destroy)(void* state);
+} VecopsWorkspaceReplaySlotV1;
+
 typedef struct VecopsExecutionContext {
   /** Size of this record known to the caller. */
   uint32_t struct_size;
@@ -454,6 +463,10 @@ typedef struct VecopsExecutionContext {
   /** Prepare only metadata. Buffer storage must subsequently be supplied using
    * the prepared-kernel activate_buffers contract. No tensor computation runs. */
   uint32_t defer_buffer_binding;
+  /** Optional persistent scratch binding for metadata-only workspace sites. */
+  VecopsWorkspaceReplaySlotV1* workspace_replay;
+  /** Permit the host Executable to supply an eager slot when none is passed. */
+  uint32_t enable_workspace_replay;
 } VecopsExecutionContext;
 
 /**

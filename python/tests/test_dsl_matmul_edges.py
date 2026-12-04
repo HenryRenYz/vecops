@@ -25,8 +25,9 @@ def test_const_native_width_and_configured_tails(compiler,dtype):
     for m,n,k in ((16,48,128),(8,128,128),(19,23,64),(17,19,65)):
       @T.template
       def kernel(A:T.Tensor((m,k),dtype=dtype),B:T.Tensor((k,n),(1,k),dtype),
-                 C:T.Tensor((m,n),dtype='float32',access='output')):
-        value=T.dot((T.load(A),T.load(B)),C)
+                 C:T.Tensor((m,n),dtype=T.float32,access='output')):
+        value=T.dot(T.load(A), T.load(B))
+        T.store(C, value)
       requests.append((m,n,k,T.compile(kernel,compiler=compiler)))
   vecops.compile_batch(collector.requests,parallelism=4,execution_parallelism=1)
   for m,n,k,kernel in requests:
@@ -40,9 +41,9 @@ def test_const_native_width_and_configured_tails(compiler,dtype):
 @pytest.mark.parametrize('side',['A','B'])
 def test_input_output_identical_mapping_snapshots(compiler,side):
   @T.template
-  def kernel(A:T.Tensor((17,17),dtype='float32'),B:T.Tensor((17,17),dtype='float32'),
-             C:T.Tensor((17,17),dtype='float32',access='output')):
-    T.dot((A,B),C,implementation='vector')
+  def kernel(A:T.Tensor((17,17),dtype=T.float32),B:T.Tensor((17,17),dtype=T.float32),
+             C:T.Tensor((17,17),dtype=T.float32,access='output')):
+    T.store(C, T.dot(A, B, implementation='vector'))
   compiled=T.compile(kernel,compiler=compiler)
   rng=np.random.default_rng(19)
   a=rng.normal(size=(17,17)).astype(np.float32)
@@ -55,14 +56,14 @@ def test_input_output_identical_mapping_snapshots(compiler,side):
 
 def test_sibling_products_and_pack_product_boundaries(compiler):
   @T.template
-  def kernel(A:T.Tensor((7,9),dtype='float32'),B:T.Tensor((9,11),dtype='float32'),
-             C:T.Tensor((7,11),dtype='float32',access='output'),
-             O:T.Tensor((7,9),dtype='float32',access='output')):
+  def kernel(A:T.Tensor((7,9),dtype=T.float32),B:T.Tensor((9,11),dtype=T.float32),
+             C:T.Tensor((7,11),dtype=T.float32,access='output'),
+             O:T.Tensor((7,9),dtype=T.float32,access='output')):
     first=T.dot(A,B)
     second=T.dot(T.load(A)*2,B)
     T.store(C,T.max(first+second,0))
     packed=T.pack(first,side='A',format='dense')
-    T.dot((packed,T.transpose(B)),O)
+    T.store(O, T.dot(packed, T.transpose(B)))
   compiled=T.compile(kernel,compiler=compiler)
   rng=np.random.default_rng(19)
   a=rng.normal(size=(7,9)).astype(np.float32)
@@ -83,11 +84,11 @@ def test_prepacked_cache_panels_and_fused_final_store(compiler,dtype,format_,imp
   memory={'float32':np.float32,'bfloat16':ml_dtypes.bfloat16,'float16':np.float16}[dtype]
   @T.template
   def kernel(A:T.Tensor((37,65),dtype=dtype),B:T.Tensor((65,45),(1,65),dtype),
-             D:T.Tensor((1,45),dtype='float32'),C:T.Tensor((37,45),dtype='float64',access='output')):
+             D:T.Tensor((1,45),dtype=T.float32),C:T.Tensor((37,45),dtype=T.float64,access='output')):
     a=T.pack(A,side='A',format=format_)
     b=T.pack(B,side='B',format=format_)
-    value=T.library.matmul((a,b),C,acc=T.load(D),BM=32,BN=32,BK=32,implementation=implementation)
-    T.store(C,T.cast(value,'float64')*0.5+1)
+    value=T.matmul(a, b, acc=T.load(D), BM=32, BN=32, BK=32, implementation=implementation)
+    T.store(C,T.cast(value,T.float64)*0.5+1)
   compiled=T.compile(kernel,compiler=compiler)
   rng=np.random.default_rng(21)
   a=rng.normal(size=(37,65)).astype(memory)
@@ -101,9 +102,9 @@ def test_prepacked_cache_panels_and_fused_final_store(compiler,dtype,format_,imp
 
 def test_zero_k_with_explicit_phases(compiler):
   @T.template
-  def kernel(A:T.Tensor((17,0),dtype='bfloat16'),B:T.Tensor((0,19),dtype='bfloat16'),
-             D:T.Tensor((1,19),dtype='float32'),C:T.Tensor((17,19),dtype='float32',access='output')):
-    value=T.library.matmul((A,B),C,acc=T.load(D),BM=32,BN=32,BK=64)
+  def kernel(A:T.Tensor((17,0),dtype=T.bfloat16),B:T.Tensor((0,19),dtype=T.bfloat16),
+             D:T.Tensor((1,19),dtype=T.float32),C:T.Tensor((17,19),dtype=T.float32,access='output')):
+    value=T.matmul(A, B, acc=T.load(D), BM=32, BN=32, BK=64)
     T.store(C,T.max(value+1,0))
   compiled=T.compile(kernel,compiler=compiler)
   import ml_dtypes

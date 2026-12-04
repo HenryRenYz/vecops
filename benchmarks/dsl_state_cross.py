@@ -24,7 +24,7 @@ def source(dynamic, vector):
     return x + 1
 
   @T.template
-  def kernel(A: T.Tensor((N,), dtype="float32"), C: T.Tensor((N,), dtype="float32", access="output"), count: int):
+  def kernel(A: T.Tensor((N,), dtype=T.float32), C: T.Tensor((N,), dtype=T.float32, access="output"), count: int):
     if vector:
       x = T.load(A, vector=descriptor)
     else:

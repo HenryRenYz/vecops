@@ -28,13 +28,13 @@ def test_fused_amx_k_tails(compiler, mode):
 
   @T.template
   def kernel(
-    A: T.Tensor((17, k), dtype="bfloat16"),
-    B: T.Tensor((k, 33), dtype="bfloat16"),
-    D: T.Tensor((1, 33), dtype="float32"),
-    C: T.Tensor((17, 33), dtype="float32", access="output"),
+    A: T.Tensor((17, k), dtype=T.bfloat16),
+    B: T.Tensor((k, 33), dtype=T.bfloat16),
+    D: T.Tensor((1, 33), dtype=T.float32),
+    C: T.Tensor((17, 33), dtype=T.float32, access="output"),
   ):
-    a = T.cast(affine(T.load(A, dtype="float32")), "bfloat16")
-    result = T.dot((a, T.load(B)), C, acc=T.load(D), implementation="amx")
+    a = T.cast(affine(T.load(A, dtype=T.float32)), T.bfloat16)
+    result = T.dot(a, T.load(B), acc=T.load(D), implementation="amx")
     T.store(C, T.max(result * 0.5 + 1, 0))
 
   compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_matmul_pipeline": mode})

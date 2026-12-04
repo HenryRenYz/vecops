@@ -8,13 +8,51 @@ from contextlib import contextmanager
 from dataclasses import replace
 from functools import wraps
 
+from ..... import _dtype as DT
 from .... import ir as I
 from ....analysis.facts import abi_metadata_constants
-from ....dtypes import ELEMENT_BYTES
 from ....ir.traversal import walk_unique
 from ....operations import Trait
 from ..broadcasts import BroadcastProof, ScalarGeometry, broadcast_key
 from ..capabilities import CPP_TYPES
+
+STREAM_STORE_SUPPORT = """#include <atomic>
+namespace vecops_dsl {
+struct StoreFence {
+  bool issued = false;
+  ~StoreFence() {
+    if (issued) std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
+};
+}
+"""
+
+
+def scoped_stream_stores(emit):
+  """Complete streaming stores before any later DSL read or publication."""
+
+  @wraps(emit)
+  def scoped(self, region, *args, **kwargs):
+    if not any(
+      effect.store is not None
+      and effect.store.destination.memory_hints is not None
+      and effect.store.destination.memory_hints.non_temporal
+      for effect in region.effects
+    ):
+      return emit(self, region, *args, **kwargs)
+    previous = getattr(self, "stream_store_fence", None)
+    fence = self.unique("stream_store_fence")
+    self.stream_store_fence = fence
+    self.uses_stream_store_fence = True
+    self.opening("/* non-temporal store scope */")
+    self.line(f"vecops_dsl::StoreFence {fence};")
+    try:
+      return emit(self, region, *args, **kwargs)
+    finally:
+      self.close()
+      self.stream_store_fence = previous
+
+  return scoped
 
 
 def scoped_scalar_geometry(emit):
@@ -174,12 +212,58 @@ class MemoryEmitter:
     """A private paired load/store layout exists only in a proven full body."""
     return ", vecops::vec::cvt::unordered" if getattr(self, "pointwise_register_layout", None) else ""
 
+  def full_memory_hint(self, view, tag, pointer, active, options):
+    """Return a guarded, naturally aligned form for a complete contiguous access."""
+    hint = view.memory_hints
+    if (
+      hint is None or not (hint.aligned or hint.non_temporal)
+      or options != "vecops::vec::opt::unmasked"
+      or not (getattr(self, "full_vector", False) or self.full_fixed_access(tag, active))
+    ):
+      return None
+    storage_dtype = DT.uint8 if view.dtype == DT.bool_ else view.dtype
+    native = f"vecops::vec::ScalableTag<{CPP_TYPES[storage_dtype]}, 0>"
+    condition = f"reinterpret_cast<std::uintptr_t>({pointer}) % vecops::vec::memory_alignment({native}{{}}) == 0"
+    requested = f"{options}, vecops::vec::mem::aligned"
+    if hint.non_temporal:
+      requested += ", vecops::vec::mem::non_temporal"
+    return condition, requested
+
+  def contiguous_load(self, view, tag, pointer, active, options):
+    base = f"vecops::vec::load_convert({tag}{{}}, {pointer}, {options})"
+    hint = self.full_memory_hint(view, tag, pointer, active, options)
+    if hint is None:
+      return base
+    condition, preferred = hint
+    return f"(({condition}) ? vecops::vec::load_convert({tag}{{}}, {pointer}, {preferred}) : {base})"
+
+  def contiguous_store(self, view, tag, pointer, value, active, options):
+    packing = ", vecops::vec::mem::split" if view.memory_hints is not None and view.memory_hints.split else ""
+    hint = self.full_memory_hint(view, tag, pointer, active, options)
+    if hint is not None:
+      condition, preferred = hint
+      fence = getattr(self, "stream_store_fence", None)
+      if view.memory_hints.non_temporal and fence is None:
+        # A specialized emitter that has not opened a complete traversal
+        # scope cannot safely support a streaming write.
+        preferred = preferred.removesuffix(", vecops::vec::mem::non_temporal")
+      self.opening(f"if ({condition})")
+      self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {value}, {preferred}{packing});")
+      if view.memory_hints.non_temporal and fence is not None:
+        self.line(f"{fence}.issued = true;")
+      self.close()
+      self.opening("else")
+    self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {value}, {options}{packing});")
+    if hint is not None:
+      self.close()
+
   def storage_pointer(self, storage):
     """Use an entry pointer for ABI tensors; resolve resizable scratch live."""
     return self.parameter_pointers.get(storage, f"{storage}.data()")
 
-  def pointer(self, view, coordinates=()):
-    base = self.storage_pointer(view.storage)
+  def pointer(self, view, coordinates=(), *, base=None):
+    if base is None:
+      base = self.storage_pointer(view.storage)
     offset = self.scalar(view.offset)
     terms = [offset]
     for coordinate, stride in zip(coordinates, view.strides):
@@ -235,11 +319,15 @@ class MemoryEmitter:
         self.close()
       return
     self.check_store(statement)
-    if self.register_store(statement):
-      return
-    if self.transpose_store(statement, self.prepared.transposes.get(id(statement))):
-      return
-    self.streaming_store(statement, plan=plan)
+    with self.packed_read_scope(value, statement.mask):
+      if self.store_aes_key_schedule(statement):
+        return
+      if destination.memory_hints is None:
+        if self.register_store(statement):
+          return
+        if self.transpose_store(statement, self.prepared.transposes.get(id(statement))):
+          return
+      self.streaming_store(statement, plan=plan)
 
   def streaming_store(self, statement, *, plan=None):
     plan = plan or self.vector_ir.plans.get(id(statement))
@@ -367,30 +455,16 @@ class MemoryEmitter:
         self.line(f"vecops_dsl::check_broadcast({self.scalar(source_extent)}, {self.scalar(destination_extent)});")
 
   def write_effects(self, region, tags, coordinates, active, roots):
-    effects = [effect for effect in region.effects if effect.kind == "store_convert"]
-    stores = tuple(effect.store for effect in effects)
-    values = [
-      value
-      for effect in effects
-      for value in (
-        (roots[effect.value_root], roots[effect.mask_root]) if effect.mask_root >= 0 else (roots[effect.value_root],)
-      )
-    ]
-    self.write_roots(stores, tags, coordinates, active, values)
-
-  def write_roots(self, stores, tags, coordinates, active, roots):
-    index = 0
-    for statement in stores:
-      values = roots[index]
-      index += 1
-      masks = roots[index] if statement.mask is not None else None
-      if masks is not None:
-        index += 1
+    for effect in region.effects:
+      if effect.kind != "store_convert":
+        continue
+      statement = effect.store
+      values = roots[effect.value_root]
+      masks = roots[effect.mask_root] if effect.mask_root >= 0 else None
       destination = statement.destination
-      value = statement.value
-      dtype = (
-        value.args[0] if value.op == "cast" and value.type.dtype == statement.destination.dtype else value
-      ).type.dtype
+      typ = region.roots[effect.value_root].type
+      dtype = typ.dtype
+      is_predicate = dtype == DT.bool_ or getattr(typ, "mask", False)
       for slot, (base, coords, count) in enumerate(zip(tags, coordinates, active)):
         tag = self.rebound_tag(dtype, base)
         self.opening(f"if ({count} > 0)")
@@ -408,16 +482,26 @@ class MemoryEmitter:
           )
           options, _ = self.memory_options(mask, tag, destination.shape, coords, count, len(destination.shape) - 1)
         pointer = self.pointer(destination, coords)
+        stored = values[slot]
+        if destination.dtype == DT.bool_:
+          # The CPU bool ABI is one byte. Normalize numeric and predicate
+          # inputs to 0/1 before writing the object representation.
+          pointer = f"reinterpret_cast<unsigned char*>({pointer})"
+          decision = stored if is_predicate else self.value_predicate(tag, stored)
+          stored = self.predicate_value(tag, decision)
+        elif is_predicate:
+          stored = self.predicate_value(tag, stored)
         if I.constant(destination.strides[-1]) == 1:
-          self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {values[slot]}, {options});")
+          self.contiguous_store(destination, tag, pointer, stored, count, options)
         else:
           stride = self.scalar(destination.strides[-1])
           self.opening(f"if (({stride}) == 1)")
-          self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {values[slot]}, {options});")
+          self.contiguous_store(destination, tag, pointer, stored, count, options)
           self.close()
           self.opening("else")
+          packing = ", vecops::vec::mem::split" if destination.memory_hints is not None and destination.memory_hints.split else ""
           self.line(
-            f"vecops::vec::store_convert({tag}{{}}, {pointer}, {values[slot]}, {options}, vecops::vec::opt::strided({stride}));"
+            f"vecops::vec::store_convert({tag}{{}}, {pointer}, {stored}, {options}{packing}, vecops::vec::opt::strided({stride}));"
           )
           self.close()
         self.close()
@@ -457,7 +541,19 @@ class MemoryEmitter:
       return f"vecops_dsl::span({self.pointer(view)}, {{{shape}}}, {{{strides}}}, sizeof({CPP_TYPES[view.dtype]}))"
 
     expression = f"vecops_dsl::overlap({span(source)}, {span(destination)})"
+    conditional = getattr(self, "grid_root_aliases", {}).get(tuple(sorted((source.storage, destination.storage))))
+    if conditional is not None and self.covered_by_disjoint_roots(source, destination, conditional[0]):
+      return f"(!{conditional[1]} && {expression})"
     return self.invariant_alias_predicate(source, destination, expression)
+
+  def try_disjoint_roots(self, a, b):
+    def descriptor(view):
+      shape = ", ".join(self.scalar(v) for v in view.shape)
+      strides = ", ".join(self.scalar(v) for v in view.strides)
+      return f"{view.storage}.data(), {{{shape}}}, {{{strides}}}, sizeof({CPP_TYPES[view.dtype]})"
+
+    return (f"vecops_dsl::try_disjoint_roots({descriptor(a)}, {descriptor(b)}, "
+            f"{self.scalar(a.offset)}, {self.scalar(b.offset)})")
 
   def invariant_alias_predicate(self, source, destination, expression):
     """Remember invariant checks lazily, retaining first-use trap ordering.
@@ -495,11 +591,6 @@ class MemoryEmitter:
         and (proof.first is a and proof.second is b or proof.first is b and proof.second is a)
       ):
         return True
-    # Private scratch cannot alias a different live storage. This is the same
-    # ownership fact used by snapshot(); do not add runtime span arithmetic
-    # for independently allocated permutation inputs and outputs.
-    if a.storage != b.storage and (a.owned or b.owned):
-      return True
     if a.storage == b.storage and a.owned and b.owned and a.region is not None and b.region is not None:
       root = self.storage_views.get(a.storage)
       if root is not None and root.owned and root.dtype == a.dtype == b.dtype:
@@ -542,10 +633,14 @@ class MemoryEmitter:
     return self.disjoint_proven(a, b)
 
   def disjoint_proven(self, a, b):
+    # The workspace planner keeps simultaneously live allocations disjoint
+    # from one another and from caller-owned storage.
+    if a.storage != b.storage and (a.owned or b.owned):
+      return True
     proof = getattr(self, "disjoint_roots", {}).get(tuple(sorted((a.storage, b.storage))))
-    if proof is None:
-      return False
+    return proof is not None and self.covered_by_disjoint_roots(a, b, proof)
 
+  def covered_by_disjoint_roots(self, a, b, proof):
     definitions = getattr(getattr(self, "prepared", None), "immutable_geometry", {})
     kernel = getattr(self, "ir", None)
     constants = getattr(self, "abi_metadata_constants", None)
@@ -571,7 +666,7 @@ class MemoryEmitter:
         result = (
           I.literal(constants[value.data])
           if not value.args and type(value.type) is I.ScalarType
-          and value.type.dtype == "int64" and value.data in constants
+          and value.type.dtype == DT.int64 and value.data in constants
           else value
         )
       elif value.op == "symbol" and value.data in bindings:
@@ -602,8 +697,8 @@ class MemoryEmitter:
       )
 
     def covered(own, root):
-      width = ELEMENT_BYTES.get(own.dtype)
-      if own.storage != root.storage or width is None or width != ELEMENT_BYTES.get(root.dtype):
+      width = own.dtype.itemsize
+      if own.storage != root.storage or width != root.dtype.itemsize:
         return False
       if same_layout(own.shape, own.strides, root) and same(own.offset, root.offset):
         return True
@@ -613,7 +708,6 @@ class MemoryEmitter:
       source = region.span_source
       if (
         source is not None
-        and source.region is None
         and source.storage == own.storage
         and source.dtype == own.dtype
         and covered(source, root)
@@ -636,18 +730,19 @@ class MemoryEmitter:
     terms += [f"({self.scalar(x)}) == ({self.scalar(y)})" for x, y in zip(a.strides, b.strides)]
     return "(" + " && ".join(terms) + ")"
 
-  def snapshot_required(self, load, destination):
+  def snapshot_required(self, load, destination, *, must_preserve=True):
     """The existing static exclusions, before any runtime guard is printed."""
     view = load.data
-    if self.disjoint_proven(view, destination):
+    if not view.shape or self.disjoint_proven(view, destination):
       return False
-    if self.verified_grid is not None and view.storage != destination.storage:
-      # The enclosing runtime guard proved disjoint parameter root spans.
-      # Worker-private allocations cannot alias a parameter or another slot.
-      known = self.verified_grid.reads | self.verified_grid.writes | self.verified_grid.private
-      if view.storage in known and destination.storage in known:
-        return False
-    return not (not view.shape or (view.owned or destination.owned) and view.storage != destination.storage)
+    if must_preserve or view.storage != destination.storage or view.dtype != destination.dtype:
+      return True
+    return not (
+      len(view.shape) == len(destination.shape)
+      and all(I.same_expr(a, b) for a, b in zip(
+        (*view.shape, *view.strides, view.offset), (*destination.shape, *destination.strides, destination.offset)
+      ))
+    )
 
   def snapshot_condition(self, load, destination, must_preserve):
     """Print one original guard without constructing its conditional owner."""
@@ -678,25 +773,50 @@ class MemoryEmitter:
     name = old[0].storage if reuse else self.unique("snapshot")
     dtype = load.type.dtype
     if not reuse:
-      self.line(f"vecops_dsl::Buffer<{CPP_TYPES[dtype]}> {name};")
+      self.line(self.scratch_binding(name, dtype, load.type.shape, origin=load.data))
+      self.snapshot_owners[name] = (self.scratch_owner, self.scratch_replica)
     shape = load.type.shape
     statement, plan = self.prepared.snapshot(load, name)
     saved = statement.destination
     copy_condition = f"({condition}) && !({old[1]})" if reuse else condition
     self.opening(f"if ({copy_condition})")
-    count = ", ".join(self.scalar(v) for v in shape)
-    self.line(f"{name}.resize({self.checked_shape(count)});")
+    for packed in self.packed_backings.get(id(load), ()):
+      self.require_packed(packed)
+    self.check_scratch(name, shape)
     self.store(statement, plan=plan)
     self.close()
     self.snapshots[id(load)] = (saved, condition)
+    view = load.data
+    if (
+      self.environment.codegen_target.isa in {"sve", "sme"}
+      and self.hardware_scope is None
+      and not load.args
+      and not view.owned
+      and view.storage in self.ir.parameters
+      and view.dtype == saved.dtype
+      and len(view.shape) == len(saved.shape)
+      and all(I.same_expr(a, b) for a, b in zip(
+        (*view.shape, *view.strides, view.offset), (*saved.shape, *saved.strides, saved.offset)
+      ))
+    ):
+      # The ABI pointer and the private snapshot buffer remain stable while
+      # this capture is live. Choose their base once. Both views defer all
+      # offset and lane arithmetic to the actual load, including empty views.
+      selected = self.unique("snapshot_base")
+      source_base = self.storage_pointer(view.storage)
+      saved_base = self.storage_pointer(saved.storage)
+      self.line(f"const auto* {selected} = {condition} ? {saved_base} : {source_base};")
+      self.snapshot_base_pointers[id(view), condition] = selected
 
   def reusable_snapshot_owner(self, old, layout):
-    """Apply the measured x86 policy only to identical private layouts."""
-    if old is None or self.parallel_depth or self.environment.codegen_target.architecture != "x86":
+    """Reuse an identical layout only within the same workspace owner/lane."""
+    if old is None:
       return False
     saved = old[0]
+    owner = self.snapshot_owners.get(saved.storage)
     return (
-      saved.owned and layout.owned and saved.dtype == layout.dtype
+      owner is not None and owner[0] is self.scratch_owner and owner[1] == self.scratch_replica
+      and saved.owned and layout.owned and saved.dtype == layout.dtype
       and len(saved.shape) == len(layout.shape) and len(saved.strides) == len(layout.strides)
       and all(I.same_expr(a, b) for a, b in zip(
         (*saved.shape, *saved.strides, saved.offset), (*layout.shape, *layout.strides, layout.offset)
@@ -704,7 +824,7 @@ class MemoryEmitter:
     )
 
   def snapshot(self, load, destination, must_preserve):
-    if self.snapshot_required(load, destination):
+    if self.snapshot_required(load, destination, must_preserve=must_preserve):
       condition = self.snapshot_condition(load, destination, must_preserve)
       self.snapshot_contents(load, condition)
 

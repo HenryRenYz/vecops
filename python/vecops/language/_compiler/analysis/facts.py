@@ -9,9 +9,9 @@ independently check effects/traps. Floating values are deliberately unknown.
 """
 
 import math
-import re
 from dataclasses import dataclass
 
+from ... import _dtype as DT
 from ...expr import Const, Dynamic, IntExpr
 from ...types import TensorType
 from .. import ir as I
@@ -39,13 +39,11 @@ class IntegerFacts:
 
 
 def type_range(dtype):
-  if dtype == "bool":
+  if dtype == DT.bool_:
     return IntegerFacts(0, 1)
-  match = re.fullmatch(r"(u?)int(8|16|32|64)", dtype)
-  if match is None:
-    return None
-  bits = int(match[2])
-  return IntegerFacts(0, (1 << bits) - 1) if match[1] else IntegerFacts(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+  if dtype.is_integer:
+    return IntegerFacts(dtype.integer_min, dtype.integer_max)
+  return None
 
 
 def _integer(value):
@@ -95,7 +93,7 @@ class ValueFacts:
         collect(value.left)
         collect(value.right)
       elif isinstance(value, Dynamic) and value.name:
-        limits = type_range("int64")
+        limits = type_range(DT.int64)
         lower, upper = _integer(value.lower), _integer(value.upper)
         alignment = _integer(value.alignment) or 1
         lower = max(limits.lower, lower if lower is not None else limits.lower, 0 if extent else limits.lower)
@@ -137,6 +135,12 @@ class ValueFacts:
         result = self.bindings.get(key, limits if value.op in {"symbol", "raw"} else None)
         if result is not None and not limits.lower <= result.lower <= result.upper <= limits.upper:
           result = None
+      elif value.op == "cache_bytes" and value.type.dtype == DT.int64:
+        result = limits
+      elif value.op == "streaming_lanes":
+        key = value.op, value.data
+        self.queried.add(key)
+        result = self.bindings.get(key)
       elif len(value.args) == 2 and self.integer_semantics_modeled(value):
         a, b = (self.infer(argument) for argument in value.args)
         if a is not None and b is not None:
@@ -156,7 +160,7 @@ class ValueFacts:
     # Unsigned IR literals and auto locals need not execute in their nominal
     # unsigned type. Until that promotion is explicit, keep the whole scalar
     # expression rather than partially replacing its operands with literals.
-    if isinstance(value.type, I.ScalarType) and value.type.dtype.startswith("uint"):
+    if isinstance(value.type, I.ScalarType) and value.type.dtype.is_unsigned_integer:
       return False
     operations = {"add", "sub", "mul", "min", "max", "floordiv", "ceildiv", "mod", "bit_and",
                   "lt", "le", "gt", "ge", "eq", "ne"}
@@ -164,7 +168,7 @@ class ValueFacts:
       return True
     if any(not isinstance(a.type, I.ScalarType) or type_range(a.type.dtype) is None for a in value.args):
       return False
-    if any(a.type.dtype.startswith("uint") for a in value.args):
+    if any(a.type.dtype.is_unsigned_integer for a in value.args):
       return False
     if value.op in {"min", "max", "floordiv", "ceildiv", "mod"}:
       limits = type_range(value.type.dtype)
@@ -173,6 +177,19 @@ class ValueFacts:
         a is not None and limits.lower <= a.lower <= a.upper <= limits.upper for a in arguments
       )
     return True
+
+  def ordered_operand(self, value):
+    """Find the selected operand of an integer min/max from disjoint ranges."""
+    if value.op not in {"min", "max"} or not self.integer_semantics_modeled(value):
+      return None
+    left, right = (self.infer(argument) for argument in value.args)
+    if left is None or right is None:
+      return None
+    if left.upper <= right.lower:
+      return int(value.op == "max")
+    if right.upper <= left.lower:
+      return int(value.op == "min")
+    return None
 
   def arithmetic_fits(self, value):
     """Prove one integer operation fits, without signed or unsigned wrapping.
@@ -264,25 +281,26 @@ def induction_facts(loop, facts):
   The final increment must fit too: no overflow-based loop reasoning, even
   on the increment which would exit the loop.
   """
-  step = I.constant(loop.step)
-  if type(step) is not int or step == 0:
+  step = facts.infer(loop.step)
+  descending = type(literal := I.constant(loop.step)) is int and literal < 0
+  if step is None or (step.upper >= 0 if descending else step.lower <= 0):
     return None
-  limits = type_range("int64")
+  limits = type_range(DT.int64)
   # uint64 comparisons against a negative native counter have different C++
   # promotions. Leave that mixed-sign domain unoptimized.
-  if any(value.type.dtype == "uint64" for value in (loop.start, loop.stop, loop.step)):
+  if any(value.type.dtype == DT.uint64 for value in (loop.start, loop.stop, loop.step)):
     return None
   start, stop = facts.infer(loop.start), facts.infer(loop.stop)
-  if start is None or stop is None or not limits.lower <= step <= limits.upper:
+  if start is None or stop is None or not limits.lower <= step.lower <= step.upper <= limits.upper:
     return None
   if not all(limits.lower <= value.lower <= value.upper <= limits.upper for value in (start, stop)):
     return None
-  lower, upper = (start.lower, stop.upper - 1) if step > 0 else (stop.lower + 1, start.upper)
-  divisor = math.gcd(start.divisor, abs(step))
+  lower, upper = (stop.lower + 1, start.upper) if descending else (start.lower, stop.upper - 1)
+  divisor = math.gcd(start.divisor, step.divisor, step.residue)
   residue = start.residue % divisor
   lower += (residue - lower) % divisor
   upper -= (upper - residue) % divisor
-  if lower > upper or not limits.lower <= lower + step <= upper + step <= limits.upper:
+  if lower > upper or not limits.lower <= lower + step.lower <= upper + step.upper <= limits.upper:
     return None
   return IntegerFacts(lower, upper, divisor, residue)
 

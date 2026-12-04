@@ -26,13 +26,13 @@ def _transfer_words(
 def _transfer_rows(
   source, destination, origin, k_origin, output_origin, width, chunk, load_base, store_base, prefetch, row_unroll
 ):
-  ratio = 4 // T.itemsize(source.dtype)
+  ratio = 4 // source.dtype.itemsize
   for row in T.serial(width, unroll=row_unroll):
     for tile in T.unroll(2):
       if prefetch:
         T.prefetch(source[origin + tile * width + row, k_origin + 4 * chunk])
       sme.load_hor(
-        load_base + tile, row, source[origin + tile * width + row, k_origin : k_origin + chunk], word_dtype="uint32"
+        load_base + tile, row, source[origin + tile * width + row, k_origin : k_origin + chunk], word_dtype=T.uint32
       )
     if store_base is not None:
       for tile in T.unroll(2):
@@ -40,7 +40,7 @@ def _transfer_rows(
           store_base + tile,
           row,
           destination[output_origin + row, tile * width * ratio : (tile + 1) * width * ratio],
-          word_dtype="uint32",
+          word_dtype=T.uint32,
         )
 
 
@@ -52,7 +52,7 @@ def _drain_words(destination, output_origin, width, ratio, store_base, row_unrol
         store_base + tile,
         group,
         destination[output_origin + group, tile * width * ratio : (tile + 1) * width * ratio],
-        word_dtype="uint32",
+        word_dtype=T.uint32,
       )
 
 
@@ -64,7 +64,7 @@ def pack_full_words(source, destination, *, origin, width, chunk, chunks, row_un
   at least one complete K chunk. Fractional K and spatial tails are separate
   schedules. Metadata stays SSA; word moves reinterpret storage, not values.
   """
-  ratio = 4 // T.itemsize(source.dtype)
+  ratio = 4 // source.dtype.itemsize
   _transfer_words(source, destination, origin, 0, 0, width, chunk, 0, None, chunks > 4, row_unroll)
   for index in T.serial(1, chunks, unroll=1):
     offset = (index - 1) * width
@@ -105,8 +105,13 @@ def pack_fringe(
   the row loop. Masked ZA reads zero absent spatial lanes before full stores.
   Neither path evaluates a padded source address or needs a Vec array.
   """
-  word_dtype = "uint64" if T.itemsize(source.dtype) == 8 else "uint32"
-  ratio = T.itemsize(word_dtype) // T.itemsize(source.dtype)
+  word_dtype = T.uint64 if destination.dtype.itemsize == 8 else T.uint32
+  storage_bytes = destination.dtype.itemsize
+  ratio = word_dtype.itemsize // storage_bytes
+  if source.dtype != destination.dtype:
+    # Numeric WRITE is merging, unlike raw LD1 /z. Clear each chunk so
+    # the bytes in a partial destination group have the same padding ABI.
+    sme.zero_za()
   # The spatial prefix does not vary across K groups. Make its predicate a
   # visible register value rather than reconstructing it at every ZA read.
   first_mask = sme.mask(T.max(0, T.min(width, spatial - origin)), dtype=word_dtype)
@@ -120,15 +125,17 @@ def pack_fringe(
         region = source[T.min(origin + tile * width + row, spatial - 1), k_origin : k_origin + active_k]
       else:
         region = source[origin + tile * width + row, k_origin : k_origin + active_k]
-      if T.itemsize(source.dtype) >= 4:
+      if source.dtype != destination.dtype:
+        converted = sme.load(region, dtype=destination.dtype)
+        sme.write_hor(tile % storage_bytes, row * ratio + tile // storage_bytes, converted)
+      elif storage_bytes >= 4:
         sme.load_hor(tile, row, region, word_dtype=word_dtype)
       else:
         # ZA tile views alias the same physical byte rows. A storage-width
         # LD1 zeros inactive storage lanes, including the unused bytes in
         # the final packed word. Translate the wider-word row into that
         # view instead of round-tripping through Z and WRITE_HOR.
-        storage_bytes = T.itemsize(source.dtype)
-        storage_word = "uint8" if storage_bytes == 1 else "uint16"
+        storage_word = T.uint8 if storage_bytes == 1 else T.uint16
         sme.load_hor(tile % storage_bytes, row * ratio + tile // storage_bytes, region, word_dtype=storage_word)
   for group in T.serial((active_k + ratio - 1) // ratio, unroll=group_unroll):
     for tile in T.unroll(2):
@@ -179,10 +186,10 @@ def pack_raw(source, destination, *, row_unroll=2, group_unroll=2):
   This recipe owns traversal, double buffering and tails, and derives all
   geometry from the current streaming domain.
   """
-  word = "uint64" if T.itemsize(source.dtype) == 8 else "uint32"
+  word = T.uint64 if source.dtype.itemsize == 8 else T.uint32
   width = sme.streaming_lanes(word)
   chunk = sme.streaming_lanes(source.dtype)
-  ratio = T.itemsize(word) // T.itemsize(source.dtype)
+  ratio = word.itemsize // source.dtype.itemsize
   # Empty storage has no panels to visit, even if its other logical extent
   # is enormous. In particular, do not let an empty K domain run an M loop
   # whose final padded induction value could overflow.
@@ -205,7 +212,7 @@ def pack_raw(source, destination, *, row_unroll=2, group_unroll=2):
 
 @T.func
 def _pack_panels(source, destination, width, chunk, ratio, row_unroll, group_unroll):
-  if T.itemsize(source.dtype) <= 4:
+  if source.dtype.itemsize <= 4:
     # Complete spatial panels and the sole spatial fringe have disjoint
     # lifetimes. Do not keep every pipeline address induction live across
     # a per-panel full/fringe dispatch, especially when there are no full
@@ -248,7 +255,7 @@ def pack_typed_in_region(source, destination, acc_dtype):
   T.static_assert(source.dtype == destination.dtype)
   width = sme.streaming_lanes(acc_dtype)
   chunk = sme.streaming_lanes(source.dtype)
-  group = T.itemsize(acc_dtype) // T.itemsize(source.dtype)
+  group = acc_dtype.itemsize // source.dtype.itemsize
   for panel in T.serial(destination.shape[0], unroll=1):
     for chunk_index in T.serial((source.shape[1] + chunk - 1) // chunk, unroll=1):
       ki = chunk_index * chunk

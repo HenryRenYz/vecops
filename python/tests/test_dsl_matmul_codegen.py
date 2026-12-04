@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_available_for_test, assert_source_algorithms_lowered, make_compiler
+from dsl_test_utils import matrix_test_target, amx_available_for_test, assert_source_algorithms_lowered, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.planning import snapshot_strides
@@ -18,15 +18,15 @@ from vecops.language._compiler.backends.cpu.planning import snapshot_strides
 def test_explicit_cache_sizes_are_source_loop_steps_not_native_family_parameters(target):
   @T.template
   def kernel(
-    A: T.Tensor((73, 79), dtype="bfloat16"),
-    B: T.Tensor((79, 83), dtype="bfloat16"),
-    C: T.Tensor((73, 83), dtype="float32", access="output"),
+    A: T.Tensor((73, 79), dtype=T.bfloat16),
+    B: T.Tensor((79, 83), dtype=T.bfloat16),
+    C: T.Tensor((73, 83), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((A, B), C, BM=32, BN=48, BK=64)
+    T.store(C, T.matmul(A, B, BM=32, BN=48, BK=64))
 
   from vecops.language._compiler.ir.traversal import nodes
 
-  artifact = CPUBackend().lower(kernel.ir, (), target=target)
+  artifact = CPUBackend().lower(kernel.ir, (), target=target if target == "generic" else matrix_test_target(target))
   steps = {I.constant(n.step) for n in nodes(artifact.kernel.body) if isinstance(n, I.For)}
   assert {32, 48, 64} <= steps
   assert_source_algorithms_lowered(artifact.backend_ir)
@@ -37,11 +37,11 @@ def test_explicit_cache_sizes_are_source_loop_steps_not_native_family_parameters
 def test_constant_vector_row_domain_eliminates_impossible_row_tail_guards():
   @T.template
   def kernel(
-    A: T.Tensor((16, 17), dtype="float32"),
-    B: T.Tensor((17, 19), dtype="float32"),
-    C: T.Tensor((16, 19), dtype="float32", access="output"),
+    A: T.Tensor((16, 17), dtype=T.float32),
+    B: T.Tensor((17, 19), dtype=T.float32),
+    C: T.Tensor((16, 19), dtype=T.float32, access="output"),
   ):
-    T.dot((A, B), C, implementation="vector")
+    T.store(C, T.dot(A, B, implementation="vector"))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="AVX512")
   assert "dsl_recipe_dot_" in artifact.source
@@ -51,10 +51,10 @@ def test_constant_vector_row_domain_eliminates_impossible_row_tail_guards():
 def test_snapshot_preserves_unit_stride_without_padding_or_overlap():
   shape = tuple(I.literal(v) for v in (13, 17))
   for source, expected in (((1, 19), (1, 13)), ((23, 1), (17, 1)), ((-1, 19), (17, 1)), ((0, 1), (17, 1))):
-    view = I.View("A", "float32", shape, tuple(I.literal(v) for v in source), I.literal(0))
+    view = I.View("A", T.float32, shape, tuple(I.literal(v) for v in source), I.literal(0))
     assert tuple(I.constant(v) for v in snapshot_strides(view)) == expected
   shape = tuple(I.literal(v) for v in (2, 3, 4))
-  view = I.View("A", "float32", shape, tuple(I.literal(v) for v in (27, 1, 5)), I.literal(0))
+  view = I.View("A", T.float32, shape, tuple(I.literal(v) for v in (27, 1, 5)), I.literal(0))
   assert tuple(I.constant(v) for v in snapshot_strides(view)) == (12, 1, 3)
 
 
@@ -64,13 +64,13 @@ def test_dense_packed_operands_do_not_assume_zero_padded_k(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((4, 33), dtype="bfloat16"),
-    B: T.Tensor((33, 5), (1, 33), "bfloat16"),
-    C: T.Tensor((4, 5), dtype="float32", access="output"),
+    A: T.Tensor((4, 33), dtype=T.bfloat16),
+    B: T.Tensor((33, 5), (1, 33), T.bfloat16),
+    C: T.Tensor((4, 5), dtype=T.float32, access="output"),
   ):
     a = T.pack(A, side="A", format="dense")
     b = T.pack(B, side="B", format="dense")
-    T.dot((a, b), C, implementation="amx")
+    T.store(C, T.dot(a, b, implementation="amx"))
 
   compiler = make_compiler(
     target="Native",
@@ -97,11 +97,11 @@ def test_dynamic_k_cursors_guard_zero_length_storage(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((64, K), (AS, 1), "bfloat16"),
-    B: T.Tensor((K, 64), dtype="bfloat16"),
-    C: T.Tensor((64, 64), dtype="float32", access="output"),
+    A: T.Tensor((64, K), (AS, 1), T.bfloat16),
+    B: T.Tensor((K, 64), dtype=T.bfloat16),
+    C: T.Tensor((64, 64), dtype=T.float32, access="output"),
   ):
-    T.library.matmul((A, B), C, implementation="amx")
+    T.store(C, T.matmul(A, B, implementation="amx"))
 
   compiler = make_compiler(
     target="Native", cc="gcc", cxx="g++", jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"
@@ -125,11 +125,11 @@ def test_matrix_alias_snapshots_preserve_column_major_inputs(tmp_path):
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (K, 1), "bfloat16"),
-    B: T.Tensor((K, N), (1, K), "bfloat16"),
-    C: T.Tensor((M, N), dtype="bfloat16", access="output"),
+    A: T.Tensor((M, K), (K, 1), T.bfloat16),
+    B: T.Tensor((K, N), (1, K), T.bfloat16),
+    C: T.Tensor((M, N), dtype=T.bfloat16, access="output"),
   ):
-    T.library.matmul((A, B), C)
+    T.store(C, T.matmul(A, B))
 
   compiler = make_compiler(target="Native", jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -160,11 +160,11 @@ def test_partially_static_amx_families_have_no_empty_instruction_tiles(tmp_path)
 
       @T.template
       def kernel(
-        A: T.Tensor((M, K), (K, 1), "bfloat16"),
-        B: T.Tensor((K, N), (1, K), "bfloat16"),
-        C: T.Tensor((M, N), dtype="float32", access="output"),
+        A: T.Tensor((M, K), (K, 1), T.bfloat16),
+        B: T.Tensor((K, N), (1, K), T.bfloat16),
+        C: T.Tensor((M, N), dtype=T.float32, access="output"),
       ):
-        T.library.matmul((A, B), C)
+        T.store(C, T.matmul(A, B))
 
       compiled = T.compile(kernel, compiler=compiler)
       shape = (17, 8, 33) if static_m else (8, 17, 33)
@@ -193,12 +193,12 @@ def test_read_alias_preparation_is_independent_of_ir_object_addresses(target, im
   from vecops.language._compiler.ir.traversal import rewrite_expressions
 
   @T.template
-  def kernel(A: T.Tensor((16, 64), dtype="bfloat16", access="inout"),
-             B: T.Tensor((64, 16), dtype="bfloat16"), D: T.Tensor((1, 16), dtype="float32"),
-             C: T.Tensor((16, 16), dtype="float32", access="output")):
+  def kernel(A: T.Tensor((16, 64), dtype=T.bfloat16, access="inout"),
+             B: T.Tensor((64, 16), dtype=T.bfloat16), D: T.Tensor((1, 16), dtype=T.float32),
+             C: T.Tensor((16, 16), dtype=T.float32, access="output")):
     original_a, original_b, prior = T.load(A), T.load(B), T.load(D)
-    T.store(A, T.zeros(A.shape, dtype="bfloat16"))
-    result = T.dot(T.cast(original_a + 2, "bfloat16"), original_b, acc=prior, implementation=implementation)
+    T.store(A, T.zeros(A.shape, dtype=T.bfloat16))
+    result = T.dot(T.cast(original_a + 2, T.bfloat16), original_b, acc=prior, implementation=implementation)
     T.store(C, result * 2 + T.load(D))
 
   original = kernel.ir
@@ -208,5 +208,5 @@ def test_read_alias_preparation_is_independent_of_ir_object_addresses(target, im
   variants = [original]
   for _ in range(3):
     variants.append(rewrite_expressions(original, lambda value: replace(value) if value.op == "load" else value))
-  sources = [CPUBackend().lower(ir, (), target=target).source for ir in variants]
+  sources = [CPUBackend().lower(ir, (), target=matrix_test_target(target)).source for ir in variants]
   assert len(set(sources)) == 1

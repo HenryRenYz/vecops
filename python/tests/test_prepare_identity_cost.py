@@ -6,8 +6,7 @@ import os
 
 import pytest
 from vecops._build_session import BuildSession
-from vecops._identity import tree_identity
-from vecops._schema_bridge import _torch_content_identity
+from vecops._identity import digest, tree_identity
 from vecops._build_cost import observe_batch
 
 
@@ -15,15 +14,15 @@ def test_compact_content_identity_rejects_same_size_same_mtime_edit(tmp_path):
   source=tmp_path/'kernel.h';source.write_bytes(b'AAAA');stat=source.stat()
   with pytest.raises(RuntimeError,match='build inputs changed'):
     with BuildSession(parallelism=1,reuse_sdk=False,concurrent=False):
-      first=_torch_content_identity((tree_identity(tmp_path),))
+      first=digest(tree_identity(tmp_path))
       assert len(repr(first))<100
-      assert first==_torch_content_identity((tree_identity(tmp_path),))
+      assert first==digest(tree_identity(tmp_path))
       source.write_bytes(b'BBBB');os.utime(source,ns=(stat.st_atime_ns,stat.st_mtime_ns))
   with BuildSession(parallelism=1,reuse_sdk=False,concurrent=False):
-    assert _torch_content_identity((tree_identity(tmp_path),))!=first
+    assert digest(tree_identity(tmp_path))!=first
   # A new header also changes the directory inventory.
   (tmp_path/'new.h').write_bytes(b'new')
-  assert _torch_content_identity((tree_identity(tmp_path),))!=first
+  assert digest(tree_identity(tmp_path))!=first
 
 
 @pytest.mark.parametrize('absolute_command_output',[False,True])

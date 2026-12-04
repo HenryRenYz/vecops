@@ -28,7 +28,7 @@ def reduction_template(
   @T.template
   def kernel(
     A: T.Tensor((N,), (AS,), source),
-    Mask: T.Tensor((N,), dtype="float32"),
+    Mask: T.Tensor((N,), dtype=T.float32),
     C: T.Tensor((N,), (CS,), output, access="output"),
     Stats: T.Tensor((3,), dtype=compute, access="output"),
     branch: bool = True,
@@ -243,8 +243,8 @@ def test_native_tail_legalizes_wider_store_memory_without_changing_full_groups(c
 
 def test_explicit_simd_state_retains_its_existing_extent_contract():
   @T.template
-  def kernel(A: T.Tensor((37,), dtype="float32"), C: T.Tensor((37,), dtype="float32", access="output")):
-    for i in T.simd(37, vector=T.Vector("float32", pow=2)):
+  def kernel(A: T.Tensor((37,), dtype=T.float32), C: T.Tensor((37,), dtype=T.float32, access="output")):
+    for i in T.simd(37, vector=T.Vector(T.float32, pow=2)):
       T.scatter(C, i, T.gather(A, i) * 2 + 1, unique=True)
 
   artifact = lower(kernel)
@@ -373,11 +373,11 @@ def test_compound_avx512_owner_fragments_dynamic_tails_and_preserves_override():
 
   @T.template
   def kernel(
-    A: T.Tensor((m, k), dtype="bfloat16"),
-    B: T.Tensor((k, n), dtype="bfloat16"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    A: T.Tensor((m, k), dtype=T.bfloat16),
+    B: T.Tensor((k, n), dtype=T.bfloat16),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    T.store(C, T.max(T.dot((T.load(A), T.load(B)), C), 0))
+    T.store(C, T.max(T.dot(T.load(A), T.load(B)), 0))
 
   default = CPUBackend().lower(kernel.ir, (), target="AVX512")
   explicit = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_native_word_tails": True})
@@ -394,12 +394,12 @@ def test_dynamic_register_layout_tails_distinguish_narrow_arithmetic_from_copy_a
   @T.template
   def kernel(
     A: T.Tensor((k, n), (1, k), dtype=memory),
-    O: T.Tensor((p,), dtype="bfloat16", access="output"),
+    O: T.Tensor((p,), dtype=T.bfloat16, access="output"),
   ):
     value = T.load(A)
     if arithmetic:
       value = value + T.cast(1, memory)
-    T.pack(value, O, side="B", format="amx", dtype="bfloat16")
+    T.pack(value, O, side="B", format="amx", dtype=T.bfloat16)
 
   default = CPUBackend().lower(kernel.ir, (), target="AVX512")
   fragmented = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_native_word_tails": True})

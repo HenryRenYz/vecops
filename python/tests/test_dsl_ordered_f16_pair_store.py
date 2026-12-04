@@ -34,19 +34,19 @@ def pair_store_template(*, masked=False):
 
   @T.template
   def kernel(
-    A: T.Tensor((N,), (AS,), "float32"),
-    Valid: T.Tensor((N,), (MS,), "int8"),
-    C: T.Tensor((N,), (CS,), "float16", access="output"),
-    D: T.Tensor((N,), (DS,), "float32", access="output"),
+    A: T.Tensor((N,), (AS,), T.float32),
+    Valid: T.Tensor((N,), (MS,), T.int8),
+    C: T.Tensor((N,), (CS,), T.float16, access="output"),
+    D: T.Tensor((N,), (DS,), T.float32, access="output"),
   ):
     value = T.load(A)
     if masked:
       valid = T.load(Valid) != 0
       T.store(C, value, mask=valid)
-      T.store(D, T.cast(T.cast(value, "float16"), "float32"), mask=valid)
+      T.store(D, T.cast(T.cast(value, T.float16), T.float32), mask=valid)
     else:
       T.store(C, value)
-      T.store(D, T.cast(T.cast(value, "float16"), "float32"))
+      T.store(D, T.cast(T.cast(value, T.float16), T.float32))
 
   return kernel
 

@@ -48,28 +48,30 @@ def source(
     a = T.load(A)
     b = T.load(B)
     if fused:
-      a = T.cast(T.load(A, dtype="float32") * 2 + 1, ad)
-      b = T.cast(T.load(B, dtype="float32") * 2 + 1, bd)
+      a = T.cast(T.load(A, dtype=T.float32) * 2 + 1, ad)
+      b = T.cast(T.load(B, dtype=T.float32) * 2 + 1, bd)
     if normalized:
-      a = T.cast(T.library.layernorm(T.load(A, dtype="float32")) * 2 + 1, ad)
+      a = T.cast(T.library.layernorm(T.load(A, dtype=T.float32)) * 2 + 1, ad)
     if packed:
       a = T.pack(a, side="A", format="sme")
       b = T.pack(b, side="B", format="sme")
     if library:
-      value = T.library.matmul((a, b), C, acc=T.load(D) if fused else None)
+      value = T.matmul(a, b, acc=T.load(D) if fused else None)
     elif vector:
-      value = T.dot((a, b), C, acc=T.load(D) if fused else None, implementation="vector")
+      value = T.dot(a, b, acc=T.load(D) if fused else None, implementation="vector")
     else:
-      value = T.dot((a, b), C, acc=T.load(D) if fused else None)
+      value = T.dot(a, b, acc=T.load(D) if fused else None)
     if special_math:
       result = T.cast(value, "float64" if acc == "float64" else "float32")
       positive = T.abs(result) + 1
       T.store(C, T.log(positive) + T.rcp(positive) + T.rsqrt(positive) + T.exp2(-positive))
     elif math:
-      result = T.cast(value, "float32")
+      result = T.cast(value, T.float32)
       T.store(C, result / (1 + T.exp(-result)))
     elif fused:
       T.store(C, T.max(value, 0))
+    else:
+      T.store(C, value)
 
   artifact = CPUBackend().lower(kernel.ir, (), target=target, options={"cpu_matmul_pipeline": schedule_pipeline})
   return (

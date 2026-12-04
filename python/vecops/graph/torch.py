@@ -16,18 +16,7 @@ from typing import Any
 
 from .capture import GraphCapture
 from .ir import AccessKind, TensorKind, TensorMetadata
-
-
-# These operators may bind a static view when the captured result aliases an
-# operand. For example, reshape and flatten may instead copy the payload.
-STATIC_VIEW_OPS = frozenset({
-    'aten::view', 'aten::view_as', 'aten::_unsafe_view', 'aten::reshape', 'aten::reshape_as',
-    'aten::select', 'aten::slice', 'aten::narrow', 'aten::unsqueeze', 'aten::squeeze',
-    'aten::expand', 'aten::transpose', 'aten::permute', 'aten::detach',
-    'aten::alias', 'aten::broadcast_to', 'aten::unflatten',
-    'aten::movedim', 'aten::flatten', 'aten::split', 'aten::split_with_sizes', 'aten::unbind',
-})
-TENSOR_METADATA_QUERIES = frozenset({'prim::device', 'prim::dtype', 'prim::layout'})
+from ._torch_effects import deterministic_empty_fill, effects
 
 
 def _dimension(value: Any) -> int | str:
@@ -146,7 +135,7 @@ def register_tensor(
 
 def _schema_argument_values(
   schema: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> list[tuple[Any, Any]]:
+) -> list[tuple[int, Any, Any]]:
   result = []
   for index, argument in enumerate(getattr(schema, "arguments", ())):
     if index < len(args):
@@ -155,7 +144,7 @@ def _schema_argument_values(
       value = kwargs[argument.name]
     else:
       continue
-    result.append((argument, value))
+    result.append((index, argument, value))
   return result
 
 
@@ -221,15 +210,18 @@ class TorchDispatchRecorder:
       def _record(self, function, types, args=(), kwargs=None):
         kwargs = {} if kwargs is None else kwargs
         schema = getattr(function, "_schema", None)
+        contract = effects(schema) if schema is not None else None
+        tape = getattr(capture, "_torch_replay_tape", None)
         input_entries: list[tuple[Any, AccessKind, str | None]] = []
         input_aliases: list[tuple[Any, Any]] = []
+        out_geometry = []
         if schema is None:
-          argument_values = [(None, args), (None, kwargs)]
+          argument_values = [(0, None, args), (1, None, kwargs)]
         else:
           argument_values = _schema_argument_values(schema, args, kwargs)
-        for argument, value in argument_values:
+        for index, argument, value in argument_values:
           alias_info = getattr(argument, "alias_info", None) if argument is not None else None
-          access = AccessKind.read_write if getattr(alias_info, "is_write", False) else AccessKind.read
+          access = contract.arguments[index] if contract is not None else AccessKind.read
           argument_name = getattr(argument, "name", None)
           for tensor in tensor_leaves(value):
             try:
@@ -246,8 +238,10 @@ class TorchDispatchRecorder:
               )
             input_entries.append((tensor, access, argument_name))
             input_aliases.append((tensor, alias_info))
+            if tape is not None and contract is not None and index in contract.explicit_outputs:
+              out_geometry.append((tensor, tensor_metadata(tensor), _storage_identity(tensor),
+                                   _storage_bytes(tensor)))
 
-        tape = getattr(capture, "_torch_replay_tape", None)
         if tape is not None:
           tape.validate_operator(function, args, kwargs)
           # Reject unsupported values (notably explicit Generators) before
@@ -256,6 +250,10 @@ class TorchDispatchRecorder:
           tape.encode(kwargs)
 
         result = function(*args, **kwargs)
+        if tape is not None and any(
+            tensor_metadata(tensor) != metadata or _storage_identity(tensor) != storage
+            or _storage_bytes(tensor) != size for tensor, metadata, storage, size in out_geometry):
+          raise ValueError(f'graph capture requires fixed out= storage and geometry: {schema}')
         outputs = tensor_leaves(result)
         new_object_ids = {id(tensor) for tensor in outputs if capture._object_entry(tensor) is None}
         for tensor in outputs:
@@ -296,8 +294,13 @@ class TorchDispatchRecorder:
           for tensor in outputs
         )
         attributes = {"schema": str(schema) if schema is not None else None}
-        if schema is not None and schema.name in TENSOR_METADATA_QUERIES:
-          attributes["metadata_query"] = True
+        if contract is not None:
+          if contract.metadata_query:
+            attributes["metadata_query"] = True
+          if not contract.writes_fresh:
+            attributes["writes_allocated_payload"] = contract.empty and deterministic_empty_fill()
+          if contract.may_copy and not produces_storage:
+            input_entries = [(tensor, AccessKind.alias, name) for tensor, _, name in input_entries]
         if produces_storage:
           source = _source_location()
           if source is not None:

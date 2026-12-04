@@ -96,8 +96,8 @@ def template_contract(template):
               vecops._C.TensorAccess.inout: 3}[parameter.access]
     parameters.append(('TENSOR', parameter.name, 1 << (int(dtype)-1), parameter.device_type,
                        parameter.device_index, len(parameter.shape), 0, access, *dimensions))
-  from vecops.language._compiler.dtypes import dtype_name
-  specialization = {name: dtype_name(value) + '_t'
+  from vecops.language import DType
+  specialization = {name: DType(value).name + '_t'
                     if isinstance(value, vecops._C.DType) else value for name, value in captures.items()}
   return (tuple(parameters), tuple(relations)), specialization
 

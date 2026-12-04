@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable
 
 from . import _C
 from ._dtype import normalize_dtype
+from ._operator import DeferredOperator
 from ._schema import TensorMeta
 
 
@@ -20,7 +21,7 @@ from ._schema import TensorMeta
 class CompileRequest:
   """One normalized, storage-free request for a native operator artifact."""
 
-  operator: _C.Operator
+  operator: _C.Operator | DeferredOperator
   call: _C.KernelCall
   key: tuple[Any, ...]
   name: str
@@ -302,6 +303,23 @@ def maybe_collect_call(
   return True
 
 
+def _materialize_requests(requests, parallelism, *, cache_only=False):
+  from .language._compiler.driver import prepare_lowerings
+
+  missing = set(prepare_lowerings((request.operator for request in requests), parallelism=parallelism,
+                                 cache_only=cache_only))
+  ready, unlowered = [], []
+  for request in requests:
+    operator = request.operator
+    if operator in missing:
+      unlowered.append(request)
+    elif isinstance(operator, DeferredOperator):
+      ready.append(replace(request, operator=operator.native, source=str(operator.source)))
+    else:
+      ready.append(request)
+  return ready, unlowered
+
+
 def compile_batch(
     requests: Iterable[CompileRequest],
     *,
@@ -314,7 +332,7 @@ def compile_batch(
   require_native_build_api()
   unique = {request.key: request for request in requests}
   from ._build_cost import order_requests
-  pending = order_requests(unique.values())
+  pending = tuple(unique.values())
   from ._build_session import build_frontier, build_parallelism
   parallelism = build_parallelism(parallelism)
   if isinstance(parallelism, bool) or parallelism < 1:
@@ -332,6 +350,8 @@ def compile_batch(
   start = time.perf_counter()
   if pending:
     try:
+      pending, _ = _materialize_requests(pending, parallelism)
+      pending = order_requests(pending)
       # Providers invoke the input validator only for real cache misses. Avoid
       # scanning the whole toolchain for a frontier that merely binds hits.
       from ._build_session import current_build_session
@@ -365,11 +385,17 @@ def _load_cached_requests(requests, execution_parallelism):
 
   if not requests:
     return ()
+  ready, unlowered = _materialize_requests(requests, 1, cache_only=True)
+  if not ready:
+    return tuple(unlowered)
   with build_frontier('native-cache-lookup', validate=False, requests=len(requests)):
     missing = _C.prepare_batch(
-        [(request.operator, request.call) for request in requests],
+        [(request.operator, request.call) for request in ready],
         execution_parallelism=execution_parallelism, cache_probe=True)
-  return tuple(requests[index] for index in missing)
+  # Keep logical declaration identities for the exchange after a source hit.
+  keys = {ready[index].key for index in missing}
+  keys.update(request.key for request in unlowered)
+  return tuple(request for request in requests if request.key in keys)
 
 
 def _prepare_distributed(requests, rank, exchange, parallelism, execution_parallelism):
@@ -401,7 +427,7 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
   try:
     native_misses, bridge_misses = run([
         ('native-cache-ready', lambda: _load_cached_requests(requests, execution_parallelism)),
-        ('bridge-cache-ready', lambda: _load_pending_torch_bridges(parallelism=parallelism)),
+        ('bridge-cache-ready', lambda: _load_pending_torch_bridges()),
     ])
   except Exception as caught:
     error = caught
@@ -425,7 +451,7 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
             parallelism=parallelism, execution_parallelism=execution_parallelism)))
       if phase_index == 0 and bridge_misses:
         tasks.append(('bridge-build-misses',
-                      lambda: _build_missing_torch_bridges(bridge_misses, parallelism=parallelism)))
+                      lambda: _build_missing_torch_bridges(bridge_misses)))
       error = None
       try:
         run(tasks)
@@ -437,6 +463,7 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
     try:
       if _load_cached_requests(native_misses, execution_parallelism):
         raise RuntimeError('coordinated build did not publish every required kernel artifact')
+      _build_missing_torch_bridges(_load_pending_torch_bridges())
     except Exception as caught:
       error = caught
     agree(error)
@@ -592,15 +619,7 @@ def precompile(
       graph_capture.attributes["workspace_allocations"] = workspace_allocations
     captured_graph = graph_capture.finish()
 
-  if _discovery_cache is not None and not cache_hit:
-    _discovery_cache.save(collector, captured_graph)
-
-  graph_result=dict(graph=captured_graph,
-      planning_graph=getattr(_discovery_cache,'planning_graph',None),
-      _graph_loader=getattr(_discovery_cache,'graph_loader',None),
-      _planning_graph_loader=getattr(_discovery_cache,'planning_graph_loader',None))
-
-  from ._build_session import current_build_session
+  from ._build_session import build_frontier, current_build_session
   from ._schema_bridge import compile_pending_torch_bridges
   if session := current_build_session():
     session.events.append({'kind': 'graph-discovery', 'start_seconds': discovery_started-session._started,
@@ -614,11 +633,19 @@ def precompile(
   elif session is not None:
     result, _ = session.run_tasks([
         ("native-ready", lambda: compile_batch(collector.requests, parallelism=parallelism)),
-        ("bridges-ready", lambda: compile_pending_torch_bridges(parallelism=parallelism)),
+        ("bridges-ready", compile_pending_torch_bridges),
     ])
   else:
     result = compile_batch(collector.requests, parallelism=parallelism)
-    compile_pending_torch_bridges(parallelism=parallelism)
+  if prepare_exchange is None:
+    compile_pending_torch_bridges()
+  if _discovery_cache is not None and not cache_hit:
+    with build_frontier("discovery-cache-publication", validate=False):
+      _discovery_cache.save(collector, captured_graph)
+  graph_result=dict(graph=captured_graph,
+      planning_graph=getattr(_discovery_cache,'planning_graph',None),
+      _graph_loader=getattr(_discovery_cache,'graph_loader',None),
+      _planning_graph_loader=getattr(_discovery_cache,'planning_graph_loader',None))
   for kernel in collector.graph_kernels.values():
     kernel._graph_artifact_prepared = True
   return replace(result, **graph_result)

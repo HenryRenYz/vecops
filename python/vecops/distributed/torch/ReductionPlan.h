@@ -35,7 +35,6 @@ class ReductionPlan {
 public:
   ReductionPlan(std::shared_ptr<DistributedContext>, const Specification&, std::string kind);
   ~ReductionPlan();
-  bool owner_payload_qualified() const noexcept;
   bool has_data() const noexcept;
   bool uses_float32_sum() const noexcept;
   std::optional<ChunkedReductionRoute> resident_route() const;

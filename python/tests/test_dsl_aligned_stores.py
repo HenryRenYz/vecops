@@ -69,7 +69,7 @@ def test_shared_store_cannot_inherit_a_proof_from_another_occurrence():
   artifact = CPUBackend().lower(declaration().ir, (), target="AVX512")
   kernel = artifact.kernel
   store = next(node for node in nodes(kernel.body) if type(node) is I.Store)
-  opaque = I.Assign("unknown", I.Expr(I.ScalarType("int64"), "opaque_scalar"), declare=True)
+  opaque = I.Assign("unknown", I.Expr(I.ScalarType(T.int64), "opaque_scalar"), declare=True)
   kernel = replace(kernel, body=I.Block([store, opaque, store]))
   assert id(store) not in collect_memory_proofs(kernel, align_stores=True).alignment
   for kind in (I.Grid(("worker",), (I.literal(1),), I.Block([store])), I.HardwareRegion("amx", I.Block([store]))):

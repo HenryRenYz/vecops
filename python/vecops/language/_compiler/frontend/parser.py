@@ -8,24 +8,28 @@ import ast
 from dataclasses import replace
 from types import ModuleType
 
+from ... import _dtype as DT
 from ...dsl import DSLFunction, ExecutionLayout, Intrinsic, Vector
 from ...expr import Dynamic
 from ...types import TensorType
 from .. import ir as I
-from ..dtypes import dtype_name
+from ..analysis.view_footprints import permute_view, reindex_bounded_view
 from ..ir.promotion import cast_operands, floating_dtype
 from ..operations import Trait, use_catalog
 from ..operations import current as operation_snapshot
 from .capture import DSL_MODULES, Body, SelfCall, capture, symbol
 from .collectives import CollectiveFrontend
+from .conversion import access_hints, apply_conversion, lane_conversion, numeric_conversion, widening_dot
 from .diagnostics import DSLError
 from .hardware import HardwareFrontend
 from .helpers import HelperFrontend
 from .indexing import IndexingFrontend
 from .loops import LoopsFrontend
 from .pipeline import PipelineFrontend
+from .pointwise import lower_pointwise
 from .primitives import PrimitivesFrontend
 from .printing import PrintFrontend
+from .register_intrinsics import RegisterIntrinsicsFrontend
 from .reducers import ReducersFrontend
 from .shapes import ShapesFrontend
 from .state import StateFrontend
@@ -37,6 +41,7 @@ class Frontend(
   IndexingFrontend,
   StateFrontend,
   PrimitivesFrontend,
+  RegisterIntrinsicsFrontend,
   LoopsFrontend,
   ReducersFrontend,
   CollectiveFrontend,
@@ -59,6 +64,7 @@ class Frontend(
     self.helper_depth = 0
     self.helper_scopes = []
     self.control_depth = 0
+    self.static_loop_body = None
     self.mutable_names = set()
     self.promoted = {}
     self.diagnostics = []
@@ -79,7 +85,7 @@ class Frontend(
         strides = tuple(symbol(v) for v in annotation.concrete_strides)
         self.env[name] = I.View(
           name,
-          dtype_name(annotation.dtype),
+          annotation.dtype,
           shape,
           strides,
           I.literal(0),
@@ -97,12 +103,12 @@ class Frontend(
         )
         for axis, value in enumerate(annotation.shape):
           if isinstance(value, Dynamic):
-            self.bindings.setdefault(value.name, I.Expr(I.ScalarType("int64"), "raw", data=f"{name}.size({axis})"))
+            self.bindings.setdefault(value.name, I.Expr(I.ScalarType(DT.int64), "raw", data=f"{name}.size({axis})"))
         for axis, value in enumerate(annotation.concrete_strides):
           if isinstance(value, Dynamic):
-            self.bindings.setdefault(value.name, I.Expr(I.ScalarType("int64"), "raw", data=f"{name}.stride({axis})"))
+            self.bindings.setdefault(value.name, I.Expr(I.ScalarType(DT.int64), "raw", data=f"{name}.stride({axis})"))
       else:
-        self.env[name] = I.Expr(I.ScalarType(dtype_name(annotation)), "raw", data=name)
+        self.env[name] = I.Expr(I.ScalarType(annotation), "raw", data=name)
 
   def unique(self, name="v"):
     self.counter += 1
@@ -175,8 +181,12 @@ class Frontend(
       obj = self.expression(node.value)
       from .helpers import ValueFunction
 
-      if isinstance(obj, (ValueFunction, Body)) and node.attr == "streaming_selection":
-        return obj.streaming_selection if isinstance(obj, ValueFunction) else False
+      if isinstance(obj, (ValueFunction, Body)) and node.attr == "row_destination":
+        return obj.row_destination if isinstance(obj, ValueFunction) else None
+      if isinstance(obj, (ValueFunction, Body)) and node.attr == "streaming_rows":
+        return obj.streaming_rows if isinstance(obj, ValueFunction) else ()
+      if isinstance(obj, (ValueFunction, Body)) and node.attr in {"streaming_pointwise", "streaming_destination"}:
+        return getattr(obj, node.attr) if isinstance(obj, ValueFunction) else False
       if node.attr == "T" and isinstance(obj, I.Expr) and isinstance(obj.type, I.TileType):
         return self.primitive("transpose", [obj], {}, node)
       if isinstance(obj, ModuleType):
@@ -188,18 +198,23 @@ class Frontend(
         from ...._dtype import is_native_dtype
         from ..._debug.options import PrintTarget
 
-        if isinstance(value, (Intrinsic, PrintTarget, type)) or is_native_dtype(value):
+        if is_native_dtype(value):
+          return DT.DType(value)
+        if isinstance(value, (Intrinsic, PrintTarget, DT.DType, type)):
           return value
         self.error(node, f"unsupported DSL attribute {node.attr!r}")
+      if obj is DT.DTypeKind and node.attr in DT.DTypeKind.__members__:
+        return DT.DTypeKind[node.attr]
+      if isinstance(obj, DT.DType) and node.attr in DT.DType.__dataclass_fields__ and node.attr != "abi":
+        return getattr(obj, node.attr)
       if node.attr in {"shape", "strides"} and isinstance(obj, I.View):
         return getattr(obj, node.attr)
-      if node.attr == "shape" and isinstance(obj, I.Expr) and isinstance(obj.type, I.TileType):
-        return obj.type.shape
-      if node.attr == "dtype" and isinstance(obj, (I.View, I.Expr, I.SMEVector, I.SMEMask)):
+      if node.attr == "shape" and isinstance(obj, I.Expr):
+        return obj.type.shape if isinstance(obj.type, I.TileType) else ()
+      if node.attr == "dtype" and isinstance(obj, (Vector, I.View, I.Expr, I.SMEVector, I.SMEMask)):
         return obj.type.dtype if isinstance(obj, I.Expr) else obj.dtype
       if node.attr == "T" and isinstance(obj, I.View):
-        region = replace(obj.region, axes=obj.region.axes[::-1]) if obj.region is not None else None
-        return replace(obj, shape=obj.shape[::-1], strides=obj.strides[::-1], region=region)
+        return permute_view(obj, tuple(reversed(range(len(obj.shape)))))
       self.error(node, f"unsupported attribute {node.attr!r}")
     if isinstance(node, ast.BinOp):
       operators = {
@@ -234,7 +249,7 @@ class Frontend(
       left, right = self.value(raw_left, node), self.value(raw_right, node)
       op = operators[type(node.op)]
       if isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
-        predicate = lambda v: v.type.dtype == "bool" or isinstance(v.type, I.TileType) and v.type.mask
+        predicate = lambda v: v.type.dtype == DT.bool_ or isinstance(v.type, I.TileType) and v.type.mask
         if predicate(left) and predicate(right):
           op = {ast.BitAnd: "and", ast.BitOr: "or", ast.BitXor: "mask_xor"}[type(node.op)]
         else:
@@ -248,7 +263,7 @@ class Frontend(
       if value.op == "literal":
         result = (
           ~value.data
-          if isinstance(node.op, ast.Invert) and value.type.dtype != "bool"
+          if isinstance(node.op, ast.Invert) and value.type.dtype != DT.bool_
           else -value.data
           if op == "neg"
           else not value.data
@@ -258,17 +273,17 @@ class Frontend(
         dtype = (
           None
           if value.type.weak
-          else "bool"
+          else DT.bool_
           if op == "not" and not isinstance(node.op, ast.Invert)
           else value.type.dtype
         )
         return I.literal(result, dtype=dtype)
-      predicate = value.type.dtype == "bool" or isinstance(value.type, I.TileType) and value.type.mask
+      predicate = value.type.dtype == DT.bool_ or isinstance(value.type, I.TileType) and value.type.mask
       if isinstance(node.op, ast.Invert) and not predicate:
         op = "bit_not"
       if isinstance(node.op, ast.Not) and isinstance(value.type, I.TileType) and not predicate:
         self.error(node, "not requires a scalar or tile predicate; compare tile values explicitly")
-      typ = I.ScalarType("bool") if op == "not" and isinstance(value.type, I.ScalarType) else value.type
+      typ = I.ScalarType(DT.bool_) if op == "not" and isinstance(value.type, I.ScalarType) else value.type
       return I.Expr(typ, op, (value,))
     if isinstance(node, ast.Compare):
       left = self.expression(node.left)
@@ -282,9 +297,12 @@ class Frontend(
           result = I.binary("and", result, comparison)
           left = right
           continue
-        if isinstance(left, str) and isinstance(right, str):
+        if isinstance(left, DT.DType) or isinstance(right, DT.DType):
+          if not isinstance(left, DT.DType) or not isinstance(right, DT.DType):
+            self.error(node, "dtype comparisons require two dtype objects")
+        if isinstance(left, (str, DT.DType, DT.DTypeKind)) and type(right) is type(left):
           if not isinstance(op, (ast.Eq, ast.NotEq)):
-            self.error(node, "only equality is supported for compile-time strings")
+            self.error(node, "compile-time strings and dtypes only support equality")
           result = I.binary("and", result, I.literal((left == right) if isinstance(op, ast.Eq) else (left != right)))
           left = right
           continue
@@ -347,6 +365,13 @@ class Frontend(
         if node.keywords:
           self.error(node, "staged value helpers require positional arguments")
         return function.bind(tuple(self.value(self.expression(a), node) for a in node.args))
+      if function is DT.DType:
+        if len(node.args) != 1 or node.keywords:
+          self.error(node, "DType expects one compile-time dtype argument")
+        try:
+          return DT.DType(self.expression(node.args[0]))
+        except TypeError as error:
+          self.error(node, str(error))
       if function in (Vector, ExecutionLayout):
 
         def descriptor_value(value):
@@ -372,37 +397,34 @@ class Frontend(
       return self.print_call(operation, args, kwargs, node)
     if operation == "map_rows":
       return self.map_rows(args, kwargs, node)
-    if operation in {"dtype_name", "itemsize", "static_log2"}:
+    if operation == "static_log2":
       if len(args) != 1 or kwargs:
-        self.error(node, f"{operation} expects one compile-time argument")
-      if operation == "dtype_name":
-        return dtype_name(args[0])
-      if operation == "itemsize":
-        from ..dtypes import ELEMENT_BYTES
-
-        return I.literal(ELEMENT_BYTES[dtype_name(args[0])])
+        self.error(node, "static_log2 expects one compile-time argument")
       value = I.constant(self.value(args[0], node))
       if type(value) is not int or value <= 0 or value & (value - 1):
         self.error(node, "static_log2 requires a positive compile-time power of two")
       return I.literal(value.bit_length() - 1)
     allowed = {
-      "load": {"dtype", "vector", "mask", "other"},
-      "store": {"mask", "implementation"},
-      "copy": {"mask", "implementation"},
+      "load": {"dtype", "vector", "mask", "other", "overflow", "alignment", "temporality"},
+      "store": {"mask", "implementation", "overflow", "preserve_subnormals", "alignment", "packing", "temporality"},
+      "copy": {"mask", "implementation", "overflow", "preserve_subnormals", "alignment", "packing", "temporality"},
       "alloc": {"dtype"},
       "zeros": {"dtype", "active"},
       "full": {"dtype", "active"},
       "as_vector": set(),
-      "cast": {"dtype"},
+      "as_mask": set(),
+      "cast": {"dtype", "overflow", "fits_destination", "preserve_subnormals", "lane"},
       "transpose": {"axes"},
       "serial": {"unroll"},
       "dot": {"acc", "acc_dtype", "implementation"},
-      "_matmul": {"acc", "acc_dtype", "implementation", "packing", "BM", "BN", "BK", "swap"},
+      "matmul": {"acc", "acc_dtype", "implementation", "packing", "BM", "BN", "BK"},
       "pack": {"side", "format", "dtype"},
-      "packed": {"side", "format"},
+      "packed_view": {"side", "format", "streaming_bytes"},
     }.get(operation, set(self.operations.get(operation).keywords))
     if set(kwargs) - allowed:
       self.error(node, f"unsupported {operation} keyword(s): {', '.join(sorted(set(kwargs) - allowed))}")
+    if self.operations.get(operation).family == "register_intrinsic":
+      return self.register_intrinsic(operation, args, kwargs, node)
     if operation in {"sme.region", "amx.region"}:
       configuration = ()
       if operation == "amx.region":
@@ -425,7 +447,7 @@ class Frontend(
     if operation == "sme.streaming_lanes":
       if len(args) != 1:
         self.error(node, "sme.streaming_lanes expects one dtype")
-      return I.Expr(I.ScalarType("int64"), "streaming_lanes", data=dtype_name(args[0]))
+      return I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=DT.DType(args[0]))
     if operation.startswith(("sme.", "amx.")):
       kind = operation[:3]
       if not self.hardware_regions or self.hardware_regions[-1][0] != kind:
@@ -440,9 +462,9 @@ class Frontend(
         ):
           self.error(node, "amx.tdp expects accumulator, A, B tile handles from this region")
         acc, a, b = args
-        integer = a.dtype in {"int8", "uint8"} and b.dtype in {"int8", "uint8"}
-        floating = a.dtype == b.dtype and a.dtype in {"float16", "bfloat16"}
-        if not (integer and acc.dtype == "int32" or floating and acc.dtype == "float32"):
+        integer = a.dtype in {DT.int8, DT.uint8} and b.dtype in {DT.int8, DT.uint8}
+        floating = a.dtype == b.dtype and a.dtype in {DT.float16, DT.bfloat16}
+        if not (integer and acc.dtype == DT.int32 or floating and acc.dtype == DT.float32):
           self.error(node, "unsupported AMX tdp operand/accumulator dtype combination")
         if len({v.index for v in args}) != 3:
           self.error(node, "AMX tdp requires three distinct tile registers")
@@ -474,7 +496,7 @@ class Frontend(
           self.error(node, "AMX store destination is input-only")
         self.block.statements.append(I.ArchitectureCall(operation, tile, view))
         if operation in {"amx.zero", "amx.load", "amx.stream_load"}:
-          dtype = dtype_name(kwargs.get("dtype", "float32")) if view is None else view.dtype
+          dtype = DT.DType(kwargs.get("dtype", DT.float32)) if view is None else view.dtype
           return I.AMXTile(tile, dtype, id(self.hardware_regions[-1]))
       return None
     workspace = self.workspace_operation(operation, args, kwargs, node)
@@ -498,17 +520,23 @@ class Frontend(
       return (operation, args, kwargs)
     if operation in {"range", "serial", "grid", "unroll"}:
       if operation == "grid":
-        if set(kwargs) - {"schedule", "chunk", "parallel"}:
+        if set(kwargs) - {"schedule", "chunk", "workers"}:
           self.error(node, "unknown grid option")
-        schedule, parallel = kwargs.get("schedule", "auto"), kwargs.get("parallel", "auto")
+        schedule = kwargs.get("schedule", "static")
         chunk = I.constant(self.value(kwargs.get("chunk", I.literal(1)), node))
-        if schedule not in {"auto", "static", "dynamic"} or parallel not in {"auto", "require", "serial"}:
-          self.error(node, "invalid grid schedule or parallel policy")
+        if schedule not in {"static", "dynamic"}:
+          self.error(node, "grid schedule must be static or dynamic")
         if type(chunk) is not int or not 1 <= chunk <= 1048576:
           self.error(node, "grid chunk must be a positive compile-time integer <= 1048576")
-        return (operation, args, (schedule, chunk, parallel))
+        workers = self.value(kwargs.get("workers", I.literal(0)), node)
+        if not isinstance(workers.type, I.ScalarType) or not workers.type.dtype.is_integer:
+          self.error(node, "grid workers must be a nonnegative integer")
+        cap = I.constant(workers)
+        if cap is not None and not 0 <= cap <= (1 << 32) - 1:
+          self.error(node, "grid workers must fit in an unsigned 32-bit worker count")
+        return (operation, args, (schedule, chunk, workers))
       if operation == "serial":
-        return (operation, args, self.unroll_count(kwargs.get("unroll", I.literal(2)), node))
+        return (operation, args, (self.unroll_count(kwargs.get("unroll", I.literal(2)), node), "unroll" in kwargs))
       return (operation, args)
     if operation == "len":
       return args[0].shape[0] if isinstance(args[0], I.View) else I.literal(len(args[0]))
@@ -516,48 +544,30 @@ class Frontend(
       if len(args) != 1:
         self.error(node, "as_value expects one operand")
       return self.matrix_operand(args[0], node, allow_scalar=True)
-    if operation in {"dot", "_matmul"}:
-      pure = len(args) in (2, 3) and not isinstance(args[0], tuple)
-      if len(args) not in (2, 3) or not pure and len(args[0]) != 2:
-        self.error(node, "dot/matmul expects ((A, B), output, acc=None)")
-      a, b = (self.matrix_operand(v, node) for v in (args[:2] if pure else args[0]))
-      output = (
-        args[1]
-        if not pure
-        else I.View(
-          self.unique("dot_result"),
-          "float32",
-          (a.type.shape[0], b.type.shape[1]),
-          (b.type.shape[1], I.literal(1)),
-          I.literal(0),
-          owned=True,
-        )
-      )
-      if not isinstance(output, I.View) or len(output.shape) != 2 or not output.writable:
-        self.error(node, "dot output must be a writable rank-two tile")
+    if operation in {"dot", "matmul"}:
+      if len(args) != 2 or any(isinstance(argument, tuple) for argument in args):
+        self.error(node, f"T.{operation} expects two matrix operands followed by keyword options")
+      a, b = (self.matrix_operand(v, node) for v in args)
       if a.op == "packed_load" and a.data.side != "A" or b.op == "packed_load" and b.data.side != "B":
         self.error(node, "packed operand side does not match its dot slot")
-      acc = kwargs.get("acc", args[2] if len(args) == 3 else None)
-      dtype = dtype_name(
-        kwargs.get(
-          "acc_dtype",
-          "int32"
-          if a.type.dtype in {"int8", "uint8"} and b.type.dtype in {"int8", "uint8"}
-          else "int64"
-          if a.type.dtype in {"int16", "uint16"} and b.type.dtype in {"int16", "uint16"}
-          else "float64"
-          if "float64" in (a.type.dtype, b.type.dtype)
-          else "float32",
+      acc = kwargs.get("acc")
+      dtype = kwargs.get("acc_dtype")
+      if dtype is None:
+        dtype = (
+          DT.int32
+          if a.type.dtype in {DT.int8, DT.uint8} and b.type.dtype in {DT.int8, DT.uint8}
+          else DT.int64
+          if a.type.dtype in {DT.int16, DT.uint16} and b.type.dtype in {DT.int16, DT.uint16}
+          else DT.float64
+          if DT.float64 in (a.type.dtype, b.type.dtype)
+          else DT.float32
         )
-      )
-      if dtype not in {"float32", "float64", "int32", "int64"}:
+      dtype = DT.DType(dtype)
+      if dtype not in {DT.float32, DT.float64, DT.int32, DT.int64}:
         self.error(node, "dot accumulator must be float32, float64, int32 or int64")
-      for x, y in (
-        (a.type.shape[1], b.type.shape[0]),
-        (a.type.shape[0], output.shape[0]),
-        (b.type.shape[1], output.shape[1]),
-      ):
-        self.block.statements.append(I.Assert(I.binary("eq", x, y), "incompatible dot matrix extents"))
+      self.block.statements.append(
+        I.Assert(I.binary("eq", a.type.shape[1], b.type.shape[0]), "incompatible dot matrix extents")
+      )
       options = {}
       for key in ("BM", "BN", "BK"):
         value = kwargs.get(key)
@@ -569,48 +579,44 @@ class Frontend(
       packing = kwargs.get("packing", "auto")
       if implementation not in {"auto", "vector", "amx", "sme"} or packing not in {"auto", "none", "A", "B", "AB"}:
         self.error(node, "invalid matmul implementation or packing policy")
-      swap = kwargs.get("swap", I.literal(True))
-      swap = I.constant(swap)
-      if not isinstance(swap, bool):
-        self.error(node, "swap must be a compile-time bool")
-      shape = output.shape
+      shape = a.type.shape[0], b.type.shape[1]
       operands = (a, b) + ((self.matrix_operand(acc, node, allow_scalar=True),) if acc is not None else ())
-      value = self.freeze_tile(
+      return self.freeze_tile(
         I.Expr(
           I.TileType(dtype, shape),
           "dot",
           operands,
-          I.DotOptions(
-            tiled=operation == "_matmul", packing=packing, implementation=implementation, swap=swap, **options
-          ),
+          I.DotOptions(tiled=operation == "matmul", packing=packing, implementation=implementation, **options),
         )
       )
-      if not pure:
-        self.write_tile(output, value)
-      return value
-    if operation in {"pack", "packed"}:
+    if operation in {"pack", "packed_view"}:
       side, format_ = kwargs.get("side", "A"), kwargs.get("format", "auto")
+      streaming_bytes = None
       if side not in {"A", "B"} or format_ not in {"auto", "amx", "sme", "dense"}:
         self.error(node, "packing requires side A/B and format auto/amx/sme/dense")
-      if operation == "packed":
+      if operation == "packed_view":
         if len(args) != 2 or not isinstance(args[0], I.View):
-          self.error(node, "packed expects (physical_buffer, logical_shape)")
+          self.error(node, "packed_view expects (physical_buffer, logical_shape)")
         shape = self.shape(args[1], node)
         if len(shape) != 2:
-          self.error(node, "packed logical shape must have rank two")
+          self.error(node, "packed_view logical shape must have rank two")
         view = args[0]
+        if "streaming_bytes" in kwargs:
+          streaming_bytes = self.value(kwargs["streaming_bytes"], node)
+          if not isinstance(streaming_bytes.type, I.ScalarType) or not streaming_bytes.type.dtype.is_integer:
+            self.error(node, "packed_view streaming_bytes must be an integer")
       else:
         if len(args) not in (1, 2):
           self.error(node, "pack expects source and an optional physical output buffer")
         source = self.matrix_operand(args[0], node)
         if source.op == "packed_load":
           self.error(node, "pack source must be an unpacked logical matrix")
-        dtype = dtype_name(kwargs.get("dtype", source.type.dtype))
+        dtype = DT.DType(kwargs.get("dtype", source.type.dtype))
         if dtype != source.type.dtype:
           source = I.Expr(I.TileType(dtype, source.type.shape), "cast", (source,))
         shape = source.type.shape
         spatial, k = shape if side == "A" else shape[::-1]
-        count = I.Expr(I.ScalarType("int64"), "packing_size", (spatial, k), (dtype, format_))
+        count = I.Expr(I.ScalarType(DT.int64), "packing_size", (spatial, k), (dtype, format_))
         if len(args) == 2:
           view = args[1]
           if not isinstance(view, I.View) or not view.writable or view.dtype != dtype:
@@ -619,20 +625,33 @@ class Frontend(
           view = I.View(self.unique("packed"), dtype, (count,), (I.literal(1),), I.literal(0), owned=True)
           self.block.statements.append(I.Allocate(view))
         self.block.statements.append(I.Pack(self.freeze_tile(source), I.PackedView(view, shape, side, format_)))
-      if format_ == "amx" and view.dtype not in {"bfloat16", "float16", "int8", "uint8"}:
-        self.error(node, "AMX packing supports bf16/fp16/int8/uint8 only")
-      return I.Expr(I.TileType(view.dtype, shape), "packed_load", data=I.PackedView(view, shape, side, format_))
+      # Give the physical bytes the same historical-read tracking as other
+      # values, including captures made before a resident team writes them.
+      if not view.shape:
+        view = replace(view, shape=(I.literal(1),), strides=(I.literal(1),), region=None)
+      backing = I.Expr(I.TileType(view.dtype, view.shape), "load", data=view)
+      packed = I.PackedView(view, shape, side, format_, streaming_bytes=streaming_bytes)
+      return I.Expr(I.TileType(view.dtype, shape), "packed_load", (backing,), packed)
     if operation in {"float", "int", "bool", "cast"}:
-      dtype = {"float": "float64", "int": "int64", "bool": "bool"}.get(operation)
+      if operation == "cast" and (
+        len(args) not in {1, 2} or (len(args) == 2) == ("dtype" in kwargs)
+      ):
+        self.error(node, "T.cast expects a value and one destination dtype")
+      dtype = {"float": DT.float64, "int": DT.int64, "bool": DT.bool_}.get(operation)
       if dtype is None:
-        dtype = dtype_name(args[1] if len(args) > 1 else kwargs["dtype"])
+        dtype = DT.DType(args[1] if len(args) > 1 else kwargs["dtype"])
       value = self.value(args[0], node)
       typ = (
         I.shaped_type(dtype, value.type.shape, value.type)
         if isinstance(value.type, I.TileType)
         else I.ScalarType(dtype)
       )
-      if value.op == "arange" and value.type.dtype == "int64" and dtype.startswith("uint"):
+      policy = numeric_conversion(self, value.type.dtype, dtype, kwargs, node) if operation == "cast" else None
+      if "lane" in kwargs:
+        return lane_conversion(self, value, dtype, kwargs["lane"], policy, node)
+      if policy is not None:
+        return I.Expr(typ, "convert_policy", (value,), policy)
+      if value.op == "arange" and value.type.dtype == DT.int64 and dtype.is_unsigned_integer:
         # Unsigned conversion commutes with the sequence's unit increment:
         # generate modulo-width indices directly instead of building wide
         # int64 vectors and narrowing them. Do not apply this to float casts
@@ -659,16 +678,7 @@ class Frontend(
       self.diagnostics.append(
         "transpose view: CPU lowering selects register/ZA tiles or gather/scatter by access legality"
       )
-      return I.View(
-        view.storage,
-        view.dtype,
-        tuple(view.shape[i] for i in axes),
-        tuple(view.strides[i] for i in axes),
-        view.offset,
-        view.writable,
-        view.owned,
-        replace(view.region, axes=tuple(view.region.axes[i] for i in axes)) if view.region is not None else None,
-      )
+      return permute_view(view, axes)
     if operation == "reshape":
       view = args[0]
       if not isinstance(view, I.View):
@@ -686,35 +696,26 @@ class Frontend(
         if axis + 1 < len(shape):
           strides[axis] = I.binary("mul", strides[axis + 1], shape[axis + 1])
       self.block.statements.append(I.Assert(I.binary("eq", previous_size, new_size), "reshape changes element count"))
-      # A checked dense reshape creates a bounded logical coordinate system
-      # for memory preflight. It does not establish an affine grid partition
-      # relative to other views of the original storage.
-      region = I.ViewRegion(
-        shape,
-        tuple(strides),
-        (I.literal(0),) * len(shape),
-        shape,
-        (1,) * len(shape),
-        tuple(range(len(shape))),
-        (False,) * len(shape),
-        affine_partition=False,
-        root_offset=view.offset,
-        span_source=(
-          view.region.span_source
-          if view.region is not None and view.region.span_source is not None
-          else replace(view, region=None)
-        ),
-      )
-      return I.View(view.storage, view.dtype, shape, tuple(strides), view.offset, view.writable, view.owned, region)
+      return reindex_bounded_view(view, shape, tuple(strides))
     if operation == "load":
       view = args[0]
       if not isinstance(view, I.View):
         self.error(node, "T.load expects a tensor/tile region")
-      dtype = dtype_name(kwargs.get("dtype", args[1] if len(args) > 1 else view.dtype))
+      dtype = DT.DType(kwargs.get("dtype", args[1] if len(args) > 1 else view.dtype))
+      vector = kwargs.get("vector")
+      if vector is not None:
+        if not isinstance(vector, Vector) or len(view.shape) != 1:
+          self.error(node, "vector loads require a Vector descriptor and a one-dimensional region")
+        dtype = vector.dtype
+      hints = access_hints(self, view.dtype, dtype, kwargs, node)
+      policy = numeric_conversion(self, view.dtype, dtype, kwargs, node) if "overflow" in kwargs else None
       if view.storage in self.promoted:
         original, value = self.promoted[view.storage]
         if (
           "mask" not in kwargs
+          and vector is None
+          and hints is None
+          and policy is None
           and I.same_expr(view.offset, original.offset)
           and len(view.shape) == len(original.shape)
           and all(I.same_expr(a, b) for a, b in zip(view.shape, original.shape))
@@ -725,18 +726,16 @@ class Frontend(
           return value
         self.materialize(view.storage)
       shape = view.shape
-      vector = kwargs.get("vector")
       if vector is not None:
-        if not isinstance(vector, Vector) or len(shape) != 1:
-          self.error(node, "vector loads require a Vector descriptor and a one-dimensional region")
-        dtype = dtype_name(vector.dtype)
         requested = (
           I.literal(vector.N)
           if vector.N is not None
-          else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype, vector.pow))
+          else I.Expr(I.ScalarType(DT.int64), "lanes", data=(dtype, vector.pow))
         )
         shape = (I.binary("min", shape[0], requested),)
         view = I.View(view.storage, view.dtype, shape, view.strides, view.offset, view.writable, view.owned)
+      if hints is not None:
+        view = replace(view, memory_hints=hints)
       typ = (
         I.VectorType(dtype, shape, tag=I.VectorTag(vector.N, vector.pow, basis_dtype=dtype))
         if vector is not None
@@ -747,7 +746,7 @@ class Frontend(
       memory_args = ()
       if "mask" in kwargs:
         mask = self.value(kwargs["mask"], node)
-        if not (mask.type.dtype == "bool" or isinstance(mask.type, I.TileType) and mask.type.mask):
+        if not (mask.type.dtype == DT.bool_ or isinstance(mask.type, I.TileType) and mask.type.mask):
           self.error(node, "memory mask must be a predicate")
         if isinstance(mask.type, I.TileType):
           if len(mask.type.shape) > len(shape):
@@ -764,6 +763,11 @@ class Frontend(
         )
       elif "other" in kwargs:
         self.error(node, "load other requires a mask")
+      if policy is not None:
+        raw_type = I.shaped_type(view.dtype, shape, typ) if shape else I.ScalarType(view.dtype)
+        raw_args = (mask, I.literal(0, view.dtype)) if memory_args else ()
+        converted = I.Expr(typ, "convert_policy", (I.Expr(raw_type, "load", raw_args, view),), policy)
+        return I.Expr(typ, "where", (mask, converted, memory_args[1])) if memory_args else converted
       return I.Expr(typ, "load", memory_args, view)
     if operation in {"alloc", "zeros", "full"}:
       if operation == "alloc":
@@ -797,8 +801,19 @@ class Frontend(
       if not destination.writable:
         self.error(node, f"tensor {destination.storage!r} is input-only; annotate access='output' or 'inout'")
       value = self.freeze_tile(self.value(value, node))
+      hints = access_hints(self, value.type.dtype, destination.dtype, kwargs, node)
+      policy = (
+        numeric_conversion(self, value.type.dtype, destination.dtype, kwargs, node)
+        if {"overflow", "preserve_subnormals"} & kwargs.keys() else None
+      )
+      if hints is not None:
+        destination = replace(destination, memory_hints=hints)
+      if policy is not None:
+        if hints is not None and hints.split:
+          self.error(node, "split packing cannot be combined with explicit store conversion policy")
+        value = apply_conversion(value, destination.dtype, policy)
       mask = self.freeze_tile(self.value(kwargs["mask"], node)) if "mask" in kwargs else None
-      if mask is not None and not (mask.type.dtype == "bool" or isinstance(mask.type, I.TileType) and mask.type.mask):
+      if mask is not None and not (mask.type.dtype == DT.bool_ or isinstance(mask.type, I.TileType) and mask.type.mask):
         self.error(node, "memory mask must be a predicate")
       previous = self.promoted.get(destination.storage)
       same_forwarded_view = previous is None or (
@@ -809,6 +824,7 @@ class Frontend(
       )
       if (
         destination.owned
+        and hints is None
         # Replacing a forwarded whole buffer with a partial view would drop
         # its still-live padding/other elements. Materialize that old view
         # before the partial store, even when both views start at offset zero.
@@ -836,6 +852,7 @@ class Frontend(
       if len(args) != 1:
         self.error(node, f"T.{operation} expects one computation value")
       value = self.value(args[0], node)
+      value = self.masked_reduction_input(value, kwargs.get("mask"), self.operations.get(operation).reduction, node)
       unroll = self.unroll_count(kwargs.get("unroll", I.literal(2)), node)
       if not isinstance(value.type, I.TileType):
         return value
@@ -861,7 +878,10 @@ class Frontend(
       if operation == "ceildiv":
         return I.Expr(a.type, "ceildiv", (a, b))
       return I.binary(operation, a, b)
-    if self.operations.has(operation, Trait.UNARY_MATH):
+    definition = self.operations.get(operation)
+    if definition.pointwise is not None:
+      return lower_pointwise(self, definition, args, kwargs, node)
+    if definition.traits & Trait.UNARY_MATH:
       if len(args) != self.operations.get(operation).arity:
         self.error(node, f"T.{operation} expects one operand")
       value = self.value(args[0], node)
@@ -870,31 +890,7 @@ class Frontend(
         self.error(node, "accuracy must be strict, fast or estimate")
       return I.Expr(value.type, operation, (value,), accuracy)
     if operation == "widening_dot":
-      if len(args) != 2:
-        self.error(node, "T.widening_dot expects two rank-one computation values")
-      a, b = (self.value(v, node) for v in args)
-      if any(not isinstance(v.type, I.TileType) or len(v.type.shape) != 1 for v in (a, b)):
-        self.error(node, "T.widening_dot expects two rank-one computation values")
-      extent = a.type.shape[0]
-      from ..analysis.affine import canonical_integer
-
-      if not I.same_expr(canonical_integer(extent), canonical_integer(b.type.shape[0])):
-        if I.constant(extent) is not None and I.constant(b.type.shape[0]) is not None:
-          self.error(node, "T.widening_dot inputs must have equal logical lengths")
-        # Validation must execute even when the result is empty. A check
-        # embedded only in its extent can disappear with the consumer loop.
-        self.block.statements.append(
-          I.Assert(I.binary("eq", extent, b.type.shape[0]), "widening_dot input length mismatch")
-        )
-      dtype = dtype_name(kwargs.get("dtype", "float32"))
-      if a.type.dtype == b.type.dtype == "bfloat16" and dtype == "float32":
-        group = 2
-      elif a.type.dtype in {"int8", "uint8"} and b.type.dtype in {"int8", "uint8"} and dtype in {"int32", "uint32"}:
-        group = 4
-      else:
-        self.error(node, "T.widening_dot supports BF16 x BF16 -> FP32 and signed/unsigned byte -> I32/U32")
-      extent = I.binary("ceildiv", extent, I.literal(group))
-      return I.Expr(I.TileType(dtype, (extent,)), "widening_dot", (a, b), group)
+      return widening_dot(self, args, kwargs, node)
     if operation == "fma":
       a, b, c = (self.value(v, node) for v in args)
       shaped = any(isinstance(value.type, I.TileType) for value in (a, b, c))
@@ -913,11 +909,11 @@ class Frontend(
       return (
         I.literal(vector.N)
         if vector.N is not None
-        else I.Expr(I.ScalarType("int64"), "lanes", data=(dtype_name(vector.dtype), vector.pow))
+        else I.Expr(I.ScalarType(DT.int64), "lanes", data=(vector.dtype, vector.pow))
       )
     if operation == "arange":
       start, stop = (I.literal(0), args[0]) if len(args) == 1 else args[:2]
-      return I.Expr(I.TileType("int64", (I.binary("sub", stop, start),)), "arange", (start,))
+      return I.Expr(I.TileType(DT.int64, (I.binary("sub", stop, start),)), "arange", (start,))
     if operation == "static_assert":
       value = self.value(args[0], node)
       if value.op != "literal" or not value.data:
@@ -951,20 +947,11 @@ class Frontend(
       self.error(node, "dot/pack inputs must be rank-two views or tile expressions")
     return value
 
-  def write_tile(self, output, value):
-    if output.owned and not self.control_depth and I.constant(output.offset) == 0:
-      rounded = I.Expr(I.TileType(output.dtype, output.shape), "cast", (value,))
-      self.promoted[output.storage] = (output, rounded)
-      self.block.statements.append(I.BindTile(rounded))
-    else:
-      self.materialize(output.storage)
-      self.block.statements.append(I.Store(output, value))
-
   def select(self, condition, a, b):
     if isinstance(condition.type, I.TileType) and not condition.type.mask:
       condition = I.binary("ne", condition, I.literal(0))
-    elif isinstance(condition.type, I.ScalarType) and condition.type.dtype != "bool":
-      condition = I.Expr(I.ScalarType("bool"), "cast", (condition,))
+    elif isinstance(condition.type, I.ScalarType) and condition.type.dtype != DT.bool_:
+      condition = I.Expr(I.ScalarType(DT.bool_), "cast", (condition,))
     shaped = any(isinstance(value.type, I.TileType) for value in (condition, a, b))
     dtype = floating_dtype((a, b), shaped=shaped)
     if dtype is not None:
@@ -1026,11 +1013,15 @@ class Frontend(
         # promotes an assigned constant to a runtime slot before entering it.
         self.env[target.id] = value
         return
-      # Scalars assigned in control flow are loop-carried C++ locals.
+      # Expanded straight-line updates can retain their definition at each
+      # use. Locals carried by structured control still use the shared slot.
       if isinstance(existing, I.Expr) and existing.op == "local":
         if existing.type.dtype != value.type.dtype:
           self.error(node, "loop-carried scalar dtype changes; use an explicit cast")
-        name, declare = existing.data, False
+        if self.block is self.static_loop_body and target.id not in self.mutable_names:
+          name, declare = self.unique(target.id), True
+        else:
+          name, declare = existing.data, False
       else:
         name, declare = self.unique(target.id), True
       self.block.statements.append(I.Assign(name, value, declare))
@@ -1079,6 +1070,8 @@ class Frontend(
         return memo[identity]
       arguments = tuple(freeze(a) for a in expr.args)
       data = expr.data
+      if expr.op == "packed_load" and arguments and arguments[0].data is not data.view:
+        data = replace(data, view=arguments[0].data)
       if self.operations.has(expr, Trait.MEMORY_READ):
         view = expr.data
         shape, strides, offset = (
@@ -1221,10 +1214,10 @@ class Frontend(
         names, extents = [], []
         for target, value in zip(targets, values):
           stop = self.value(value, node)
-          if not isinstance(stop.type, I.ScalarType) or "int" not in stop.type.dtype:
+          if not isinstance(stop.type, I.ScalarType) or not stop.type.dtype.is_integer:
             self.error(node, "grid bounds must be scalar integers")
           name = self.unique(target.id)
-          self.env[target.id] = I.Expr(I.ScalarType("int64"), "local", data=name)
+          self.env[target.id] = I.Expr(I.ScalarType(DT.int64), "local", data=name)
           names.append(name)
           extents.append(stop)
 
@@ -1238,7 +1231,7 @@ class Frontend(
       if not isinstance(node.target, ast.Name):
         self.error(node, "loop target must be a scalar name")
       values = [self.value(v, node) for v in values]
-      if any(not isinstance(v.type, I.ScalarType) or "int" not in v.type.dtype for v in values):
+      if any(not isinstance(v.type, I.ScalarType) or not v.type.dtype.is_integer for v in values):
         self.error(node, "loop bounds must be scalar integers")
       if not 1 <= len(values) <= 3:
         self.error(node, "range expects one to three arguments")
@@ -1256,16 +1249,20 @@ class Frontend(
           self.error(node, "unroll bounds must be compile-time constants")
         if len(range(start.data, stop.data, step.data)) > 1024:
           self.error(node, "unroll exceeds the 1024-iteration code-size budget")
+        outer_body, self.static_loop_body = self.static_loop_body, self.block
         self.loop_depth += 1
-        for value in range(start.data, stop.data, step.data):
-          self.env[node.target.id] = I.literal(value)
-          self.statements(node.body)
-        self.loop_depth -= 1
+        try:
+          for value in range(start.data, stop.data, step.data):
+            self.env[node.target.id] = I.literal(value)
+            self.statements(node.body)
+        finally:
+          self.loop_depth -= 1
+          self.static_loop_body = outer_body
       else:
         self.promote_control_state(node.body, node, ignore=(node.target.id,))
         name = self.unique(node.target.id)
         before = dict(self.env)
-        self.env[node.target.id] = I.Expr(I.ScalarType("int64"), "local", data=name)
+        self.env[node.target.id] = I.Expr(I.ScalarType(DT.int64), "local", data=name)
         self.loop_depth += 1
         body = self.nested(node.body)
         self.loop_depth -= 1
@@ -1275,6 +1272,9 @@ class Frontend(
           self.block.statements.append(
             I.PipelineFor(I.For(name, start, stop, step, body, unroll[2]), *unroll[:2], unroll[3])
           )
+        elif kind == "serial":
+          count, explicit = unroll
+          self.block.statements.append(I.For(name, start, stop, step, body, count, explicit_unroll=explicit))
         else:
           self.block.statements.append(I.For(name, start, stop, step, body, unroll))
     elif isinstance(node, ast.If):

@@ -30,8 +30,6 @@ def _worker(rank, directory):
     native = vd.backend()
     planner = for_backend(native)
     count = native.payload_page//4
-    publication = vd.load_communication()
-    qualifies_deferred = publication.qualifies_deferred
 
     def neg(shape):
       sample = torch.zeros(shape)
@@ -48,7 +46,6 @@ def _worker(rank, directory):
     for kind in ('all_gather','all_to_all','all_gather_into_tensor','all_to_all_single','all_gatherv'):
       gathered = kind.startswith('all_gather')
       split = kind == 'all_to_all_single'
-      publication.qualifies_deferred = (lambda handle: True) if split else qualifies_deferred
       def program():
         inp = torch.empty((count,) if gathered else (2,count))
         sender = torch.empty_like(inp)
@@ -84,7 +81,7 @@ def _worker(rank, directory):
       original = compile_graph()
       assert original.allocator_policy['shared_page_collectives'] == []
       if split:
-        assert 'vecops_comm::start_publication' in original.ir
+        assert [row[1] for row in original.native_graph_actions()] == ['comm.submit','comm.await']
       audit = [json.loads(line) for line in Path(f'{directory}/audit.{rank}.jsonl').read_text().splitlines()]
       row = audit[-1]
       assert row['case'] is not None, row
@@ -97,7 +94,7 @@ def _worker(rank, directory):
                                              'destination':[50,51,52]}
       shared = compile_graph()
       if split:
-        assert 'vecops_comm::start_publication' not in shared.ir
+        assert not shared.native_graph_actions()
       expected = torch.arange(10,12,dtype=torch.float32)[:,None].expand(2,count)
       choice, = shared.allocator_policy['shared_page_collectives']
       assert choice['route'] == ('source' if gathered else 'destination')

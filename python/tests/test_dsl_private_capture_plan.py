@@ -18,7 +18,7 @@ from vecops.language._compiler.passes.manager import PassContext
 
 
 def scalar(name, operation="local", dtype="int64"):
-  return I.Expr(I.ScalarType(dtype), operation, data=name)
+  return I.Expr(I.ScalarType(T.DType(dtype)), operation, data=name)
 
 
 def prepared(body, *, parameters=None, bindings=None):
@@ -69,16 +69,16 @@ def test_dominance_branch_scope_and_nested_call_are_lexical():
 
 def test_entry_metadata_symbols_and_pointer_values_do_not_copy_owners_or_state():
   n = scalar("N", "symbol")
-  a = I.View("A", "float32", (n,), (scalar("A.stride(0)", "raw"),), I.literal(0))
-  scratch = I.View("scratch", "float32", (n,), (I.literal(1),), I.literal(0), owned=True)
-  state = I.TileState("state", I.TileType("float32", (n,)))
-  load = I.Expr(I.TileType("float32", (n,)), "load", data=a)
+  a = I.View("A", T.float32, (n,), (scalar("A.stride(0)", "raw"),), I.literal(0))
+  scratch = I.View("scratch", T.float32, (n,), (I.literal(1),), I.literal(0), owned=True)
+  state = I.TileState("state", I.TileType(T.float32, (n,)))
+  load = I.Expr(I.TileType(T.float32, (n,)), "load", data=a)
   call = I.ExitRegion("exit", I.Block([
     I.Allocate(scratch), I.Store(scratch, load), I.UpdateState(state, load),
     I.Assert(scalar("mode", "raw"), "parameter"),
   ]), outlined=True)
   result = plan([I.DeclareState(state, load), call],
-                parameters={"A": T.Tensor((T.dynamic(),), dtype="float32"), "mode": int},
+                parameters={"A": T.Tensor((T.dynamic(),), dtype=T.float32), "mode": int},
                 bindings={"N": scalar("A.size(0)", "raw")})
   capture = result.private_captures[id(call)]
   assert capture.scalars == ("mode",)
@@ -91,9 +91,9 @@ def test_entry_metadata_symbols_and_pointer_values_do_not_copy_owners_or_state()
 def test_logical_subviews_capture_complete_physical_abi_root_metadata():
   # The logical vector has no raw size/stride expressions. An alias guard
   # still needs every dimension of its actual rank-two ABI root.
-  output = I.View("C", "float32", (I.literal(17),), (I.literal(1),), I.literal(0))
-  call = I.ExitRegion("exit", I.Block([I.Store(output, I.literal(1, "float32"))]), outlined=True)
-  result = plan([call], parameters={"C": T.Tensor((T.dynamic(), T.dynamic()), dtype="float32")})
+  output = I.View("C", T.float32, (I.literal(17),), (I.literal(1),), I.literal(0))
+  call = I.ExitRegion("exit", I.Block([I.Store(output, I.literal(1, T.float32))]), outlined=True)
+  result = plan([call], parameters={"C": T.Tensor((T.dynamic(), T.dynamic()), dtype=T.float32)})
   capture = result.private_captures[id(call)]
   assert capture.pointers == ("C",)
   assert capture.metadata == ("C.size(0)", "C.size(1)", "C.stride(0)", "C.stride(1)")
@@ -158,10 +158,10 @@ def test_completed_plan_verification_uses_its_frozen_operation_semantics():
   register_operation(OpDef(name, "memory", Trait.MEMORY_READ, effects="read"))
   try:
     environment = SimpleNamespace(operations=snapshot())
-    view = I.View("A", "float32", (I.literal(17),), (I.literal(1),), I.literal(0))
-    read = I.Expr(I.TileType("float32", view.shape), name, data=view)
+    view = I.View("A", T.float32, (I.literal(17),), (I.literal(1),), I.literal(0))
+    read = I.Expr(I.TileType(T.float32, view.shape), name, data=view)
     call = I.ExitRegion("exit", I.Block([I.Store(view, read)]), outlined=True)
-    ir = prepared([call], parameters={"A": T.Tensor((17,), dtype="float32")})
+    ir = prepared([call], parameters={"A": T.Tensor((17,), dtype=T.float32)})
     ir.vectors.manager = SimpleNamespace(options={"_compiler_environment": environment})
     result = plan_private_captures(ir, PassContext("cpu-memory", {"_compiler_environment": environment}))
     assert result.private_captures[id(call)].snapshot_reads == (read,)
@@ -191,8 +191,8 @@ def test_emitter_consumes_the_plan_and_keeps_writeback_slots_by_reference(snapsh
     return bias + 1
 
   @T.template
-  def kernel(A: T.Tensor((n,), dtype="float32", access="inout"),
-             C: T.Tensor((n,), dtype="float32", access="output"), *, bias: int):
+  def kernel(A: T.Tensor((n,), dtype=T.float32, access="inout"),
+             C: T.Tensor((n,), dtype=T.float32, access="output"), *, bias: int):
     before = T.load(A)
     result = helper(before, C, bias)
     T.store(A, before + result)
@@ -220,3 +220,20 @@ def test_emitter_consumes_the_plan_and_keeps_writeback_slots_by_reference(snapsh
   assert trace.index("cpu-plan-private-captures") > trace.index("cpu-plan-storage")
   assert trace.index("cpu-plan-private-captures") > trace.index("cpu-plan-pointwise-register-layout")
   assert trace.index("verify-cpu-plan") > trace.index("cpu-plan-private-captures")
+
+
+def test_grid_captures_immutable_abi_pointers_by_value():
+  @T.template
+  def kernel(A: T.Tensor((16, 16), dtype=T.float32),
+             Y: T.Tensor((16, 16), dtype=T.float32, access="output")):
+    for row in T.grid(16):
+      value = T.load(A[row, :])
+      T.store(Y[row, :], value + 1)
+
+  artifact = CPUBackend().lower(kernel.ir, (1,), target="AVX512")
+  plan, = artifact.backend_ir.private_captures.values()
+  assert plan.pointers == ("A", "Y")
+  assert not plan.snapshot_reads
+  for name in ("grid_lanes(", "grid_programs("):
+    line = next(line for line in artifact.source.splitlines() if "vecops::execution::" + name in line)
+    assert "[&," in line and "parameter_A_data" in line and "parameter_Y_data" in line

@@ -4,6 +4,7 @@
 
 import ast
 
+from ... import _dtype as DT
 from .. import ir as I
 
 
@@ -14,7 +15,7 @@ class CollectiveFrontend:
       if len(args) > 1 or args and "workers" in kwargs:
         self.error(node, "team accepts one workers argument")
       workers = self.value(kwargs.get("workers", args[0] if args else 0), node)
-      if not isinstance(workers.type, I.ScalarType) or "int" not in workers.type.dtype:
+      if not isinstance(workers.type, I.ScalarType) or not workers.type.dtype.is_integer:
         self.error(node, "team workers must be a scalar integer")
       return ("team-region", workers)
     if family == "team":
@@ -25,7 +26,7 @@ class CollectiveFrontend:
         if args or kwargs:
           self.error(node, "worker queries take no arguments")
         return I.Expr(
-          I.ScalarType("int64"), "raw", data=f"{name}.{'worker_id' if operation == 'worker_id' else 'worker_count'}()"
+          I.ScalarType(DT.int64), "raw", data=f"{name}.{'worker_id' if operation == 'worker_id' else 'worker_count'}()"
         )
       if self.control_depth != depth:
         self.error(node, "collectives must be at team top level; branch/loop uniformity is not proven")
@@ -40,7 +41,7 @@ class CollectiveFrontend:
       op = kwargs.get("op", "add")
       if (
         not isinstance(value.type, I.ScalarType)
-        or value.type.dtype not in {"float32", "float64", "int32", "int64", "uint32", "uint64"}
+        or value.type.dtype not in {DT.float32, DT.float64, DT.int32, DT.int64, DT.uint32, DT.uint64}
         or op not in {"add", "min", "max"}
       ):
         self.error(node, "unsupported team reduction type/operation")
@@ -52,7 +53,7 @@ class CollectiveFrontend:
       if len(args) != count or not isinstance(args[0], I.View) or args[0].shape or not args[0].writable:
         self.error(node, "atomics require a writable scalar view and scalar operands")
       view = args[0]
-      if view.dtype not in {"float32", "float64", "int32", "int64", "uint32", "uint64"}:
+      if view.dtype not in {DT.float32, DT.float64, DT.int32, DT.int64, DT.uint32, DT.uint64}:
         self.error(node, "atomics support 32/64-bit integers and floats")
       values = tuple(self.value(v, node) for v in args[1:])
       if any(not isinstance(v.type, I.ScalarType) for v in values):
@@ -86,7 +87,7 @@ class CollectiveFrontend:
     if outer is not None:
       if not isinstance(outer, ast.Name):
         self.error(node, "team binding must be one worker-id name")
-      self.env[outer.id] = I.Expr(I.ScalarType("int64"), "raw", data=f"{name}.worker_id()")
+      self.env[outer.id] = I.Expr(I.ScalarType(DT.int64), "raw", data=f"{name}.worker_id()")
     self.teams.append((name, self.control_depth + 1))
     try:
       body = self.nested(node.body)

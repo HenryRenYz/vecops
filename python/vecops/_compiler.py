@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import _C
 
-_BUILD_API_VERSION = 11
+_BUILD_API_VERSION = 12
 
 
 def require_native_build_api() -> None:
@@ -33,7 +33,6 @@ def require_native_build_api() -> None:
     "native_thread_pool_end_active",
     "cpu_thread_pool_capacity",
     "cpu_thread_limit",
-    "grid_workers_available",
     "memory_event_callback_address",
     "content_watch_epoch",
     "prepare_operator_plan",
@@ -312,6 +311,27 @@ class Compiler:
 
     return get_vector_state() == self._vector_state
 
+  def _kernel_target_options(self):
+    """Effective target, flags, and definitions for a generated translation unit."""
+    target, options, definitions = self.target, self.cflags, ()
+    state = self.vector_state
+    if target.lower() != "scalar" and state.sve_bytes is not None:
+      # Keep streaming and ordinary SVE sizeless when VL and SVL differ.
+      options = (*options, "-msve-vector-bits=scalable")
+      definitions = (f"VECOPS_KERNEL_SVE_BYTES={state.sve_bytes}",)
+      if state.sme_bytes is not None:
+        definitions += (
+          f"VECOPS_KERNEL_SME_BYTES={state.sme_bytes}",
+          f"VECOPS_TARGET_FIXED_STREAMING_SVE_BITS={state.sme_bytes * 8}",
+        )
+      if target in {"NativeFixedSVE", "NativeFixedStreamingSVE"}:
+        target = "Native"
+    return target, options, definitions
+
+  def _cmake_generator(self):
+    generator = self.generator or os.environ.get("CMAKE_GENERATOR")
+    return generator or ("Ninja" if shutil.which("ninja") else None)
+
   def _native_config(self) -> _C.KernelCompilerConfig:
     """Resolve and return the native build policy shared by all task kinds."""
     sdk_path, sdk_layout = _sdk()
@@ -322,13 +342,13 @@ class Compiler:
     toolchain.c_compiler = _tool(self.cc, "CC", ("clang", "gcc"))
     toolchain.cxx_compiler = _tool(self.cxx, "CXX", ("clang++", "g++"))
     toolchain.cmake_program = _tool(self.cmake, "CMAKE", ("cmake",))
-    selected_generator = self.generator or os.environ.get("CMAKE_GENERATOR")
-    if selected_generator is None and shutil.which("ninja"):
-      selected_generator = "Ninja"
-    toolchain.generator = selected_generator
+    toolchain.generator = self._cmake_generator()
     from ._build_session import build_parallelism, current_build_session
-    toolchain.parallel_jobs = build_parallelism(self.jobs or None)
     session = current_build_session()
+    # A compiler's setting is a maximum. A build session can grant a smaller
+    # pool when it first materializes an operator declared outside that session.
+    jobs = min(self.jobs, session.parallelism) if self.jobs and session else self.jobs
+    toolchain.parallel_jobs = build_parallelism(jobs or None)
     from ._build_session import compiler_launcher_environment
     scheduling = session.compiler_environment(self.environment) if session else compiler_launcher_environment(self.environment)
     toolchain.environment = {**self.environment, **scheduling}
@@ -347,26 +367,8 @@ class Compiler:
     config.sdk = sdk
     config.toolchain = toolchain
     config.work_directory = self.build_dir
-    config.target_arch = self.target
+    config.target_arch, config.compile_options, config.compile_definitions = self._kernel_target_options()
     config.include_directories = self.include_dirs
-    config.compile_options = self.cflags
-    state = self.vector_state
-    if self.target.lower() != "scalar" and state.sve_bytes is not None:
-      # Manual SM regions must remain sizeless when VL and SVL differ. Keep
-      # Vec representations single-register; loop bounds use domain-specific
-      # captured constants rather than a global fixed-SVE type assumption.
-      config.compile_options = (*self.cflags, "-msve-vector-bits=scalable")
-      definitions = [f"VECOPS_KERNEL_SVE_BYTES={state.sve_bytes}"]
-      if state.sme_bytes is not None:
-        definitions += [
-          f"VECOPS_KERNEL_SME_BYTES={state.sme_bytes}",
-          f"VECOPS_TARGET_FIXED_STREAMING_SVE_BITS={state.sme_bytes * 8}",
-        ]
-      config.compile_definitions = definitions
-      # The actual widths come from the Python caller, not the child CMake
-      # process (which may reset VL at exec) or the maximum supported width.
-      if self.target in {"NativeFixedSVE", "NativeFixedStreamingSVE"}:
-        config.target_arch = "Native"
     config.link_directories = self.library_dirs
     config.link_libraries = self.libraries
     config.link_options = self.ldflags

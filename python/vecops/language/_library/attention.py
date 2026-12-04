@@ -13,11 +13,6 @@ NEGATIVE_INFINITY = float("-inf")
 
 
 @T.func
-def _floating(dtype):
-  return dtype == "float16" or dtype == "bfloat16" or dtype == "float32" or dtype == "float64"
-
-
-@T.func
 def scaled_dot_product_attention(
   query,
   key,
@@ -32,7 +27,7 @@ def scaled_dot_product_attention(
   query_offset=0,
   key_offset=0,
   block_k=64,
-  acc_dtype="float32",
+  acc_dtype=T.float32,
   probability_dtype=None,
   accuracy="fast",
   implementation="auto",
@@ -50,12 +45,12 @@ def scaled_dot_product_attention(
   T.static_assert(len(value.shape) == 2)
   T.static_assert(len(output.shape) == 2)
   T.static_assert(block_k > 0)
-  T.static_assert(_floating(query.dtype))
-  T.static_assert(_floating(key.dtype))
-  T.static_assert(_floating(value.dtype))
-  T.static_assert(_floating(output.dtype))
-  acc_dtype = T.cast(0, acc_dtype).dtype
-  T.static_assert(acc_dtype == "float32" or acc_dtype == "float64")
+  T.static_assert(query.dtype.is_floating)
+  T.static_assert(key.dtype.is_floating)
+  T.static_assert(value.dtype.is_floating)
+  T.static_assert(output.dtype.is_floating)
+  acc_dtype = T.DType(acc_dtype)
+  T.static_assert(acc_dtype == T.float32 or acc_dtype == T.float64)
   assert query.shape[1] == key.shape[1]
   assert key.shape[0] == value.shape[0]
   assert output.shape[0] == query.shape[0] and output.shape[1] == value.shape[1]
@@ -73,8 +68,8 @@ def scaled_dot_product_attention(
     scale = T.rsqrt(T.cast(query.shape[1], acc_dtype))
   if probability_dtype is None:
     probability_dtype = value.dtype
-  probability_dtype = T.cast(0, probability_dtype).dtype
-  T.static_assert(_floating(probability_dtype))
+  probability_dtype = T.DType(probability_dtype)
+  T.static_assert(probability_dtype.is_floating)
   negative_infinity = T.cast(NEGATIVE_INFINITY, acc_dtype)
   maximum = T.full((query.shape[0],), negative_infinity, dtype=acc_dtype)
   denominator = T.zeros((query.shape[0],), dtype=acc_dtype)

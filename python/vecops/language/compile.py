@@ -10,16 +10,11 @@ compile.__module__ = __name__
 CompiledKernel.__module__ = __name__
 
 
-def compile_pending(*, parallelism: int | None = None) -> int:
-  """Build pending Torch template bridges together before model execution.
-
-  Template compilation declares bridges lazily. This hook materializes their
-  shared build graph; source-kernel specialization requests still use
-  :func:`vecops.compile_batch` or :func:`vecops.precompile`.
-  """
+def compile_pending() -> int:
+  """Register pending Torch operators, building their shared adapter on demand."""
   from .._schema_bridge import compile_pending_torch_bridges
 
-  return compile_pending_torch_bridges(parallelism=parallelism)
+  return compile_pending_torch_bridges()
 
 
 __all__ = ["CompiledKernel", "compile", "compile_pending"]

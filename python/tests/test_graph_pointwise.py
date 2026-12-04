@@ -357,12 +357,13 @@ def test_static_factories_keep_live_aliases_and_reuse_dead_storage():
     return result + b.sum()
   with torch.inference_mode():
     capture = GraphCapture('static-factory-liveness')
-    capture.capture_torch(function, torch.randn(4, 64))
+    shape = (4, 1024)
+    capture.capture_torch(function, torch.randn(shape))
     replay = capture.compile_torch(native_pointwise=True)
     assert replay.allocator_policy['static_factory_count'] == 2
-    assert replay.allocator_policy['static_scratch_arena_bytes'] < 4 * 4 * 64 * 4
+    assert replay.allocator_policy['static_scratch_arena_bytes'] < 4 * 4 * 1024 * 4
     for i in range(3):
-      x = torch.randn(4, 64) + i
+      x = torch.randn(shape) + i
       torch.testing.assert_close(replay(x), function(x))
 
 
@@ -623,7 +624,7 @@ def test_dead_pointwise_storage_can_be_donated_without_changing_inputs_or_roundi
   def function(x):
     return (((x + 1).relu() * 2).neg() + 3).sum(-1)
   with torch.inference_mode():
-    x = torch.randn(3, 17).to(dtype)
+    x = torch.randn(3, 4097).to(dtype)
     capture = GraphCapture('donation-chain')
     capture.capture_torch(function, x)
     original = capture._torch_execution_graph.to_dict()

@@ -17,18 +17,18 @@ from vecops.language._compiler.environment import freeze
 
 
 def local(name):
-  return I.Expr(I.ScalarType("int64"), "local", data=name)
+  return I.Expr(I.ScalarType(T.int64), "local", data=name)
 
 
 def example(*, offset=None, stride=None, repeated=False):
   i, off, step = local("i"), local("captured_offset"), local("captured_stride")
   zero, one = I.literal(0), I.literal(1)
   target_step = I.binary("add", i, one)
-  source = I.View("A", "float32", (I.literal(4),), (step,), off)
+  source = I.View("A", T.float32, (I.literal(4),), (step,), off)
   destination = replace(source, storage="C", offset=i, strides=(target_step,))
-  load = I.Expr(I.TileType("float32", source.shape), "load", data=source)
+  load = I.Expr(I.TileType(T.float32, source.shape), "load", data=source)
   value = I.Expr(load.type, "add", (load, load)) if repeated else load
-  mask = I.Expr(I.TileType("bool", source.shape), "gt", (load, I.literal(0.0))) if repeated else None
+  mask = I.Expr(I.TileType(T.bool_, source.shape), "gt", (load, I.literal(0.0))) if repeated else None
   store = I.Store(destination, value, mask)
   body = I.Block([
     I.Assign("captured_offset", offset if offset is not None else I.binary("add", i, zero)),
@@ -100,9 +100,9 @@ def test_writes_and_opaque_metadata_do_not_reinterpret_historical_captures(mutat
     body.statements[-1] = store
     offset = (offset[0], store.destination.offset)
   elif mutation == "opaque":
-    body.statements.insert(2, I.Assign("opaque", I.Expr(I.ScalarType("int64"), "raw", data="mutate()")))
+    body.statements.insert(2, I.Assign("opaque", I.Expr(I.ScalarType(T.int64), "raw", data="mutate()")))
   else:
-    store = replace(store, mask=I.Expr(I.TileType("bool", store.destination.shape), "unknown_effect"))
+    store = replace(store, mask=I.Expr(I.TileType(T.bool_, store.destination.shape), "unknown_effect"))
     body.statements[-1] = store
   e = emitter_for(kernel)
   with e.scalar_geometry(store):
@@ -112,16 +112,16 @@ def test_writes_and_opaque_metadata_do_not_reinterpret_historical_captures(mutat
 def unsafe_metadata():
   i = local("i")
   yield local("unknown")
-  yield I.Expr(I.ScalarType("int64"), "raw", data="unvalidated_metadata")
-  yield I.Expr(I.ScalarType("int64"), "unknown_effect", (i,))
-  yield I.Expr(I.ScalarType("int64"), "load", data=I.View("M", "int64", (), (), I.literal(0)))
+  yield I.Expr(I.ScalarType(T.int64), "raw", data="unvalidated_metadata")
+  yield I.Expr(I.ScalarType(T.int64), "unknown_effect", (i,))
+  yield I.Expr(I.ScalarType(T.int64), "load", data=I.View("M", T.int64, (), (), I.literal(0)))
   for op, divisor in [("floordiv", 0), ("mod", 0), ("floordiv", -1)]:
-    yield I.Expr(I.ScalarType("int64"), op, (i, I.literal(divisor)))
+    yield I.Expr(I.ScalarType(T.int64), op, (i, I.literal(divisor)))
   for dtype in ["uint64", "int32", "float32", "bool"]:
-    yield I.Expr(I.ScalarType(dtype), "literal", data=1)
-  overflow = I.Expr(I.ScalarType("int64"), "add", (I.literal((1 << 63) - 1), I.literal(1)))
+    yield I.Expr(I.ScalarType(T.DType(dtype)), "literal", data=1)
+  overflow = I.Expr(I.ScalarType(T.int64), "add", (I.literal((1 << 63) - 1), I.literal(1)))
   yield overflow
-  yield I.Expr(I.ScalarType("int64"), "sub", (overflow, I.literal(1)))
+  yield I.Expr(I.ScalarType(T.int64), "sub", (overflow, I.literal(1)))
 
 
 @pytest.mark.parametrize("unsafe", list(unsafe_metadata()))

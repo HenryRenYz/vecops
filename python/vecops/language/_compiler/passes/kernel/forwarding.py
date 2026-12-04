@@ -4,6 +4,7 @@
 
 from dataclasses import fields
 
+from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...ir.traversal import children
@@ -40,7 +41,7 @@ def forward_private_stores(ir, context):
 
   def collect(value, owner=None, field=None):
     nonlocal opaque
-    if value is None or type(value) in (bool, int, float, str, bytes):
+    if value is None or type(value) in (bool, int, float, str, bytes, DT.DType):
       return
     if type(value) in (tuple, list, dict):
       key = id(value), id(owner), field

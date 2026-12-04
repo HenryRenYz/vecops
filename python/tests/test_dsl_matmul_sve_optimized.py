@@ -34,17 +34,17 @@ def _fp16_template(*, shape=None, output="float32", transformed=False, epilogue=
 
   @T.template
   def kernel(
-    A: T.Tensor((M, K), (A0, A1), "float16"),
-    B: T.Tensor((K, N), (1, K), "float16"),
-    D: T.Tensor((M, N), (D0, D1), "float32"),
+    A: T.Tensor((M, K), (A0, A1), T.float16),
+    B: T.Tensor((K, N), (1, K), T.float16),
+    D: T.Tensor((M, N), (D0, D1), T.float32),
     C: T.Tensor((M, N), (C0, C1), output, access="output"),
-    Bias: T.Tensor((1, N), dtype="float32"),
+    Bias: T.Tensor((1, N), dtype=T.float32),
   ):
-    a = T.cast(T.load(A, dtype="float32") * 0.5 + 0.125, "float16") if transformed else T.load(A)
+    a = T.cast(T.load(A, dtype=T.float32) * 0.5 + 0.125, T.float16) if transformed else T.load(A)
     value = (
-      T.library.matmul((a, T.load(B)), C, acc=T.load(D), swap=False, BK=33, implementation="vector")
+      T.matmul(a, T.load(B), acc=T.load(D), BK=33, implementation="vector")
       if library
-      else T.dot((a, T.load(B)), C, acc=T.load(D), implementation="vector")
+      else T.dot(a, T.load(B), acc=T.load(D), implementation="vector")
     )
     if epilogue == "affine":
       T.store(C, T.cast((value + T.load(Bias)) * 0.5 + 0.125, output))
@@ -259,12 +259,12 @@ def _packed_window_template(panel, *, k_value=None):
 
   @T.template
   def packed_mmla_window(
-    A: T.Tensor((2, K), dtype="bfloat16"),
-    AP: T.Tensor((PSA,), dtype="bfloat16"),
-    BP: T.Tensor((PSB,), dtype="bfloat16"),
-    D: T.Tensor((2, 2), (D0, D1), "float32"),
-    C: T.Tensor((2, 2), (C0, C1), "float32", access="output"),
-    Bias: T.Tensor((1, 2), dtype="float32"),
+    A: T.Tensor((2, K), dtype=T.bfloat16),
+    AP: T.Tensor((PSA,), dtype=T.bfloat16),
+    BP: T.Tensor((PSB,), dtype=T.bfloat16),
+    D: T.Tensor((2, 2), (D0, D1), T.float32),
+    C: T.Tensor((2, 2), (C0, C1), T.float32, access="output"),
+    Bias: T.Tensor((1, 2), dtype=T.float32),
     OriginA: int,
     OriginB: int,
     OriginK: int,
@@ -272,9 +272,9 @@ def _packed_window_template(panel, *, k_value=None):
     assert OriginA >= 0 and OriginA + 2 <= panel
     assert OriginB >= 0 and OriginB + 2 <= panel
     assert OriginK >= 0 and OriginK % 2 == 0
-    a = T.packed(AP, (2, K), side="A", format="sme")
-    b = T.packed(BP, (K, 2), side="B", format="sme")
-    value = T.dot((a, b), C, acc=T.load(D))
+    a = T.packed_view(AP, (2, K), side="A", format="sme")
+    b = T.packed_view(BP, (K, 2), side="B", format="sme")
+    value = T.dot(a, b, acc=T.load(D))
     T.store(C, T.max(value + T.load(Bias), 0))
 
   return packed_mmla_window
@@ -296,7 +296,7 @@ def _packed_window_pass(panel):
   def window(ir, context):
     if ir.name != kernel_name:
       return T.passes.PassResult(ir, changed=False)
-    k_origin = I.Expr(I.ScalarType("int64"), "raw", data="OriginK")
+    k_origin = I.Expr(I.ScalarType(T.int64), "raw", data="OriginK")
 
     def rewrite(value):
       if value.op != "packed_load":
@@ -305,7 +305,7 @@ def _packed_window_pass(panel):
       k = value.type.shape[1 if packed.side == "A" else 0]
       full_k = I.binary("add", k, k_origin)
       spatial = I.literal(panel)
-      origin = I.Expr(I.ScalarType("int64"), "raw", data="OriginA" if packed.side == "A" else "OriginB")
+      origin = I.Expr(I.ScalarType(T.int64), "raw", data="OriginA" if packed.side == "A" else "OriginB")
       shape = (spatial, full_k) if packed.side == "A" else (full_k, spatial)
       origins = (origin, k_origin) if packed.side == "A" else (k_origin, origin)
       return replace(value, data=replace(packed, shape=shape, origins=origins))

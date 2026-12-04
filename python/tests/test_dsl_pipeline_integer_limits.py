@@ -41,15 +41,15 @@ def test_pipeline_generated_arithmetic_under_ubsan(sanitized_compiler, step, dis
   magnitude = abs(step)
 
   @T.template
-  def kernel(A: T.Tensor((1,), dtype="float32"),
-             C: T.Tensor((1,), dtype="float32", access="output"), lo: T.int64, hi: T.int64):
+  def kernel(A: T.Tensor((1,), dtype=T.float32),
+             C: T.Tensor((1,), dtype=T.float32, access="output"), lo: T.int64, hi: T.int64):
     for i in T.pipelined(lo, hi, step, distance=distance, buffering=buffering):
       if step > 0:
-        travelled = T.bitcast(i, "uint64") - T.bitcast(lo, "uint64")
+        travelled = T.bitcast(i, T.uint64) - T.bitcast(lo, T.uint64)
       else:
-        travelled = T.bitcast(lo, "uint64") - T.bitcast(i, "uint64")
-      ordinal = travelled // T.cast(magnitude, "uint64")
-      T.store(C[:], T.load(A[:]) + T.cast(ordinal, "float32"))
+        travelled = T.bitcast(lo, T.uint64) - T.bitcast(i, T.uint64)
+      ordinal = travelled // T.cast(magnitude, T.uint64)
+      T.store(C[:], T.load(A[:]) + T.cast(ordinal, T.float32))
 
   compiled = T.compile(kernel, compiler=sanitized_compiler)
   a, c = np.array([11], dtype=np.float32), np.array([-99], dtype=np.float32)

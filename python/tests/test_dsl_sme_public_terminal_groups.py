@@ -11,7 +11,6 @@ import vecops.language as T
 from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.hardware import preflight
-from vecops.language._compiler.dtypes import ELEMENT_BYTES
 from vecops.language._compiler.frontend.helpers import expand_helper
 from vecops.language._compiler.operations import snapshot
 from vecops.language._debug.interpreter import Interpreter
@@ -20,14 +19,14 @@ from vecops.language._library.packing import _pack_sme_view
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "int8", "uint8"])
 def test_public_terminal_group_preflight_preserves_correlated_bounds(dtype):
-  size = ELEMENT_BYTES[dtype]
+  size = T.DType(dtype).itemsize
   group, span, chunk = 4 // size, 32, 64 // size
   for m in (0, 2, 4, 33, 65):
     for k in (0, chunk - 1, chunk + 1, 2 * chunk - 1, 2 * chunk + 1):
       groups = (k + group - 1) // group
-      dense = I.View("input", dtype, tuple(map(I.literal, (m, k))), tuple(map(I.literal, (k, 1))), I.literal(0))
+      dense = I.View("input", T.DType(dtype), tuple(map(I.literal, (m, k))), tuple(map(I.literal, (k, 1))), I.literal(0))
       shape = ((m + span - 1) // span, groups, span * group)
-      panels = I.View("output", dtype, tuple(map(I.literal, shape)),
+      panels = I.View("output", T.DType(dtype), tuple(map(I.literal, shape)),
                       tuple(map(I.literal, (groups * span * group, span * group, 1))), I.literal(0))
       def rooted(view):
         rank = len(view.shape)
@@ -37,7 +36,7 @@ def test_public_terminal_group_preflight_preserves_correlated_bounds(dtype):
       _, body = expand_helper(_pack_sme_view, (dense, panels, "uint32", group), catalog=snapshot(), prefix="public_tail")
       reference = Interpreter(I.KernelIR(I.Block([]), {}, {}), {})
       scalar = reference.value
-      reference.value = lambda value, scalar=scalar: 64 // ELEMENT_BYTES[value.data] if isinstance(value, I.Expr) and value.op == "streaming_lanes" else scalar(value)
+      reference.value = lambda value, scalar=scalar: 64 // T.DType(value.data).itemsize if isinstance(value, I.Expr) and value.op == "streaming_lanes" else scalar(value)
       for statement in body:
         if isinstance(statement, I.Assign):
           reference.environment[statement.target] = reference.value(statement.value)

@@ -32,8 +32,8 @@ def make_template(T, recipe_function, shape, dtype, pipeline, *, recipe, streami
   def kernel(
     A: T.Tensor((m, k), dtype=dtype),
     B: T.Tensor((k, n), dtype=dtype),
-    D: T.Tensor((m, n), dtype="float32"),
-    C: T.Tensor((m, n), dtype="float32", access="output"),
+    D: T.Tensor((m, n), dtype=T.float32),
+    C: T.Tensor((m, n), dtype=T.float32, access="output"),
     repeat: int,
   ):
     for _ in T.serial(repeat, unroll=1):
@@ -47,7 +47,8 @@ def make_template(T, recipe_function, shape, dtype, pipeline, *, recipe, streami
         if recipe:
           value = recipe_function((a, b), acc=seed)
         else:
-          value = T.dot((a, b), C, acc=seed, acc_dtype="float32", implementation="vector")
+          value = T.dot(a, b, acc=seed, acc_dtype=T.float32, implementation="vector")
+          T.store(C, value)
         T.store(C, T.max(value * 0.5 + 1, 0))
 
   return kernel

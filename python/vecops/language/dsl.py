@@ -9,10 +9,13 @@ Source-backed templates remain declarations and never execute this vocabulary.
 from __future__ import annotations
 
 import functools
+import operator
 from dataclasses import dataclass
 
 from ._compiler.operations import Trait
 from ._compiler.operations import snapshot as operation_snapshot
+from ._compiler.operations.register_intrinsics import REGISTER_INTRINSICS
+from ._dtype import DType, DTYPE_CONSTANTS, float32
 
 
 @dataclass(frozen=True)
@@ -24,12 +27,14 @@ class Vector:
   merely because the C++ tag cannot represent them as one value.
   """
 
-  dtype: object = "float32"
+  dtype: DType = float32
   N: int | None = None
   pow: int = 0
 
   def __post_init__(self):
     from .expr import Const
+
+    object.__setattr__(self, "dtype", DType(self.dtype))
 
     if isinstance(self.N, Const):
       object.__setattr__(self, "N", self.N.value)
@@ -49,6 +54,29 @@ class Intrinsic:
 
   def __call__(self, *args, **kwargs):
     raise TypeError(f"T.{self.name} is only available inside a source-less T.template or T.func")
+
+
+class _CeilDiv(Intrinsic):
+  def __call__(self, a, b):
+    """Compute integer ceiling division when called from a host factory."""
+    return -(-operator.index(a) // operator.index(b))
+
+
+def register_elementwise(name, *, arity, cpo=None, domain="numeric", predicate=False, mask=False, cse=False, version="1"):
+  """Define a pure same-shape DSL call bound to a public vec C++ operation.
+
+  Call from host Python and capture the returned token in a kernel. The CPO
+  must be available from the vec headers on all targets used by that kernel,
+  operate independently on each lane, and accept padding lanes. Enable CSE
+  only when separate evaluations have no observable effects.
+  """
+  from ._compiler.backends.cpu.implementations import register_vec_intrinsic
+
+  if name in _OPERATIONS or name in _REGISTER_INTRINSICS:
+    raise ValueError(f"DSL operation {name!r} is already defined")
+  register_vec_intrinsic(name, cpo=name if cpo is None else cpo, arity=arity,
+                         domain=domain, predicate=predicate, mask=mask, cse=cse, version=version)
+  return Intrinsic(name)
 
 
 @dataclass(frozen=True)
@@ -138,9 +166,9 @@ _OPERATIONS = (
   "store",
   "copy",
   "dot",
+  "matmul",
   "pack",
-  "packed",
-  "_matmul",
+  "packed_view",
   "cache_bytes",
   "_packing_offset",
   "alloc",
@@ -150,18 +178,24 @@ _OPERATIONS = (
   "bitcast",
   "lower_half",
   "upper_half",
+  "even",
+  "odd",
   "concat",
+  "concat_even",
+  "concat_odd",
   "interleave",
+  "interleave_even",
+  "interleave_odd",
+  "set",
   "view_disjoint",
-  "dtype_name",
   "local_interleave_lower",
   "local_interleave_upper",
   "block_shuffle",
-  "itemsize",
   "static_log2",
   "where",
   "as_value",
   "as_vector",
+  "as_mask",
   "map_rows",
   "max",
   "min",
@@ -169,6 +203,14 @@ _OPERATIONS = (
   "widening_dot",
   "ceildiv",
   "arange",
+  "iota",
+  "mfill",
+  "mtrue",
+  "mfalse",
+  "mwhilelt",
+  "mwhilele",
+  "mwhilege",
+  "mwhilegt",
   "lanes",
   "static_assert",
   "compiler_fence",
@@ -205,5 +247,14 @@ _OPERATIONS = (
 _OPERATIONS += tuple(
   sorted(operation_snapshot().names(Trait.UNARY_MATH | Trait.SCALAR_REDUCTION | Trait.MASK_REDUCTION))
 )
+_OPERATIONS += tuple(
+  name for name, op in operation_snapshot().definitions.items() if op.pointwise is not None and name not in _OPERATIONS
+)
 globals().update({name: Intrinsic(name) for name in _OPERATIONS})
-__all__ = ["Vector", "ExecutionLayout", "Reducer", "reducer", "func", *_OPERATIONS]  # noqa: PLE0604 -- generated names are strings
+ceildiv = _CeilDiv("ceildiv")
+_REGISTER_INTRINSICS = tuple(name for name in REGISTER_INTRINSICS if "." not in name)
+globals().update({name: Intrinsic(name) for name in _REGISTER_INTRINSICS})
+__all__ = ["Vector", "ExecutionLayout", "Reducer", "reducer", "func", "register_elementwise", *_OPERATIONS, *_REGISTER_INTRINSICS]  # noqa: PLE0604
+
+globals().update(DTYPE_CONSTANTS)
+__all__.extend(DTYPE_CONSTANTS)

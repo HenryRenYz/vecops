@@ -28,9 +28,9 @@ def _template(*, shape=None, library=True, packing="auto", bm=None, bn=None, bk=
     Bias: T.Tensor((1, N), dtype=acc_dtype),
   ):
     product = (
-      T.library.matmul((T.load(A), T.load(B)), C, acc=T.load(D), packing=packing, swap=False, BM=bm, BN=bn, BK=bk)
+      T.matmul(T.load(A), T.load(B), acc=T.load(D), packing=packing, BM=bm, BN=bn, BK=bk)
       if library
-      else T.dot((T.load(A), T.load(B)), C, acc=T.load(D))
+      else T.dot(T.load(A), T.load(B), acc=T.load(D))
     )
     T.store(C, T.max((product + T.load(Bias)) * 0.5 + 0.125, 0))
 
