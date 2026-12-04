@@ -159,13 +159,13 @@ class Replay:
         self.adapter = distributed
         self.group = dist.distributed_c10d._get_default_group()
         if frontend == 'af3':
-            from alphafold3.torch import graph_collectives
+            from alphafold3.torch import dist as af3_dist
 
-            self.launch = graph_collectives.launch
-            native_operators = graph_collectives.native_operators
+            self.launch = af3_dist._graph_launch
+            native_operators = af3_dist.native_operators
         else:
-            self.launch = distributed.launch
-            native_operators = distributed.native_operators
+            self.launch = partial(distributed.launch, group=self.group)
+            native_operators = partial(distributed.native_operators, self.group)
         self.source, self.target, self.outputs, self.expected = operands(
             case, self.rank, self.world, partner=partner)
         self.gather_dim = case.get('gather_dim')
@@ -211,7 +211,7 @@ class Replay:
 
             def function(inp, out, *compute):
                 work = self.launch(self.kind, self.output_views(inp, out), [inp], output=out,
-                                   group=self.group, input_splits=self.splits,
+                                   input_splits=self.splits,
                                    output_splits=self.splits, async_op=True)
                 if compute:
                     torch.mm(compute[0], compute[1], out=compute[2])
@@ -220,7 +220,7 @@ class Replay:
 
             capture = GraphCapture('AF3-comm/' + case['id'])
             capture.capture_torch(function, self.source[0], self.target[0], *self.compute)
-            self.graph = capture.compile_torch(native_operators=native_operators(self.group),
+            self.graph = capture.compile_torch(native_operators=native_operators(),
                                                 borrow_outputs=True)
 
     def output_views(self, inp, out):
@@ -289,7 +289,7 @@ class Replay:
         inp, = self.target if self.op == 'sum' else self.source
         out, = self.target
         return self.launch(self.kind, self.output_views(inp, out), [inp], output=out,
-                           group=self.group, input_splits=self.splits,
+                           input_splits=self.splits,
                            output_splits=self.splits, async_op=True)
 
     def payload_codes(self, tensor):

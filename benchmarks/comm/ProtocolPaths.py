@@ -122,8 +122,8 @@ def measure_protocol(rank, cpus, args):
             finally:
                 exchange.close()
         else:
-            # Small mailbox traffic and the 740aa triangle payload bracket the
-            # fixed SHM edge. Each leader sees the matching tag in both directions.
+            # Compare ordinary eager staging with fixed SHM edges. Each rank
+            # receives the matching tag in the opposite direction.
             count = args.peer_bytes // 2
             source = torch.full((count,), rank + 1., dtype=torch.bfloat16)
             destination = torch.empty_like(source)
@@ -132,14 +132,14 @@ def measure_protocol(rank, cpus, args):
             def send_recv(src, dst):
                 incoming = dist.irecv(dst, peer, tag=tag)
                 outgoing = dist.isend(src, peer, tag=tag)
-                incoming.wait()
                 outgoing.wait()
+                incoming.wait()
 
-            if args.protocol == 'mailbox':
-                measure('p2p-mailbox', lambda: send_recv(source, destination),
+            if args.protocol == 'eager':
+                measure('p2p-eager-default-policy', lambda: send_recv(source, destination),
                         result=destination, expected=peer+1)
                 distributed.prepare_point_to_point(args.peer_bytes, 1)
-                measure('p2p-fixed-slots', lambda: send_recv(source, destination),
+                measure('p2p-eager-prepared-arena', lambda: send_recv(source, destination),
                         result=destination, expected=peer+1)
             else:
                 edges = [(0, 1, tag, args.peer_bytes, source.dtype), (1, 0, tag, args.peer_bytes, source.dtype)]
@@ -174,7 +174,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--cpus', action='append', required=True)
     parser.add_argument('--protocol', action='append',
-                        choices=('collective', 'mailbox', 'bound-edge', 'graph-edge',
+                        choices=('collective', 'eager', 'bound-edge', 'graph-edge',
                                  'packed-source', 'packed-destination'), required=True)
     parser.add_argument('--peer-bytes', type=int, default=64)
     parser.add_argument('--rounds', type=int, default=180)

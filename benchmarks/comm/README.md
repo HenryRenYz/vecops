@@ -3,6 +3,9 @@
 
 # Resident barriers and coherent CPU shared memory
 
+For a shared case catalog, eager and graph replay, reference adapters, and
+offline latency bounds, see the [general communication benchmark](commbench/README.md).
+
 Configure vecops with `-DVECOPS_BUILD_BENCHMARKS=ON`, then build
 `VecopsResidentBarrierBench` and `VecopsPackedAllToAllBench`.
 The first benchmark runs a prepared Native resident team, or a Torch
@@ -111,7 +114,7 @@ edge.
 
 ### Individual SHM protocols
 
-`ProtocolPaths.py` checks the eager and resident collective, mailbox,
+`ProtocolPaths.py` checks the eager and resident collective, tagged eager,
 bound P2P, graph-bound P2P, and packed PageExchange paths independently.
 For each reference and candidate launch, use identical CPU sets and message
 sizes. Repeat with reversed launch order.
@@ -122,8 +125,9 @@ PYTHONPATH="$package" python benchmarks/comm/ProtocolPaths.py "$output" \
   --peer-bytes 1179648 --rounds 300 --warmup 55
 ```
 
-The alternative `--protocol` values are `collective`, `mailbox`,
-`bound-edge`, `packed-source`, and `packed-destination`. The runner checks
+The alternative `--protocol` values are `collective`, `eager`,
+`bound-edge`, `packed-source`, and `packed-destination`. The eager arm
+measures the default staging policy and an explicit pre-mapped arena. The runner checks
 the payload after timing and records each rank's timestamps and copy counters.
 Repeat `--protocol` to run several paths in one launch. Each path uses a new
 process group.
