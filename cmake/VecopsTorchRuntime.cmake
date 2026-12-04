@@ -75,6 +75,9 @@ target_compile_options(vecops_torch_replay PRIVATE
 if(TARGET vecops::memory)
     _vecops_torch_module(vecops_torch_allocator _allocator
         "${VECOPS_SOURCE_DIR}/python/vecops/memory/TorchAllocator.cpp")
+    # MemoryArena crosses the _C/allocator binding boundary. Both modules must
+    # see the SDK's pybind11 headers before the headers bundled with Torch.
+    target_include_directories(vecops_torch_allocator SYSTEM BEFORE PRIVATE "${pybind11_INCLUDE_DIR}")
     target_link_libraries(vecops_torch_allocator PRIVATE vecops::memory pybind11::module)
 endif()
 
