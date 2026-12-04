@@ -8,8 +8,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <charconv>
 #include <cerrno>
+#include <bit>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -17,21 +21,28 @@
 #include <stdexcept>
 #include <system_error>
 #include <sstream>
+#include <tuple>
 
 #if defined(__linux__)
 #  include <fcntl.h>
+#  include <linux/magic.h>
 #  include <linux/memfd.h>
 #  include <linux/mempolicy.h>
+#  include <sys/file.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <sys/syscall.h>
 #  include <sys/sysmacros.h>
+#  include <sys/vfs.h>
 #  include <unistd.h>
 #endif
 
 namespace vecops::memory::model {
 namespace {
 using U = std::uint64_t;
+struct PageClassUnavailable : std::system_error {
+  using std::system_error::system_error;
+};
 void require(bool ok, const char* message) {
   if (!ok)
     throw std::invalid_argument(message);
@@ -65,6 +76,8 @@ auto checked(F&& fn) -> Result<decltype(fn())> {
       return {};
     } else
       return {fn()};
+  } catch (const PageClassUnavailable& e) {
+    return {Error{"page_class_unavailable", e.what()}};
   } catch (const std::system_error& e) {
     return {Error{"os_error", e.what()}};
   } catch (const std::invalid_argument& e) {
@@ -213,42 +226,319 @@ std::vector<U> anonymous_page_sizes(void* address, U bytes) {
 }
 struct Descriptor {
   int fd = -1;
-  std::string unlink_name;
+  int imported_lease = -1;
+  int imported_capacity_witness = -1;
+  int capacity_witness = -1; // Borrowed from lifetime.
   pid_t creator_pid = ::getpid();
-  std::mutex publication_mutex;
-  bool withdrawn = false;
   std::shared_ptr<void> lifetime;
   ~Descriptor() {
     if (fd >= 0)
       ::close(fd);
-    // A forked child's local teardown closes its inherited fd, but the parent
-    // still owns publication of this backing to later importers.
-    if (!unlink_name.empty() && creator_pid == ::getpid())
-      ::shm_unlink(unlink_name.c_str());
+    if (imported_capacity_witness >= 0)
+      ::close(imported_capacity_witness);
+    if (imported_lease >= 0)
+      ::close(imported_lease);
+  }
+};
+int open_memory_file(U huge_page) {
+  unsigned flags = MFD_CLOEXEC;
+  if (huge_page)
+    flags |= MFD_HUGETLB | (static_cast<unsigned>(std::countr_zero(huge_page)) << MFD_HUGE_SHIFT);
+  return static_cast<int>(::syscall(SYS_memfd_create, "vecops-pool", flags));
+}
+
+struct PublicationRecord {
+  U pid, fd, offset, bytes, physical_page, capacity_witness;
+  std::array<char, 36> nonce;
+};
+
+struct PublicationAddress {
+  U pid, fd;
+  std::string_view nonce;
+};
+PublicationAddress publication_address(std::string_view name) {
+  constexpr std::string_view prefix = "/vecops-";
+  require(name.starts_with(prefix), "invalid backing publication token");
+  name.remove_prefix(prefix.size());
+  const auto decimal = [&] {
+    const auto delimiter = name.find('-');
+    require(delimiter != std::string_view::npos && delimiter > 0, "invalid publication descriptor");
+    U result = 0;
+    auto stop = name.data() + delimiter;
+    const auto parsed = std::from_chars(name.data(), stop, result);
+    require(parsed.ec == std::errc{} && parsed.ptr == stop, "invalid publication descriptor");
+    name.remove_prefix(delimiter + 1);
+    return result;
+  };
+  const U pid = decimal(), fd = decimal();
+  require(pid && pid <= std::numeric_limits<pid_t>::max() && fd <= std::numeric_limits<int>::max() && name.size() == 36,
+          "invalid backing publication token");
+  return {pid, fd, name};
+}
+
+// The independent control inode owns a kernel lease, so importing and
+// withdrawing a name cannot race with reclaiming the referenced range.
+struct Publication {
+  std::shared_ptr<Descriptor> control = std::make_shared<Descriptor>();
+  std::shared_ptr<Descriptor> data;
+  std::shared_ptr<void> parent, range;
+  std::string name;
+  std::unique_ptr<Publication> next;
+  bool withdrawn = false;
+
+  void withdraw() {
+    if (withdrawn)
+      return;
+    const U revoked = 0;
+    ssize_t written;
+    do {
+      written = ::pwrite(control->fd, &revoked, sizeof(revoked), 0);
+    } while (written < 0 && errno == EINTR);
+    os_require(written == sizeof(revoked), "revoke shared backing publication");
+    withdrawn = true;
+  }
+
+  bool quiescent() const {
+    return withdrawn && ::flock(control->fd, LOCK_EX | LOCK_NB) == 0;
+  }
+};
+
+// Only cross-rank aliases that outlive the publisher enter this queue.
+// Destructors do not wait for another rank while holding runtime locks.
+class PublicationRetirements {
+public:
+  void defer(std::unique_ptr<Publication> entry) {
+    std::lock_guard lock(mutex_);
+    entry->next = std::move(pending_);
+    pending_ = std::move(entry);
+    nonempty_.store(true, std::memory_order_release);
+  }
+
+  void poll() {
+    if (!nonempty_.load(std::memory_order_acquire))
+      return;
+    std::unique_ptr<Publication> complete;
+    {
+      std::lock_guard lock(mutex_);
+      auto* current = &pending_;
+      while (*current) {
+        auto& entry = **current;
+        // A child cannot complete or unlock a publisher's retirement.
+        if (entry.control->creator_pid == ::getpid() && entry.quiescent()) {
+          auto ready = std::move(*current);
+          *current = std::move(ready->next);
+          ready->next = std::move(complete);
+          complete = std::move(ready);
+        } else {
+          current = &entry.next;
+        }
+      }
+      nonempty_.store(bool(pending_), std::memory_order_release);
+    }
+    while (complete) {
+      auto next = std::move(complete->next);
+      complete = std::move(next);
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::unique_ptr<Publication> pending_;
+  std::atomic<bool> nonempty_{false};
+};
+PublicationRetirements& publication_retirements() {
+  // Root charges must not be released by static teardown while a peer has a
+  // lease. The kernel closes this process's descriptors at process exit.
+  struct ProcessQueue {
+    pid_t pid = ::getpid();
+    PublicationRetirements queue;
+  };
+  static std::atomic<ProcessQueue*> active{nullptr};
+  auto* current = active.load(std::memory_order_acquire);
+  if (!current || current->pid != ::getpid()) {
+    auto candidate = std::make_unique<ProcessQueue>();
+    while (!current || current->pid != candidate->pid) {
+      if (active.compare_exchange_weak(current, candidate.get(), std::memory_order_acq_rel))
+        return candidate.release()->queue;
+    }
+  }
+  return current->queue;
+}
+// One sparse file per compatible private bank. An extent can be returned while
+// other allocations of the same inode remain mapped at higher offsets.
+class SparseFile {
+public:
+  explicit SparseFile(U huge_page) : descriptor(std::make_shared<Descriptor>()) {
+    descriptor->fd = open_memory_file(huge_page);
+    os_require(descriptor->fd >= 0, "create private page bank");
+    identity = inode_identity(descriptor->fd);
+  }
+
+  struct Span {
+    U offset = 0;
+    U bytes = 0;
+    U owner = 0;
+  };
+  Span acquire(U bytes, const std::shared_ptr<void>& lifetime) {
+    require(descriptor->creator_pid == ::getpid(), "private page bank cannot be inherited across fork");
+    const std::lock_guard lock(mutex_);
+    require(next_ != std::numeric_limits<U>::max(), "private backing generation exhausted");
+    const U owner = next_++;
+    for (auto it = extents_.begin(); it != extents_.end(); ++it) {
+      auto& extent = it->second;
+      if (extent.owner || extent.bytes < bytes)
+        continue;
+      if (extent.bytes > bytes)
+        extents_.emplace(it->first + bytes, Extent{extent.bytes - bytes, 0, {}});
+      extent = {bytes, owner, lifetime};
+      return {it->first, bytes, owner};
+    }
+
+    const auto offset = size_;
+    const auto next = end(offset, bytes);
+    require(next <= static_cast<U>(std::numeric_limits<off_t>::max()), "page bank exceeds off_t range");
+    auto it = extents_.emplace(offset, Extent{bytes, owner, lifetime}).first;
+    if (::ftruncate(descriptor->fd, static_cast<off_t>(next)) != 0) {
+      const auto error = errno;
+      extents_.erase(it);
+      throw std::system_error(error, std::generic_category(), "grow private page bank");
+    }
+    size_ = next;
+    return {offset, bytes, owner};
+  }
+
+  void discard(const Span& root, U offset, U bytes) {
+    std::shared_ptr<void> retired;
+    {
+      const std::lock_guard lock(mutex_);
+      auto after = extents_.upper_bound(offset);
+      require(after != extents_.begin(), "idle range has no associated file extent");
+      auto it = std::prev(after);
+      const U stop = end(offset, bytes), limit = end(it->first, it->second.bytes);
+      require(it->second.owner == root.owner && stop <= limit, "idle discard crosses backing ownership");
+      std::map<U, Extent> additions;
+      if (offset != it->first)
+        additions.emplace(offset, Extent{bytes, 0, {}});
+      if (stop != limit)
+        additions.emplace(stop, Extent{limit - stop, root.owner, it->second.lifetime});
+      os_require(punch(descriptor->fd, offset, bytes), "discard idle private file pages");
+      if (offset != it->first) {
+        it->second.bytes = offset - it->first;
+      } else {
+        retired = std::move(it->second.lifetime);
+        it->second = {bytes, 0, {}};
+      }
+      extents_.merge(additions);
+      coalesce(extents_.find(offset));
+    }
+  }
+
+  void release(const Span& root) noexcept {
+    if (descriptor->creator_pid != ::getpid())
+      return;
+    // Retire the charge outside the extent lock; its deleter can acquire the
+    // runtime lock. Recycled interior ranges are now owned by another lease.
+    std::shared_ptr<void> retired;
+    {
+      const std::lock_guard lock(mutex_);
+      auto it = extents_.lower_bound(root.offset);
+      while (it != extents_.end() && it->first < root.offset + root.bytes) {
+        auto& extent = it->second;
+        if (extent.owner == root.owner && punch(descriptor->fd, it->first, extent.bytes)) {
+          retired = std::move(extent.lifetime);
+          extent.owner = 0;
+          it = std::next(coalesce(it));
+        } else {
+          // Retain charges for failed holes until file destruction.
+          ++it;
+        }
+      }
+    }
+  }
+
+  static bool punch(int fd, U offset, U bytes) noexcept {
+    int rc;
+    do {
+      rc = ::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                       static_cast<off_t>(offset), static_cast<off_t>(bytes));
+    } while (rc != 0 && errno == EINTR);
+    return rc == 0;
+  }
+
+  ~SparseFile() {
+    // Physical retirement must precede the release of quarantined charges.
+    if (descriptor->fd >= 0) {
+      ::close(descriptor->fd);
+      descriptor->fd = -1;
+    }
+  }
+
+  const std::shared_ptr<Descriptor> descriptor;
+  std::string identity;
+
+private:
+  struct Extent {
+    U bytes;
+    U owner;
+    std::shared_ptr<void> lifetime;
+  };
+  using Extents = std::map<U, Extent>;
+  Extents::iterator coalesce(Extents::iterator it) {
+    auto next = std::next(it);
+    if (next != extents_.end() && !next->second.owner) {
+      it->second.bytes += next->second.bytes;
+      extents_.erase(next);
+    }
+    if (it != extents_.begin()) {
+      auto prev = std::prev(it);
+      if (!prev->second.owner) {
+        prev->second.bytes += it->second.bytes;
+        extents_.erase(it);
+        return prev;
+      }
+    }
+    return it;
+  }
+
+  std::mutex mutex_;
+  Extents extents_;
+  U size_ = 0;
+  U next_ = 1;
+};
+struct FileRange {
+  std::unique_ptr<std::shared_ptr<SparseFile>> owner = std::make_unique<std::shared_ptr<SparseFile>>();
+  SparseFile::Span span;
+  SparseFile& file() const { return **owner; }
+  ~FileRange() {
+    if (!span.owner)
+      return;
+    if (file().descriptor->creator_pid == ::getpid())
+      file().release(span);
+    else
+      (void)owner.release(); // Never enter a creator-owned lock from its forked child.
   }
 };
 class Backing final : public SharedBacking {
 public:
   AllocationInfo allocation;
   std::shared_ptr<AnonymousRoot> anonymous;
+  std::unique_ptr<FileRange> file_range;
   std::shared_ptr<Descriptor> descriptor;
   // Keep the immediate parent, not only its fd: it may own an arena slice
   // ticket in addition to the descriptor's root physical-capacity charge.
   std::shared_ptr<Backing> parent;
   std::shared_ptr<void> lifetime;
-  std::string identity, export_name;
+  std::string identity;
   U file_offset = 0;
+  U physical_page = 0;
+  mutable std::mutex publication_mutex;
+  mutable std::unique_ptr<Publication> publication;
   const AllocationInfo& info() const override {
     return allocation;
   }
-  Result<std::any> export_handle() const override {
-    if (!allocation.shareable || export_name.empty())
-      return {Error{"not_shareable", "backing has no export name"}};
-    const std::lock_guard lock(descriptor->publication_mutex);
-    if (descriptor->withdrawn)
-      return {Error{"not_shareable", "backing export was withdrawn"}};
-    return {std::any{LinuxBackingHandle{export_name, identity, allocation, file_offset}}};
-  }
+  ~Backing() override;
+  Result<std::any> export_handle() const override;
+  Result<void> withdraw_export() const override;
 };
 struct ReservationState {
   void* address = MAP_FAILED;
@@ -333,7 +623,9 @@ void validate_map(const ReservationState& s, const Backing& b, const MapRequest&
     require(r.backing_offset_bytes == 0 && r.size_bytes == b.info().mapped_bytes,
             "private_movable mapping must cover its whole root");
   }
-  const U q = std::max(s.q, b.info().page_bytes);
+  const U q = std::max({s.q, b.info().page_bytes, b.physical_page});
+  require((reinterpret_cast<std::uintptr_t>(s.address) + r.target_offset_bytes) % q == 0 &&
+            (b.file_offset + r.backing_offset_bytes) % q == 0, "unaligned physical page mapping");
   require(s.q >= b.info().page_bytes && r.target_offset_bytes % q == 0 && r.backing_offset_bytes % q == 0 &&
             r.size_bytes % q == 0,
           "unaligned backing mapping");
@@ -343,6 +635,13 @@ void map_at(const ReservationState& s, const Backing& b, const MapRequest& r, in
   void* p = ::mmap(address, static_cast<std::size_t>(r.size_bytes), prot, MAP_SHARED | MAP_FIXED, b.descriptor->fd,
                    static_cast<off_t>(b.file_offset + r.backing_offset_bytes));
   os_require(p != MAP_FAILED, "map backing into reserved address");
+  if (!b.allocation.shareable && ::madvise(p, r.size_bytes, MADV_DONTFORK) != 0) {
+    const int error = errno;
+    if (::mmap(address, r.size_bytes, PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+      std::terminate();
+    throw std::system_error(error, std::generic_category(), "exclude private mapping from fork");
+  }
 }
 void bind_address(void* p, U bytes, const std::vector<unsigned>& nodes) {
   if (!nodes.empty()) {
@@ -359,24 +658,128 @@ void bind_address(void* p, U bytes, const std::vector<unsigned>& nodes) {
                "bind backing NUMA policy");
   }
  }
-void bind_and_touch(int fd, U bytes, const std::vector<unsigned>& nodes) {
-  void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  os_require(p != MAP_FAILED, "materialize backing");
-  struct Guard { void* p; U n; ~Guard() { ::munmap(p, n); } } guard{p, bytes};
-  bind_address(p, bytes, nodes);
-  const int admitted = ::posix_fallocate(fd, 0, static_cast<off_t>(bytes));
-  if (admitted)
-    throw std::system_error(admitted, std::generic_category(), "admit physical backing");
-  // Force allocation now so capacity admission does not masquerade as physical
-  // commitment. Later aliases refer to these already materialized shared pages.
-  auto* dst = static_cast<volatile unsigned char*>(p);
-  for (U i = 0; i < bytes; i += system_page())
-    dst[i] = 0;
+// fallocate() faults the file without using a user VMA. Its NUMA policy must
+// be in force on this thread, including named tmpfs and hugetlbfs backings.
+class FileAllocationPolicy {
+public:
+  explicit FileAllocationPolicy(const std::vector<unsigned>& nodes) {
+    if (nodes.empty())
+      return;
+    constexpr U bits = sizeof(unsigned long) * 8;
+    static const U highest_possible = [] {
+      std::ifstream input("/sys/devices/system/node/possible");
+      std::string range;
+      input >> range;
+      if (range.empty())
+        return U{0};
+      const auto last = range.find_last_of("-,");
+      return static_cast<U>(std::stoull(range.substr(last == std::string::npos ? 0 : last + 1)));
+    }();
+    const U highest = std::max<U>(highest_possible, *std::max_element(nodes.begin(), nodes.end()));
+    require(highest < 1048576, "NUMA identifier exceeds backend mask limit");
+    previous_.resize(highest / bits + 1);
+    std::vector<unsigned long> selected(previous_.size());
+    for (auto node : nodes)
+      selected[node / bits] |= 1UL << (node % bits);
+    maxnode_ = selected.size() * bits + 1;
+    os_require(::syscall(SYS_get_mempolicy, &mode_, previous_.data(), maxnode_, nullptr, 0) == 0,
+               "read file allocation NUMA policy");
+    if (mode_ != MPOL_BIND || selected != previous_) {
+      os_require(::syscall(SYS_set_mempolicy, MPOL_BIND, selected.data(), maxnode_) == 0,
+                 "bind file allocation NUMA policy");
+      restore_ = true;
+    }
+  }
+
+  ~FileAllocationPolicy() {
+    if (!restore_)
+      return;
+    const bool empty_policy = std::all_of(previous_.begin(), previous_.end(), [](auto mask) { return !mask; });
+    if (::syscall(SYS_set_mempolicy, mode_, empty_policy ? nullptr : previous_.data(),
+                  empty_policy ? 0 : maxnode_) != 0)
+      std::terminate();
+  }
+
+private:
+  int mode_ = MPOL_DEFAULT;
+  U maxnode_ = 0;
+  std::vector<unsigned long> previous_;
+  bool restore_ = false;
+};
+void commit_file_pages(int fd, U offset, U bytes, const std::vector<unsigned>& nodes) {
+  const FileAllocationPolicy placement(nodes);
+  int result;
+  do {
+    result = ::fallocate(fd, 0, static_cast<off_t>(offset), static_cast<off_t>(bytes));
+  } while (result && errno == EINTR);
+  os_require(result == 0, "commit file backing pages");
 }
+bool has_hugetlb(U page, U bytes, const std::vector<unsigned>& nodes) {
+  if (page <= system_page() || nodes.empty())
+    return false;
+  U available = 0;
+  for (auto node : nodes) {
+    const U free = LinuxPageStore::huge_page_free(node, page);
+    if (free >= bytes - available)
+      return true;
+    available += free;
+  }
+  return false;
+}
+
 #endif
 } // namespace
+U LinuxPageStore::huge_page_free(unsigned node, U page) {
+  std::ifstream file("/sys/devices/system/node/node" + std::to_string(node) +
+                     "/hugepages/hugepages-" + std::to_string(page / 1024) + "kB/free_hugepages");
+  U free = 0;
+  return file >> free && page && free <= std::numeric_limits<U>::max() / page ? free * page : 0;
+}
+
+std::vector<U> LinuxPageStore::huge_page_candidates(const BackingRequest& r, U alignment) const {
+  std::vector<U> choices;
+#if defined(__linux__)
+  if (!alignment || r.mode != BackingMode::shareable_remappable)
+    return choices;
+  const auto pool = std::find_if(bindings_.begin(), bindings_.end(), [&](const auto& b) { return b.pool == r.pool; });
+  if (pool == bindings_.end() || pool->numa_nodes.empty())
+    return choices;
+  static const auto sizes = [] {
+    std::vector<U> result;
+    std::error_code error;
+    const std::filesystem::directory_iterator last;
+    auto entry = std::filesystem::directory_iterator("/sys/kernel/mm/hugepages", error);
+    for (; !error && entry != last; entry.increment(error)) {
+      const auto name = entry->path().filename().string();
+      if (!name.starts_with("hugepages-") || !name.ends_with("kB"))
+        continue;
+      try {
+        const U kib = std::stoull(name.substr(10, name.size() - 12));
+        if (kib <= std::numeric_limits<U>::max() / 1024 && power2(kib * 1024) && kib * 1024 > system_page())
+          result.push_back(kib * 1024);
+      } catch (const std::logic_error&) {
+      }
+    }
+    std::sort(result.rbegin(), result.rend());
+    return result;
+  }();
+  for (const auto page : sizes)
+    if (alignment % page == 0 && r.bytes % page == 0 && has_hugetlb(page, r.bytes, pool->numa_nodes))
+      choices.push_back(page);
+#else
+  (void)r;
+  (void)alignment;
+#endif
+  return choices;
+}
+struct LinuxPageStore::Files {
+#if defined(__linux__)
+  std::mutex mutex;
+  std::map<std::tuple<std::string, U, U>, std::weak_ptr<SparseFile>> private_banks;
+#endif
+};
 LinuxPageStore::LinuxPageStore(std::vector<LinuxPoolBinding> bindings)
-  : bindings_(std::move(bindings)) {
+  : files_(std::make_shared<Files>()), bindings_(std::move(bindings)) {
   std::map<std::string, bool> seen;
   for (const auto& b : bindings_)
     require(!b.pool.empty() && !b.address_space.empty() && seen.emplace(b.pool, true).second,
@@ -417,7 +820,9 @@ bool LinuxPageStore::private_movable_supported() {
 #endif
 }
 Result<std::shared_ptr<SharedBacking>> LinuxPageStore::allocate(const BackingRequest& r,
-                                                                std::shared_ptr<void> lifetime) const {
+                                                                std::shared_ptr<void> lifetime,
+                                                                std::optional<U> physical_page,
+                                                                int capacity_witness) const {
   return checked([&]() -> std::shared_ptr<SharedBacking> {
 #if defined(__linux__)
     geometry(r.bytes, r.page_bytes);
@@ -452,49 +857,87 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::allocate(const BackingReq
                          anonymous_page_sizes(memory, r.bytes), {{0, r.bytes, r.pool}}, false, true, 1, r.mode};
       return out;
     }
-    out->descriptor = std::make_shared<Descriptor>();
-    out->descriptor->lifetime = std::move(lifetime);
-    if (r.mode == BackingMode::shareable_remappable) {
-      // Independent local SDK DSOs share a PID, but not their static counters.
-      // Kernel UUIDs preserve opaque publication names without a shared counter.
-      for (unsigned attempt = 0; attempt < 100; ++attempt) {
-        const auto name = "/vecops-" + std::to_string(::getpid()) + "-" +
-                          kernel_uuid("cannot mint shareable kernel root identity");
-        const int fd = ::shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-          out->descriptor->fd = fd;
-          out->descriptor->unlink_name = name;
-          out->export_name = name;
-          break;
-        }
-        if (errno != EEXIST)
-          os_require(false, "create shared backing");
-      }
-      require(out->descriptor->fd >= 0, "shared backing name collision limit");
-    } else {
-      out->descriptor->fd =
-        static_cast<int>(::syscall(SYS_memfd_create, "vecops-private", MFD_CLOEXEC | MFD_ALLOW_SEALING));
-      os_require(out->descriptor->fd >= 0, "create private backing");
-    }
-    os_require(::ftruncate(out->descriptor->fd, static_cast<off_t>(r.bytes)) == 0, "size backing");
     const auto it = std::find_if(bindings_.begin(), bindings_.end(), [&](const auto& b) { return b.pool == r.pool; });
     require(it != bindings_.end(), "unknown pool backend binding");
-    bind_and_touch(out->descriptor->fd, r.bytes, it->numa_nodes);
-    out->identity = inode_identity(out->descriptor->fd);
+    U actual_page = system_page();
+    if (r.mode == BackingMode::shareable_remappable) {
+      out->descriptor = std::make_shared<Descriptor>();
+      out->descriptor->lifetime = std::move(lifetime);
+      out->descriptor->capacity_witness = capacity_witness;
+      const U chosen = physical_page.value_or(system_page());
+      geometry(r.bytes, chosen);
+      try {
+        out->descriptor->fd = open_memory_file(chosen == system_page() ? 0 : chosen);
+        os_require(out->descriptor->fd >= 0, "create shareable backing file");
+        os_require(::ftruncate(out->descriptor->fd, static_cast<off_t>(r.bytes)) == 0, "size shared backing");
+        out->identity = inode_identity(out->descriptor->fd);
+        commit_file_pages(out->descriptor->fd, 0, r.bytes, it->numa_nodes);
+      } catch (const std::system_error& failure) {
+        const auto err = failure.code().value();
+        if (physical_page && (err == ENOMEM || err == ENOSPC || err == EPERM || err == EOPNOTSUPP))
+          throw PageClassUnavailable(failure.code(), failure.what());
+        throw;
+      }
+      actual_page = chosen;
+    } else {
+      const auto allocate_range = [&](U huge) {
+        auto range = std::make_unique<FileRange>();
+        {
+          const std::lock_guard lock(files_->mutex);
+          auto& bank = files_->private_banks[{r.pool, r.page_bytes, huge}];
+          auto& file = *range->owner;
+          file = bank.lock();
+          if (!file || file->descriptor->creator_pid != ::getpid()) {
+            file = std::make_shared<SparseFile>(huge);
+            bank = file;
+          }
+        }
+        range->span = range->file().acquire(r.bytes, lifetime);
+        commit_file_pages(range->file().descriptor->fd, range->span.offset, r.bytes, it->numa_nodes);
+        return range;
+      };
+      std::unique_ptr<FileRange> range;
+      if (has_hugetlb(r.page_bytes, r.bytes, it->numa_nodes)) {
+        try {
+          range = allocate_range(r.page_bytes);
+          actual_page = r.page_bytes;
+        } catch (const std::system_error& failure) {
+          switch (failure.code().value()) {
+          case ENOMEM:
+          case ENOSPC:
+          case EPERM:
+          case EOPNOTSUPP:
+          case EINVAL:
+            break;
+          default:
+            throw;
+          }
+        }
+      }
+      if (!range)
+        range = allocate_range(0);
+      out->descriptor = range->file().descriptor;
+      out->file_offset = range->span.offset;
+      out->identity = range->file().identity;
+      out->file_range = std::move(range);
+    }
+    out->physical_page = actual_page;
     out->allocation = {r.id,
                        it->address_space,
                        r.bytes,
                        r.bytes,
                        r.page_bytes,
-                       {system_page()},
+                       {actual_page},
                        {{0, r.bytes, r.pool}},
                        r.mode == BackingMode::shareable_remappable,
                        true,
-                       1, r.mode};
+                       out->file_range ? out->file_range->span.owner : 1, r.mode};
     return out;
 #else
     (void)r;
     (void)lifetime;
+    (void)physical_page;
+    (void)capacity_witness;
     throw std::invalid_argument("Linux page store unavailable on this platform");
 #endif
   });
@@ -502,25 +945,55 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::allocate(const BackingReq
 Result<std::shared_ptr<SharedBacking>> LinuxPageStore::import_backing(const LinuxBackingHandle& handle) const {
   return checked([&]() -> std::shared_ptr<SharedBacking> {
 #if defined(__linux__)
-    require(handle.name.starts_with("/vecops-") && handle.name.find('/', 1) == std::string::npos,
-            "invalid shared backing name");
+    const auto address = publication_address(handle.name);
     require(handle.allocation.mode == BackingMode::shareable_remappable && handle.allocation.shareable && handle.allocation.remappable, "invalid shared backing metadata");
     geometry(handle.allocation.mapped_bytes, handle.allocation.page_bytes);
     auto out = std::make_shared<Backing>();
     out->descriptor = std::make_shared<Descriptor>();
-    out->descriptor->fd = ::shm_open(handle.name.c_str(), O_RDWR | O_CLOEXEC, 0);
-    os_require(out->descriptor->fd >= 0, "open shared backing");
-    out->identity = inode_identity(out->descriptor->fd);
+    auto& descriptor = *out->descriptor;
+    const auto path = "/proc/" + std::to_string(address.pid) + "/fd/";
+    descriptor.imported_lease = ::open((path + std::to_string(address.fd)).c_str(), O_RDONLY | O_CLOEXEC);
+    os_require(descriptor.imported_lease >= 0, "open shared backing publication");
+    os_require(::flock(descriptor.imported_lease, LOCK_SH | LOCK_NB) == 0, "lease shared backing publication");
+    PublicationRecord record{};
+    ssize_t count;
+    do {
+      count = ::pread(descriptor.imported_lease, &record, sizeof(record), 0);
+    } while (count < 0 && errno == EINTR);
+    require(count == sizeof(record) && record.pid == address.pid &&
+                record.fd <= std::numeric_limits<int>::max() &&
+                std::equal(record.nonce.begin(), record.nonce.end(), address.nonce.begin()),
+            "invalid or withdrawn shared backing publication");
+    if (record.capacity_witness) {
+      require(record.capacity_witness - 1 <= std::numeric_limits<int>::max(), "invalid capacity lease descriptor");
+      const auto witness = path + std::to_string(record.capacity_witness - 1);
+      descriptor.imported_capacity_witness = ::open(witness.c_str(), O_RDONLY | O_CLOEXEC);
+      os_require(descriptor.imported_capacity_witness >= 0, "open shared capacity witness");
+      os_require(::flock(descriptor.imported_capacity_witness, LOCK_SH | LOCK_NB) == 0, "lease shared capacity witness");
+    }
+    const auto data = path + std::to_string(record.fd);
+    descriptor.fd = ::open(data.c_str(), O_RDWR | O_CLOEXEC);
+    os_require(descriptor.fd >= 0, "open published backing descriptor");
+    out->identity = inode_identity(descriptor.fd);
     require(out->identity == handle.physical_identity, "shared backing identity mismatch");
     struct stat st {};
-    os_require(::fstat(out->descriptor->fd, &st) == 0, "stat shared backing");
-    require(st.st_size >= 0 &&
-              end(handle.backing_offset_bytes, handle.allocation.mapped_bytes) <= static_cast<U>(st.st_size),
-            "shared backing size mismatch");
-    require(handle.backing_offset_bytes % handle.allocation.page_bytes == 0, "unaligned exported backing offset");
+    os_require(::fstat(descriptor.fd, &st) == 0, "stat shared backing");
+    struct statfs filesystem {};
+    os_require(::fstatfs(descriptor.fd, &filesystem) == 0, "certify shared backing page class");
+    const U actual_page = filesystem.f_type == HUGETLBFS_MAGIC ? static_cast<U>(filesystem.f_bsize) : system_page();
+    require((filesystem.f_type == HUGETLBFS_MAGIC || filesystem.f_type == TMPFS_MAGIC) &&
+                actual_page == record.physical_page, "shared backing page class mismatch");
+    const U stop = end(handle.backing_offset_bytes, handle.allocation.mapped_bytes);
+    require(st.st_size >= 0 && stop <= static_cast<U>(st.st_size) &&
+                handle.backing_offset_bytes >= record.offset && stop <= end(record.offset, record.bytes),
+            "shared backing exceeds published range");
+    geometry(handle.allocation.mapped_bytes, record.physical_page);
+    require(handle.backing_offset_bytes % std::max(handle.allocation.page_bytes, record.physical_page) == 0,
+            "unaligned exported backing offset");
     out->file_offset = handle.backing_offset_bytes;
+    out->physical_page = record.physical_page;
     out->allocation = handle.allocation;
-    out->export_name = handle.name;
+    out->allocation.actual_page_sizes_bytes = {record.physical_page};
     return out;
 #else
     (void)handle;
@@ -528,40 +1001,64 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::import_backing(const Linu
 #endif
   });
 }
-Result<void> LinuxPageStore::withdraw_export(const SharedBacking& backing) {
-  return checked([&] {
 #if defined(__linux__)
-    const auto* b = dynamic_cast<const Backing*>(&backing);
-    require(b && b->descriptor && !b->parent && !b->export_name.empty(),
-            "only the created Linux root can withdraw its export");
-    auto& descriptor = *b->descriptor;
-    require(descriptor.creator_pid == ::getpid(), "only the creator can withdraw its backing");
-    const std::lock_guard lock(descriptor.publication_mutex);
-    if (descriptor.withdrawn) return;
-    require(!descriptor.unlink_name.empty(), "backing export belongs to a different descriptor");
+Backing::~Backing() {
+  if (!publication || publication->control->creator_pid != ::getpid())
+    return;
+  try {
+    publication->withdraw();
+  } catch (...) {
+    // Keep the range charged if withdrawal cannot be certified.
+  }
+  if (!publication->quiescent())
+    publication_retirements().defer(std::move(publication));
+}
 
-    // Compare the named inode with the retained descriptor before removing it.
-    // An absent or replaced entry has already detached this root; discard its
-    // cleanup name too, so the destructor cannot remove a replacement.
-    Descriptor named;
-    named.fd = ::shm_open(descriptor.unlink_name.c_str(), O_RDONLY | O_CLOEXEC, 0);
-    if (named.fd < 0) {
-      os_require(errno == ENOENT, "open owned backing for withdrawal");
-    } else {
-      struct stat owned {}, opened {};
-      os_require(::fstat(descriptor.fd, &owned) == 0 && ::fstat(named.fd, &opened) == 0,
-                 "stat owned backing for withdrawal");
-      if (owned.st_dev == opened.st_dev && owned.st_ino == opened.st_ino)
-        os_require(::shm_unlink(descriptor.unlink_name.c_str()) == 0 || errno == ENOENT,
-                   "withdraw owned backing export");
+Result<std::any> Backing::export_handle() const {
+  return checked([&]() -> std::any {
+    require(allocation.shareable && descriptor && descriptor->creator_pid == ::getpid() &&
+                descriptor->imported_lease < 0, "only the owning process can publish a backing range");
+    std::lock_guard lock(publication_mutex);
+    if (!publication) {
+      auto entry = std::make_unique<Publication>();
+      entry->data = descriptor;
+      entry->parent = parent;
+      entry->range = lifetime;
+      auto& fd = entry->control->fd;
+      fd = open_memory_file(0);
+      os_require(fd >= 0, "create shared backing publication");
+      const auto nonce = kernel_uuid("mint backing publication token");
+      entry->name = "/vecops-" + std::to_string(::getpid()) + "-" + std::to_string(fd) + "-" + nonce;
+      PublicationRecord record{static_cast<U>(::getpid()), static_cast<U>(descriptor->fd),
+                               file_offset, allocation.mapped_bytes, physical_page,
+                               static_cast<U>(descriptor->capacity_witness + 1), {}};
+      std::copy(nonce.begin(), nonce.end(), record.nonce.begin());
+      ssize_t written;
+      do {
+        written = ::pwrite(fd, &record, sizeof(record), 0);
+      } while (written < 0 && errno == EINTR);
+      if (written >= 0 && written != sizeof(record)) errno = EIO;
+      os_require(written == sizeof(record), "write shared backing publication");
+      publication = std::move(entry);
     }
-    descriptor.unlink_name.clear();
-    descriptor.withdrawn = true;
-#else
-    (void)backing;
-    throw std::invalid_argument("Linux page store unavailable on this platform");
-#endif
+    require(!publication->withdrawn, "backing export was withdrawn");
+    return LinuxBackingHandle{publication->name, identity, allocation, file_offset};
   });
+}
+
+Result<void> Backing::withdraw_export() const {
+  return checked([&] {
+    std::lock_guard lock(publication_mutex);
+    require(publication && publication->control->creator_pid == ::getpid(),
+            "only the owner can withdraw a published backing range");
+    publication->withdraw();
+  });
+}
+#endif
+void LinuxPageStore::poll_retired_publications() {
+#if defined(__linux__)
+  publication_retirements().poll();
+#endif
 }
 Result<std::unique_ptr<VirtualReservation>> LinuxPageStore::reserve(U bytes, U q, U base_alignment) const {
   return checked([&]() -> std::unique_ptr<VirtualReservation> {
@@ -690,6 +1187,44 @@ Result<void> LinuxPageStore::replace_quiescent(MappedRange& target, std::shared_
 #endif
   });
 }
+namespace details {
+Result<void> discard_idle_file_mapping(MappedRange& source, U offset, U bytes) {
+  return checked([&] {
+#if defined(__linux__)
+    auto* range = dynamic_cast<Mapping*>(&source);
+    require(range && !range->backing->anonymous, "idle discard requires a file-backed mapping");
+    auto& reservation = *range->reservation;
+    const std::lock_guard lock(reservation.mutex);
+    require(end(offset, bytes) <= range->request.size_bytes && offset % reservation.q == 0 &&
+            bytes % reservation.q == 0 && reservation.creator == ::getpid(), "invalid idle discard range");
+    const MapRequest part{range->request.backing_offset_bytes + offset,
+                          range->request.target_offset_bytes + offset, bytes};
+    auto* address = static_cast<char*>(reservation.address) + part.target_offset_bytes;
+    os_require(::mmap(address, bytes, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == address,
+               "evict idle mapping");
+    try {
+      const U physical_offset = range->backing->file_offset + part.backing_offset_bytes;
+      if (auto& file = range->backing->file_range)
+        file->file().discard(file->span, physical_offset, bytes);
+      else
+        os_require(SparseFile::punch(range->backing->descriptor->fd, physical_offset, bytes),
+                   "discard idle shared backing");
+    } catch (...) {
+      try { map_at(reservation, *range->backing, part, range->prot); }
+      catch (...) { std::terminate(); }
+      throw;
+    }
+#else
+    (void)source;
+    (void)offset;
+    (void)bytes;
+    throw std::invalid_argument("Linux page store unavailable");
+#endif
+  });
+}
+} // namespace details
+
 Result<std::string> LinuxPageStore::physical_identity(const SharedBacking& backing) {
   return checked([&] {
 #if defined(__linux__)
@@ -712,13 +1247,14 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::slice(std::shared_ptr<Sha
 #if defined(__linux__)
     auto b = as_backing(std::move(owner));
     require(!b->anonymous, "private_movable cannot be sliced");
-    require(!id.empty() && end(offset, bytes) <= b->allocation.mapped_bytes && offset % b->allocation.page_bytes == 0 &&
-              bytes % b->allocation.page_bytes == 0,
+    const U alignment = std::max(b->allocation.page_bytes, b->physical_page);
+    require(!id.empty() && end(offset, bytes) <= b->allocation.mapped_bytes && offset % alignment == 0 &&
+              bytes % alignment == 0,
             "invalid backing slice");
     auto out = std::make_shared<Backing>();
     out->descriptor = b->descriptor;
     out->identity = b->identity;
-    out->export_name = b->export_name;
+    out->physical_page = b->physical_page;
     out->file_offset = b->file_offset + offset;
     out->parent = b;
     out->lifetime = std::move(lifetime);

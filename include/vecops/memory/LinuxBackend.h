@@ -10,9 +10,10 @@ struct LinuxPoolBinding {
   std::vector<unsigned> numa_nodes; // empty: kernel default; nonempty: strict MPOL_BIND
   std::string address_space = "host";
 };
-/** Serializable same-host export metadata. Opening an export certifies the inode;
- * no virtual pointer or process-local fd is part of the exported representation.
- * The exporter must retain its backing until all intended imports complete.
+/** Serializable same-host range publication. Import certifies the physical
+ * inode and takes a kernel lease before acquiring its own data descriptor.
+ * Withdrawn publications reject new imports. Existing mappings retain their
+ * range and charge until the final imported lease ends.
  */
 struct LinuxBackingHandle {
   std::string name;
@@ -35,17 +36,20 @@ public:
   /** Probe Linux DONTUNMAP/NORESERVE/DONTFORK support using one temporary base
    * page. Unsupported kernels return false; no caller backing is allocated. */
   static bool private_movable_supported();
-  Result<std::shared_ptr<SharedBacking>> allocate(const BackingRequest&, std::shared_ptr<void> lifetime = {}) const;
+  Result<std::shared_ptr<SharedBacking>> allocate(const BackingRequest&, std::shared_ptr<void> lifetime = {},
+                                                 std::optional<std::uint64_t> physical_page = {},
+                                                 int capacity_witness = -1) const;
   Result<std::shared_ptr<SharedBacking>> import_backing(const LinuxBackingHandle&) const;
-  /** Withdraw a named root allocated by this process once every intended
-   * importer has opened it. Existing backing objects and mappings remain
-   * usable. Subsequent exports from the owner and its slices fail. */
-  static Result<void> withdraw_export(const SharedBacking&);
+  /** Return retired publication ranges whose remote kernel leases have ended. */
+  static void poll_retired_publications();
+  /** Physical HugeTLB choices compatible with all promised mapping boundaries. */
+  std::vector<std::uint64_t> huge_page_candidates(const BackingRequest&, std::uint64_t alignment) const;
+  static std::uint64_t huge_page_free(unsigned node, std::uint64_t page);
   /** A slice retains its parent and this optional per-slice lifetime ticket.
    * Mappings/descendant slices therefore keep arena reuse tickets and the root
    * physical-capacity charge alive until their final local reference ends.
-   * Export metadata alone is not ownership; retain the exporting backing until
-   * the shared-layout protocol certifies that remote users have retired.
+   * Each exported slice publishes independent bounds and pins its own ticket
+   * for the lifetime of all admitted remote imports.
    */
   Result<std::shared_ptr<SharedBacking>> slice(std::shared_ptr<SharedBacking>, std::uint64_t offset,
                                                std::uint64_t bytes, const std::string& id,
@@ -74,6 +78,8 @@ public:
                                                  std::span<const std::string> accessible_pools) const;
 
 private:
+  struct Files;
+  std::shared_ptr<Files> files_;
   std::vector<LinuxPoolBinding> bindings_;
 };
 } // namespace vecops::memory::model

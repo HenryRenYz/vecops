@@ -20,6 +20,10 @@ struct Consumer {
   unsigned (*count)() = nullptr;
   const char* (*error)() = nullptr;
   const char* (*name)(unsigned) = nullptr;
+  void* (*backing)(unsigned) = nullptr;
+  int (*withdraw)(void*) = nullptr;
+  bool (*watch)(void*) = nullptr;
+  bool (*can_import)() = nullptr;
   void (*drain)() = nullptr;
   template <class T> T symbol(const char* id) {
     auto* value = ::dlsym(module, id);
@@ -34,6 +38,10 @@ struct Consumer {
       count = symbol<decltype(count)>("shared_name_count");
       error = symbol<decltype(error)>("shared_name_error");
       name = symbol<decltype(name)>("shared_name_at");
+      backing = symbol<decltype(backing)>("shared_name_backing");
+      withdraw = symbol<decltype(withdraw)>("shared_name_withdraw");
+      watch = symbol<decltype(watch)>("shared_name_watch");
+      can_import = symbol<decltype(can_import)>("shared_name_can_import");
       drain = symbol<decltype(drain)>("shared_name_drain");
     } catch (...) { ::dlclose(module); throw; }
   }
@@ -51,13 +59,8 @@ void collect(Consumer& consumer, std::set<std::string>& owned) {
     require(exported != nullptr, consumer.error());
     const std::string name(exported);
     require(!name.empty() && name.front() == '/' && name.find('/', 1) == std::string::npos,
-            "invalid exported POSIX SHM name");
-    require(owned.insert("/dev/shm" + name).second, "duplicate live publication name");
-    struct stat metadata {};
-    require(::lstat(("/dev/shm" + name).c_str(), &metadata) == 0 && S_ISREG(metadata.st_mode) &&
-              metadata.st_uid == ::getuid() && metadata.st_size == ::sysconf(_SC_PAGESIZE) &&
-              (metadata.st_mode & 0777) == 0600,
-            "unexpected owned backing metadata");
+            "invalid exported publication token");
+    require(owned.insert(name).second, "duplicate live publication token");
   }
 }
 }
@@ -74,19 +77,17 @@ int main(int argc, char** argv) {
     collect(b, owned);
     require(second == 0 && b.count() == 1, std::string("second consumer: ") + b.error());
     require(owned.size() == 111, "missing live backing");
+    require(b.watch(a.backing(0)), "a second DSO could not lease the publication");
+    const int status = b.withdraw(a.backing(0));
+    require(status == 0, std::string("cross-DSO withdrawal: ") + b.error());
+    require(!b.can_import() && a.count() == 110,
+            "withdrawal must revoke the token while retaining the owner's backing");
+    require(b.watch(a.backing(1)), "a second live root must still import");
     b.drain(); a.drain();
     require(a.count() == 0 && b.count() == 0, "fixture did not drain");
+    require(!b.can_import(), "draining a publisher must close its old tokens");
     passed = true;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
-  // No unlink/reaper: exact names must vanish through the ordinary owner lifecycle.
-  for (const auto& name : owned) {
-    struct stat metadata {};
-    errno = 0;
-    if (::lstat(name.c_str(), &metadata) == 0 || errno != ENOENT) {
-      std::cerr << "owned publication not released: " << name << '\n';
-      passed = false;
-    }
-  }
   if (passed) std::cout << "111 distinct single-page roots across two RTLD_LOCAL SDK consumers; all released\n";
   return passed ? 0 : 1;
 }

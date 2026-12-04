@@ -463,9 +463,12 @@ struct AllocateRequest {
   std::uint64_t bytes;
   std::optional<std::string> preferred_pool;
   bool allow_domain_fallback = true; // request may narrow the arena policy
-  /// Assemble a continuous virtual range from fresh pages in eligible pools.
+  /// Assemble a continuous virtual range from cached or new pages in eligible pools.
   bool allow_split = false;
   std::vector<std::string> allowed_pools; // empty uses the full arena grant
+  /// Zero requests a page-aligned range with the arena's backing permissions.
+  /// A nonzero alignment up to the arena page size permits a non-exportable slice.
+  std::uint64_t suballocation_alignment_bytes = 0;
 };
 struct CompletionToken {
   std::string id;
@@ -569,7 +572,7 @@ public:
   Allocation(const Allocation&) = delete;
   Allocation& operator=(const Allocation&) = delete;
   const AllocationInfo& info() const;
-  // A successful pointer belongs to address_space and is aligned to page_bytes.
+  // A successful pointer belongs to address_space and meets the requested alignment.
   Result<void*> data() const;
   /// Export a single backing. Split allocations may export ranges in VA order.
   Result<std::shared_ptr<SharedBacking>> export_backing() const;
@@ -587,6 +590,10 @@ public:
   virtual const AllocationInfo& info() const = 0;
   // Backend-specific export handle; lifetime owned by SharedBacking.
   virtual Result<std::any> export_handle() const = 0;
+  /** Remove the import name from an owned root after peers have imported it.
+   * Existing mappings retain their backing and remain valid.
+   */
+  virtual Result<void> withdraw_export() const = 0;
 };
 class VirtualReservation {
 public:
@@ -776,6 +783,8 @@ public:
    */
   virtual Result<Allocation> allocate(const ResourceView&, const BackingRequest&,
                                       std::uint64_t base_alignment_bytes = 0) = 0;
+  /** An empty cache list uses the runtime's compatible registered arenas.
+   * Reclaiming idle physical capacity is independent of direct cache reuse. */
   virtual Result<std::unique_ptr<PlanLease>> reserve(const ResourceView&, const MemoryRecipe&,
                                                      std::uint64_t budget_epoch,
                                                      std::span<MemoryArena* const> caches = {}) = 0;

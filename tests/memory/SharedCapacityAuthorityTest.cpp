@@ -8,9 +8,11 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <future>
 #include <limits>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -79,6 +81,89 @@ char byte(int fd) {
     throw std::runtime_error("pipe read failed");
   }
 }
+TEST(SharedCapacityAuthority, GroupCreditChargesRootsWithoutChangingFileEpoch) {
+  Fixture f;
+  f.constraints = {{"overlap", {"uma", "cowos_superdie"}, 75}};
+  auto a = f.open();
+  auto b = f.open("rank-1");
+  auto sampler = [&]() -> Result<std::map<std::string, U>> { return {f.free}; };
+  auto batch = take(a->reserve_batch("uma", 20, 60, sampler));
+  const auto initial = take(b->snapshot()).epoch;
+  auto first = take(batch->claim(20));
+  auto second = take(batch->claim(15));
+  first->materialized();
+  second->materialized();
+  auto live = take(b->snapshot());
+  EXPECT_EQ(live.epoch, initial);
+  EXPECT_EQ(group(live, "uma").committed_bytes, 35u);
+  EXPECT_EQ(group(live, "uma").pending_bytes, 25u);
+  EXPECT_FALSE(b->reserve_batch("cowos_superdie", 16, 16, sampler));
+  batch.reset();
+  first.reset();
+  EXPECT_TRUE(second->refund_idle(5));
+  auto released = take(b->snapshot());
+  EXPECT_EQ(released.epoch, initial);
+  EXPECT_EQ(group(released, "uma").committed_bytes, 10u);
+  EXPECT_EQ(group(released, "uma").pending_bytes, 0u);
+  EXPECT_TRUE(released.roots.empty());
+  second.reset();
+  EXPECT_TRUE(take(b->snapshot()).grants.empty());
+}
+
+TEST(SharedCapacityAuthority, PhysicalPageClassesKeepIndependentPendingCredit) {
+  Fixture f;
+  auto a = f.open();
+  auto b = f.open("rank-1");
+  const auto samples = []() -> Result<std::map<std::string, U>> { return {std::map<std::string, U>{{"uma", 30}}}; };
+  auto ordinary = take(a->reserve_batch("uma", 30, 30, samples));
+  auto huge = take(b->reserve_batch("uma", 30, 30, samples, 2 << 20));
+  auto snapshot = take(a->snapshot());
+  EXPECT_EQ(group(snapshot, "uma").pending_pages.at(0), 30u);
+  EXPECT_EQ(group(snapshot, "uma").pending_pages.at(2 << 20), 30u);
+  EXPECT_FALSE(b->reserve_batch("uma", 1, 1, samples));
+  EXPECT_FALSE(b->reserve_batch("uma", 1, 1, samples, 2 << 20));
+}
+TEST(SharedCapacityAuthority, DeadBatchStillRequiresItsRemoteWitnessToClose) {
+  Fixture f;
+  auto parent = f.open("receiver");
+  auto samples = [&]() -> Result<std::map<std::string, U>> { return {f.free}; };
+  int offer[2], reply[2];
+  ASSERT_EQ(::pipe(offer), 0);
+  ASSERT_EQ(::pipe(reply), 0);
+  const auto child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    ::close(offer[0]);
+    ::close(reply[1]);
+    try {
+      auto owner = f.open("publisher");
+      auto batch = take(owner->reserve_batch("uma", 80, 80, samples));
+      auto physical = take(batch->claim(80));
+      physical->materialized();
+      const int fd = physical->witness_fd();
+      if (::write(offer[1], &fd, sizeof(fd)) != sizeof(fd) || byte(reply[0]) != 'L') ::_exit(2);
+      ::_exit(0);
+    } catch (...) { ::_exit(1); }
+  }
+  ::close(offer[1]);
+  ::close(reply[0]);
+  int fd = -1;
+  const auto received = ::read(offer[0], &fd, sizeof(fd));
+  const auto source = "/proc/" + std::to_string(child) + "/fd/" + std::to_string(fd);
+  const int witness = received == sizeof(fd) ? ::open(source.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+  const bool held = witness >= 0 && ::flock(witness, LOCK_SH | LOCK_NB) == 0;
+  if (received == sizeof(fd)) byte(reply[1], held ? 'L' : 'E');
+  ::close(offer[0]);
+  ::close(reply[1]);
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_FALSE(parent->reserve_batch("uma", 80, 80, samples));
+  ASSERT_EQ(::close(witness), 0);
+  EXPECT_TRUE(parent->reserve_batch("uma", 80, 80, samples));
+}
+
 TEST(SharedCapacityAuthority, GrantCommitCancelAndFinalAliasReleaseHaveOnePhysicalCharge) {
   Fixture f;
   auto a = f.open(); auto b = f.open("rank-1");

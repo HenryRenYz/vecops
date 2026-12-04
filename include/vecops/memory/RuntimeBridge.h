@@ -19,13 +19,13 @@ namespace vecops::memory::bridge {
  *
  * This is a C-compatible function-table boundary to an explicitly versioned C++
  * interface, not a stable C API to memory operations. Increment interface_revision
- * when MemoryRuntime's vtable or argument/result data ABI changes. Exporter and
+ * when an exported object's vtable or its argument/result data ABI changes. Exporter and
  * importer must also use the same standard-library ABI. Descriptors and callbacks
  * must originate from a trusted loaded extension and remain process-local.
  */
 inline constexpr char capsule_name[] = "vecops.memory.MemoryRuntimeBridge.v1";
 inline constexpr char backing_capsule_name[] = "vecops.memory.SharedBackingBridge.v1";
-inline constexpr std::uint32_t interface_revision = 3;
+inline constexpr std::uint32_t interface_revision = 4;
 inline constexpr std::uint64_t type_tag = 0x5645434f50534d52ULL;
 inline constexpr std::uint64_t backing_type_tag = 0x5645434f50424143ULL;
 #if defined(_LIBCPP_VERSION)

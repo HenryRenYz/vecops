@@ -24,6 +24,8 @@ struct SharedCapacityGrantReceipt {
   std::string id;
   SharedCapacityOwner owner;
   std::map<std::string, std::uint64_t> remaining;
+  std::uint64_t physical_page = 0; // zero selects ordinary pages
+  bool batch = false;
 };
 struct SharedCapacityRootReceipt {
   std::string id;
@@ -39,6 +41,7 @@ struct SharedCapacityGroupSnapshot {
   std::uint64_t committed_bytes;
   std::uint64_t pending_bytes;
   std::uint64_t hard_remaining_bytes;
+  std::map<std::uint64_t, std::uint64_t> pending_pages;
 };
 struct SharedCapacityConstraintSnapshot {
   std::string id;
@@ -54,7 +57,23 @@ struct SharedCapacitySnapshot {
   std::vector<SharedCapacityRootReceipt> roots;
 };
 struct SharedCapacityState;
+struct SharedCapacityBatchState;
 class SharedCapacityCharge;
+/** A resource-group credit. Root claims, materialization and refund are local.
+ * A batch is closed before replacement, returning unissued credit while all
+ * existing root charges remain valid. Physical pages are acquired separately.
+ */
+class SharedCapacityBatch {
+public:
+  ~SharedCapacityBatch();
+  std::uint64_t available() const;
+  Result<std::shared_ptr<SharedCapacityCharge>> claim(std::uint64_t bytes);
+
+private:
+  friend struct SharedCapacityState;
+  explicit SharedCapacityBatch(std::shared_ptr<SharedCapacityBatchState>);
+  std::shared_ptr<SharedCapacityBatchState> batch_;
+};
 /** Exclusive ownership of one participant's unmaterialized global reservation.
  * A root commit moves bytes from pending to committed atomically. Destruction
  * refunds only unused bytes; committed roots have independent charge ownership.
@@ -87,14 +106,22 @@ public:
   ~SharedCapacityCharge();
   SharedCapacityCharge(const SharedCapacityCharge&) = delete;
   SharedCapacityCharge& operator=(const SharedCapacityCharge&) = delete;
+  /// Original accepted ownership receipt. The authority tracks partial refunds.
   const SharedCapacityRootReceipt& receipt() const noexcept;
+  Result<void> refund_idle(std::uint64_t bytes);
+  void materialized() noexcept;
+  int witness_fd() const noexcept;
 
 private:
   friend struct SharedCapacityState;
+  friend class SharedCapacityBatch;
   SharedCapacityCharge(std::shared_ptr<SharedCapacityState>, SharedCapacityRootReceipt);
+  SharedCapacityCharge(std::shared_ptr<SharedCapacityBatchState>, std::uint64_t);
   std::shared_ptr<SharedCapacityState> state_;
+  std::shared_ptr<SharedCapacityBatchState> batch_;
   SharedCapacityRootReceipt receipt_;
   bool active_ = false;
+  bool materialized_ = false;
 };
 /** Same-host authority for infrequent root backing reserve/commit/release only.
  * The caller provides a job/runtime namespace directory. It must be owned by
@@ -130,6 +157,14 @@ public:
    */
   Result<std::unique_ptr<SharedCapacityGrant>> reserve_current(
       const std::map<std::string, std::uint64_t>& bytes,
+      const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler,
+      std::uint64_t physical_page = 0);
+  Result<std::unique_ptr<SharedCapacityBatch>> reserve_batch(
+      const std::string& group, std::uint64_t required, std::uint64_t preferred,
+      const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler,
+      std::uint64_t physical_page = 0);
+  Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> reserve_exact_batches(
+      const std::map<std::string, std::uint64_t>& bytes, std::uint64_t expected_epoch,
       const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler);
   const std::string& participant() const noexcept;
   /** Host/boot and certified lock-inode identity; identical for participants

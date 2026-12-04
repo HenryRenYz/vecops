@@ -607,8 +607,9 @@ exported timing/accounting. `SmokeTest.py` and `CheckAssembly.py` retain the
 primitive regression and instruction checks.
 
 The compute translation unit needs the full operators' C++20 standard library
-surface, including `std::bit_cast`. BiSheng can otherwise select an older
-system GCC 10 library. On the tested 920f-4 installation the build explicitly
-uses `-DCMAKE_CXX_FLAGS="--gcc-toolchain=$HOME/HPCKit/26.1.RC1/compiler/gcc"`
-(GCC 12) and `-DCMAKE_BUILD_RPATH="$HOME/HPCKit/26.1.RC1/compiler/gcc/lib64"`.
+surface. VecOps bit casts use the compiler builtin when the standard library
+lacks `std::bit_cast`. A prior 920f-4 benchmark build explicitly selected GCC 12
+for its standard library with
+`-DCMAKE_CXX_FLAGS="--gcc-toolchain=$HOME/HPCKit/26.1.RC1/compiler/gcc"`
+and `-DCMAKE_BUILD_RPATH="$HOME/HPCKit/26.1.RC1/compiler/gcc/lib64"`.
 This changes only that build, not shell configuration or shared libraries.

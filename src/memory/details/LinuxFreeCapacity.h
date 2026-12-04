@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "vecops/memory/LinuxDiscovery.h"
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -16,6 +17,8 @@
 #include <vector>
 
 namespace vecops::memory::model::details {
+/** Read free ordinary pages on already resolved Linux NUMA nodes. */
+Result<std::map<unsigned, std::uint64_t>> probe_linux_free_capacity(const std::set<unsigned>&);
 namespace linux_free_capacity_detail {
 using Pages = std::uint64_t;
 inline bool whitespace(char c) {
@@ -129,7 +132,7 @@ inline std::map<unsigned, std::uint64_t> linux_zone_free_pages(std::string_view 
       const auto available = zone->available();
       has_thresholds = has_thresholds || zone->thresholds != 0;
       has_up_form = has_up_form || zone->missing_thresholds != 0;
-      result[zone->node] = add(result[zone->node], available);
+      result[zone->node] = linux_free_capacity_detail::add(result[zone->node], available);
     }
   };
   while (!text.empty()) {
@@ -178,7 +181,7 @@ inline std::map<unsigned, std::uint64_t> linux_zone_free_pages(std::string_view 
     } else if (words[0] == "vm" && words.size() > 1 && words[1] == "stats") {
       if (words.size() != 4 || words[2] != "threshold:" || !zone->cpu || zone->threshold)
         malformed("invalid/duplicate per-CPU vm stats threshold");
-      zone->drift = add(zone->drift, number(words[3]));
+      zone->drift = linux_free_capacity_detail::add(zone->drift, number(words[3]));
       zone->threshold = true;
       ++zone->thresholds;
     }

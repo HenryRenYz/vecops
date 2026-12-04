@@ -85,9 +85,10 @@ struct CapacityCharge::State {
     ++epoch;
   }
 };
-CapacityCharge::CapacityCharge(std::shared_ptr<State> state, std::string group, U bytes, CapacityState initial)
+CapacityCharge::CapacityCharge(std::shared_ptr<State> state, std::string group, U bytes, CapacityState initial, bool external_physical)
   : state_(std::move(state))
-  , group_(std::move(group)) {
+  , group_(std::move(group))
+  , external_physical_(external_physical) {
   bytes_[bucket(initial)] = bytes;
 }
 CapacityCharge::~CapacityCharge() {
@@ -101,7 +102,8 @@ CapacityCharge::~CapacityCharge() {
     total += bytes_[i];
   }
   group.committed_bytes -= total;
-  group.system_available_bytes = add(group.system_available_bytes, total);
+  if (!external_physical_)
+    group.system_available_bytes = add(group.system_available_bytes, total);
   state_->advance();
 }
 Result<void> CapacityCharge::transition(CapacityState from, CapacityState to, U bytes) {
@@ -121,9 +123,24 @@ Result<void> CapacityCharge::transition(CapacityState from, CapacityState to, U 
     state_->advance();
   });
 }
-CapacityGrant::CapacityGrant(std::shared_ptr<CapacityCharge::State> state, std::map<std::string, U> remaining)
+Result<void> CapacityCharge::refund_idle(U bytes) {
+  return checked([&] {
+    const auto state = bucket(CapacityState::idle_available);
+    std::lock_guard lock(state_->mutex);
+    require(bytes && bytes <= bytes_[state], "capacity refund exceeds idle backing");
+    auto& group = state_->at(group_);
+    const U available = external_physical_ ? group.system_available_bytes : add(group.system_available_bytes, bytes);
+    bytes_[state] -= bytes;
+    counter(group, state) -= bytes;
+    group.committed_bytes -= bytes;
+    group.system_available_bytes = available;
+    state_->advance();
+  });
+}
+CapacityGrant::CapacityGrant(std::shared_ptr<CapacityCharge::State> state, std::map<std::string, U> remaining, bool external_physical)
   : state_(std::move(state))
-  , remaining_(std::move(remaining)) {
+  , remaining_(std::move(remaining))
+  , external_physical_(external_physical) {
 }
 CapacityGrant::~CapacityGrant() {
   std::lock_guard lock(state_->mutex);
@@ -144,16 +161,17 @@ Result<std::shared_ptr<CapacityCharge>> CapacityGrant::commit(const std::string&
     const auto it = remaining_.find(id);
     require(it != remaining_.end() && it->second >= bytes, "commit exceeds grant");
     auto& group = state_->at(id);
-    if (group.system_available_bytes < bytes)
+    if (!external_physical_ && group.system_available_bytes < bytes)
       throw CapacityExhausted("physical free sample exhausted");
     const U committed = add(group.committed_bytes, bytes), next = add(counter(group, i), bytes);
     // Construct ownership before changing counters, including shared_ptr's control
     // block. A construction failure must not run a charged destructor or leak a cap.
-    auto charge = std::shared_ptr<CapacityCharge>(new CapacityCharge(state_, id, bytes, initial));
+    auto charge = std::shared_ptr<CapacityCharge>(new CapacityCharge(state_, id, bytes, initial, external_physical_));
     charge->activated_ = true;
     group.committed_bytes = committed;
     counter(group, i) = next;
-    group.system_available_bytes -= bytes;
+    if (!external_physical_)
+      group.system_available_bytes -= bytes;
     group.unbacked_reserved_bytes -= bytes;
     it->second -= bytes;
     state_->advance();
@@ -204,8 +222,16 @@ Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve(const std::map<st
 Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_current(const std::map<std::string, U>& requests) {
   return reserve_impl(requests, {});
 }
+Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_current(
+    const std::map<std::string, U>& requests, const std::map<std::string, U>& physical_free) {
+  return reserve_impl(requests, {}, &physical_free);
+}
+Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_authorized(const std::map<std::string, U>& requests) {
+  return reserve_impl(requests, {}, nullptr, true);
+}
 Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_impl(const std::map<std::string, U>& requests,
-                                                                  std::optional<U> epoch) {
+                                                                  std::optional<U> epoch,
+                                                                  const std::map<std::string, U>* physical_free, bool external_physical) {
   return checked([&] {
     require(!requests.empty(), "empty capacity reservation");
     std::lock_guard lock(state_->mutex);
@@ -215,10 +241,20 @@ Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_impl(const std::m
       const auto& g = state_->at(id);
       const U used = add(g.committed_bytes, g.unbacked_reserved_bytes);
       if (used > g.hard_limit_bytes || bytes > g.hard_limit_bytes - used)
-        throw CapacityExhausted("hard capacity limit exceeded");
-      if (g.unbacked_reserved_bytes > g.system_available_bytes ||
-          bytes > g.system_available_bytes - g.unbacked_reserved_bytes)
-        throw CapacityExhausted("physical free capacity exceeded");
+        throw CapacityExhausted("hard capacity limit exceeded: group=" + id +
+                                " requested=" + std::to_string(bytes) + " used=" + std::to_string(used) +
+                                " limit=" + std::to_string(g.hard_limit_bytes));
+      U available = g.system_available_bytes;
+      if (physical_free) {
+        const auto sample = physical_free->find(id);
+        require(sample != physical_free->end(), "missing physical free sample for requested group");
+        available = sample->second;
+        add(available, g.committed_bytes);
+      }
+      if (!external_physical && (g.unbacked_reserved_bytes > available || bytes > available - g.unbacked_reserved_bytes))
+        throw CapacityExhausted("physical free capacity exceeded: group=" + id +
+                                " requested=" + std::to_string(bytes) + " available=" + std::to_string(available) +
+                                " pending=" + std::to_string(g.unbacked_reserved_bytes));
     }
     for (const auto& c : state_->constraints) {
       U available = state_->remaining(c);
@@ -229,9 +265,13 @@ Result<std::unique_ptr<CapacityGrant>> CapacityLedger::reserve_impl(const std::m
           available -= it->second;
         }
     }
-    auto grant = std::unique_ptr<CapacityGrant>(new CapacityGrant(state_, requests));
-    for (const auto& [id, bytes] : requests)
-      state_->at(id).unbacked_reserved_bytes += bytes;
+    auto grant = std::unique_ptr<CapacityGrant>(new CapacityGrant(state_, requests, external_physical));
+    for (const auto& [id, bytes] : requests) {
+      auto& group = state_->at(id);
+      if (physical_free)
+        group.system_available_bytes = physical_free->at(id);
+      group.unbacked_reserved_bytes += bytes;
+    }
     state_->advance();
     return grant;
   });

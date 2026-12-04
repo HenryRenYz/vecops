@@ -90,16 +90,21 @@ inline void wait_stopped(EventService& events, const CompletionToken& token) {
     std::this_thread::yield();
   }
 }
+// The arena proves the interval has no allocation ticket before detaching its
+// mapping and discarding the backing. Kernel support lives in LinuxPageStore.
+Result<void> discard_idle_file_mapping(MappedRange&, U offset, U bytes);
 void quarantine_transfer(std::shared_ptr<HostEventService>, CompletionToken,
                            std::shared_ptr<LinuxTransferOperation>);
 struct ChargeSlot {
   std::shared_ptr<void> lifetime;
   std::shared_ptr<CapacityCharge> charge;
   std::shared_ptr<SharedCapacityCharge> shared_charge;
+  std::string identity;
 };
 struct RootGrant {
   std::unique_ptr<CapacityGrant> local;
-  std::unique_ptr<SharedCapacityGrant> shared;
+  std::map<std::string, std::shared_ptr<SharedCapacityBatch>> batches;
+  U physical_page = 0;
 };
 struct PoolQuota;
 struct Core : std::enable_shared_from_this<Core> {
@@ -113,6 +118,7 @@ struct Core : std::enable_shared_from_this<Core> {
   std::vector<BackendDescriptor> descriptors;
   std::shared_ptr<CapacityLedger> ledger;
   std::shared_ptr<SharedCapacityAuthority> authority;
+  mutable std::map<std::pair<std::string, U>, std::shared_ptr<SharedCapacityBatch>> capacity_batches;
   mutable std::pair<U, U> budget_signature{0, 0};
   mutable U budget_epoch = 0;
   mutable U snapshot_shared_epoch = 0;
@@ -120,6 +126,7 @@ struct Core : std::enable_shared_from_this<Core> {
   std::atomic<U> next{1};
   std::map<std::string, U> pool_pending;
   std::map<std::string, U> pool_idle;
+  std::vector<std::weak_ptr<MemoryArena>> arena_caches;
   std::map<std::string, std::weak_ptr<SharedBacking>> observed;
   std::map<std::string, PhysicalAllocationRecord> records;
   Core(LinuxDiscovery, LinuxRuntimeOptions);
@@ -134,12 +141,18 @@ struct Core : std::enable_shared_from_this<Core> {
   ResourceView authorize(const ResourceView&) const;
   std::shared_ptr<const ResourceView> authorize_shared(const ResourceView&) const;
   std::shared_ptr<SharedBacking> materialize(const BackingRequest&, RootGrant&, PoolQuota&, CapacityState,
-                                             std::shared_ptr<CapacityCharge>* charge = nullptr,
+                                             std::shared_ptr<ChargeSlot>* charge = nullptr,
                                              std::shared_ptr<void> lifetime = {});
+  U reclaim_idle(const std::string& pool, U bytes);
   std::unique_ptr<PoolQuota> reserve_pools(const std::vector<BackingRequest>&);
   std::unique_ptr<RootGrant> reserve_capacity(const std::map<std::string, U>&,
-                                              std::optional<U> shared_epoch = std::nullopt);
-  std::map<std::string, U> physical_free(bool require_bindings = false) const;
+                                              std::optional<U> shared_epoch = std::nullopt,
+                                              U physical_page = 0, bool allow_credit_growth = true);
+  std::unique_ptr<RootGrant> reserve_capacity_once(const std::map<std::string, U>&,
+                                                   std::optional<U> shared_epoch, U physical_page,
+                                                   bool allow_credit_growth);
+  bool has_physical_capacity() const;
+  std::map<std::string, U> physical_free(bool require_bindings = false, U physical_page = 0) const;
   U available_after_headroom(const std::string& group, U free) const;
   BudgetSnapshot snapshot(const ResourceView&) const;
 };
@@ -165,6 +178,7 @@ struct AllocationAccess {
 };
 struct CachedBacking {
   std::shared_ptr<SharedBacking> backing;
+  AllocationInfo info;
   std::function<void()> activate;
   std::function<std::unique_ptr<MappedRange>(U)> mapping;
 };
@@ -179,6 +193,7 @@ public:
   virtual Core* core() const = 0;
   virtual std::map<std::string, U> idle_by_group() const = 0;
   virtual U largest(const std::string& pool) const = 0;
+  virtual U reclaim(const std::string& pool, U bytes) = 0;
   virtual std::vector<CachedBlock> blocks() const = 0;
   virtual std::optional<CachedBacking> claim(const BackingRequest&) = 0;
 };

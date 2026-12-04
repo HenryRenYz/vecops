@@ -231,15 +231,17 @@ return v.a!=42||v.b!=43||v.c!=44;}
       self.assertEqual(actual, self.lib)
     self.cache.mkdir()
     self.cache.chmod(0o755)
-    actual, _ = self.run_probe()
+    actual, log = self.run_probe()
     self.assertEqual(actual, self.lib)
+    self.assertIn(f"cache root '{self.cache}': directory must be owned", log)
 
   def test_cache_symlink_rejected(self):
     target = self.root / 'other-private-dir'
     target.mkdir(mode=0o700)
     self.cache.symlink_to(target, target_is_directory=True)
-    path, _ = self.run_probe()
+    path, log = self.run_probe()
     self.assertEqual(path, self.lib)
+    self.assertIn(f"cache root '{self.cache}': directory path is a symbolic link", log)
 
   def test_origin_dependencies(self):
     dep = self.root / 'origin' / 'deps' / 'libdep.so'

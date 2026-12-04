@@ -175,7 +175,7 @@ struct RuntimeRanks {
   }
 };
 
-void concurrent_runtime_roots(unsigned rank_count) {
+void concurrent_runtime_roots(unsigned rank_count, bool arena_split = false) {
   constexpr unsigned rounds = 3, cycles = 2;
   Directory directory;
   const U q = static_cast<U>(::sysconf(_SC_PAGESIZE));
@@ -199,6 +199,13 @@ void concurrent_runtime_roots(unsigned rank_count) {
           Fixture own(rank_count * rounds, directory.path.string(), 2 * group_capacity,
                       "rank-" + std::to_string(rank));
           std::vector<Allocation> roots;
+          std::shared_ptr<MemoryArena> arena;
+          if (arena_split) {
+            auto opts = own.options();
+            opts.grow_by_bytes = q;
+            opts.retain_idle_bytes = 0;
+            arena = take(own.runtime->create_arena(own.view, opts));
+          }
           RuntimeRanks::send(channel, 'I');
           for (unsigned cycle = 0; cycle < cycles; ++cycle) {
             for (unsigned round = 0; round < rounds; ++round) {
@@ -207,9 +214,10 @@ void concurrent_runtime_roots(unsigned rank_count) {
                 // Both pools share one authority/constraint, but ranks reverse
                 // their order so unrelated group commits also contend.
                 const auto pool = (rank + round + part) % 2 ? "a" : "b";
-                auto root = take(own.runtime->allocate(
-                  own.view, own.request("root-" + std::to_string(cycle) + "-" + std::to_string(round) +
-                                          "-" + std::to_string(part), pool)));
+                auto root = arena ? take(arena->allocate({q, pool, false, true})) :
+                  take(own.runtime->allocate(
+                    own.view, own.request("root-" + std::to_string(cycle) + "-" + std::to_string(round) +
+                                            "-" + std::to_string(part), pool)));
                 std::memset(take(root.data()), static_cast<int>(rank + 1), q);
                 roots.push_back(std::move(root));
               }
@@ -245,8 +253,8 @@ void concurrent_runtime_roots(unsigned rank_count) {
         EXPECT_EQ(group.pending_bytes, 0u);
         EXPECT_EQ(group.hard_remaining_bytes, rank_count * (rounds - round - 1) * q);
       }
-      EXPECT_TRUE(snapshot.grants.empty());
-      EXPECT_EQ(snapshot.roots.size(), 2 * rank_count * (round + 1));
+      EXPECT_TRUE(snapshot.roots.empty());
+      EXPECT_TRUE(std::all_of(snapshot.grants.begin(), snapshot.grants.end(), [](const auto& grant) { return grant.batch; }));
       ASSERT_EQ(snapshot.constraints.size(), 1u);
       EXPECT_EQ(snapshot.constraints.front().remaining_bytes, 2 * rank_count * (rounds - round - 1) * q);
       if (!round) {
@@ -366,6 +374,9 @@ TEST(LinuxRuntime, PlacementQueriesUseTrustedMetadataAndValidateEveryScope) {
 TEST(LinuxRuntime, EightRanksImplicitRootAdmissionDoesNotFailOnSharedEpochContention) {
   concurrent_runtime_roots(8);
 }
+TEST(LinuxRuntime, EightRanksSplitArenaAdmissionIsIndependentOfSharedEpoch) {
+  concurrent_runtime_roots(8, true);
+}
 TEST(LinuxRuntime, SixteenRanksImplicitRootAdmissionDoesNotFailOnSharedEpochContention) {
   concurrent_runtime_roots(16);
 }
@@ -416,9 +427,10 @@ TEST(LinuxRuntime, SharedAuthorityChargesArenaRootOnceAcrossCachedPlanAndExporte
   auto roots = take(first.runtime->acquire_backing(first.view, r, *lease));
   EXPECT_EQ(second.runtime->snapshot(second.view).pools.front().allocatable_bytes, 0u);
   EXPECT_EQ(first.committed(), 4*first.q);
-  EXPECT_EQ(take(arena->trim(0)), 0u);
+  EXPECT_EQ(take(arena->trim(0)), 2*first.q);
+  EXPECT_EQ(first.committed(), 2*first.q);
   roots.reset();
-  EXPECT_EQ(take(arena->trim(0)), 4*first.q);
+  EXPECT_EQ(take(arena->trim(0)), 2*first.q);
   EXPECT_EQ(second.runtime->snapshot(second.view).pools.front().allocatable_bytes, 4*first.q);
 }
 TEST(LinuxRuntime, ArenaCacheHotPathDoesNotTouchSharedAuthorityMetadata) {
@@ -575,14 +587,94 @@ TEST(LinuxRuntime, ArenaSuballocationsRetainOffsetsExportsAndTrim) {
   EXPECT_EQ(*static_cast<unsigned char*>(take(mapped->data())), 29);
   { auto own = std::move(a); }
   { auto own = std::move(b); }
-  EXPECT_EQ(take(arena->trim(0)), 0u);
+  EXPECT_EQ(take(arena->trim(0)), 2*f.q);
   ba.reset();
   bb.reset();
-  EXPECT_EQ(take(arena->trim(0)), 0u);
+  EXPECT_EQ(take(arena->trim(0)), f.q);
   mapped.reset();
-  EXPECT_EQ(take(arena->trim(0)), 4 * f.q);
+  EXPECT_EQ(take(arena->trim(0)), f.q);
   EXPECT_EQ(f.committed(), 0u);
 }
+TEST(LinuxRuntime, PrivateSuballocationsPreservePageAlignmentForPlanReuse) {
+  Fixture f;
+  auto arena = f.arena(4,4);
+  AllocateRequest small{64, "a", false};
+  small.suballocation_alignment_bytes = 64;
+  auto a = take(arena->allocate(small));
+  auto b = take(arena->allocate(small));
+  EXPECT_FALSE(a.export_backing());
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(b.data())) -
+            reinterpret_cast<std::uintptr_t>(take(a.data())), 64u);
+  MemoryArena* caches[] = {arena.get()};
+  auto r = f.recipe(3);
+  auto plan = take(f.runtime->reserve(f.view, r, f.runtime->snapshot(f.view, caches).epoch, caches));
+  auto roots = take(f.runtime->acquire_backing(f.view, r, *plan));
+  EXPECT_EQ(f.committed(), 4*f.q);
+  EXPECT_FALSE(arena->allocate({f.q, "a", false}));
+}
+
+TEST(LinuxRuntime, SparseTrimRecyclesBackingWhileHigherAllocationRemainsLive) {
+  Fixture f(5);
+  ArenaOptions options{};
+  options.domain = "a";
+  options.hard_limit.bytes_or_capacity_fraction = U{5*f.q};
+  options.initial.bytes_or_limit_fraction = U{5*f.q};
+  options.retain_idle_bytes = 5*f.q;
+  options.backing = BackingMode::private_memory;
+  options.allow_growth = true;
+  auto arena = take(f.runtime->create_arena(f.view, options));
+  auto prefix = take(arena->allocate({4*f.q, "a", false}));
+  auto tail = take(arena->allocate({f.q, "a", false}));
+  auto* tail_data = static_cast<unsigned char*>(take(tail.data()));
+  *tail_data = 37;
+  { auto retire = std::move(prefix); }
+  EXPECT_EQ(take(arena->trim(0)), 4*f.q);
+  EXPECT_EQ(f.committed(), f.q);
+  auto reused = f.request("reused", "a", 4);
+  reused.mode = BackingMode::private_memory;
+  auto owned = take(f.runtime->allocate(f.view, reused));
+  EXPECT_EQ(f.committed(), 5*f.q);
+  auto observed = take(f.runtime->observe(f.view));
+  ASSERT_EQ(observed.allocations.size(), 2u);
+  EXPECT_NE(observed.allocations[0].identity, observed.allocations[1].identity);
+  std::memset(take(owned.data()), 72, 4*f.q);
+  EXPECT_EQ(*tail_data, 37);
+  { auto retire = std::move(tail); }
+  EXPECT_EQ(take(arena->trim(0)), f.q);
+  EXPECT_EQ(*static_cast<unsigned char*>(take(owned.data())), 72);
+}
+
+TEST(LinuxRuntime, SplitReusesFragmentedCacheAtHardLimit) {
+  Fixture f(4);
+  auto arena = f.arena(4,4);
+  auto a = take(arena->allocate({f.q, "a", false}));
+  auto b = take(arena->allocate({f.q, "a", false}));
+  auto c = take(arena->allocate({f.q, "a", false}));
+  auto d = take(arena->allocate({f.q, "a", false}));
+  std::memset(take(b.data()), 21, f.q);
+  std::memset(take(d.data()), 42, f.q);
+  { auto retire = std::move(a); }
+  { auto retire = std::move(c); }
+  EXPECT_EQ(arena->snapshot().pools.front().largest_cached_block_bytes, f.q);
+  auto result = take(arena->allocate({2*f.q, "a", false, true}));
+  std::memset(take(result.data()), 79, 2*f.q);
+  EXPECT_EQ(*static_cast<unsigned char*>(take(b.data())), 21);
+  EXPECT_EQ(*static_cast<unsigned char*>(take(d.data())), 42);
+  EXPECT_EQ(f.committed(), 4*f.q);
+}
+
+TEST(LinuxRuntime, SplittableRequestUsesExistingGrowthPolicyWhenOnePoolFits) {
+  Fixture f(4);
+  auto arena = f.arena(0, 4);
+  auto a = take(arena->allocate({f.q, "a", false, true}));
+  auto b = take(arena->allocate({f.q, "a", false, true}));
+  EXPECT_EQ(a.info().mapped_bytes, f.q);
+  EXPECT_EQ(b.info().mapped_bytes, f.q);
+  EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(b.data())) -
+            reinterpret_cast<std::uintptr_t>(take(a.data())), f.q);
+  EXPECT_EQ(f.committed(), 4*f.q);
+}
+
 TEST(LinuxRuntime, DomainFallbackAndArenaLimit) {
   Fixture f(4);
   auto arena = f.arena(0, 8);
@@ -813,16 +905,22 @@ TEST(LinuxRuntime, ForgedGraphMetadataNeverControlsAdmission) {
   EXPECT_EQ(estimate.peak_bytes_by_capacity_group.at("cap-a"), 2 * f.q);
   EXPECT_FALSE(estimate.peak_bytes_by_capacity_group.contains("forged"));
 }
-TEST(LinuxRuntime, UnselectedArenaCacheDoesNotInflateAvailablePoolCapacity) {
+TEST(LinuxRuntime, PlansUseRegisteredCacheAndOtherModesCanReclaimIt) {
   Fixture f(4);
-  auto first = f.arena(4, 4), second = f.arena(0, 4);
-  auto snap = second->snapshot();
-  EXPECT_EQ(snap.pools.front().allocatable_bytes, 0u);
-  EXPECT_EQ(f.runtime->snapshot(f.view).pools.front().allocatable_bytes, 0u);
-  MemoryArena* list[] = {first.get()};
-  EXPECT_EQ(f.runtime->snapshot(f.view, list).pools.front().allocatable_bytes, 4 * f.q);
-  EXPECT_FALSE(f.runtime->reserve(f.view, f.recipe(), f.runtime->snapshot(f.view).epoch));
+  auto arena = f.arena(4, 4);
+  EXPECT_EQ(f.runtime->snapshot(f.view).pools.front().allocatable_bytes, 4*f.q);
+  auto cached = f.recipe();
+  {
+    auto lease = take(f.runtime->reserve(f.view, cached, f.runtime->snapshot(f.view).epoch));
+    EXPECT_EQ(f.runtime->snapshot(f.view).groups.front().idle_reserved_bytes, cached.backings.front().bytes);
+  }
+  auto fresh = f.request("private", "a", 4);
+  fresh.mode = BackingMode::private_memory;
+  auto owned = take(f.runtime->allocate(f.view, fresh));
+  EXPECT_EQ(f.committed(), 4*f.q);
+  EXPECT_EQ(take(arena->trim(0)), 0u);
 }
+
 TEST(LinuxRuntime, FragmentationAndBackingModeAreIncludedInPlanEstimate) {
   Fixture f(4);
   auto arena = f.arena(4, 4);
@@ -834,13 +932,16 @@ TEST(LinuxRuntime, FragmentationAndBackingModeAreIncludedInPlanEstimate) {
   two.reset();
   MemoryArena* caches[] = {arena.get()};
   auto estimate = take(f.runtime->estimate(f.view, f.recipe(2), caches));
-  EXPECT_FALSE(estimate.feasible);
+  EXPECT_TRUE(estimate.feasible);
   EXPECT_EQ(estimate.new_backing_bytes_by_capacity_group.at("cap-a"), 2 * f.q);
-  EXPECT_FALSE(f.runtime->reserve(f.view, f.recipe(2), f.runtime->snapshot(f.view).epoch, caches));
+  {
+    auto lease = take(f.runtime->reserve(f.view, f.recipe(2), f.runtime->snapshot(f.view).epoch, caches));
+    EXPECT_EQ(f.committed(), 2*f.q);
+  }
   auto r = f.recipe(1);
   r.backings.front().mode = BackingMode::private_memory;
   estimate = take(f.runtime->estimate(f.view, r, caches));
-  EXPECT_FALSE(estimate.feasible);
+  EXPECT_TRUE(estimate.feasible);
   EXPECT_EQ(estimate.new_backing_bytes_by_capacity_group.at("cap-a"), f.q);
 }
 TEST(LinuxRuntime, LocalSharedAcquireWaitsForPublicationAndRetire) {
@@ -915,6 +1016,39 @@ TEST(LinuxRuntime, RefreshFreePhysicalCapacityHasAnExplicitSamplingBoundary) {
   EXPECT_GT(after, before);
   Fixture synthetic;
   EXPECT_FALSE(synthetic.runtime->refresh_available());
+}
+
+TEST(LinuxRuntime, LiveRootAdmissionRecoversFromAStaleDiscoverySample) {
+  auto topology = take(probe_linux_topology());
+  auto discovery = take(discover_linux_cpu(topology));
+  const auto q = topology.base_page_bytes;
+  const auto pool = std::find_if(discovery.graph.pools.begin(), discovery.graph.pools.end(), [&](const auto& p) {
+    return std::find(discovery.scope.allocatable_pools.begin(), discovery.scope.allocatable_pools.end(), p.id) !=
+             discovery.scope.allocatable_pools.end() && discovery.pool_available_bytes.at(p.id) >= 64 * q;
+  });
+  if (pool == discovery.graph.pools.end())
+    GTEST_SKIP() << "No allocatable Linux NUMA pool has ordinary pages available";
+  const auto selected = *pool;
+  discovery.pool_available_bytes[selected.id] = q;
+  Directory directory;
+  for (bool shared : {false, true}) {
+    LinuxRuntimeOptions options;
+    options.participant = "live-capacity-test";
+    if (shared)
+      options.capacity_directory = directory.path.string();
+    auto runtime = take(make_linux_runtime(discovery, options));
+    auto view = take(runtime->view(take(runtime->current_scope())));
+    const auto snapshot = runtime->snapshot(view);
+    const auto group = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& g) {
+      return g.capacity_group == selected.capacity_group;
+    });
+    ASSERT_NE(group, snapshot.groups.end());
+    EXPECT_GE(group->system_available_bytes, 2 * q);
+    auto allocation = runtime->allocate(view, {"two-pages", options.participant, selected.id, 2 * q, q,
+                                              BackingMode::shareable_remappable, {}});
+    ASSERT_TRUE(allocation) << std::get<Error>(allocation.state).message;
+    EXPECT_EQ(allocation.value().info().mapped_bytes, 2 * q);
+  }
 }
 
 TEST(LinuxRuntime, ArenaSnapshotReportsItsOwnDomainAndRemainingLimit) {

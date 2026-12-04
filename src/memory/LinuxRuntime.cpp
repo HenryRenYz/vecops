@@ -216,6 +216,12 @@ class Runtime final : public MemoryRuntime {
   }
   std::vector<ArenaCache*> caches(std::span<MemoryArena* const> list) const {
     std::vector<ArenaCache*> result;
+    if (list.empty()) {
+      for (const auto& candidate : c_->arena_caches)
+        if (auto arena = candidate.lock())
+          result.push_back(&dynamic_cast<ArenaCache&>(*arena));
+      return result;
+    }
     for (auto* a : list) {
       auto* cache = dynamic_cast<ArenaCache*>(a);
       require(cache && cache->core() == c_.get(), "foreign arena cache");
@@ -444,12 +450,15 @@ public:
   Result<std::shared_ptr<MemoryArena>> create_arena(const ResourceView& v, const ArenaOptions& options) override {
     return protect([&] {
       auto a = make_arena(c_, events_, v, options);
+      std::lock_guard admission(c_->admission);
       std::lock_guard lock(mutex_);
       arenas_.emplace(a->id(), a);
+      c_->arena_caches.emplace_back(a);
       return a;
     });
   }
   BudgetSnapshot snapshot(const ResourceView& v, std::span<MemoryArena* const> list = {}) const override {
+    LinuxPageStore::poll_retired_publications();
     std::lock_guard lock(c_->admission);
     auto selected = caches(list);
     auto b = c_->snapshot(v);
@@ -457,6 +466,13 @@ public:
     for (auto* cache : selected)
       for (const auto& block : cache->blocks())
         reusable[block.pool] = add(reusable[block.pool], block.bytes);
+    for (const auto& candidate : c_->arena_caches)
+      if (auto owner = candidate.lock()) {
+        auto* cache = &dynamic_cast<ArenaCache&>(*owner);
+        if (!has(selected, cache))
+          for (const auto& block : cache->blocks())
+            reusable[block.pool] = add(reusable[block.pool], block.bytes);
+      }
     for (auto& p : b.pools) {
       p.largest_cached_block_bytes = 0;
       for (auto* a : selected)
@@ -488,14 +504,21 @@ public:
       auto b = snapshot(v, list);
       PlanEstimate e{};
       e.feasible = true;
-      std::map<std::string, U> reusable;
       std::vector<CachedBlock> blocks;
+      std::map<std::string, U> reclaimable;
       for (auto* cache : selected) {
         auto own = cache->blocks();
         blocks.insert(blocks.end(), own.begin(), own.end());
-        for (const auto& [g, n] : cache->idle_by_group())
-          reusable[g] = add(reusable[g], n);
       }
+      for (const auto& candidate : c_->arena_caches)
+        if (auto owner = candidate.lock()) {
+          auto* cache = &dynamic_cast<ArenaCache&>(*owner);
+          if (!has(selected, cache))
+            for (const auto& block : cache->blocks()) {
+              const auto& group = find(c_->model.graph().pools, block.pool).capacity_group;
+              reclaimable[group] = add(reclaimable[group], block.bytes);
+            }
+        }
       std::map<std::string, U> pool_need;
       for (const auto& req : r.backings)
         if (req.owner == participant()) {
@@ -516,10 +539,14 @@ public:
           e.new_backing_bytes_by_capacity_group[p.capacity_group] =
             add(e.new_backing_bytes_by_capacity_group[p.capacity_group], req.bytes - cached);
         }
+      for (const auto& block : blocks) {
+        const auto& group = find(c_->model.graph().pools, block.pool).capacity_group;
+        reclaimable[group] = add(reclaimable[group], block.bytes);
+      }
       for (const auto& [g, n] : e.peak_bytes_by_capacity_group) {
         const auto& budget =
           *std::find_if(b.groups.begin(), b.groups.end(), [&](const auto& x) { return x.capacity_group == g; });
-        const U fresh = take(budget_available(budget)) - budget.idle_available_bytes;
+        const U fresh = add(take(budget_available(budget)) - budget.idle_available_bytes, reclaimable[g]);
         if (e.new_backing_bytes_by_capacity_group[g] > fresh) {
           e.feasible = false;
           e.shortfalls.push_back({CapacityLimitKind::capacity_group, g,
@@ -536,12 +563,14 @@ public:
         }
       }
       for (const auto& constraint : b.constraints) {
-        U need = 0;
-        for (const auto& g : constraint.capacity_groups)
+        U need = 0, available = constraint.remaining_bytes;
+        for (const auto& g : constraint.capacity_groups) {
           need = add(need, e.new_backing_bytes_by_capacity_group[g]);
-        if (need > constraint.remaining_bytes) {
+          available = add(available, reclaimable[g]);
+        }
+        if (need > available) {
           e.feasible = false;
-          e.shortfalls.push_back({CapacityLimitKind::constraint, constraint.id, need, constraint.remaining_bytes});
+          e.shortfalls.push_back({CapacityLimitKind::constraint, constraint.id, need, available});
         }
       }
       return e;
@@ -636,20 +665,35 @@ public:
   }
   Result<Allocation> allocate(const ResourceView& input, const BackingRequest& r, U base_alignment) override {
     return protect([&] {
+      LinuxPageStore::poll_retired_publications();
       auto v = authorized(input);
       require(r.owner == participant() && has(v.allocatable_pools, r.pool), "allocation owner/pool not authorized");
       const auto& p = find(v.graph.pools, r.pool);
       require(r.page_bytes >= quantum(p), "allocation page quantum below pool quantum");
       std::lock_guard lock(c_->admission);
-      auto quota = c_->reserve_pools({r});
-      auto grant = c_->reserve_capacity({{p.capacity_group, r.bytes}});
-      auto s = std::make_shared<AllocationStorage>();
-      s->backing = c_->materialize(r, *grant, *quota, CapacityState::live);
-      s->reservation = take(c_->pages.reserve(r.bytes, r.page_bytes, base_alignment));
-      s->mapping = take(c_->pages.map(*s->reservation, s->backing, {0, 0, r.bytes}));
-      auto info = s->backing->info();
-      info.generation = c_->serial();
-      return AllocationAccess::make(std::move(info), std::move(s), events_);
+      const auto allocate = [&](U physical_page) {
+        auto quota = c_->reserve_pools({r});
+        auto grant = c_->reserve_capacity({{p.capacity_group, r.bytes}}, std::nullopt, physical_page,
+                                          r.mode != BackingMode::shareable_remappable);
+        auto storage = std::make_shared<AllocationStorage>();
+        storage->backing = c_->materialize(r, *grant, *quota, CapacityState::live);
+        storage->reservation = take(c_->pages.reserve(r.bytes, r.page_bytes, std::max(base_alignment, physical_page)));
+        storage->mapping = take(c_->pages.map(*storage->reservation, storage->backing, {0, 0, r.bytes}));
+        auto info = storage->backing->info();
+        info.generation = c_->serial();
+        return AllocationAccess::make(std::move(info), std::move(storage), events_);
+      };
+      require(!base_alignment || power2(base_alignment), "invalid base alignment");
+      for (const auto page : c_->pages.huge_page_candidates(r, base_alignment)) {
+        auto result = protect([&] { return allocate(page); });
+        if (result)
+          return std::move(result).value();
+        const auto& error = std::get<Error>(result.state);
+        if (error.code != "capacity_exhausted" && error.code != "shared_capacity.exhausted" &&
+            error.code != "shared_capacity.physical_free" && error.code != "page_class_unavailable")
+          throw Failure{error};
+      }
+      return allocate(0);
     });
   }
   Result<std::unique_ptr<PlanLease>> reserve(const ResourceView& input, const MemoryRecipe& r, U epoch,

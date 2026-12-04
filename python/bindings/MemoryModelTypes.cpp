@@ -487,7 +487,8 @@ void bind_memory_model_types(py::module_& m) {
     MEMORY_FIELD(AllocateRequest, preferred_pool)
     MEMORY_FIELD(AllocateRequest, allow_domain_fallback)
     MEMORY_FIELD(AllocateRequest, allow_split)
-    MEMORY_FIELD(AllocateRequest, allowed_pools);
+    MEMORY_FIELD(AllocateRequest, allowed_pools)
+    MEMORY_FIELD(AllocateRequest, suballocation_alignment_bytes);
   py::class_<CompletionToken>(m, "CompletionToken")
     .def(py::init<>())
     MEMORY_FIELD(CompletionToken, id)

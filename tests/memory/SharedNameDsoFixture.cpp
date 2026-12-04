@@ -15,6 +15,7 @@ mm::LinuxPageStore store{{{"fixture-memory", {}}}};
 std::vector<std::shared_ptr<mm::SharedBacking>> roots;
 std::string error;
 std::string name;
+std::optional<mm::LinuxBackingHandle> watched;
 template <class T> T take(mm::Result<T> result) {
   if (!result) throw std::runtime_error(std::get<mm::Error>(result.state).message);
   return std::move(result).value();
@@ -39,5 +40,30 @@ extern "C" const char* shared_name_at(unsigned index) noexcept {
     return name.c_str();
   } catch (const std::exception& e) { error = e.what(); return nullptr; }
   catch (...) { error = "unknown C++ exception"; return nullptr; }
+}
+extern "C" void* shared_name_backing(unsigned index) noexcept {
+  return index < roots.size() ? roots[index].get() : nullptr;
+}
+extern "C" int shared_name_withdraw(void* handle) noexcept {
+  try {
+    auto* backing = static_cast<mm::SharedBacking*>(handle);
+    if (!backing) throw std::invalid_argument("empty fixture backing");
+    auto result = backing->withdraw_export();
+    if (!result) throw std::runtime_error(result.error->message);
+    return 0;
+  } catch (const std::exception& e) { error = e.what(); return 1; }
+  catch (...) { error = "unknown C++ exception"; return 2; }
+}
+extern "C" bool shared_name_watch(void* handle) noexcept {
+  try {
+    auto* backing = static_cast<mm::SharedBacking*>(handle);
+    if (!backing) return false;
+    watched = std::any_cast<mm::LinuxBackingHandle>(take(backing->export_handle()));
+    return static_cast<bool>(store.import_backing(*watched));
+  } catch (...) { return false; }
+}
+extern "C" bool shared_name_can_import() noexcept {
+  try { return watched && bool(store.import_backing(*watched)); }
+  catch (...) { return false; }
 }
 extern "C" void shared_name_drain() noexcept { roots.clear(); }

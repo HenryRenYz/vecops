@@ -125,6 +125,19 @@ U node_memory(std::string_view content, std::string_view field) {
   }
   throw std::runtime_error("missing node memory field: " + std::string(field));
 }
+std::filesystem::path node_path(unsigned node) {
+  return std::filesystem::path("/sys/devices/system/node") / ("node" + std::to_string(node));
+}
+U node_free_capacity(std::string_view meminfo, unsigned node, U page_bytes,
+                     const std::map<unsigned, U>& zone_pages) {
+  const auto zone = zone_pages.find(node);
+  check(zone != zone_pages.end() || node_memory(meminfo, "MemTotal") == 0,
+        "missing NUMA kernel free-capacity source");
+  const U pages = zone == zone_pages.end() ? 0 : zone->second;
+  check(pages <= std::numeric_limits<U>::max() / page_bytes, "zone free capacity overflow");
+  // The kernel samples are independent. Use the lower ordinary-page estimate.
+  return std::min(node_memory(meminfo, "MemFree"), pages * page_bytes);
+}
 bool intersects(const std::vector<unsigned>& a, const std::set<unsigned>& b) {
   return std::any_of(a.begin(), a.end(), [&](unsigned id) { return b.contains(id); });
 }
@@ -392,6 +405,17 @@ LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physic
 Result<std::vector<unsigned>> parse_linux_id_list(std::string_view text) {
   return checked([&] { return ids(text); });
 }
+Result<std::map<unsigned, U>> details::probe_linux_free_capacity(const std::set<unsigned>& nodes) {
+  return checked([&] {
+    const auto page = ::sysconf(_SC_PAGESIZE);
+    check(page > 0, "cannot determine Linux base page size");
+    const auto zone_pages = linux_zone_free_pages(read("/proc/zoneinfo"));
+    std::map<unsigned, U> result;
+    for (auto node : nodes)
+      result.emplace(node, node_free_capacity(read(node_path(node) / "meminfo"), node, page, zone_pages));
+    return result;
+  });
+}
 Result<LinuxTopologySnapshot> probe_linux_topology() {
   return checked([] {
     LinuxTopologySnapshot result;
@@ -408,20 +432,13 @@ Result<LinuxTopologySnapshot> probe_linux_topology() {
     const std::set<unsigned> online_cpus(online_cpu_list.begin(), online_cpu_list.end());
     const auto zone_pages = details::linux_zone_free_pages(read("/proc/zoneinfo"));
     for (auto node : online) {
-      const auto root = std::filesystem::path("/sys/devices/system/node") / ("node" + std::to_string(node));
+      const auto root = node_path(node);
       auto cpus = ids(read(root / "cpulist"));
       std::erase_if(cpus, [&](unsigned cpu) { return !online_cpus.contains(cpu); });
       const auto meminfo = read(root / "meminfo");
       const U capacity = node_memory(meminfo, "MemTotal");
-      const U free = node_memory(meminfo, "MemFree");
-      const auto zone = zone_pages.find(node);
-      check(!capacity || zone != zone_pages.end(), "missing NUMA kernel free-capacity source");
-      const U pages = zone == zone_pages.end() ? 0 : zone->second;
-      check(pages <= std::numeric_limits<U>::max() / result.base_page_bytes, "zone free capacity overflow");
-      // These are separate kernel samples. Take the lower free estimate and
-      // never count reclaimable pages, watermarks or counter uncertainty.
       result.nodes.push_back({node, std::move(cpus), capacity,
-                              std::min(free, pages * result.base_page_bytes)});
+                              node_free_capacity(meminfo, node, result.base_page_bytes, zone_pages)});
     }
     const auto cpuinfo = colon_fields(read("/proc/cpuinfo"));
     for (const auto* key : {"model name", "Hardware", "CPU implementer", "CPU part", "CPU variant", "CPU revision"})

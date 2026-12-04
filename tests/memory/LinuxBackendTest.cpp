@@ -70,6 +70,35 @@ T take(Result<T> result) {
   return std::move(result).value();
 }
 
+TEST(LinuxPageStore, PrivateBankGrowsAndReusesInteriorRangeAfterLastMapping) {
+  auto os = store();
+  const auto q = quantum();
+  auto earlier = take(os.allocate(request(4*q, BackingMode::private_memory)));
+  auto later = take(os.allocate(request(q, BackingMode::private_memory)));
+  const auto inode = take(LinuxPageStore::physical_identity(*later));
+  EXPECT_EQ(take(LinuxPageStore::physical_identity(*earlier)), inode);
+  EXPECT_EQ(take(LinuxPageStore::physical_offset(*later)), 4*q);
+
+  auto va = take(os.reserve(5*q, q));
+  auto a = take(os.map(*va, earlier, {0, 0, 4*q}));
+  auto e = take(os.map(*va, later, {0, 4*q, q}));
+  *static_cast<unsigned char*>(take(a->data())) = 19;
+  auto* live = static_cast<unsigned char*>(take(e->data()));
+  *live = 87;
+  earlier.reset();
+  auto still_pinned = take(os.allocate(request(q, BackingMode::private_memory)));
+  EXPECT_EQ(take(LinuxPageStore::physical_offset(*still_pinned)), 5*q);
+
+  a.reset();
+  auto reused = take(os.allocate(request(4*q, BackingMode::private_memory)));
+  EXPECT_EQ(take(LinuxPageStore::physical_identity(*reused)), inode);
+  EXPECT_EQ(take(LinuxPageStore::physical_offset(*reused)), 0u);
+  auto reused_view = take(os.map(*va, reused, {0, 0, 4*q}));
+  EXPECT_EQ(*static_cast<unsigned char*>(take(reused_view->data())), 0);
+  EXPECT_EQ(take(e->data()), live);
+  EXPECT_EQ(*live, 87);
+}
+
 TEST(LinuxPageStore, SmallStronglyAlignedReservationKeepsBasePageMappingGeometry) {
   auto os = store();
   const auto q = quantum();
@@ -270,68 +299,61 @@ TEST(LinuxPageStore, WithdrawalRejectsImportedOwnersAndPreservesLiveMappings) {
   auto alias = take(os.map(*va,imported,{q,0,q}));
   auto* received = static_cast<unsigned char*>(take(alias->data()));
   received[0] = 42;
-  EXPECT_FALSE(os.withdraw_export(*imported));
-  EXPECT_FALSE(os.withdraw_export(*owner_slice));
+  EXPECT_FALSE(imported->withdraw_export());
+  EXPECT_FALSE(owner_slice->withdraw_export());
   EXPECT_TRUE(os.import_backing(handle));
-  ASSERT_TRUE(os.withdraw_export(*backing));
-  EXPECT_TRUE(os.withdraw_export(*backing));
+  ASSERT_TRUE(backing->withdraw_export());
+  EXPECT_TRUE(backing->withdraw_export());
   EXPECT_FALSE(os.import_backing(handle));
   EXPECT_FALSE(backing->export_handle());
-  EXPECT_FALSE(owner_slice->export_handle());
+  EXPECT_TRUE(owner_slice->export_handle());  // Its independently leased range remains available.
   auto owner_va = take(os.reserve(q,q));
   auto owner_alias = take(os.map(*owner_va,owner_slice,{0,0,q}));
   EXPECT_EQ(*static_cast<unsigned char*>(take(owner_alias->data())),42);
   EXPECT_EQ(received[0],42);
 }
-TEST(LinuxPageStore, WithdrawalLeavesReplacementInodeIntact) {
+TEST(LinuxPageStore, StaleNonceDoesNotImportAReusedPublicationDescriptor) {
   auto os = store();
   auto backing = take(os.allocate(request()));
-  auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
-  ASSERT_EQ(::shm_unlink(handle.name.c_str()),0);
-  const auto replacement=::shm_open(handle.name.c_str(),O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
-  ASSERT_GE(replacement,0);
-  EXPECT_TRUE(os.withdraw_export(*backing));
+  auto old = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
+  ASSERT_TRUE(os.import_backing(old));
   backing.reset();
-  const auto still_named=::shm_open(handle.name.c_str(),O_RDONLY|O_CLOEXEC,0);
-  EXPECT_GE(still_named,0);
-  if (still_named>=0) ::close(still_named);
-  EXPECT_EQ(::shm_unlink(handle.name.c_str()),0);
-  ::close(replacement);
+  auto replacement = take(os.allocate(request()));
+  auto current = std::any_cast<LinuxBackingHandle>(take(replacement->export_handle()));
+  auto stale = current;
+  stale.name.replace(stale.name.size() - 36, 36, old.name.substr(old.name.size() - 36));
+  EXPECT_FALSE(os.import_backing(stale));
+  EXPECT_TRUE(os.import_backing(current));
 }
-TEST(LinuxPageStore, WithdrawnExportLeavesNoNameAfterAbruptExit) {
+TEST(LinuxPageStore, AbruptOwnerExitClosesUnimportedPublication) {
   int names[2];
-  ASSERT_EQ(::pipe(names),0);
-  const auto child=::fork();
-  ASSERT_GE(child,0);
-  std::array<char,128> name{};
-  if (child==0) {
+  ASSERT_EQ(::pipe(names), 0);
+  const auto child = ::fork();
+  ASSERT_GE(child, 0);
+  std::array<char, 256> message{};
+  if (child == 0) {
     ::close(names[0]);
     try {
       auto os = store();
       auto backing = take(os.allocate(request()));
       auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
-      if (handle.name.size()>=name.size() || !os.withdraw_export(*backing)) ::_exit(8);
-      std::copy(handle.name.begin(),handle.name.end(),name.begin());
-      if (::write(names[1],name.data(),name.size())!=static_cast<ssize_t>(name.size())) ::_exit(9);
-      ::_exit(0); // Bypass teardown with the backing and its owned fd live.
+      std::copy(handle.name.begin(), handle.name.end(), message.begin());
+      std::copy(handle.physical_identity.begin(), handle.physical_identity.end(), message.begin() + 128);
+      if (::write(names[1], message.data(), message.size()) != static_cast<ssize_t>(message.size())) ::_exit(9);
+      ::_exit(0);
     } catch (...) { ::_exit(10); }
   }
   ::close(names[1]);
-  const auto bytes=::read(names[0],name.data(),name.size());
+  const auto bytes = ::read(names[0], message.data(), message.size());
   ::close(names[0]);
-  int status=0;
-  ASSERT_EQ(::waitpid(child,&status,0),child);
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
   ASSERT_TRUE(WIFEXITED(status));
-  ASSERT_EQ(WEXITSTATUS(status),0);
-  ASSERT_EQ(bytes,static_cast<ssize_t>(name.size()));
-  const auto fd=::shm_open(name.data(),O_RDONLY|O_CLOEXEC,0);
-  EXPECT_EQ(fd,-1);
-  if (fd>=0) {
-    ::close(fd);
-    ::shm_unlink(name.data());
-  } else {
-    EXPECT_EQ(errno,ENOENT);
-  }
+  ASSERT_EQ(WEXITSTATUS(status), 0);
+  ASSERT_EQ(bytes, static_cast<ssize_t>(message.size()));
+  auto os = store();
+  auto prototype = take(os.allocate(request()));
+  EXPECT_FALSE(os.import_backing({message.data(), message.data() + 128, prototype->info(), 0}));
 }
 TEST(LinuxPageStore, SeparateProcessImportsWholeBackingAndMapsItsOwnOffsets) {
   auto os = store();
@@ -368,6 +390,59 @@ TEST(LinuxPageStore, SeparateProcessImportsWholeBackingAndMapsItsOwnOffsets) {
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
   EXPECT_EQ(p[8], 87);
+}
+TEST(LinuxPageStore, RemoteSlicePinsOnlyItsRangeUntilProcessExit) {
+  auto os = store();
+  const auto q = quantum();
+  auto root = take(os.allocate(request()));
+  auto ticket = std::make_shared<int>(1);
+  std::weak_ptr<int> lifetime = ticket;
+  auto slice = take(os.slice(root, q, q, "published-slice", std::move(ticket)));
+  const auto handle = std::any_cast<LinuxBackingHandle>(take(slice->export_handle()));
+  auto outside = handle;
+  outside.backing_offset_bytes = 0;
+  EXPECT_FALSE(os.import_backing(outside));
+  int ready[2], finish[2];
+  ASSERT_EQ(::pipe(ready), 0);
+  ASSERT_EQ(::pipe(finish), 0);
+  const auto child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    ::close(ready[0]);
+    ::close(finish[1]);
+    try {
+      auto imported = take(os.import_backing(handle));
+      auto va = take(os.reserve(q, q));
+      auto mapping = take(os.map(*va, imported, {0, 0, q}));
+      if (::write(ready[1], "I", 1) != 1) ::_exit(2);
+      char stop = 0;
+      if (::read(finish[0], &stop, 1) != 1) ::_exit(3);
+      *static_cast<char*>(take(mapping->data())) = stop;
+      ::_exit(0);
+    } catch (...) { ::_exit(1); }
+  }
+  ::close(ready[1]);
+  ::close(finish[0]);
+  char arrived = 0;
+  const auto received = ::read(ready[0], &arrived, 1);
+  ::close(ready[0]);
+  EXPECT_EQ(received, 1);
+  EXPECT_EQ(arrived, 'I');
+  slice.reset();
+  LinuxPageStore::poll_retired_publications();
+  EXPECT_FALSE(lifetime.expired());
+  EXPECT_FALSE(os.import_backing(handle));
+  if (received == 1) EXPECT_EQ(::write(finish[1], "X", 1), 1);
+  ::close(finish[1]);
+  int status = 0;
+  ASSERT_EQ(::waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+  LinuxPageStore::poll_retired_publications();
+  EXPECT_TRUE(lifetime.expired());
+  auto va = take(os.reserve(q, q));
+  auto mapping = take(os.map(*va, root, {q, 0, q}));
+  EXPECT_EQ(*static_cast<char*>(take(mapping->data())), 'X');
 }
 TEST(LinuxPageStore, KernelEnforcesReadonlyConsumerMapping) {
   auto os = store();
@@ -546,10 +621,9 @@ TEST(LinuxPageStore, ExternalSpanSplitsMixedPermissionVmasWithoutLosingIdentity)
 TEST(LinuxPageStore, ExternalPrivateCowVmasAreDistinctByteIdentities) {
   auto os = store();
   const auto q = quantum();
-  auto root = take(os.allocate(request()));
-  const auto handle = std::any_cast<LinuxBackingHandle>(take(root->export_handle()));
-  const int fd = ::shm_open(handle.name.c_str(), O_RDWR | O_CLOEXEC, 0);
+  const int fd = static_cast<int>(::syscall(SYS_memfd_create, "private-cow-test", 0));
   ASSERT_GE(fd, 0);
+  ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(2*q)), 0);
   void* a =
     ::mmap(nullptr, static_cast<std::size_t>(q), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, static_cast<off_t>(q));
   void* b =
@@ -567,7 +641,6 @@ TEST(LinuxPageStore, ExternalPrivateCowVmasAreDistinctByteIdentities) {
   ASSERT_EQ(db.spans.size(), 1u);
   EXPECT_TRUE(da.spans[0].physical_identity->starts_with("linux-private:"));
   EXPECT_EQ(da.spans[0].physical_identity, db.spans[0].physical_identity);
-  EXPECT_NE(da.spans[0].physical_identity, take(LinuxPageStore::physical_identity(*root)));
   EXPECT_EQ(da.spans[0].physical_offset_bytes, reinterpret_cast<std::uintptr_t>(a));
   EXPECT_EQ(db.spans[0].physical_offset_bytes, reinterpret_cast<std::uintptr_t>(b));
   EXPECT_NE(da.spans[0].physical_offset_bytes, db.spans[0].physical_offset_bytes);

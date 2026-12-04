@@ -109,6 +109,25 @@ TEST(CapacityLedger, AutomaticAdmissionAndConcurrentFinalRefundsDoNotNeedAnEpoch
   EXPECT_EQ(final.groups[0].system_available_bytes, 16u);
   EXPECT_FALSE(ledger.reserve({{"shared", 1}}, old));
 }
+TEST(CapacityLedger, FreshSampleRetainsPendingGrantsAndReplacesStaleFreeCapacity) {
+  CapacityLedger ledger({group("a", 1024, 64)});
+  ASSERT_FALSE(ledger.reserve_current({{"a", 128}}));
+  auto first = ledger.reserve_current({{"a", 128}}, {{"a", 512}});
+  ASSERT_TRUE(first);
+  const auto pending = ledger.snapshot().epoch;
+  EXPECT_FALSE(ledger.reserve_current({{"a", 128}}, {{"a", 192}}));
+  EXPECT_EQ(ledger.snapshot().epoch, pending);
+  auto second = ledger.reserve_current({{"a", 128}}, {{"a", 384}});
+  ASSERT_TRUE(second);
+  auto one = first.value()->commit("a", 128);
+  auto two = second.value()->commit("a", 128);
+  ASSERT_TRUE(one);
+  ASSERT_TRUE(two);
+  const auto budget = ledger.snapshot().groups.front();
+  EXPECT_EQ(budget.system_available_bytes, 128u);
+  EXPECT_EQ(budget.committed_bytes, 256u);
+  EXPECT_EQ(budget.unbacked_reserved_bytes, 0u);
+}
 TEST(CapacityLedger, ConcurrentRequestsRespectHardLimitWithoutLeakingGrants) {
   CapacityLedger ledger({group("shared", 64, 64)});
   std::atomic<int> accepted = 0, failed = 0, violations = 0;

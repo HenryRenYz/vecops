@@ -3,9 +3,10 @@
 // Exact FP32 scalar accesses. Pack expansion specifies work within one loop
 // iteration; compiler flags prohibit additional automatic loop unrolling.
 #include "Kernels.h"
-#include <bit>
 #include <cmath>
 #include <utility>
+
+#include "vecops/util/Bitcast.h"
 
 namespace memory_bench {
 namespace {
@@ -21,7 +22,7 @@ inline float scalar_load(const float* p) {
 template <bool NT> inline void scalar_store(float* p, float value) {
 #if defined(__x86_64__)
   if constexpr (NT) {
-    const auto bits = std::bit_cast<std::uint32_t>(value);
+    const auto bits = vecops::bitcast<std::uint32_t>(value);
     asm volatile("movnti %1, %0" : "=m"(*p) : "r"(bits));
   } else {
     asm volatile("vmovss %1, %0" : "=m"(*p) : "x"(value));

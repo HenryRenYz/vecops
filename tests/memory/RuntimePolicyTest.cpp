@@ -298,7 +298,7 @@ TEST(RuntimePolicy, FeasiblePlanEstimateHasNoShortfallsOrAcceptedCapacity) {
     EXPECT_EQ(group.unbacked_reserved_bytes, 0u);
   }
 }
-TEST(RuntimePolicy, PlanEstimateFreshShortfallExcludesSelectedCachedBacking) {
+TEST(RuntimePolicy, PlanEstimateCountsDiscardableBackingForAnIncompatibleMode) {
   Fixture f;
   auto options = f.options();
   options.group_hard_limits = {{"physical-bank", 4 * f.q}};
@@ -315,17 +315,17 @@ TEST(RuntimePolicy, PlanEstimateFreshShortfallExcludesSelectedCachedBacking) {
   EXPECT_TRUE(estimate.feasible);
   EXPECT_TRUE(estimate.shortfalls.empty());
   EXPECT_EQ(estimate.new_backing_bytes_by_capacity_group.at("physical-bank"), 0u);
-  // An incompatible mode needs fresh backing even though total request <= idle.
+  // The incompatible mapping needs new file backing. Idle pages can first
+  // be discarded to satisfy the same capacity limit.
   recipe.backings = {f.request("fresh", "a", 1)};
   recipe.backings.front().mode = BackingMode::private_memory;
   estimate = take(runtime->estimate(view, recipe, caches));
-  EXPECT_FALSE(estimate.feasible);
-  ASSERT_EQ(estimate.shortfalls.size(), 1u);
-  const auto& shortage = estimate.shortfalls.front();
-  EXPECT_EQ(shortage.kind, CapacityLimitKind::capacity_group);
-  EXPECT_EQ(shortage.id, "physical-bank");
-  EXPECT_EQ(shortage.requested_bytes, f.q);
-  EXPECT_EQ(shortage.available_bytes, 0u);
+  EXPECT_TRUE(estimate.feasible);
+  EXPECT_TRUE(estimate.shortfalls.empty());
+  EXPECT_EQ(estimate.new_backing_bytes_by_capacity_group.at("physical-bank"), f.q);
+  auto lease = take(runtime->reserve(view, recipe, runtime->snapshot(view, caches).epoch, caches));
+  auto backing = take(runtime->acquire_backing(view, recipe, *lease));
+  EXPECT_NE(backing, nullptr);
 }
 TEST(RuntimePolicy, LocalDiscoveryDefaultsArbitraryRuntimeRootAndBindsHostQueues) {
   const auto snapshot = take(probe_linux_topology());

@@ -317,25 +317,33 @@ static const char* object_group(const char* path, const char* base) {
       return rules[i].group;
   return NULL;
 }
-static int private_dir(const char* path) {
+static const char* prepare_private_dir(const char* path) {
   if (mkdir(path, 0700) && errno != EEXIST)
-    return 0;
+    return "cannot create directory";
   struct stat s;
-  return !lstat(path, &s) && S_ISDIR(s.st_mode) && s.st_uid == geteuid() && !(s.st_mode & 0077);
+  if (lstat(path, &s))
+    return "cannot inspect directory";
+  if (S_ISLNK(s.st_mode))
+    return "directory path is a symbolic link";
+  if (!S_ISDIR(s.st_mode))
+    return "path is not a directory";
+  if (s.st_uid != geteuid() || (s.st_mode & 0077))
+    return "directory must be owned by the effective user with no group or other access";
+  return NULL;
 }
 /* Root ancestors may be the user's existing home. Every loader-owned descendant
  * must be a real, user-private directory; no symlinks to shared source files. */
-static int root_dirs(char* path) {
+static const char* prepare_root_dirs(char* path) {
   for (char* p = path + 1; *p; p++)
     if (*p == '/') {
       *p = 0;
       if (mkdir(path, 0700) && errno != EEXIST) {
         *p = '/';
-        return 0;
+        return "cannot create parent directory";
       }
       *p = '/';
     }
-  return private_dir(path);
+  return prepare_private_dir(path);
 }
 static int descendants(const char* path) {
   size_t r = strlen(root);
@@ -349,33 +357,38 @@ static int descendants(const char* path) {
     if (*p == '/' || !*p) {
       char saved = *p;
       *p = 0;
-      int ok = private_dir(buf);
+      const char* error = prepare_private_dir(buf);
       *p = saved;
-      if (!ok)
+      if (error)
         return 0;
       if (!saved)
         break;
     }
   return 1;
 }
-static int setup_root(void) {
-  char path[PATH_MAX], resolved[PATH_MAX];
+static const char* setup_root(char path[PATH_MAX]) {
   const char* v = getenv("VECOPS_NUMA_CACHE_DIR");
   int n;
   if (v)
-    n = snprintf(path, sizeof(path), "%s", v);
+    n = snprintf(path, PATH_MAX, "%s", v);
   else if ((v = getenv("XDG_CACHE_HOME")) && v[0] == '/')
-    n = snprintf(path, sizeof(path), "%s/vecops/numa-loader", v);
+    n = snprintf(path, PATH_MAX, "%s/vecops/numa-loader", v);
   else if ((v = getenv("HOME")) && v[0] == '/')
-    n = snprintf(path, sizeof(path), "%s/.cache/vecops/numa-loader", v);
+    n = snprintf(path, PATH_MAX, "%s/.cache/vecops/numa-loader", v);
   else
-    return 0;
-  if (n < 0 || (size_t)n >= sizeof(path) || path[0] != '/' || !root_dirs(path) || !realpath(path, resolved))
-    return 0;
-  strcpy(root, resolved);
+    return "no absolute cache directory configured";
+  if (n < 0 || n >= PATH_MAX || path[0] != '/')
+    return "cache path must be absolute and fit in PATH_MAX";
+  const char* error = prepare_root_dirs(path);
+  if (error)
+    return error;
+  if (!realpath(path, root))
+    return "cannot resolve directory";
   struct statvfs fs;
-  if (statvfs(root, &fs) || (fs.f_flag & ST_NOEXEC))
-    return 0;
+  if (statvfs(root, &fs))
+    return "cannot inspect directory mount";
+  if (fs.f_flag & ST_NOEXEC)
+    return "directory mount is noexec";
   /* machine-id alone can be cloned; include the kernel hostname as well. */
   char id[256] = "", name[256] = "";
   read_text("/etc/machine-id", id, sizeof(id));
@@ -385,7 +398,7 @@ static int setup_root(void) {
   sha_add(&sha, id, strlen(id));
   sha_add(&sha, name, strlen(name));
   sha_end(&sha, host);
-  return 1;
+  return NULL;
 }
 EXPORT unsigned int la_version(unsigned int version) {
   if (version == 0)
@@ -408,8 +421,12 @@ EXPORT unsigned int la_version(unsigned int version) {
   if (!discover_cpu_nodes(&cpu_nodes) || !initial_nodes(&cpu_nodes, &requested) ||
       !setup_rules(policy, &cpu_nodes, &requested))
     return 0;
-  if (!setup_root()) {
-    warn_once(16, "cache root is unavailable, non-private, or non-executable");
+  char cache_path[PATH_MAX] = "";
+  const char* error = setup_root(cache_path);
+  if (error) {
+    char reason[PATH_MAX + 160];
+    snprintf(reason, sizeof(reason), "cache root '%s': %s", cache_path, error);
+    warn_once(16, reason);
     return 0;
   }
   enabled = 1;

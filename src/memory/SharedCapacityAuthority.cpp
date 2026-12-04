@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <sstream>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <system_error>
@@ -61,6 +62,50 @@ struct Fd {
   ~Fd() { if (value >= 0) ::close(value); }
   Fd(const Fd&) = delete;
   Fd& operator=(const Fd&) = delete;
+};
+struct CreditCounters {
+  U sequence;
+  std::array<U, 2> pending, live;
+};
+static_assert(__atomic_always_lock_free(sizeof(U), nullptr));
+
+std::string credit_name(std::string id) {
+  check(id.size() < 128 && std::all_of(id.begin(), id.end(), [](char x) {
+    return (x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') || x == '-' || x == '/';
+  }), "metadata", "invalid batch identity");
+  std::replace(id.begin(), id.end(), '/', '-');
+  return ".credit-" + id;
+}
+
+struct CreditPage {
+  CreditCounters* counters;
+  explicit CreditPage(int fd, bool write) {
+    void* address = ::mmap(nullptr, sizeof(CreditCounters), write ? PROT_READ | PROT_WRITE : PROT_READ,
+                          MAP_SHARED, fd, 0);
+    if (address == MAP_FAILED)
+      os_error("map capacity credit");
+    counters = static_cast<CreditCounters*>(address);
+  }
+  ~CreditPage() { ::munmap(counters, sizeof(CreditCounters)); }
+
+  std::pair<U, U> read(U limit) const {
+    for (int attempt = 0; attempt != 16; ++attempt) {
+      const U sequence = __atomic_load_n(&counters->sequence, __ATOMIC_SEQ_CST);
+      const U pending = __atomic_load_n(&counters->pending[sequence % 2], __ATOMIC_SEQ_CST);
+      const U live = __atomic_load_n(&counters->live[sequence % 2], __ATOMIC_SEQ_CST);
+      if (sequence == __atomic_load_n(&counters->sequence, __ATOMIC_SEQ_CST) &&
+          pending <= limit && live <= limit - pending)
+        return {pending, live};
+    }
+    return {limit, 0};
+  }
+
+  void publish(U pending, U live) {
+    const U sequence = __atomic_load_n(&counters->sequence, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&counters->pending[sequence % 2], pending, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&counters->live[sequence % 2], live, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&counters->sequence, sequence, __ATOMIC_SEQ_CST);
+  }
 };
 void secure_file(int fd) {
   struct stat info{};
@@ -217,7 +262,7 @@ SharedCapacityOwner parse_owner(const toml::node& value) {
 Metadata parse(std::string_view text) {
   const auto t = toml::parse(text);
   fields(t, {"schema", "boot_id", "host_id", "epoch", "groups", "constraints", "grants", "roots"});
-  check(string(required(t, "schema")) == "shared-capacity/0.1", "metadata", "unknown metadata schema");
+  check(string(required(t, "schema")) == "shared-capacity/0.2", "metadata", "unknown metadata schema");
   Metadata m;
   m.boot = string(required(t, "boot_id")); m.host = string(required(t, "host_id"));
   m.epoch = integer(required(t, "epoch"));
@@ -236,8 +281,9 @@ Metadata parse(std::string_view text) {
   }
   m.config = canonical(std::move(m.config));
   for (const auto& n : array(required(t, "grants"))) {
-    const auto& g = table(n); fields(g, {"id", "owner", "remaining"});
-    SharedCapacityGrantReceipt grant{string(required(g, "id")), parse_owner(required(g, "owner")), {}};
+    const auto& g = table(n); fields(g, {"id", "owner", "remaining", "physical_page", "batch"});
+    SharedCapacityGrantReceipt grant{string(required(g, "id")), parse_owner(required(g, "owner")), {},
+                                     integer(required(g, "physical_page")), integer(required(g, "batch")) != 0};
     for (const auto& [key, value] : table(required(g, "remaining")))
       grant.remaining.emplace(std::string(key.str()), integer(value));
     check(!grant.id.empty() && !grant.remaining.empty(), "metadata", "empty grant receipt");
@@ -273,28 +319,35 @@ std::string serialize(const Metadata& m) {
   }
   for (const auto& [id, g] : m.grants) {
     toml::table remaining; for (const auto& [group, n] : g.remaining) remaining.insert(group, std::to_string(n));
-    grants.push_back(toml::table{{"id", id}, {"owner", owner_table(g.owner)}, {"remaining", std::move(remaining)}});
+    grants.push_back(toml::table{{"id", id}, {"owner", owner_table(g.owner)}, {"remaining", std::move(remaining)},
+                                 {"physical_page", std::to_string(g.physical_page)}, {"batch", g.batch ? "1" : "0"}});
   }
   for (const auto& [id, r] : m.roots)
     roots.push_back(toml::table{{"id", id}, {"owner", owner_table(r.owner)}, {"group", r.group},
                                {"bytes", std::to_string(r.bytes)}, {"physical_identity", r.physical_identity}});
-  toml::table t{{"schema", "shared-capacity/0.1"}, {"boot_id", m.boot}, {"host_id", m.host},
+  toml::table t{{"schema", "shared-capacity/0.2"}, {"boot_id", m.boot}, {"host_id", m.host},
                 {"epoch", std::to_string(m.epoch)}, {"groups", std::move(groups)},
                 {"constraints", std::move(constraints)}, {"grants", std::move(grants)}, {"roots", std::move(roots)}};
   std::ostringstream out; out << toml::toml_formatter{t}; return out.str();
 }
-SharedCapacitySnapshot summarize(const Metadata& m, bool owners) {
+SharedCapacitySnapshot summarize(const Metadata& m, bool owners,
+                                 const std::function<std::pair<U, U>(const SharedCapacityGrantReceipt&, U)>& credit) {
   SharedCapacitySnapshot result{}; result.epoch = m.epoch;
   std::map<std::string, U> committed, pending;
+  std::map<std::string, std::map<U, U>> pending_pages;
   std::set<std::string> group_ids, physical_ids;
   for (const auto& g : m.config.groups) group_ids.insert(g.id);
   for (const auto& [id, grant] : m.grants) {
     (void)id;
     auto copy = grant; if (owners) copy.owner.state = owner_state(copy.owner);
     result.grants.push_back(std::move(copy));
+    check(!grant.batch || grant.remaining.size() == 1, "metadata", "batch must name one resource group");
     for (const auto& [group, n] : grant.remaining) {
       check(group_ids.contains(group) && n, "metadata", "invalid grant group or empty charge");
-      pending[group] = add(pending[group], n);
+      const auto [unissued, live] = grant.batch ? credit(grant, n) : std::pair<U, U>{n, 0};
+      pending[group] = add(pending[group], unissued);
+      pending_pages[group][grant.physical_page] = add(pending_pages[group][grant.physical_page], unissued);
+      committed[group] = add(committed[group], live);
     }
   }
   for (const auto& [id, root] : m.roots) {
@@ -309,7 +362,7 @@ SharedCapacitySnapshot summarize(const Metadata& m, bool owners) {
     const U used = add(committed[group.id], pending[group.id]);
     check(used <= group.hard_limit_bytes, "metadata", "receipts exceed group hard limit");
     result.groups.push_back({group.id, group.capacity_bytes, group.hard_limit_bytes,
-                             committed[group.id], pending[group.id], group.hard_limit_bytes - used});
+                             committed[group.id], pending[group.id], group.hard_limit_bytes - used, std::move(pending_pages[group.id])});
   }
   for (const auto& c : m.config.constraints) {
     U used = 0;
@@ -333,6 +386,7 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   mutable std::mutex mutex;
   U serial = 0;
   std::optional<Error> cleanup_failure;
+  std::map<std::string, std::unique_ptr<CreditPage>> credit_pages;
   SharedCapacityState(std::filesystem::path path, Config c, std::string participant) : config(std::move(c)) {
     check(!participant.empty(), "config", "participant cannot be empty");
     boot = read_text("/proc/sys/kernel/random/boot_id");
@@ -360,7 +414,7 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       Metadata m; m.boot = boot; m.host = host; m.config = config; store(m);
     } else {
       check_host(*existing);
-      summarize(*existing, false);
+      summary(*existing, false);
       if (!equal(existing->config, config)) {
         check(existing->grants.empty() && existing->roots.empty(), "config_active",
               "different capacity configuration has active ownership receipts");
@@ -413,19 +467,37 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
     if (::renameat(directory.value, temp.c_str(), directory.value, "capacity.toml")) os_error("commit capacity metadata");
     if (::fsync(directory.value)) fail("commit_uncertain", "metadata rename committed, directory durability sync failed");
   }
+  SharedCapacitySnapshot summary(const Metadata& m, bool owners) {
+    std::erase_if(credit_pages, [&](const auto& item) { return !m.grants.contains(item.first); });
+    return summarize(m, owners, [&](const SharedCapacityGrantReceipt& grant, U limit) {
+      auto it = credit_pages.find(grant.id);
+      if (it == credit_pages.end()) {
+        auto name = credit_name(grant.id);
+        Fd fd(::openat(directory.value, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (fd.value < 0)
+          return std::pair<U, U>{limit, 0};
+        secure_file(fd.value);
+        struct stat st {};
+        if (::fstat(fd.value, &st)) os_error("stat capacity credit");
+        check(st.st_size == sizeof(CreditCounters), "metadata", "invalid capacity credit size");
+        it = credit_pages.emplace(grant.id, std::make_unique<CreditPage>(fd.value, false)).first;
+      }
+      return it->second->read(limit);
+    });
+  }
   template <class F>
   auto transaction(F&& fn, bool write) {
     check_process();
     std::lock_guard thread_lock(mutex); Lock process_lock(lock_file.value);
     auto m = *load(); check_host(m);
     check(equal(m.config, config), "config_changed", "authority configuration changed; reopen this authority");
-    summarize(m, false);
+    summary(m, false);
     auto result = fn(m);
-    if (write) { advance(m); summarize(m, false); store(m); }
+    if (write) { advance(m); summary(m, false); store(m); }
     return result;
   }
-  void refund(const std::string& id, bool root) {
-    if (owner.pid != static_cast<U>(::getpid())) return; // inherited copies never own a child's refund
+  bool refund(const std::string& id, bool root) {
+    if (owner.pid != static_cast<U>(::getpid())) return false; // inherited copies never own a child's refund
     auto result = checked([&] {
       transaction([&](Metadata& m) {
         if (root) {
@@ -444,10 +516,11 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
         if (!cleanup_failure) cleanup_failure = *result.error;
       } catch (...) {} // persisted receipt remains conservative even under OOM
     }
+    return bool(result);
   }
   std::unique_ptr<SharedCapacityGrant> reserve(
       const std::map<std::string, U>& bytes, std::optional<U> epoch,
-      const std::function<Result<std::map<std::string, U>>()>& sampler) {
+      const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page = 0) {
     std::unique_ptr<SharedCapacityGrant> grant;
     transaction([&](Metadata& m) {
       check(!epoch || *epoch == m.epoch, "stale", "stale shared capacity snapshot");
@@ -455,8 +528,8 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       // Sampling before taking this lock, then refreshing the epoch, would miss
       // roots materialized and committed between those operations. Sampling
       // here keeps all simultaneous uncommitted materializations pending.
+      const auto snapshot = summary(m, false);
       const auto samples = take(sampler());
-      const auto snapshot = summarize(m, false);
       for (const auto& [group, sample] : samples) {
         auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
         check(g != snapshot.groups.end() && sample <= g->capacity_bytes, "sample", "unknown or oversized physical free sample");
@@ -469,12 +542,14 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
         check(free != samples.end(), "sample", "missing physical free sample");
         const auto configured = std::find_if(m.config.groups.begin(), m.config.groups.end(),
                                              [&](const auto& item) { return item.id == group; });
-        const auto minimum = configured->min_free_bytes;
+        const auto minimum = physical_page ? 0 : configured->min_free_bytes;
+        const auto pending_page = g->pending_pages.find(physical_page);
+        const U pending = pending_page == g->pending_pages.end() ? 0 : pending_page->second;
         const U available = free->second > minimum ? free->second - minimum : 0;
-        if(g->pending_bytes > available || n > available - g->pending_bytes)
+        if(pending > available || n > available - pending)
           fail("physical_free", "physical free sample minus pending reservations is exhausted: group="+group+
                ", requested_bytes="+std::to_string(n)+", sampled_free_bytes="+std::to_string(available)+
-               ", pending_bytes="+std::to_string(g->pending_bytes));
+               ", pending_bytes="+std::to_string(pending));
       }
       for (const auto& constraint : snapshot.constraints) {
         U requested = 0;
@@ -484,11 +559,33 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       }
       const auto key = id("grant");
       grant = std::unique_ptr<SharedCapacityGrant>(new SharedCapacityGrant(shared_from_this(), key));
-      m.grants.emplace(key, SharedCapacityGrantReceipt{key, owner, bytes});
+      m.grants.emplace(key, SharedCapacityGrantReceipt{key, owner, bytes, physical_page});
       return 0;
     }, true);
     grant->active_ = true;
     return grant;
+  }
+  std::unique_ptr<SharedCapacityBatch> reserve_batch(const std::string&, U required, U preferred,
+      const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page);
+  std::map<std::string, std::shared_ptr<SharedCapacityBatch>> reserve_exact_batches(
+      const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler);
+  void register_batch(Metadata&, SharedCapacityBatchState&, const std::string&, U capacity, U physical_page);
+  void reap_dead_batches(Metadata& m, std::vector<std::string>& removed) {
+    for (auto it = m.grants.begin(); it != m.grants.end();) {
+      if (!it->second.batch || owner_state(it->second.owner) != SharedCapacityOwnerState::owner_dead) {
+        ++it;
+        continue;
+      }
+      auto name = credit_name(it->first);
+      Fd witness(::openat(directory.value, name.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC));
+      if (witness.value < 0 || ::flock(witness.value, LOCK_EX | LOCK_NB) != 0) {
+        ++it;
+        continue;
+      }
+      secure_file(witness.value);
+      removed.push_back(std::move(name));
+      it = m.grants.erase(it);
+    }
   }
   std::shared_ptr<SharedCapacityCharge> commit(const std::string& grant, const std::string& group, U bytes,
                                                const std::string& identity) {
@@ -517,6 +614,161 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   }
 };
 
+struct SharedCapacityBatchState {
+  std::shared_ptr<SharedCapacityState> authority;
+  std::unique_ptr<CreditPage> counters;
+  Fd witness;
+  std::string id, file_name, group;
+  U capacity = 0, held = 0, issued = 0, live = 0;
+  bool closed = false, registered = false;
+  mutable std::mutex mutex;
+
+  ~SharedCapacityBatchState() {
+    if (registered && authority->refund(id, false))
+      ::unlinkat(authority->directory.value, file_name.c_str(), 0);
+  }
+
+  void update() {
+    const U pending = closed ? held : capacity - issued;
+    counters->publish(pending, live);
+  }
+};
+
+void SharedCapacityState::register_batch(Metadata& m, SharedCapacityBatchState& credit, const std::string& group,
+                                         U capacity, U physical_page) {
+  credit.capacity = capacity;
+  credit.group = group;
+  credit.id = id("batch");
+  credit.file_name = credit_name(credit.id);
+  auto& fd = credit.witness.value;
+  fd = ::openat(directory.value, credit.file_name.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) os_error("open capacity credit");
+  if (::flock(fd, LOCK_SH | LOCK_NB) != 0) os_error("lease capacity credit");
+  if (::ftruncate(fd, sizeof(CreditCounters))) os_error("size capacity credit");
+  credit.counters = std::make_unique<CreditPage>(fd, true);
+  credit.update();
+  m.grants.emplace(credit.id, SharedCapacityGrantReceipt{credit.id, owner, {{group, capacity}}, physical_page, true});
+}
+
+std::unique_ptr<SharedCapacityBatch> SharedCapacityState::reserve_batch(
+    const std::string& group, U required, U preferred,
+    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page) {
+  check(required && preferred >= required, "request", "invalid capacity batch request");
+  auto credit = std::make_shared<SharedCapacityBatchState>();
+  credit->authority = shared_from_this();
+  auto batch = std::unique_ptr<SharedCapacityBatch>(new SharedCapacityBatch(credit));
+  std::vector<std::string> reaped;
+  transaction([&](Metadata& m) {
+    // Read pending quantities before sampling. Consumption between the two
+    // observations may double-charge temporary bytes, but cannot add capacity.
+    const auto limits = [&] {
+      const auto snapshot = summary(m, false);
+      const auto samples = take(sampler());
+      const auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
+      const auto physical = samples.find(group);
+      check(g != snapshot.groups.end() && physical != samples.end() && physical->second <= g->capacity_bytes,
+            "sample", "missing or oversized physical free sample for batch");
+      const auto configured = std::find_if(config.groups.begin(), config.groups.end(), [&](const auto& x) { return x.id == group; });
+      const U floor = physical_page ? 0 : configured->min_free_bytes;
+      const U free = physical->second > floor ? physical->second - floor : 0;
+      const auto page = g->pending_pages.find(physical_page);
+      const U pending = page == g->pending_pages.end() ? 0 : page->second;
+      const U physical_available = free > pending ? free - pending : 0;
+      U headroom = std::min(physical_available, g->hard_remaining_bytes);
+      for (const auto& constraint : snapshot.constraints)
+        if (std::find(constraint.capacity_groups.begin(), constraint.capacity_groups.end(), group) != constraint.capacity_groups.end())
+          headroom = std::min(headroom, constraint.remaining_bytes);
+      return std::array{headroom, physical_available, free, pending};
+    };
+    auto admitted = limits();
+    if (required > admitted[0]) {
+      reap_dead_batches(m, reaped);
+      if (!reaped.empty()) admitted = limits();
+    }
+    const auto [headroom, physical_available, free, pending] = admitted;
+    if (required > physical_available)
+      fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
+           ", requested_bytes=" + std::to_string(required) + ", sampled_free_bytes=" + std::to_string(free) +
+           ", pending_bytes=" + std::to_string(pending));
+    check(required <= headroom, "exhausted", "shared hard capacity exhausted for batch");
+    register_batch(m, *credit, group, std::min(preferred, headroom), physical_page);
+    return 0;
+  }, true);
+  credit->registered = true;
+  for (const auto& name : reaped)
+    ::unlinkat(directory.value, name.c_str(), 0);
+  return batch;
+}
+
+std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState::reserve_exact_batches(
+    const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler) {
+  std::map<std::string, std::shared_ptr<SharedCapacityBatch>> batches;
+  transaction([&](Metadata& m) {
+    check(epoch == m.epoch, "stale", "stale shared capacity snapshot");
+    const auto snapshot = summary(m, false);
+    const auto samples = take(sampler());
+    for (const auto& [group, amount] : bytes) {
+      const auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
+      const auto sample = samples.find(group);
+      check(g != snapshot.groups.end() && sample != samples.end() && sample->second <= g->capacity_bytes,
+            "sample", "missing or oversized physical free sample for plan");
+      check(amount && amount <= g->hard_remaining_bytes, "exhausted", "shared group hard capacity exhausted");
+      const auto configured = std::find_if(config.groups.begin(), config.groups.end(), [&](const auto& x) { return x.id == group; });
+      const U free = sample->second > configured->min_free_bytes ? sample->second - configured->min_free_bytes : 0;
+      const auto page = g->pending_pages.find(0);
+      const U pending = page == g->pending_pages.end() ? 0 : page->second;
+      if (pending > free || amount > free - pending)
+        fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
+             ", requested_bytes=" + std::to_string(amount) + ", sampled_free_bytes=" + std::to_string(free) +
+             ", pending_bytes=" + std::to_string(pending));
+    }
+    for (const auto& constraint : snapshot.constraints) {
+      U demand = 0;
+      for (const auto& group : constraint.capacity_groups)
+        if (auto amount = bytes.find(group); amount != bytes.end()) demand = add(demand, amount->second);
+      check(demand <= constraint.remaining_bytes, "exhausted", "overlapping shared capacity constraint exhausted");
+    }
+    for (const auto& [group, amount] : bytes) {
+      auto credit = std::make_shared<SharedCapacityBatchState>();
+      credit->authority = shared_from_this();
+      auto batch = std::shared_ptr<SharedCapacityBatch>(new SharedCapacityBatch(credit));
+      batches.emplace(group, batch);
+      register_batch(m, *credit, group, amount, 0);
+    }
+    return 0;
+  }, true);
+  for (auto& [group, batch] : batches) {
+    (void)group;
+    batch->batch_->registered = true;
+  }
+  return batches;
+}
+
+SharedCapacityBatch::SharedCapacityBatch(std::shared_ptr<SharedCapacityBatchState> state)
+  : batch_(std::move(state)) {}
+SharedCapacityBatch::~SharedCapacityBatch() {
+  if (!batch_->registered || batch_->authority->owner.pid != static_cast<U>(::getpid())) return;
+  std::lock_guard lock(batch_->mutex);
+  batch_->closed = true;
+  batch_->update();
+}
+U SharedCapacityBatch::available() const {
+  batch_->authority->check_process();
+  std::lock_guard lock(batch_->mutex);
+  return batch_->capacity - batch_->issued - batch_->held;
+}
+Result<std::shared_ptr<SharedCapacityCharge>> SharedCapacityBatch::claim(U bytes) {
+  return checked([&] {
+    batch_->authority->check_process();
+    std::lock_guard lock(batch_->mutex);
+    check(bytes && bytes <= batch_->capacity - batch_->issued - batch_->held, "request", "capacity batch exhausted");
+    auto result = std::shared_ptr<SharedCapacityCharge>(new SharedCapacityCharge(batch_, bytes));
+    batch_->held += bytes;
+    result->active_ = true;
+    return result;
+  });
+}
+
 SharedCapacityGrant::SharedCapacityGrant(std::shared_ptr<SharedCapacityState> state, std::string id)
   : state_(std::move(state)), id_(std::move(id)) {}
 SharedCapacityGrant::~SharedCapacityGrant() { if (active_) state_->refund(id_, false); }
@@ -527,8 +779,52 @@ Result<std::shared_ptr<SharedCapacityCharge>> SharedCapacityGrant::commit(const 
 }
 SharedCapacityCharge::SharedCapacityCharge(std::shared_ptr<SharedCapacityState> state, SharedCapacityRootReceipt receipt)
   : state_(std::move(state)), receipt_(std::move(receipt)) {}
-SharedCapacityCharge::~SharedCapacityCharge() { if (active_) state_->refund(receipt_.id, true); }
+SharedCapacityCharge::SharedCapacityCharge(std::shared_ptr<SharedCapacityBatchState> batch, U bytes)
+  : state_(batch->authority), batch_(std::move(batch)), receipt_{batch_->id, state_->owner, batch_->group, bytes, {}} {}
+SharedCapacityCharge::~SharedCapacityCharge() {
+  if (!active_ || state_->owner.pid != static_cast<U>(::getpid())) return;
+  if (batch_) {
+    std::lock_guard lock(batch_->mutex);
+    (materialized_ ? batch_->live : batch_->held) -= receipt_.bytes;
+    batch_->update();
+  } else {
+    state_->refund(receipt_.id, true);
+  }
+}
+void SharedCapacityCharge::materialized() noexcept {
+  if (!batch_) return;
+  std::lock_guard lock(batch_->mutex);
+  batch_->held -= receipt_.bytes;
+  batch_->issued += receipt_.bytes;
+  batch_->live += receipt_.bytes;
+  materialized_ = true;
+  batch_->update();
+}
 const SharedCapacityRootReceipt& SharedCapacityCharge::receipt() const noexcept { return receipt_; }
+int SharedCapacityCharge::witness_fd() const noexcept {
+  return batch_ ? batch_->witness.value : -1;
+}
+Result<void> SharedCapacityCharge::refund_idle(U bytes) {
+  return checked([&] {
+    if (batch_) {
+      state_->check_process();
+      std::lock_guard lock(batch_->mutex);
+      check(materialized_ && bytes && bytes < receipt_.bytes, "request", "partial refund exceeds batch root charge");
+      receipt_.bytes -= bytes;
+      batch_->live -= bytes;
+      batch_->update();
+      return;
+    }
+    state_->transaction([&](Metadata& metadata) {
+      auto it = metadata.roots.find(receipt_.id);
+      check(it != metadata.roots.end() && same_owner(it->second.owner, receipt_.owner),
+            "receipt", "root refund owner mismatch");
+      check(bytes && bytes < it->second.bytes, "request", "partial refund exceeds root charge");
+      it->second.bytes -= bytes;
+      return 0;
+    }, true);
+  });
+}
 SharedCapacityAuthority::SharedCapacityAuthority(std::shared_ptr<SharedCapacityState> state) : state_(std::move(state)) {}
 Result<std::shared_ptr<SharedCapacityAuthority>>
 SharedCapacityAuthority::open(const std::filesystem::path& directory, std::vector<SharedCapacityGroup> groups,
@@ -540,7 +836,7 @@ SharedCapacityAuthority::open(const std::filesystem::path& directory, std::vecto
   });
 }
 Result<SharedCapacitySnapshot> SharedCapacityAuthority::snapshot() const {
-  return checked([&] { return state_->transaction([](Metadata& m) { return summarize(m, true); }, false); });
+  return checked([&] { return state_->transaction([&](Metadata& m) { return state_->summary(m, true); }, false); });
 }
 Result<std::unique_ptr<SharedCapacityGrant>>
 SharedCapacityAuthority::reserve(const std::map<std::string, U>& bytes, U epoch, const std::map<std::string, U>& samples) {
@@ -548,11 +844,21 @@ SharedCapacityAuthority::reserve(const std::map<std::string, U>& bytes, U epoch,
 }
 Result<std::unique_ptr<SharedCapacityGrant>> SharedCapacityAuthority::reserve_current(
     const std::map<std::string, U>& bytes,
-    const std::function<Result<std::map<std::string, U>>()>& sampler) {
+    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page) {
   return checked([&] {
     check(static_cast<bool>(sampler), "sample", "missing physical free sampler");
-    return state_->reserve(bytes, {}, sampler);
+    return state_->reserve(bytes, {}, sampler, physical_page);
   });
+}
+Result<std::unique_ptr<SharedCapacityBatch>> SharedCapacityAuthority::reserve_batch(
+    const std::string& group, U required, U preferred,
+    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page) {
+  return checked([&] { return state_->reserve_batch(group, required, preferred, sampler, physical_page); });
+}
+Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> SharedCapacityAuthority::reserve_exact_batches(
+    const std::map<std::string, U>& bytes, U epoch,
+    const std::function<Result<std::map<std::string, U>>()>& sampler) {
+  return checked([&] { return state_->reserve_exact_batches(bytes, epoch, sampler); });
 }
 const std::string& SharedCapacityAuthority::participant() const noexcept { return state_->owner.participant; }
 const std::string& SharedCapacityAuthority::namespace_id() const noexcept { return state_->namespace_id; }
