@@ -425,9 +425,13 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
   native_misses, bridge_misses = (), ()
   error = None
   try:
-    native_misses, bridge_misses = run([
+    # A DSL cache hit resolves its deferred operator in this process. The
+    # bridge can only register it after that lookup has completed.
+    native_misses, = run([
         ('native-cache-ready', lambda: _load_cached_requests(requests, execution_parallelism)),
-        ('bridge-cache-ready', lambda: _load_pending_torch_bridges()),
+    ])
+    bridge_misses, = run([
+        ('bridge-cache-ready', _load_pending_torch_bridges),
     ])
   except Exception as caught:
     error = caught

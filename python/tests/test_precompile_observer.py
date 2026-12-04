@@ -121,3 +121,41 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(monkeypatch, l
   assert probes == [requests] + ([(miss,) if local_missing else ()] if remote_missing else [])
   assert exchanges == ([(miss,) if local_missing else ()] if remote_missing else [])
   assert builds == ([(miss,)] if local_missing else [])
+
+def test_distributed_cache_hit_resolves_deferred_operator_before_bridge_probe(monkeypatch):
+  from vecops import _build_session
+
+  class OutOfOrderSession:
+    parallelism = 1
+
+    def __init__(self):
+      self.events = []
+
+    def run_tasks(self, tasks):
+      results = {name: action() for name, action in reversed(tasks)}
+      return [results[name] for name, _ in tasks]
+
+  request = object()
+  resolved = False
+  registered = False
+
+  def restore(requests, parallelism):
+    nonlocal resolved
+    assert requests == (request,)
+    assert parallelism == 6
+    resolved = True
+    return ()
+
+  def load_bridge():
+    nonlocal registered
+    if resolved:
+      registered = True
+    return ()
+
+  session = OutOfOrderSession()
+  monkeypatch.setattr(_build_session, 'current_build_session', lambda: session)
+  monkeypatch.setattr(_precompile, '_load_cached_requests', restore)
+  monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', load_bridge)
+  result = _precompile._prepare_distributed((request,), 0, lambda status: [status], 1, 6)
+  assert result.prepared == 1
+  assert registered
