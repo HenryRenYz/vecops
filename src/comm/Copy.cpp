@@ -6,6 +6,8 @@
  * predication handles short runs/tails without reading outside a snapshot.
  */
 #include "vecops/comm/Copy.h"
+#include "vecops/comm/details/PhaseTrace.h"
+#include "vecops/ops/ByteLayout.h"
 #include "vecops/ops/ByteTransfer.h"
 #include <algorithm>
 #ifndef VECOPS_COMM_COPY_VARIANT
@@ -24,6 +26,7 @@ void rows(const CopyRows& job,std::uint32_t lane,std::uint32_t lanes) noexcept {
 }
 void copy_rows(void* opaque,std::uint32_t lane,std::uint32_t lanes) noexcept {
   const auto& job=*static_cast<const CopyRows*>(opaque);
+  const phase_trace::Scope timing(phase_trace::Kind::cpu, "shm.copy_rows_lane");
   switch(job.run) {
     case 16:return rows<16>(job,lane,lanes);
     case 32:return rows<32>(job,lane,lanes);
@@ -40,6 +43,11 @@ void copy_rows(void* opaque,std::uint32_t lane,std::uint32_t lanes) noexcept {
 }
 void copy_bytes(void* destination,const void* source,std::size_t bytes) noexcept {
   ops::copy_bytes(destination,source,bytes);
+}
+void copy_layout(const VecopsByteLayoutCopyV1& range) noexcept {
+  ops::copy_byte_layout(range,[](void* destination,const void* source,std::size_t bytes) {
+    ops::copy_bytes(destination,source,bytes);
+  });
 }
 template<std::size_t Run>
 void strided(uint8_t* to,const uint8_t* from,const std::size_t* offsets,
@@ -70,7 +78,7 @@ static void fill_bytes(void* destination,std::uint8_t byte,std::size_t bytes) no
   ops::fill_bytes(destination,byte,bytes);
 }
 const CopyBackend& backend() noexcept {
-  static const CopyBackend result{copy_bytes,copy_strided,copy_rows,fill_bytes};
+  static const CopyBackend result{copy_bytes,copy_layout,copy_strided,copy_rows,fill_bytes};
   return result;
 }
 }

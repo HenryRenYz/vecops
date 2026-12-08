@@ -13,7 +13,7 @@ class _Phase(IntEnum):
   recv_retire = 5
 
 
-def validate_p2p_leases(execution, phases, outputs):
+def validate_p2p_leases(execution, phases, outputs, instructions):
   """Prove that payload access stays inside the producer or consumer graph."""
   endpoints = {(endpoint, ref.id) for endpoint, _, ref in phases.values()}
   if len(endpoints) != 1:
@@ -40,6 +40,26 @@ def validate_p2p_leases(execution, phases, outputs):
   active = sequence[0] if len(sequence) == 2 else None
   wrote = False
   full_writes = {('aten.add.out', 'out'), ('aten.copy_.default', 'self')}
+  native_writes = {}
+  if active == _Phase.acquire:
+    from .. import _schema_bridge
+    from .._byte_transfer import affine_full_write_arguments
+    from ..graph._pointwise import contiguous_layout
+
+    slot = execution.tensors[identity].metadata
+    if contiguous_layout(slot.shape, slot.strides):
+      for instruction in instructions:
+        function = instruction.function
+        full = affine_full_write_arguments(function)
+        if not full:
+          continue
+        schema = function._schema
+        registration = _schema_bridge._registrations.get(tuple(schema.name.split('::', 1)))
+        if registration is None or not registration.materialized or registration.torch_op[0] is not function:
+          continue
+        contract = _schema_bridge._argument_contract(registration.kernel_def)
+        native_writes[instruction.event_id] = {schema.arguments[index].name for index in full
+                                              if contract[index][0] == 2 and contract[index][2]}
   for event in events:
     if event.id in phases:
       active = None
@@ -51,8 +71,8 @@ def validate_p2p_leases(execution, phases, outputs):
       if active is None or (use.access.writes and active == _Phase.recv_ready):
         raise ValueError('point-to-point receive payload is read-only between ready and retire')
       if active == _Phase.acquire:
-        overwrite = (use.tensor_id == identity and
-                     (event.name, use.argument) in full_writes)
+        overwrite = (use.tensor_id == identity and ((event.name, use.argument) in full_writes or
+                     use.argument in native_writes.get(event.id, ())))
         if use.access.value != 'write' and not overwrite:
           raise ValueError('point-to-point producer must populate the payload without reading it')
         wrote |= use.tensor_id == identity
@@ -149,13 +169,13 @@ def compile_recv_into(peer, tag, output, *, group=None):
   can rebind the output to another storage with that layout.
   """
   import torch
-  from ..graph._output_transfer import _prepare_byte_rows
+  from .._byte_transfer import prepare_byte_rows
 
   if (output.device.type != 'cpu' or output.layout != torch.strided or not output.is_contiguous()
       or output.is_quantized or output.is_nested or output.is_conj() or output.is_neg()):
     raise ValueError('point-to-point export requires a plain contiguous CPU output')
   size = output.numel() * output.element_size()
-  operation = _prepare_byte_rows([((1, size), (size, 1), (size, 1))])
+  operation = prepare_byte_rows(bytes_per_lane=64 << 10, payload_bytes=size)
 
   def bytes_view(tensor):
     return tensor.reshape(-1).view(torch.uint8).reshape(1, size)

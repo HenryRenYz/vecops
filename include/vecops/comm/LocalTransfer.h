@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "vecops/ops/ByteTransferAbi.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vecops::comm {
@@ -16,13 +20,18 @@ struct SharedWorkspaceRange;
 enum class LocalTransferMethod;
 
 /** A publication range and one reader of it. Equal publication IDs for the
- * same source describe the same snapshot and share its source backing.
+ * same source describe the same snapshot. The source is the sole writer.
+ * backing_owner places its payload in that rank's pool, or in the writer's
+ * pool when omitted. All readers of a publication agree on its backing owner.
  * All ranks in the host-local communicator bind the same ordered descriptors. */
 struct LocalTransfer {
   int source;
   int destination;
   std::size_t publication;
   std::size_t bytes;
+  int backing_owner=-1;
+  // Certified pool of a placed publication. Empty allows the normal allocation pool.
+  std::string backing_pool;
 };
 
 /** Host-local, per-range ready and last-reader receipts for a prepared plan.
@@ -31,12 +40,15 @@ struct LocalTransfer {
 class LocalTransferSchedule {
 public:
   enum class Step { pending, ready, compute };
-  struct CopyRange { void* destination; const void* source; std::size_t bytes; };
+  using CopyRange=VecopsByteCopyRangeV1;
+  // Sorted (available, measured active) widths for one copy command.
+  using CopyLaneBudget = std::vector<std::pair<uint32_t, uint32_t>>;
 
   class CopyWave {
   public:
     void reserve(std::size_t ranges) { commands_.reserve(ranges); }
     std::size_t size() const noexcept { return commands_.size(); }
+    uint32_t active_lanes(uint32_t available) const noexcept;
     void discard() noexcept { commands_.clear(); }
     CopyRange range(std::size_t index) const noexcept {
       const auto& item=commands_[index];
@@ -50,6 +62,8 @@ public:
       std::size_t bytes;
       uint64_t* receipt;
       uint64_t generation;
+      std::span<const CopyLaneBudget::value_type> budget{};
+      bool schedule_backing = true;
     };
     std::vector<Command> commands_;
   };
@@ -87,15 +101,24 @@ public:
    * becomes ready after the caller executes its wave. */
   Step publish(std::size_t edge, uint64_t generation, const void* source, CopyWave*);
   /** Queue a copy from a visible shared publication into its ingress output.
-   * The generation holds the source until this copy and all peer readers retire.
+   * The writer must have acquired the generation's target with hold=true.
    * Return false while the publication is still pending. */
   bool materialize(std::size_t edge, uint64_t generation, void* destination, CopyWave&);
+  /** Prepare for a receiver's final buffer in a certified single pool and a
+   * compute executor bound to the schedule's memory scope. */
+  CopyLaneBudget prepare_receive_lane_budget(std::size_t edge, const std::string& target_pool) const;
+  /** When supplied, the prepared budget and final-buffer binding must outlive the wave. */
   Step receive(std::size_t edge, uint64_t generation, void* destination,
-               LocalTransferMethod method, CopyWave*);
+               LocalTransferMethod method, CopyWave*, const CopyLaneBudget* budget = nullptr);
   /** Run the reserved CPU copies on the compute team in one dispatch. The
    * wave retains its receipts until the caller rejoins the readiness lock.
    * Only one reserved wave per schedule may be executing. */
-  void copy(const CopyWave&);
+  /** Optional private copies may share an existing parallel CPU dispatch.
+   * The caller must hold the operand owners and prove those operands cannot
+   * have distinct virtual aliases. The other wave operands must be within
+   * those private allocations or the schedule's own shared backing. Returns
+   * false without copying if the combined wave cannot run independently. */
+  bool copy(const CopyWave&, std::span<const CopyRange> private_copies = {});
   /** Publish readiness and acknowledgments after the successful copy. */
   void commit(CopyWave&) noexcept;
   /** A read-only consumer may borrow the published address until acknowledge. */

@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "DistributedPlan.h"
+#include "LayoutProof.h"
 
+#include "vecops/comm/Copy.h"
 #include "vecops/comm/LocalTransfer.h"
+#include "vecops/comm/details/PhaseTrace.h"
 #include "vecops/ops/ByteLayout.h"
 #include "vecops/ops/ByteTransfer.h"
 #include "vecops/platform/Isolation.h"
@@ -10,9 +13,12 @@
 #include <ATen/ops/empty.h>
 #include <ATen/ops/from_blob.h>
 #include <ATen/MemoryOverlap.h>
+#include <c10/core/CPUAllocator.h>
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <thread>
@@ -59,6 +65,8 @@ public:
 };
 
 namespace {
+
+namespace trace = detail::phase_trace;
 
 struct VisitSlice {
   ReadyVisit& visit;
@@ -111,20 +119,43 @@ at::Tensor view_as(void* address, const Layout& layout, at::ScalarType dtype) {
 
 struct Operand {
   Layout layout;
+  std::vector<int64_t> packed_strides;
   at::ScalarType type;
   std::size_t bytes;
   bool is_contiguous;
+  bool disjoint_writes;
 
   Operand(const Layout& value, at::ScalarType dtype)
-      : layout(value), type(dtype), bytes(layout_bytes(value)), is_contiguous(compact(value)) {}
-
-  at::Tensor pack(const void* pointer) const {
-    return view_as(const_cast<void*>(pointer), layout, type).clone(at::MemoryFormat::Contiguous);
+      : layout(value), packed_strides(value.sizes.size()), type(dtype),
+        bytes(layout_bytes(value)), is_contiguous(compact(value)), disjoint_writes(is_contiguous || !bytes) {
+    if (!bytes) return;
+    size_t elements=1;
+    for (size_t d=layout.sizes.size();d--;) {
+      if (layout.sizes[d]>1) {
+        TORCH_CHECK(elements<=INT64_MAX,"communication packed stride exceeds int64");
+        packed_strides[d]=static_cast<int64_t>(elements);
+        elements*=static_cast<size_t>(layout.sizes[d]);
+      }
+    }
+    if (!disjoint_writes)
+      disjoint_writes=prove_layout_injectivity(layout.sizes,layout.strides)==LayoutInjectivity::disjoint;
   }
-  void unpack(void* destination, const at::Tensor& source) const {
-    auto result = view_as(destination, layout, type);
-    at::assert_no_internal_overlap(result);
-    result.copy_(source);
+
+  VecopsByteLayoutCopyV1 bind_copy(void* destination,const void* source,bool packing) const {
+    return {destination,source,layout.sizes.data(),
+        (packing?packed_strides:layout.strides).data(),
+        (packing?layout.strides:packed_strides).data(),layout.sizes.size(),
+        layout.element_bytes,0,bytes/layout.element_bytes};
+  }
+
+  void prepare_scratch(at::Tensor& scratch) const {
+    if (scratch.defined()) {
+      if (scratch.scalar_type()==type && scratch.sizes()==layout.sizes &&
+          scratch.storage().allocator()==c10::GetCPUAllocator())
+        return;
+      scratch.reset();
+    }
+    scratch=at::empty(layout.sizes,at::TensorOptions().dtype(type).device(at::kCPU));
   }
 };
 
@@ -173,15 +204,20 @@ bool is_gather(BroadcastKind kind) {
 
 std::vector<TransferShard> gather_shards(const std::vector<std::size_t>& sizes,
     const std::vector<int>& readers,bool borrowed,
-    std::span<const std::string> staging_pools={},unsigned read_passes=0) {
+    std::span<const RankLocation> locations,unsigned read_passes=0,
+    bool shared_self_snapshot=false) {
   std::vector<TransferShard> result;
   for (std::size_t src = 0; src < sizes.size(); ++src) {
     TransferShard shard{{static_cast<int>(src), 0, 0, false}, sizes[src], {}};
-    if(!staging_pools.empty())shard.source.pool=staging_pools[src];
+    if (borrowed) shard.source.pool=locations[src].snapshot_pool;
     auto add=[&](int rank) {
       TransferReader reader{{rank,src,0,true}};
-      if(!staging_pools.empty())reader.address.pool=staging_pools[rank];
-      reader.allow_readonly_view=borrowed;
+      if (borrowed && shared_self_snapshot) reader.address.pool=locations[rank].snapshot_pool;
+      // Mixed self edges have no SHM publication. Their caller tensor can
+      // alias the consumer's writable output, so materialize a snapshot.
+      if (borrowed)
+        reader.binding=shared_self_snapshot || rank!=static_cast<int>(src)
+            ? TransferReaderBinding::scoped_readonly : TransferReaderBinding::scoped_copy;
       reader.allow_cpu_copy=true;
       reader.read_passes=read_passes;
       shard.readers.push_back(std::move(reader));
@@ -209,6 +245,92 @@ std::size_t physical_span(const Layout& layout) {
   return end;
 }
 
+class EagerLayoutBatch {
+  struct Job {
+    VecopsByteLayoutCopyV1 range;
+    size_t destination_span;
+    size_t grain, first, last;
+  };
+
+  const DistributedContext& context_;
+  const char* site_;
+  const detail::CopyBackend* backend_=nullptr;
+  std::vector<Job> jobs_;
+  size_t chunks_=0;
+  size_t widest_=0;
+
+  static void run(void* context,uint32_t lane,uint32_t lanes) noexcept {
+    const auto& batch=*static_cast<const EagerLayoutBatch*>(context);
+    const auto partition=[&](uint32_t i) {
+      return batch.chunks_/lanes*i+std::min<size_t>(i,batch.chunks_%lanes);
+    };
+    const auto first=partition(lane), last=partition(lane+1);
+    for (const auto& job:batch.jobs_) {
+      if (job.last<=first) continue;
+      if (job.first>=last) break;
+      auto range=job.range;
+      range.begin=(std::max(first,job.first)-job.first)*job.grain;
+      if (last<job.last) range.end=(last-job.first)*job.grain;
+      batch.backend_->layout(range);
+    }
+  }
+
+public:
+  EagerLayoutBatch(const DistributedContext& context,const char* site):context_(context),site_(site) {}
+
+  void append(const Operand& operand,void* destination,const void* source,bool packing) {
+    if (!operand.bytes) return;
+    auto range=operand.bind_copy(destination,source,packing);
+    if (!packing && !operand.disjoint_writes) {
+      execute();
+      const trace::Scope timing(trace::Kind::cpu,site_);
+      at::assert_no_internal_overlap(view_as(destination,operand.layout,operand.type));
+      const auto& backend=detail::copy_backend();
+      for (size_t i=0, elements=range.end;i<elements;++i) {
+        range.begin=i;
+        range.end=i+1;
+        backend.layout(range);
+      }
+      return;
+    }
+    const auto span=packing ? operand.bytes : physical_span(operand.layout);
+    if (!packing && std::any_of(jobs_.begin(),jobs_.end(),[&](const Job& job) {
+          const auto next=reinterpret_cast<uintptr_t>(destination);
+          const auto prior=reinterpret_cast<uintptr_t>(job.range.destination);
+          return next<=prior ? prior-next<span : next-prior<job.destination_span;
+        }))
+      execute();
+
+    const auto grain=std::max(size_t{1},context_.chunk_bytes/operand.layout.element_bytes);
+    const auto count=1+(range.end-1)/grain;
+    TORCH_CHECK(count<=SIZE_MAX-chunks_,"communication layout batch is too large");
+    jobs_.push_back({range,span,grain,chunks_,chunks_+count});
+    chunks_+=count;
+    widest_=std::max(widest_,count);
+  }
+
+  void execute() {
+    if (jobs_.empty()) return;
+    const trace::Scope timing(trace::Kind::cpu,site_);
+    backend_=&detail::copy_backend();
+    // Keep the widest individual copy's CPU budget when batching dispatches.
+    const auto lanes=static_cast<uint32_t>(std::min<size_t>(context_.compute_lanes,widest_));
+    const auto* executor=context_.compute_executor;
+    if (!executor || lanes<2 ||
+        (executor->in_parallel_region && executor->in_parallel_region(executor->context))) {
+      run(this,0,1);
+    } else {
+      char message[256]{};
+      VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
+      TORCH_CHECK(!executor->parallel_for(executor->context,lanes,this,run,&error),
+                  "communication layout copy failed: ",message);
+    }
+    jobs_.clear();
+    chunks_=0;
+    widest_=0;
+  }
+};
+
 } // namespace
 
 std::shared_ptr<const TransferPlan> plan_native_gather(
@@ -217,15 +339,10 @@ std::shared_ptr<const TransferPlan> plan_native_gather(
   sizes.reserve(specification.outputs.size());
   for (const auto& layout:specification.outputs) sizes.push_back(layout_bytes(layout));
   const auto* cost=context.native_cost.get();
-  // A borrowed native gather stages publications and chosen replicas in
-  // the communicator's own backing. A materialized gather may receive into
-  // arbitrary caller tensors, so these pools cannot describe its outputs.
-  std::span<const std::string> pools;
-  if(borrowed && specification.gather_read_passes && cost &&
-     cost->staging_pools.size()==context.locations.size())
-    pools=cost->staging_pools;
+  // Native borrowed outputs use the communicator pool. Mixed destinations
+  // may use private ATen storage, whose placement is intentionally unknown.
   auto shards=gather_shards(sizes,specification.gather_receivers,borrowed,
-                            pools,specification.gather_read_passes);
+                            context.locations,specification.gather_read_passes,true);
   return std::make_shared<const TransferPlan>(
       plan_transfers(context.locations,shards,cost));
 }
@@ -246,6 +363,12 @@ int DistributedContext::reserve_tag() {
 void DistributedContext::release_tag(int tag) noexcept {
   std::lock_guard lock(tag_mutex);
   active_tags.erase(tag);
+}
+
+bool DistributedContext::agree_remote_preparation(int tag,bool local_success,uint64_t signature) {
+  if (std::binary_search(representatives.begin(),representatives.end(),rank))
+    return remote->agree(representatives,tag,local_success,signature);
+  return local_success;
 }
 
 std::unique_lock<std::mutex> DistributedContext::acquire_for_compute() {
@@ -409,6 +532,26 @@ void DistributedContext::drain_ready_work() {
   }
 }
 
+std::unique_ptr<DistributedContext::EagerScratch> DistributedContext::take_eager_scratch() {
+  std::lock_guard lock(eager_scratch_mutex_);
+  return std::move(idle_eager_scratch_);
+}
+
+void DistributedContext::cache_eager_scratch(std::unique_ptr<EagerScratch> scratch) {
+  std::lock_guard lock(eager_scratch_mutex_);
+  if (!idle_eager_scratch_ && !closed.load(std::memory_order_relaxed))
+    idle_eager_scratch_=std::move(scratch);
+}
+
+void DistributedContext::mark_closed() {
+  std::unique_ptr<EagerScratch> retired;
+  {
+    std::lock_guard lock(eager_scratch_mutex_);
+    closed.store(true,std::memory_order_release);
+    retired=std::move(idle_eager_scratch_);
+  }
+}
+
 void DistributedContext::admit_graph() {
   auto value=graph_admission_.load(std::memory_order_acquire);
   do {
@@ -499,11 +642,49 @@ struct DistributedPlan::State {
   // Only edges touching this rank enter replay. Dependencies and receipt
   // indices below address this compact array; the public route stays global.
   std::vector<RankTransferEffect> ready_edges;
+  struct PhaseDependencies {
+    static constexpr size_t bits=std::numeric_limits<uint64_t>::digits;
+    std::vector<uint64_t> initial_ready;
+    std::vector<size_t> graph_dependent_receipts;
+    std::vector<size_t> offsets, successors;
+
+    static uint64_t bit(size_t edge) noexcept {return uint64_t{1}<<(edge%bits);}
+
+    std::span<const size_t> after(size_t producer) const noexcept {
+      if (offsets.empty()) return {};
+      return std::span(successors).subspan(offsets[producer],offsets[producer+1]-offsets[producer]);
+    }
+
+    void build(std::span<const RankTransferEffect> edges) {
+      initial_ready.resize(edges.size()/bits+(edges.size()%bits!=0));
+      size_t dependencies=0;
+      for (size_t i=0; i<edges.size(); ++i) {
+        const auto& edge=edges[i].transfer;
+        if (!edge.dependency) initial_ready[i/bits]|=bit(i);
+        else {
+          ++dependencies;
+          if (edge.kind==TransferKind::mpi) graph_dependent_receipts.push_back(i);
+        }
+      }
+      if (!dependencies) return;
+      offsets.resize(edges.size()+1);
+      for (const auto& edge:edges)
+        if (const auto prior=edge.transfer.dependency) ++offsets[*prior+1];
+      std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
+      auto next=offsets;
+      successors.resize(dependencies);
+      for (size_t i=0; i<edges.size(); ++i)
+        if (const auto prior=edges[i].transfer.dependency) successors[next[*prior]++]=i;
+    }
+  } phase_dependencies;
+  std::vector<LocalTransferSchedule::CopyLaneBudget> receive_lane_budgets;
+  std::vector<size_t> ready_logical_edges;
   std::vector<size_t> incoming;
   std::shared_ptr<LocalTransferSchedule> local_schedule;
   std::vector<size_t> direct_source_slots;
   bool has_local_source_reader = false;
   bool ready_mode = false;
+  bool attach_eager_copies = false;
   const bool borrowed;
   TransferPlan route{};
   std::vector<Operand> inputs;
@@ -524,21 +705,211 @@ struct DistributedPlan::State {
     return context->mixed() && (kind=="scatter" || kind=="all_to_all" || kind=="all_to_all_single");
   }
 
-  void lower_ready(bool incident) {
+  struct ReadyIngress {
+    std::optional<size_t> cpu_definition;
+    std::optional<TransferAddress> spill;
+    std::optional<size_t> publication;
+  };
+
+  void agree_cpu_ingresses(const std::exception_ptr& failure) const {
+    auto ready=context->local->preparation_consensus(!failure);
+    if (context->mixed()) {
+      struct TagLease {
+        DistributedContext& context;
+        int tag=context.reserve_tag();
+        ~TagLease() {context.release_tag(tag);}
+      } lease{*context};
+      ready=context->local->preparation_consensus(context->agree_remote_preparation(lease.tag,ready));
+    }
+    if (failure) std::rethrow_exception(failure);
+    TORCH_CHECK(ready,"CPU ingress preparation was rejected by a participant");
+  }
+
+  std::vector<ReadyIngress> inspect_ingresses() const {
+    std::vector<ReadyIngress> result(route.ingresses.size());
+    if (result.empty()) return result;
+    std::vector<std::optional<size_t>> definitions(result.size());
+    std::vector<size_t> readers(result.size());
+    const auto& locations=context->locations;
+    const auto valid_rank=[&](int rank) {return rank>=0 && size_t(rank)<locations.size();};
+    const auto range_fits=[](size_t offset,size_t bytes,size_t extent) {
+      return offset<=extent && bytes<=extent-offset;
+    };
+    for (size_t i=0; i<route.transfers.size(); ++i) {
+      const auto& edge=route.transfers[i];
+      if (!edge.destination.domain_ingress) continue;
+      const auto id=*edge.destination.domain_ingress;
+      const auto& placement=route.ingresses.at(id);
+      TORCH_CHECK(!definitions[id] && edge.bytes && edge.bytes==placement.bytes &&
+                  valid_rank(placement.writer) && valid_rank(placement.backing_owner) &&
+                  valid_rank(edge.source.rank) && edge.destination.rank==placement.writer &&
+                  edge.destination.output && !edge.destination.offset && !placement.pool.empty() &&
+                  edge.destination.pool==placement.pool,
+                  "domain ingress requires one complete writer definition");
+      definitions[id]=i;
+      if (edge.kind==TransferKind::mpi) continue;
+      const auto& writer=locations[placement.writer];
+      const auto& owner=locations[placement.backing_owner];
+      TORCH_CHECK(!borrowed && is_gather(kind) && edge.local_method==LocalTransferMethod::cpu_copy &&
+                  edge.source.rank==placement.writer && !edge.source.domain_ingress &&
+                  writer.host==owner.host && writer.compute_socket>=0 &&
+                  writer.compute_socket==writer.snapshot_socket && owner.snapshot_socket>=0 &&
+                  owner.snapshot_socket!=writer.compute_socket && placement.pool==owner.snapshot_pool &&
+                  !edge.source.pool.empty() && edge.source.pool==writer.snapshot_pool,
+                  "CPU ingress requires certified local source and opposite-socket backing");
+      if (edge.source.output) {
+        TORCH_CHECK(edge.dependency && *edge.dependency<i &&
+                    route.transfers[*edge.dependency].destination==edge.source &&
+                    route.transfers[*edge.dependency].bytes==edge.bytes &&
+                    edge.source.tensor<outputs.size() &&
+                    range_fits(edge.source.offset,edge.bytes,outputs[edge.source.tensor].bytes),
+                    "CPU ingress source output lacks its producer dependency");
+        TORCH_CHECK(edge.source.rank!=context->rank || outputs[edge.source.tensor].is_contiguous,
+                    "CPU ingress source output must be contiguous");
+      } else {
+        TORCH_CHECK(!edge.dependency && !edge.source.tensor && size_t(edge.source.rank)<outputs.size() &&
+                    range_fits(edge.source.offset,edge.bytes,outputs[edge.source.rank].bytes),
+                    "CPU ingress source does not name a valid input range");
+        TORCH_CHECK(edge.source.rank!=context->rank || inputs.front().is_contiguous,
+                    "CPU ingress source input must be contiguous");
+      }
+      result[id].cpu_definition=i;
+    }
+    for (size_t i=0; i<route.transfers.size(); ++i) {
+      const auto& edge=route.transfers[i];
+      if (!edge.source.domain_ingress) continue;
+      const auto id=*edge.source.domain_ingress;
+      auto& binding=result.at(id);
+      TORCH_CHECK(definitions[id] && *definitions[id]<i && edge.dependency==definitions[id] &&
+                  edge.source==route.transfers[*definitions[id]].destination &&
+                  edge.bytes==route.ingresses[id].bytes,
+                  "domain ingress reader lacks its exact producer range");
+      if (binding.cpu_definition) {
+        const auto& contents=route.ingresses[id];
+        TORCH_CHECK(valid_rank(edge.destination.rank) && edge.destination.rank!=contents.writer &&
+                    edge.kind==TransferKind::local && edge.local_method==LocalTransferMethod::cpu_copy &&
+                    edge.destination.output && !edge.destination.domain_ingress &&
+                    edge.destination.tensor<outputs.size() &&
+                    range_fits(edge.destination.offset,edge.bytes,outputs[edge.destination.tensor].bytes) &&
+                    locations[edge.destination.rank].host==locations[contents.writer].host &&
+                    locations[edge.destination.rank].compute_socket==locations[contents.backing_owner].snapshot_socket,
+                    "CPU ingress requires a final materialized reader on its backing socket");
+        TORCH_CHECK(edge.destination.rank!=context->rank || outputs[edge.destination.tensor].is_contiguous,
+                    "CPU ingress reader output must be contiguous");
+        ++readers[id];
+      } else if (edge.kind==TransferKind::local && !edge.destination.domain_ingress &&
+                 edge.source.rank==edge.destination.rank) {
+        TORCH_CHECK(!binding.spill && edge.destination.output && !edge.destination.offset,
+                    "MPI domain ingress requires one complete output spill binding");
+        binding.spill=edge.destination;
+      }
+    }
+    for (size_t id=0; id<result.size(); ++id) {
+      TORCH_CHECK(definitions[id] && (result[id].cpu_definition ? readers[id]!=0 : result[id].spill.has_value()),
+                  "domain ingress has no executable reader binding");
+    }
+    if (std::ranges::any_of(result,[](const auto& binding) {return binding.cpu_definition.has_value();})) {
+      std::map<std::pair<int,size_t>,std::vector<std::pair<size_t,size_t>>> writes;
+      for (size_t i=0; i<route.transfers.size(); ++i) {
+        const auto& edge=route.transfers[i];
+        if (!edge.bytes) continue;
+        const auto& source=edge.source;
+        const auto& target=edge.destination;
+        TORCH_CHECK(valid_rank(source.rank) && valid_rank(target.rank),
+                    "typed communication edge references an unknown rank");
+        const bool local=locations[source.rank].host==locations[target.rank].host;
+        TORCH_CHECK(edge.kind==(local ? TransferKind::local : TransferKind::mpi),
+                    "typed communication transport does not match its endpoint hosts");
+        if (edge.dependency) {
+          TORCH_CHECK(*edge.dependency<i,"typed communication dependency is not topological");
+          const auto& definition=route.transfers[*edge.dependency];
+          const auto& produced=definition.destination;
+          const auto folded_spill=definition.source.domain_ingress && !produced.domain_ingress &&
+              definition.source.rank==produced.rank && definition.kind==TransferKind::local;
+          TORCH_CHECK(!folded_spill && produced.rank==source.rank && produced.tensor==source.tensor &&
+                      produced.output==source.output && produced.pool==source.pool &&
+                      produced.domain_ingress==source.domain_ingress && produced.offset<=source.offset &&
+                      range_fits(source.offset-produced.offset,edge.bytes,definition.bytes),
+                      "typed communication dependency does not produce its source range");
+        } else {
+          TORCH_CHECK(!source.output && !source.domain_ingress,"typed communication relay has no producer");
+        }
+        if (source.rank==context->rank && !source.domain_ingress) {
+          const auto& operands=source.output ? outputs : inputs;
+          TORCH_CHECK(source.tensor<operands.size() &&
+                      range_fits(source.offset,edge.bytes,operands[source.tensor].bytes),
+                      "typed communication source is outside its declared buffer");
+        }
+        if (target.domain_ingress) continue;
+        TORCH_CHECK(target.output && target.tensor<outputs.size() &&
+                    range_fits(target.offset,edge.bytes,outputs[target.tensor].bytes),
+                    "typed communication output is outside its declared buffer");
+        writes[{target.rank,target.tensor}].emplace_back(target.offset,target.offset+edge.bytes);
+      }
+      for (auto& [_,ranges]:writes) {
+        std::ranges::sort(ranges);
+        for (size_t i=1; i<ranges.size(); ++i)
+          TORCH_CHECK(ranges[i-1].second<=ranges[i].first,"typed communication output has overlapping writers");
+      }
+    }
+    return result;
+  }
+
+  void prepare_receive_lane_budgets(int rank) {
+    if (!local_schedule || borrowed) return;
+    for (size_t i=0;i<ready_edges.size();++i) {
+      const auto& action=ready_edges[i];
+      const auto& target=action.transfer.destination;
+      if (!action.local_slot || target.rank!=rank || !target.output || target.domain_ingress || target.pool.empty() ||
+          !outputs.at(target.tensor).is_contiguous || action.transfer.local_method==LocalTransferMethod::readonly_view)
+        continue;
+      auto budget=local_schedule->prepare_receive_lane_budget(*action.local_slot,target.pool);
+      if (budget.empty()) continue;
+      if (receive_lane_budgets.empty()) receive_lane_budgets.resize(ready_edges.size());
+      receive_lane_budgets[i]=std::move(budget);
+    }
+  }
+
+  struct ReadyDescription {
+    std::vector<LocalTransfer> local_edges;
+    std::string key;
+  };
+
+  ReadyDescription describe_ready(bool incident) {
     const auto rank=context->rank;
     const auto size=context->locations.size();
-    ready_mode = true;
-    std::map<std::tuple<int,size_t,size_t,bool>,size_t> publications;
-    std::vector<LocalTransfer> local_edges;
+    std::map<std::tuple<int,size_t,size_t,bool,std::optional<size_t>>,size_t> publications;
+    ReadyDescription description;
+    auto& [local_edges,key]=description;
     std::vector<std::optional<size_t>> local_indices(route.transfers.size());
     std::vector<std::optional<size_t>> last_send(size);
-    std::string key;
+    // The receive may temporarily use the packed final output while the
+    // previous generation holds the shared destination. The explicit
+    // ingress-to-output edge folds into the existing conditional Vec wave:
+    // copy to the output after shared receive, or publish from the spill.
+    auto ingresses=inspect_ingresses();
+    const auto is_ingress_materialization=[&](const PlannedTransfer& edge) {
+      return edge.source.domain_ingress && !edge.destination.domain_ingress &&
+          edge.source.rank==edge.destination.rank && edge.kind==TransferKind::local &&
+          ingresses[*edge.source.domain_ingress].spill.has_value();
+    };
+    const auto bound=[&](const TransferAddress& address)->const TransferAddress& {
+      if (!address.domain_ingress) return address;
+      const auto& ingress=ingresses[*address.domain_ingress];
+      return ingress.spill ? *ingress.spill : address;
+    };
     for (size_t i=0; i<route.transfers.size(); ++i) {
-      const auto& transfer=route.transfers[i];
-      if (!transfer.bytes) continue;
-      RankTransferEffect edge{transfer,{},{},{}};
+      const auto& logical=route.transfers[i];
+      if (!logical.bytes || is_ingress_materialization(logical)) continue;
+      RankTransferEffect edge{logical,{},{},{}};
+      auto& transfer=edge.transfer;
+      if (!ingresses.empty()) {
+        transfer.source=bound(logical.source);
+        transfer.destination=bound(logical.destination);
+      }
       const auto& source=transfer.source;
       const auto& destination=transfer.destination;
+      const auto cpu_reader=source.domain_ingress.has_value();
       if (transfer.kind==TransferKind::local) {
         const auto from=context->local_peer(source.rank);
         const auto to=context->local_peer(destination.rank);
@@ -549,25 +920,43 @@ struct DistributedPlan::State {
             TORCH_CHECK(!source.output && !source.offset,
                         "rank-local exchange descriptors need one complete source slice");
           const auto publication=incident ? source.tensor : publications.try_emplace(
-              std::tuple(from,source.tensor,source.offset,source.output),publications.size()).first->second;
+              std::tuple(from,source.tensor,source.offset,source.output,logical.source.domain_ingress),
+              publications.size()).first->second;
           edge.local_slot=local_edges.size();
           if (!incident && is_gather(kind) && !source.output && !source.tensor && !source.offset) {
             direct_source_slots.push_back(*edge.local_slot);
             has_local_source_reader|=source.rank==rank;
           }
-          local_edges.push_back({from,to,publication,transfer.bytes});
-          if (!incident)
+          int backing_owner=-1;
+          if (const auto value=logical.source.domain_ingress) {
+            const auto& ingress=route.ingresses.at(*value);
+            backing_owner=context->local_peer(ingress.backing_owner);
+            TORCH_CHECK(backing_owner>=0 && ingress.writer==source.rank &&
+                        ingress.pool==context->locations[ingress.backing_owner].snapshot_pool,
+                        "domain ingress backing has no verified local owner");
+          }
+          const auto pool=cpu_reader ? source.pool : std::string{};
+          local_edges.push_back({from,to,publication,transfer.bytes,backing_owner,pool});
+          if (cpu_reader) {
+            auto& binding=ingresses[*source.domain_ingress];
+            if (!binding.publication) binding.publication=edge.local_slot;
+          }
+          if (!incident) {
             key+=std::to_string(from)+":"+std::to_string(to)+":"+
-                 std::to_string(publication)+":"+std::to_string(transfer.bytes)+";";
+                 std::to_string(publication)+":"+std::to_string(transfer.bytes);
+            if (backing_owner>=0 && backing_owner!=from) key+=":"+std::to_string(backing_owner);
+            if (!pool.empty()) key+=":"+std::to_string(pool.size())+":"+pool;
+            key+=';';
+          }
         }
       }
-      if (source.rank!=rank && destination.rank!=rank) continue;
+      if (destination.rank!=rank && (source.rank!=rank || cpu_reader)) continue;
       const auto local_index=ready_edges.size();
       local_indices[i]=local_index;
       edge.transfer.dependency.reset();
-      if (transfer.dependency && source.rank==rank) {
-        TORCH_CHECK(*transfer.dependency<i,"non-topological communication dependency");
-        const auto producer=local_indices[*transfer.dependency];
+      if (logical.dependency && source.rank==rank) {
+        TORCH_CHECK(*logical.dependency<i,"non-topological communication dependency");
+        const auto producer=local_indices[*logical.dependency];
         TORCH_CHECK(producer,"outgoing relay dependency does not touch its rank");
         edge.transfer.dependency=producer;
         auto& input=ready_edges[*producer];
@@ -579,18 +968,80 @@ struct DistributedPlan::State {
         if (destination.rank==rank) incoming.push_back(local_index);
         else edge.preceding_send=std::exchange(last_send.at(destination.rank),local_index);
       }
+      if (!ingresses.empty()) ready_logical_edges.push_back(i);
       ready_edges.push_back(std::move(edge));
     }
-    if (incident) {
-      auto common=context->local->prepare_rank_local_transfers(local_edges);
-      for (auto& edge:ready_edges)
-        if (edge.local_slot) edge.local_slot=common.slots.at(*edge.local_slot);
-      local_schedule=std::move(common.schedule);
-    } else if (!local_edges.empty()) {
-      auto& schedule=context->local_schedules[key];
-      if (!schedule) schedule=context->local->prepare_local_transfers(local_edges);
-      local_schedule=schedule;
+    for (const auto& ingress:ingresses) if (ingress.cpu_definition && local_indices[*ingress.cpu_definition]) {
+      TORCH_CHECK(ingress.publication,"CPU ingress writer has no local publication slot");
+      ready_edges[*local_indices[*ingress.cpu_definition]].local_slot=ingress.publication;
     }
+    phase_dependencies.build(ready_edges);
+    return description;
+  }
+
+  void lower_ready(bool incident) {
+    const auto rank=context->rank;
+    ready_mode=true;
+    const bool has_cpu_ingresses=std::ranges::any_of(route.transfers,[](const auto& edge) {
+      return edge.kind==TransferKind::local && edge.destination.domain_ingress.has_value();
+    });
+    ReadyDescription description;
+    std::exception_ptr failure;
+    try {
+      description=describe_ready(incident);
+    } catch (...) {
+      if (!has_cpu_ingresses) throw;
+      failure=std::current_exception();
+    }
+    if (has_cpu_ingresses) agree_cpu_ingresses(failure);
+    auto& [local_edges,key]=description;
+    using ScheduleCache=decltype(context->local_schedules);
+    ScheduleCache::node_type candidate;
+    try {
+      if (incident) {
+        auto common=context->local->prepare_rank_local_transfers(local_edges);
+        for (auto& edge:ready_edges)
+          if (edge.local_slot) edge.local_slot=common.slots.at(*edge.local_slot);
+        local_schedule=std::move(common.schedule);
+      } else if (!local_edges.empty()) {
+        auto& cache=context->local_schedules;
+        if (has_cpu_ingresses) {
+          const auto entry=cache.find(key);
+          if (entry!=cache.end()) local_schedule=entry->second;
+          if (!local_schedule) {
+            local_schedule=context->local->prepare_local_transfers(local_edges);
+            // Stage the node before the vote so commit needs no allocation.
+            // A rejected proposal never acquires a shared cache reference.
+            ScheduleCache staging;
+            candidate=staging.extract(staging.emplace(std::move(key),local_schedule).first);
+          }
+        } else {
+          auto& schedule=cache[key];
+          if (!schedule) schedule=context->local->prepare_local_transfers(local_edges);
+          local_schedule=schedule;
+        }
+      }
+      if (has_cpu_ingresses) prepare_receive_lane_budgets(rank);
+    } catch (...) {
+      if (!has_cpu_ingresses) throw;
+      failure=std::current_exception();
+    }
+    if (has_cpu_ingresses) {
+      agree_cpu_ingresses(failure);
+      if (candidate) {
+        auto accepted=context->local_schedules.insert(std::move(candidate));
+        // The ordinary path can leave an empty entry after a setup failure.
+        if (!accepted.inserted && !accepted.position->second)
+          accepted.position->second=local_schedule;
+      }
+    } else {
+      prepare_receive_lane_budgets(rank);
+    }
+    attach_eager_copies=!borrowed && local_schedule &&
+        std::ranges::any_of(ready_edges,[](const auto& effect) {
+          return effect.transfer.kind==TransferKind::local && !effect.local_slot && effect.transfer.bytes;
+        }) &&
+        std::ranges::any_of(ready_edges,[](const auto& effect) {return effect.local_slot.has_value();});
   }
 
   State(std::shared_ptr<DistributedContext> owner, const Specification& spec,
@@ -631,7 +1082,7 @@ struct DistributedPlan::State {
         }
       }
       TORCH_CHECK(inputs.front().bytes == bytes[rank], "AllGather input bytes disagree with the declared shard");
-      shards = gather_shards(bytes, spec.gather_receivers,borrowed,{},spec.gather_read_passes);
+      shards = gather_shards(bytes,spec.gather_receivers,borrowed,context->locations,spec.gather_read_passes);
     } else if (kind == "broadcast") {
       TORCH_CHECK(inputs.size() == 1 && outputs.size() == 1, "invalid planned broadcast operands");
       TransferShard shard{{spec.root, 0, 0, false}, inputs.front().bytes, {}};
@@ -656,10 +1107,11 @@ struct DistributedPlan::State {
     }
 
     const bool local_graph=preparation==Preparation::local_graph;
-    route = local_graph && spec.gather_route ? *spec.gather_route :
-        plan_transfers(context->locations, shards, context->transfer_cost.get());
-    TORCH_CHECK(!borrowed || (context->mixed() && is_gather(kind)),
-                "a distributed borrowed plan requires AllGather and a live remote transport");
+    route = spec.gather_route && (local_graph || (context->mixed() && is_gather(kind))) ? *spec.gather_route :
+        plan_transfers(context->locations,shards,context->transfer_cost.get(),
+                       {.domain_ingress=context->mixed() && !borrowed && (is_gather(kind) || kind=="broadcast")});
+    TORCH_CHECK(!borrowed || (context->mixed() && is_gather(kind) && route.supports_scoped_consumers()),
+                "a distributed borrowed plan requires a scoped AllGather route and a live remote transport");
     if (local_graph) {
       lower_ready(!is_gather(kind) && kind!="broadcast");
       return;
@@ -807,11 +1259,7 @@ struct DistributedPlan::Invocation : ReadyAdvance {
 
   const std::shared_ptr<const State> plan_lifetime;
   const State& state;
-  struct Staging {
-    std::vector<at::Tensor> inputs, outputs;
-    Staging(size_t in,size_t out):inputs(in),outputs(out) {}
-  };
-  std::optional<Staging> staging;
+  std::unique_ptr<DistributedContext::EagerScratch> scratch;
   struct GraphStorage {
     struct OperandScratch {
       std::size_t operand, offset;
@@ -846,7 +1294,7 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         for (const auto& action:plan.ready_edges) {
           const auto& edge=action.transfer;
           if (edge.source.rank==rank && edge.source.output) relay[edge.source.tensor]=true;
-          if (edge.destination.rank!=rank) continue;
+          if (edge.destination.rank!=rank || edge.destination.domain_ingress) continue;
           const auto i=edge.destination.tensor;
           ++definitions[i];
           const bool cpu=edge.local_method==LocalTransferMethod::cpu_copy ||
@@ -877,20 +1325,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
       prepare(plan.outputs,output_offsets,unpack,true);
       for (const auto& output:plan.outputs) {
         if (output.is_contiguous || !output.bytes) continue;
-        const auto& layout=output.layout;
-        (void)physical_span(layout);
-        std::vector<std::pair<size_t,size_t>> dimensions;
-        for (size_t axis=0; axis<layout.sizes.size(); ++axis) {
-          if (layout.sizes[axis]>1)
-            dimensions.emplace_back(layout.strides[axis],layout.sizes[axis]);
-        }
-        std::sort(dimensions.begin(),dimensions.end());
-        size_t span=1;
-        for (const auto& [stride,extent]:dimensions) {
-          TORCH_CHECK(stride>=span && extent-1<=(SIZE_MAX-span)/stride,
-                      "cannot prove disjoint strided communication output rows");
-          span+=stride*(extent-1);
-        }
+        (void)physical_span(output.layout);
+        TORCH_CHECK(output.disjoint_writes,"cannot prove disjoint strided communication output rows");
       }
     }
   };
@@ -898,6 +1334,8 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   std::optional<GraphStorage> graph_storage;
   const bool resident_copy;
   const bool outputs_use_default_cpu_storage;
+  bool private_allocations;
+  bool direct_sources_private = true;
   std::vector<const std::byte*> inputs;
   std::vector<std::byte*> outputs;
   std::vector<std::byte*> ingress;
@@ -907,11 +1345,13 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   int tag = -1;
   std::byte unused{};
   std::vector<std::shared_ptr<RemoteRequest>> requests;
+  std::vector<RemoteAdmission> receive_admissions;
   std::shared_ptr<RemoteEffects> remote_effects;
   std::shared_ptr<const LocalTransferSchedule::ProducerBindings> producers;
   void* direct_source = nullptr;
-  enum class Edge : uint8_t { waiting, copying, done };
-  std::vector<Edge> edge_state;
+  using PhaseDependencies=State::PhaseDependencies;
+  struct EdgePhases {uint64_t eligible, done;};
+  std::vector<EdgePhases> phases;
   LocalTransferSchedule::CopyWave copy_wave;
   std::vector<LocalTransferSchedule::CopyRange> direct_copies;
   std::vector<DirectLayoutCopy> layout_copies;
@@ -924,12 +1364,13 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   uint64_t local_generation = 0;
   std::atomic<bool> ready_complete{false};
 
-  explicit Invocation(std::shared_ptr<const State> plan,bool graph,bool default_cpu_storage=false)
+  explicit Invocation(std::shared_ptr<const State> plan,bool graph,EagerOperandStorage storage={})
       : plan_lifetime(std::move(plan)),state(*plan_lifetime),resident_copy(graph),
-        outputs_use_default_cpu_storage(default_cpu_storage),
+        outputs_use_default_cpu_storage(storage.default_cpu_outputs),
+        private_allocations(storage.private_allocations && !state.borrowed),
         inputs(state.inputs.size()),outputs(state.outputs.size()),ingress(state.outputs.size()),
         destination(state.outputs.size()),
-        requests(state.ready_edges.size()),edge_state(state.ready_edges.size(),Edge::waiting) {
+        requests(state.ready_edges.size()),phases(state.phase_dependencies.initial_ready.size()) {
     if (resident_copy) {
       graph_storage.emplace(state);
       if (std::any_of(state.ready_edges.begin(),state.ready_edges.end(),[](const auto& action) {
@@ -937,7 +1378,7 @@ struct DistributedPlan::Invocation : ReadyAdvance {
           }))
         remote_effects=std::make_shared<RemoteEffects>(state);
     }
-    else staging.emplace(inputs.size(),outputs.size());
+    if (!resident_copy && state.incoming.size()>1) receive_admissions.reserve(state.incoming.size());
     const auto edges=state.ready_edges.size();
     copy_edges.reserve(edges);
     pending_ingress.reserve(state.incoming.size());
@@ -948,17 +1389,34 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   }
 
   Invocation(std::shared_ptr<const State> plan,void* const* out,const void* const* in,
-             bool default_cpu_storage)
-      :Invocation(std::move(plan),false,default_cpu_storage) {
+             EagerOperandStorage storage)
+      :Invocation(std::move(plan),false,storage) {
     bind(out,in);
+  }
+
+  DistributedContext::EagerScratch& eager_scratch() {
+    TORCH_INTERNAL_ASSERT(!resident_copy);
+    if (!scratch) {
+      if (!state.borrowed) scratch=state.context->take_eager_scratch();
+      if (!scratch) scratch=std::make_unique<DistributedContext::EagerScratch>();
+      scratch->inputs.resize(inputs.size());
+      scratch->outputs.resize(outputs.size());
+    }
+    return *scratch;
   }
 
   void bind(void* const* out,const void* const* in) {
     PhaseTime timing(state.context->profile.enabled,state.context->profile.bind_ns);
     TORCH_CHECK(tag<0 && !local_generation,"communication invocation still owns a generation");
     deadline=std::chrono::steady_clock::now()+state.context->timeout;
-    remaining=edge_state.size();
-    std::fill(edge_state.begin(),edge_state.end(),Edge::waiting);
+    remaining=state.ready_edges.size();
+    for (size_t word=0; word<phases.size(); ++word)
+      phases[word]={state.phase_dependencies.initial_ready[word],0};
+    // The Graph owner already enforces MPI dependencies. Its receipts can be
+    // observed while this invocation still has to join their predecessors.
+    if (remote_effects)
+      for (const auto edge:state.phase_dependencies.graph_dependent_receipts)
+        make_eligible(edge);
     std::fill(ingress.begin(),ingress.end(),nullptr);
     ready_complete.store(false,std::memory_order_relaxed);
     if (!state.borrowed)
@@ -974,14 +1432,16 @@ struct DistributedPlan::Invocation : ReadyAdvance {
           TORCH_CHECK(graph_storage->base,"strided graph output has no planned buffer");
           outputs[i]=graph_storage->base+*graph_storage->output_offsets[i];
         } else {
-          auto& scratch=staging->outputs[i];
-          scratch=at::empty(operand.layout.sizes,at::TensorOptions().dtype(operand.type));
-          outputs[i]=static_cast<std::byte*>(scratch.mutable_data_ptr());
+          auto& buffer=eager_scratch().outputs[i];
+          operand.prepare_scratch(buffer);
+          outputs[i]=static_cast<std::byte*>(buffer.mutable_data_ptr());
+          private_allocations=false;
         }
       } else {
         outputs[i] = operand.bytes && !state.borrowed ? static_cast<std::byte*>(destination[i]) : &unused;
       }
     }
+    EagerLayoutBatch packs(*state.context,"eager.pack");
     for (size_t i = 0; i < state.inputs.size(); ++i) {
       auto& operand = state.inputs[i];
       if (resident_copy && operand.bytes)
@@ -1000,14 +1460,17 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         graph_storage->external_inputs[i]=static_cast<const std::byte*>(in[i]);
         inputs[i]=graph_storage->base+*graph_storage->input_offsets[i];
       } else if (operand.bytes && (!operand.is_contiguous || (!state.borrowed && overlaps()))) {
-        TORCH_CHECK(staging,"graph communication input overlaps output");
-        auto& scratch=staging->inputs[i];
-        scratch=operand.pack(in[i]);
-        inputs[i]=static_cast<const std::byte*>(scratch.const_data_ptr());
+        TORCH_CHECK(!resident_copy,"graph communication input overlaps output");
+        auto& buffer=eager_scratch().inputs[i];
+        operand.prepare_scratch(buffer);
+        packs.append(operand,buffer.mutable_data_ptr(),in[i],true);
+        inputs[i]=static_cast<const std::byte*>(buffer.const_data_ptr());
+        private_allocations=false;
       } else {
         inputs[i] = operand.bytes ? static_cast<const std::byte*>(in[i]) : &unused;
       }
     }
+    packs.execute();
     if (state.context->mixed())
       tag = state.context->reserve_tag();
   }
@@ -1089,30 +1552,32 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   }
 
   void allocate_borrowed_output(std::size_t tensor) {
-    const auto& output=state.outputs.at(tensor);
-    auto& backing=staging->outputs.at(tensor);
-    if (!backing.defined()) backing=at::empty(output.layout.sizes,at::TensorOptions().dtype(output.type));
+    auto& backing=eager_scratch().outputs.at(tensor);
+    if (!backing.defined()) state.outputs[tensor].prepare_scratch(backing);
     outputs.at(tensor)=static_cast<std::byte*>(backing.mutable_data_ptr());
   }
 
   bool aliases_reader(const PlannedTransfer& edge) const {
-    return state.borrowed && (edge.local_method==LocalTransferMethod::native ||
-                             edge.local_method==LocalTransferMethod::readonly_view);
+    return state.borrowed && edge.local_method==LocalTransferMethod::readonly_view;
   }
 
   void prepare_receive(size_t i) {
     const auto& edge=state.ready_edges[i].transfer;
     const auto tensor=edge.destination.tensor;
+    if (state.borrowed) allocate_borrowed_output(tensor);
     std::byte* shared=nullptr;
-    if (const auto publication=state.ready_edges[i].ingress_publication;
-        publication && !edge.destination.offset && edge.bytes==state.outputs[tensor].bytes &&
-        (state.borrowed || resident_copy || state.outputs[tensor].is_contiguous)) {
-      shared=static_cast<std::byte*>(state.local_schedule->receive_target(*publication,local_generation));
+    if (const auto publication=state.ready_edges[i].ingress_publication) {
+      if (!edge.destination.offset && edge.bytes==state.outputs[tensor].bytes &&
+          (state.borrowed || resident_copy || state.outputs[tensor].is_contiguous))
+        shared=static_cast<std::byte*>(state.local_schedule->receive_target(*publication,local_generation));
+      auto& profile=state.context->profile;
+      if (profile.enabled && !state.ready_logical_edges.empty() &&
+          state.route.transfers[state.ready_logical_edges[i]].destination.domain_ingress)
+        (shared?profile.ingress_shared_receives:profile.ingress_spilled_receives).fetch_add(1,std::memory_order_relaxed);
     }
-    if (state.borrowed) {
-      if (shared) outputs.at(tensor)=shared;
-      else allocate_borrowed_output(tensor);
-    } else if (shared) {
+    if (shared) {
+      // A relay may receive and forward through SHM. The callback receives
+      // only the independently materialized output, never this ingress.
       ingress.at(tensor)=shared;
       pending_ingress.push_back(i);
     }
@@ -1131,6 +1596,27 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     PhaseTime timing(state.context->profile.enabled,state.context->profile.enqueue_ns);
     requests[i]=state.context->remote->try_start(describe_remote(i,sends));
     return static_cast<bool>(requests[i]);
+  }
+
+  size_t post_ready_receives(size_t budget,ReadyVisit& visit) {
+    if (!budget || state.incoming.empty()) return 0;
+    const auto pending=[&](size_t i) {return !edge_finished(i) && !requests[i];};
+    if (state.incoming.size()==1) {
+      const auto i=state.incoming.front();
+      return pending(i) && try_post(i,false,visit);
+    }
+    auto first=std::find_if(state.incoming.begin(),state.incoming.end(),pending);
+    if (first==state.incoming.end()) return 0;
+    VisitSlice phase(visit,ReadyPhase::enqueue);
+    PhaseTime timing(state.context->profile.enabled,state.context->profile.enqueue_ns);
+    receive_admissions.clear();
+    for (;first!=state.incoming.end();++first) {
+      const auto edge=*first;
+      if (!pending(edge)) continue;
+      receive_admissions.push_back({describe_remote(edge,false),requests[edge]});
+      if (receive_admissions.size()==budget) break;
+    }
+    return state.context->remote->try_start_many(receive_admissions);
   }
 
   bool has_disjoint_ordered_outputs() const {
@@ -1168,7 +1654,45 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     }
   }
 
+  size_t next_eligible(size_t begin) const noexcept {
+    constexpr auto bits=PhaseDependencies::bits;
+    const auto end=state.ready_edges.size();
+    if (begin>=end) return end;
+    auto word=begin/bits;
+    auto candidates=phases[word].eligible & (~uint64_t{0}<<(begin%bits));
+    while (!candidates) {
+      if (++word==phases.size()) return end;
+      candidates=phases[word].eligible;
+    }
+    return word*bits+std::countr_zero(candidates);
+  }
+
+  void leave_eligible(size_t edge) noexcept {
+    phases[edge/PhaseDependencies::bits].eligible&=~PhaseDependencies::bit(edge);
+  }
+
+  void make_eligible(size_t edge) noexcept {
+    phases[edge/PhaseDependencies::bits].eligible|=PhaseDependencies::bit(edge);
+  }
+
+  bool edge_finished(size_t edge) const noexcept {
+    return phases[edge/PhaseDependencies::bits].done&PhaseDependencies::bit(edge);
+  }
+
+  void finish_edge(size_t edge) noexcept {
+    auto& word=phases[edge/PhaseDependencies::bits];
+    const auto bit=PhaseDependencies::bit(edge);
+    word.done|=bit;
+    word.eligible&=~bit;
+    if (remote_effects && state.ready_edges[edge].transfer.kind==TransferKind::local)
+      remote_effects->ready_local(edge);
+    --remaining;
+    for (const auto successor:state.phase_dependencies.after(edge))
+      if (!edge_finished(successor)) make_eligible(successor);
+  }
+
   bool advance_ready_edges(bool compute_caller,bool can_copy,size_t& budget,ReadyVisit& visit) {
+    if (!remaining) return false;
     bool advanced=false;
     auto* wave=can_copy ? &copy_wave : nullptr;
     const auto while_copying=[&](std::atomic<uint64_t>& counter) {
@@ -1177,34 +1701,29 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         counter.fetch_add(1,std::memory_order_relaxed);
     };
     using LocalStep=LocalTransferSchedule::Step;
-    // Bind the receives in plan order before attempting eligible sends. No
-    // owner visit pumps the executor recursively or waits for provider credits.
-    if (!remote_effects) for (const auto i:state.incoming) {
-      if (!budget) break;
-      if (edge_state[i]==Edge::waiting && !requests[i]) {
-        if (!try_post(i,false,visit)) break;
-        --budget;
-        advanced=true;
-      }
+    // Publish the already-bound receive prefix before trying eligible sends.
+    // Each edge still has its own completion and can release its consumers.
+    if (!remote_effects) {
+      const auto posted=post_ready_receives(budget,visit);
+      budget-=posted;
+      advanced=posted!=0;
     }
-    for (size_t i=0; i<state.ready_edges.size(); ++i) {
-      if (edge_state[i]!=Edge::waiting) continue;
+    for (size_t i=next_eligible(0); i<state.ready_edges.size(); i=next_eligible(i+1)) {
       const auto& action=state.ready_edges[i];
       const auto& edge=action.transfer;
       const bool sends=edge.source.rank==state.context->rank;
-      const bool ready=!edge.dependency || edge_state.at(*edge.dependency)==Edge::done;
-      const bool layout=graph_storage && edge.destination.rank==state.context->rank &&
+      const bool layout=graph_storage && edge.destination.rank==state.context->rank && !edge.destination.domain_ingress &&
           !graph_storage->direct_output_strides[edge.destination.tensor].empty();
       bool complete=false;
       auto local_step=LocalStep::pending;
       if (edge.kind==TransferKind::mpi) {
         if (remote_effects) {
           complete=remote_effects->ready(i);
-        } else if (budget && !requests[i] && sends && ready) {
+        } else if (budget && !requests[i] && sends) {
           // MPI ordering is per peer and tag. Independent other peers can
           // advance while a preceding descriptor's producer is still live.
           const auto prior=action.preceding_send;
-          if ((!prior || edge_state[*prior]==Edge::done || requests[*prior]) && try_post(i,true,visit)) {
+          if ((!prior || edge_finished(*prior) || requests[*prior]) && try_post(i,true,visit)) {
             --budget;
             advanced=true;
           }
@@ -1212,12 +1731,12 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         if (!remote_effects) complete=requests[i] && requests[i]->ready();
         if (complete) while_copying(state.context->profile.owner_mpi_ready_during_copy);
       } else if (action.local_slot) {
-        if (sends && ready) {
+        if (sends) {
           local_step=state.local_schedule->publish(*action.local_slot,local_generation,
               source({edge.source,edge.bytes}),wave);
           if (local_step==LocalStep::ready && !compute_caller)
             state.context->owner_publications.fetch_add(1,std::memory_order_relaxed);
-        } else if (!sends) {
+        } else {
           if (aliases_reader(edge)) {
             const auto* address=state.local_schedule->borrow(*action.local_slot,local_generation);
             if (address) outputs.at(edge.destination.tensor)=static_cast<std::byte*>(const_cast<void*>(address));
@@ -1231,13 +1750,14 @@ struct DistributedPlan::Invocation : ReadyAdvance {
             }
           } else if (!state.borrowed || can_copy) {
             if (state.borrowed) allocate_borrowed_output(edge.destination.tensor);
+            const auto* budget=state.receive_lane_budgets.empty() ? nullptr : &state.receive_lane_budgets[i];
             local_step=state.local_schedule->receive(*action.local_slot,local_generation,
-                target({edge.destination,edge.bytes}),edge.local_method,wave);
+                target({edge.destination,edge.bytes}),edge.local_method,wave,budget);
             if (local_step==LocalStep::ready)
               while_copying(state.context->profile.owner_sdma_ready_during_copy);
           }
         }
-      } else if (ready) {
+      } else {
         // A source can also be one of the final readers. This is a local
         // pointer operation and requires no SHM publication.
         const auto* src=source({edge.source,edge.bytes});
@@ -1245,20 +1765,21 @@ struct DistributedPlan::Invocation : ReadyAdvance {
         else if (can_copy) {
           if (state.borrowed) allocate_borrowed_output(edge.destination.tensor);
           if (layout) layout_copies.push_back({edge.destination.tensor,src});
-          else direct_copies.push_back({target({edge.destination,edge.bytes}),src,edge.bytes});
+          else {
+            direct_copies.push_back({target({edge.destination,edge.bytes}),src,edge.bytes});
+            if (edge.source.output && ingress.at(edge.source.tensor)) direct_sources_private=false;
+          }
           local_step=LocalStep::compute;
         } else continue;
         complete=local_step!=LocalStep::compute;
       }
       if (local_step==LocalStep::compute) {
         copy_edges.push_back(i);
-        edge_state[i]=Edge::copying;
+        leave_eligible(i);
         advanced=true;
       }
       if (!complete && local_step!=LocalStep::ready) continue;
-      edge_state[i]=Edge::done;
-      if (remote_effects && edge.kind==TransferKind::local) remote_effects->ready_local(i);
-      --remaining;
+      finish_edge(i);
       advanced=true;
     }
     return advanced;
@@ -1267,7 +1788,12 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   bool has_ready_copy() const noexcept override { return !copy_edges.empty() || copy_ingress; }
 
   void run_ready_copy() override {
-    for (const auto& copy:direct_copies) ops::move_bytes(copy.destination,copy.source,copy.bytes);
+    if (!direct_copies.empty()) {
+      if (private_allocations && direct_sources_private && !producers && state.local_schedule &&
+          state.local_schedule->copy(copy_wave,direct_copies)) return;
+      const trace::Scope timing(trace::Kind::cpu, "eager.direct_copy");
+      for (const auto& copy:direct_copies) ops::move_bytes(copy.destination,copy.source,copy.bytes);
+    }
     if (state.local_schedule) state.local_schedule->copy(copy_wave);
   }
 
@@ -1276,13 +1802,10 @@ struct DistributedPlan::Invocation : ReadyAdvance {
     if (state.local_schedule) state.local_schedule->commit(copy_wave);
     for (const auto slot:layout_readers)
       state.local_schedule->acknowledge(slot,local_generation,true);
-    for (const auto i:copy_edges) {
-      edge_state[i]=Edge::done;
-      if (remote_effects) remote_effects->ready_local(i);
-    }
-    remaining-=copy_edges.size();
+    for (const auto i:copy_edges) finish_edge(i);
     copy_edges.clear();
     direct_copies.clear();
+    direct_sources_private=true;
     layout_copies.clear();
     layout_readers.clear();
     copy_ingress=false;
@@ -1299,25 +1822,23 @@ struct DistributedPlan::Invocation : ReadyAdvance {
       const auto queued=std::erase_if(pending_ingress,[&](const auto i) {
         const auto& action=state.ready_edges[i];
         const auto& edge=action.transfer;
-        return edge_state[i]==Edge::done &&
+        return edge_finished(i) &&
             state.local_schedule->materialize(*action.ingress_publication,local_generation,
                 target({edge.destination,edge.bytes}),copy_wave);
       });
       copy_ingress|=queued!=0;
       progressed|=queued!=0;
     }
-    if (!remaining) {
+    if (!remaining && pending_ingress.empty() && !copy_ingress) {
       if (state.borrowed) {
         ready_complete.store(true,std::memory_order_release);
         return {.progressed=true};
       }
-      if (pending_ingress.empty() && !copy_ingress) {
-        VisitSlice phase(visit,ReadyPhase::retire);
-        if (!local_generation || state.local_schedule->retire(local_generation)) {
-          local_generation=0;
-          ready_complete.store(true,std::memory_order_release);
-          return {.progressed=true};
-        }
+      VisitSlice phase(visit,ReadyPhase::retire);
+      if (!local_generation || state.local_schedule->retire(local_generation)) {
+        local_generation=0;
+        ready_complete.store(true,std::memory_order_release);
+        return {.progressed=true};
       }
     }
     if (!progressed && state.local_schedule) state.local_schedule->check_running();
@@ -1387,9 +1908,28 @@ struct DistributedPlan::Invocation : ReadyAdvance {
   }
 
   void publish_outputs() {
+    if (!scratch) return;
     PhaseTime timing(state.context->profile.enabled,state.context->profile.unpack_ns);
-    for (size_t i = 0; i < outputs.size(); ++i)
-      if (staging->outputs[i].defined()) state.outputs[i].unpack(destination[i],staging->outputs[i]);
+    EagerLayoutBatch unpacks(*state.context,"eager.unpack");
+    for (size_t i=0;i<outputs.size();++i) {
+      const auto& buffer=scratch->outputs[i];
+      if (buffer.defined() && buffer.const_data_ptr()==outputs[i])
+        unpacks.append(state.outputs[i],destination[i],buffer.const_data_ptr(),false);
+    }
+    unpacks.execute();
+  }
+
+  void release_eager_scratch() {
+    if (!scratch || state.borrowed) return;
+    // A bundle may have served a different subset of operands previously.
+    const auto discard_unused=[](auto& buffers,const auto& bound) {
+      for (size_t i=0;i<buffers.size();++i)
+        if (buffers[i].defined() && buffers[i].const_data_ptr()!=bound[i])
+          buffers[i].reset();
+    };
+    discard_unused(scratch->inputs,inputs);
+    discard_unused(scratch->outputs,outputs);
+    state.context->cache_eager_scratch(std::move(scratch));
   }
 };
 
@@ -1442,6 +1982,7 @@ struct DistributedPlan::GraphTransfer::Binding {
   const uint32_t max_lanes;
   bool submitted=false;
   bool caller_progresses=false;
+  uint32_t copy_baseline=0, copy_lanes=0;
   mutable std::atomic<uint32_t> next_copy_lane{0};
   Grid grid_outstanding=Grid::none;
 
@@ -1544,9 +2085,12 @@ struct DistributedPlan::GraphTransfer::Binding {
         std::none_of(operation.copy_edges.begin(),operation.copy_edges.end(),[&](size_t i) {
           const auto& action=operation.state.ready_edges[i];
           return action.local_slot && action.transfer.source.rank==operation.state.context->rank &&
-              !action.transfer.source.output;
+              !action.transfer.source.output && !action.transfer.destination.domain_ingress;
         });
     if (caller_progresses) next_copy_lane.store(0,std::memory_order_relaxed);
+    copy_baseline=std::min<size_t>(max_lanes-static_cast<uint32_t>(caller_progresses),work.size());
+    copy_lanes=layout_work.empty() && operation.direct_copies.empty()
+        ? operation.copy_wave.active_lanes(copy_baseline) : copy_baseline;
     grid_outstanding=Grid::transfer;
   }
 
@@ -1586,6 +2130,16 @@ DistributedPlan::GraphTransfer::~GraphTransfer() { close(); }
 
 const std::vector<RankTransferEffect>& DistributedPlan::GraphTransfer::rank_effects() const noexcept {
   return binding_->invocation->state.ready_edges;
+}
+
+const PlannedTransfer& DistributedPlan::GraphTransfer::logical_edge(size_t index) const noexcept {
+  const auto& state=binding_->invocation->state;
+  return state.ready_logical_edges.empty() ? state.ready_edges[index].transfer :
+                                            state.route.transfers[state.ready_logical_edges[index]];
+}
+
+const TransferPlan& DistributedPlan::GraphTransfer::route() const noexcept {
+  return binding_->invocation->state.route;
 }
 
 int DistributedPlan::GraphTransfer::rank() const noexcept {
@@ -1732,6 +2286,7 @@ int32_t DistributedPlan::GraphTransfer::copy_lane(const VecopsTeamContextV1& tea
     const auto first=binding.lane_begin[team.worker_id];
     const auto last=binding.lane_begin[team.worker_id+1];
     if (first!=last) {
+      const trace::Scope timing(trace::Kind::cpu, "graph.layout_copy_lane");
       const auto status=binding.copy_layout(binding.layout_work.data()+first,last-first,&team,error);
       if (status!=VECOPS_STATUS_OK) return status;
     }
@@ -1746,10 +2301,12 @@ int32_t DistributedPlan::GraphTransfer::copy_lane(const VecopsTeamContextV1& tea
     worker=binding.next_copy_lane.fetch_add(1,std::memory_order_relaxed);
     --width;
   }
-  const auto lanes=std::min<size_t>(width,binding.work.size());
+  const auto baseline=std::min<size_t>(width,binding.work.size());
+  const auto lanes=baseline==binding.copy_baseline ? binding.copy_lanes : baseline;
   if (worker>=lanes) return VECOPS_STATUS_OK;
   const auto first=binding.work.size()*worker/lanes;
   const auto last=binding.work.size()*(worker+1)/lanes;
+  const trace::Scope timing(trace::Kind::cpu, "graph.copy_lane");
   return binding.copy(binding.work.data()+first,last-first,&team,error);
 }
 
@@ -1785,23 +2342,28 @@ std::unique_ptr<DistributedPlan::GraphTransfer> DistributedPlan::prepare_graph_t
   return std::unique_ptr<GraphTransfer>(new GraphTransfer(std::move(lowered),max_lanes,kernel,layout_kernel));
 }
 
+bool DistributedPlan::can_attach_eager_copies() const noexcept {
+  return state_->attach_eager_copies;
+}
+
 bool DistributedPlan::supports_graph_transfer() const noexcept {
   return !state_->borrowed && (state_->ready_mode || state_->can_negotiate_rank_ranges());
 }
 
 bool DistributedPlan::supports_local_graph_transfer(const Specification& spec) noexcept {
-  return (spec.operation==Operation::AllGather && spec.gather_route) ||
+  return (spec.operation==Operation::AllGather && (spec.gather_route || !spec.gather_receivers.empty())) ||
       spec.operation==Operation::AllToAll || spec.operation==Operation::Broadcast;
 }
 
 std::unique_ptr<DistributedPlan::GraphTransfer> DistributedPlan::prepare_local_graph_transfer(
-    std::shared_ptr<DistributedContext> context,const Specification& spec,uint32_t max_lanes,
+    std::shared_ptr<DistributedContext> context,const Specification& spec,const std::vector<int64_t>& gather_counts,
+    uint32_t max_lanes,
     VecopsByteCopyLaneFnV1 kernel,VecopsByteLayoutCopyLaneFnV1 layout_kernel) {
   if (!max_lanes || !kernel || !context || context->mixed() || !supports_local_graph_transfer(spec)) return {};
   // An explicit native relay policy must still run through that native plan.
   std::string kind=spec.operation==Operation::AllGather ? "all_gather" :
       spec.operation==Operation::AllToAll ? "all_to_all" : "broadcast";
-  auto state=std::make_shared<State>(std::move(context),spec,std::move(kind),std::vector<int64_t>{},false,
+  auto state=std::make_shared<State>(std::move(context),spec,std::move(kind),gather_counts,false,
                                      State::Preparation::local_graph);
   return std::unique_ptr<GraphTransfer>(new GraphTransfer(std::move(state),max_lanes,kernel,layout_kernel));
 }
@@ -1814,10 +2376,10 @@ DistributedPlan::~DistributedPlan() = default;
 const TransferPlan& DistributedPlan::route() const noexcept {return state_->route;}
 
 std::shared_ptr<DistributedPlan::Invocation> DistributedPlan::start(void* const* outputs,
-    const void* const* inputs,bool outputs_use_default_cpu_storage) {
+    const void* const* inputs,EagerOperandStorage storage) {
   TORCH_CHECK(!state_->context->closed.load(std::memory_order_acquire),
               "VecOps communication was already stopped");
-  auto invocation = std::make_shared<Invocation>(state_,outputs,inputs,outputs_use_default_cpu_storage);
+  auto invocation = std::make_shared<Invocation>(state_,outputs,inputs,storage);
   if (state_->barrier) state_->barrier->execute(nullptr,nullptr);
   if (state_->ready_mode) {
     state_->context->admit(invocation);
@@ -1841,11 +2403,12 @@ void DistributedPlan::finish(Invocation& invocation) {
     invocation.wait_remote();
   }
   invocation.publish_outputs();
+  invocation.release_eager_scratch();
 }
 
 void DistributedPlan::execute(void* const* outputs, const void* const* inputs,
-                             bool outputs_use_default_cpu_storage) {
-  auto invocation = start(outputs,inputs,outputs_use_default_cpu_storage);
+                             EagerOperandStorage storage) {
+  auto invocation = start(outputs,inputs,storage);
   finish(*invocation);
 }
 

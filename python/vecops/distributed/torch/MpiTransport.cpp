@@ -98,6 +98,7 @@ public:
 };
 
 class MpiTransport final : public RemoteTransport, private ProgressSource {
+  static constexpr std::size_t plan_ingress_slots = 64;
   const int rank_, context_;
   const bool trace_;
   const std::vector<int> hosts_;
@@ -118,7 +119,7 @@ public:
                std::vector<int> hosts, int rank, int context, std::chrono::milliseconds timeout)
       : rank_(rank), context_(context), trace_(trace_enabled()), hosts_(std::move(hosts)),
         members_(std::move(members)), owner_(std::move(owner)), timeout_(timeout),
-        mpi_(*owner_, members_, context, 64, std::max<size_t>(512, 32 * members_.size())),
+        mpi_(*owner_, members_, context, plan_ingress_slots, std::max<size_t>(512, 32 * members_.size())),
         messages_(*owner_, members_, context, 64, 512),
         contracts_(*owner_, members_, context, 64, 512) {
     if (mpi_.rank() != rank_ || hosts_.size() != members_.size() ||
@@ -178,16 +179,26 @@ private:
                  descriptor.tag, descriptor.bytes, chunks);
   }
 
-  std::shared_ptr<RemoteRequest> submit(std::span<const RemoteTransfer> descriptors,
-                                       std::shared_ptr<void> lifetime,
-                                       Channel channel, bool owner_visit) {
-    auto& engine = channel==Channel::user ? messages_ : mpi_;
+  std::unique_ptr<MpiBatch> prepare_batch(MpiProgress& engine, std::span<const RemoteTransfer> descriptors) {
+    if (descriptors.size() == 1 && descriptors.front().bytes <= INT_MAX) {
+      const auto& d = descriptors.front();
+      check_descriptor(d);
+      const MpiTransfer transfer{d.peer,d.tag,d.bytes,d.source,d.destination};
+      return engine.prepare(std::span(&transfer,1));
+    }
     std::vector<MpiTransfer> transfers;
     for (const auto& d : descriptors) {
       check_descriptor(d);
       append_transfers(d,transfers);
     }
-    auto request = std::make_shared<MpiRequest>(engine.prepare(transfers),std::move(lifetime));
+    return engine.prepare(transfers);
+  }
+
+  std::shared_ptr<RemoteRequest> submit(std::span<const RemoteTransfer> descriptors,
+                                       std::shared_ptr<void> lifetime,
+                                       Channel channel, bool owner_visit) {
+    auto& engine = channel==Channel::user ? messages_ : mpi_;
+    auto request = std::make_shared<MpiRequest>(prepare_batch(engine,descriptors),std::move(lifetime));
     if (owner_visit) {
       if (!enqueue(engine,request,true)) return {};
     } else {
@@ -424,6 +435,42 @@ public:
 
   std::shared_ptr<RemoteRequest> try_start(const RemoteTransfer& transfer) override {
     return submit(std::span(&transfer,1),{},Channel::plan,true);
+  }
+
+  std::size_t try_start_many(std::span<const RemoteAdmission> admissions) override {
+    if (admissions.empty()) return 0;
+    if (admissions.size()==1) {
+      auto& entry=admissions.front();
+      if (entry.receipt) throw std::invalid_argument("MPI admission receipt is already bound");
+      entry.receipt=try_start(entry.transfer);
+      return entry.receipt ? 1 : 0;
+    }
+    std::unique_lock lock(mutex_,std::try_to_lock);
+    if (!lock.owns_lock()) return 0;
+    const auto count=std::min(admissions.size(),mpi_.submission_slots());
+    if (!count) return 0;
+
+    std::erase_if(pending_,[](const auto& active) {return active->ready();});
+    const auto offset=pending_.size();
+    std::array<MpiBatch*,plan_ingress_slots> batches;
+    try {
+      for (std::size_t i=0;i<count;++i) {
+        const auto& entry=admissions[i];
+        if (entry.receipt) throw std::invalid_argument("MPI admission receipt is already bound");
+        auto batch=prepare_batch(mpi_,std::span(&entry.transfer,1));
+        batches[i]=batch.get();
+        pending_.push_back(std::make_shared<MpiRequest>(std::move(batch),nullptr));
+      }
+    } catch (...) {
+      pending_.resize(offset);
+      throw;
+    }
+    const auto accepted=mpi_.try_submit_prefix(std::span(batches).first(count));
+    for (std::size_t i=0;i<accepted;++i) admissions[i].receipt=pending_[offset+i];
+    pending_.resize(offset+accepted);
+    lock.unlock();
+    if (trace_) for (const auto& entry : admissions.first(accepted)) trace_transfer(entry.transfer,Channel::plan);
+    return accepted;
   }
 
   void drain() override {

@@ -27,6 +27,7 @@ struct CopyEngine {
   Materialization materialization;
   const detail::CopyBackend* backend=&detail::copy_backend();
   bool dma_started=false;
+  size_t team_dma_fallback_tasks=0;
   static bool profile_phases() noexcept {
     static const bool enabled=[] {
       const auto* value=std::getenv("VECOPS_COMM_PROFILE_PHASES");
@@ -68,11 +69,15 @@ struct CopyEngine {
     }
   }
   void cancel_dma(Statistics& stats,shm::Header own) noexcept {
-    if (dma_started)finish_dma(stats,own,DmaCompletion::cancelled);
+    if (dma_started)(void)finish_dma(stats,own,DmaCompletion::cancelled);
     else dma_regions.clear();
   }
-  void finish_dma(Statistics& stats,shm::Header own,DmaCompletion completion=DmaCompletion::immediate) noexcept {
-    if (dma_regions.empty()) return;
+  /** Reap the DMA receipt. True permits CPU recovery of its prepared jobs.
+   * A cancelled invocation drains the device without starting CPU work. */
+  [[nodiscard]] bool finish_dma(Statistics& stats,shm::Header own,
+                                DmaCompletion completion=DmaCompletion::immediate) noexcept {
+    if (dma_regions.empty()) return false;
+    bool fallback=false;
     switch(dma->finish()) {
     case mm::details::DmaResult::completed: {
       uint64_t bytes=0;
@@ -87,18 +92,7 @@ struct CopyEngine {
     }
     case mm::details::DmaResult::unavailable:
       ++stats.sdma_fallbacks;
-      if (completion!=DmaCompletion::cancelled)for (const auto& region:dma_regions) {
-        const bool pack = !region.source_offsets.empty();
-        if (region.rows()==1) {
-          const auto row = region.row(0);
-          backend->bytes(row.destination,row.source,row.bytes);
-        } else {
-          // Collective copies always have exactly one compact operand.
-          const auto offsets = pack ? region.source_offsets : region.destination_offsets;
-          backend->strided(region.destination,region.source,offsets.data(),
-                           0,region.rows(),region.row_bytes,pack);
-        }
-      }
+      fallback=completion!=DmaCompletion::cancelled;
       dma.reset();
       break;
     case mm::details::DmaResult::unsafe:
@@ -110,27 +104,53 @@ struct CopyEngine {
     }
     dma_started=false;
     dma_regions.clear();
+    return fallback;
   }
   void batch(std::vector<Job>& jobs, unsigned copy_lanes, const Options& options,
              Statistics& stats, size_t page, const VecopsThreadPoolV1* executor,
              std::chrono::steady_clock::time_point deadline, shm::Header own) {
-    size_t tasks=prepare_batch(jobs,options,stats,page);
+    const auto tasks=prepare_batch(jobs,options,stats,page);
+    const auto copy=[&](size_t count,VecopsParallelTaskFn work) {
+      if (!count) return;
+      Batch b{jobs,count,backend};
+      const uint32_t lanes=std::min<size_t>(copy_lanes?copy_lanes:options.threads,count);
+      if(executor && lanes>1) {
+        char message[512]{}; VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
+        if(executor->parallel_for(executor->context,lanes,&b,work,&error))
+          throw std::runtime_error(std::string("vecops comm executor: ")+message);
+      } else work(&b,0,1);
+    };
     start_dma(deadline);
     try {
-      if (tasks) {
-        Batch b{&jobs,tasks,backend};
-        uint32_t lanes=std::min<size_t>(copy_lanes?copy_lanes:options.threads,tasks);
-        if(executor && lanes>1) {
-          char message[512]{}; VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
-          int status=executor->parallel_for(executor->context,lanes,&b,Batch::work,&error);
-          if(status) throw std::runtime_error(std::string("vecops comm executor: ")+message);
-        } else Batch::work(&b,0,1);
-      }
+      copy(tasks,Batch::work);
     } catch (...) {
-      finish_dma(stats,own);
+      cancel_dma(stats,own);
       throw;
     }
-    finish_dma(stats,own);
+    if (finish_dma(stats,own)) copy(Batch::fallback_tasks(jobs),Batch::fallback_work);
+  }
+  /** Execute a prepared batch on the current team. The existing completion
+   * join publishes the DMA result. Only recovery adds a second join. */
+  template<class Sync>
+  void batch_on_team(Batch batch,uint32_t lane,uint32_t lane_limit,Statistics& stats,
+                     std::chrono::steady_clock::time_point deadline,shm::Header own,Sync&& sync) {
+    const auto run=[&](VecopsParallelTaskFn work) {
+      const uint32_t lanes=std::min<size_t>(lane_limit,batch.count);
+      if(lane<lanes)work(&batch,lane,lanes);
+    };
+    if(lane==0)start_dma(deadline);
+    run(Batch::work);
+    if(lane==0 && finish_dma(stats,own))
+      team_dma_fallback_tasks=Batch::fallback_tasks(batch.jobs);
+    sync();
+    if(team_dma_fallback_tasks) {
+      batch.count=team_dma_fallback_tasks;
+      run(Batch::fallback_work);
+      sync();
+      // Every lane has passed the recovery decision and its writes. The
+      // next batch still joins the team at its existing preparation barrier.
+      if(lane==0)team_dma_fallback_tasks=0;
+    }
   }
   size_t prepare_batch(std::vector<Job>& jobs,const Options& options,Statistics& stats,size_t page) {
     size_t tasks=0;
@@ -161,7 +181,7 @@ struct CopyEngine {
     const auto src=reinterpret_cast<uintptr_t>(job.source);
     const auto dst=reinterpret_cast<uintptr_t>(job.destination);
     const auto& shape=*job.shape;
-    const auto bytes=shape.bytes,rows=shape.offsets.size(),run=shape.run;
+    const auto bytes=shape.bytes,rows=shape.rows,run=shape.run;
     const auto source_extent=job.pack?shape.extent:bytes;
     const auto destination_extent=job.pack?bytes:shape.extent;
     // Aligned whole cache lines keep concurrently copied CPU/DMA spans
@@ -193,12 +213,12 @@ struct CopyEngine {
       return false;
     }
     if(rows==1 && job.method==LocalTransferMethod::native &&
-       materialization.choose(job.source_pool,job.destination,bytes,job.destination_pool)==
+       materialization.choose(job.source_pool,job.destination_pool,bytes)==
            LocalTransferMethod::cpu_copy) {
       if(profile)++profile->profile_sdma_cpu_choice;
       return false;
     }
-    const std::span<const size_t> strided = shape.offsets, packed;
+    const std::span<const size_t> strided = shape.dma_offsets, packed;
     dma_regions.push_back({job.destination,job.source,run,
                            job.pack ? strided : packed, job.pack ? packed : strided});
     dma_rows_left-=rows;
@@ -208,7 +228,7 @@ struct CopyEngine {
   bool qualifies_dma_shape(const CopyShape& shape,int peer,const Options& options,int device,
                            size_t row_budget) const noexcept {
     const auto strided_minimum=options.sdma_min_strided_run_bytes.value_or(sdma_min_bytes);
-    const auto rows=shape.offsets.size();
+    const auto rows=shape.rows;
     return shape.dma_rows && shape.bytes>=sdma_min_bytes && shape.run<=UINT32_MAX && rows<=row_budget &&
         (rows==1 || (strided_minimum && shape.run>=strided_minimum)) &&
         (!options.sdma_cross_engine_only ||

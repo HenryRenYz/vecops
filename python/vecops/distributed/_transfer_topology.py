@@ -143,6 +143,12 @@ def local_transfer_facts(comm_cpu, rank_facts=None, *, sysfs=Path('/sys')):
   else:
     assigned = candidates
   location = assigned[0] if len(assigned) == 1 else (-1, -1, -1)
+  workers = set(rank_facts.get('compute_cpus', ())) if rank_facts else set()
+  packages = {locations[node][0] for node, cpus in cpus_by_node.items() if workers.intersection(cpus)}
+  covered = set().union(*(workers.intersection(cpus) for cpus in cpus_by_node.values()))
+  compute_socket = next(iter(packages)) if covered == workers and len(packages) == 1 else -1
+  payload_cpu = rank_facts.get('payload_cpu_numa', -1) if rank_facts else -1
+  snapshot_socket = locations.get(payload_cpu, (-1, -1, -1))[0]
   selector = os.environ.get('UCX_NET_DEVICES', 'all')
   if selector != 'all':
     names = set(selector.split(','))
@@ -153,7 +159,8 @@ def local_transfer_facts(comm_cpu, rank_facts=None, *, sysfs=Path('/sys')):
       # A selector containing an unrecognized device cannot certify a RoCE
       # port scope. In particular, a netdev for management is not a RoCE rail.
       ports = []
-  return {'location': location, 'ports': ports}
+  return {'location': location, 'ports': ports, 'compute_socket': compute_socket,
+          'snapshot_socket': snapshot_socket}
 
 
 def transfer_model_inputs(members):
@@ -161,7 +168,9 @@ def transfer_model_inputs(members):
   hosts, locations, resources, paths = {}, [], {}, []
   for member in members:
     host = hosts.setdefault(member['host'], len(hosts))
-    locations.append((host, *member['transfer']['location']))
+    facts = member['transfer']
+    locations.append((host, *facts['location'], facts.get('snapshot_socket', -1),
+                      facts.get('compute_socket', -1), member['resources']['payload_pool']))
     for resource in member['resources']['graph']['resources']:
       if _enum(resource.get('kind')) != 'bandwidth' or '/roce_port[' in resource['id']:
         continue

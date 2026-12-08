@@ -6,6 +6,7 @@
 #include <ATen/ops/from_blob.h>
 #include <pybind11/stl.h>
 #include <dlfcn.h>
+#include <map>
 #include "vecops/runtime/KernelPlanAbi.h"
 
 namespace vecops::comm {
@@ -104,7 +105,6 @@ struct ResidentKernel {
   size_t outputs=0;
   bool entered_once=false;
   uint64_t logical_site=0;
-  std::vector<int> configured_modes;
   std::shared_ptr<PreparedExchange> direct_source;
   std::shared_ptr<vc::CollectiveWorkspace> workspace;
   size_t workspace_site=0;
@@ -140,24 +140,6 @@ struct ResidentKernel {
     logical_site=site;
   }
 
-  void configure_route(std::vector<int> modes) {
-    std::unique_lock lock(mutex,std::try_to_lock);
-    TORCH_CHECK(lock.owns_lock() && !entered_once,"configure communication placement before its first execution");
-    auto replacement=std::make_shared<Prepared>();
-    replacement->queue=publication->queue;
-    replacement->specification=publication->specification;
-    replacement->specification.copy_levels=modes;
-    replacement->specification.gather_route.reset();
-    replacement->plan=queue->communicator->prepare(replacement->specification, /*defer_capacity=*/true);
-    replacement->in_refs=publication->in_refs;replacement->out_refs=publication->out_refs;
-    replacement->input_metadata=publication->input_metadata;replacement->output_metadata=publication->output_metadata;
-    replacement->input_types=publication->input_types;replacement->output_types=publication->output_types;
-    replacement->in_pointers.resize(replacement->in_refs.size());
-    replacement->out_pointers.resize(replacement->out_refs.size());
-    publication=std::move(replacement);
-    configured_modes=std::move(modes);
-  }
-
   template<class Fn> static int guard(VecopsError* error,Fn&& fn) noexcept {
     try{fn();return VECOPS_STATUS_OK;}catch(const std::exception& e){
       if(error){error->code=VECOPS_STATUS_EXECUTION_ERROR;error->message_required=std::strlen(e.what())+1;
@@ -169,7 +151,6 @@ struct ResidentKernel {
       const VecopsPreparedKernelV1* source,std::vector<uint32_t> wire_types)
       :publication(std::move(p)),borrowed(std::move(b)),types(std::move(wire_types)) {
     queue=publication->queue.lock();TORCH_CHECK(queue,"expired resident communication queue");
-    configured_modes=publication->specification.copy_levels;
     const auto* pool=publication->plan->thread_pool();
     TORCH_CHECK(pool && pool->struct_size>=sizeof(VecopsThreadPoolV1) && pool->team_executor &&
         pool->team_executor->abi_major==1 && pool->team_executor->run && pool->max_parallelism,"resident communication requires a physical team");
@@ -245,7 +226,7 @@ struct ResidentKernel {
       data[i]=t.data?static_cast<char*>(t.data)+t.byte_offset:nullptr;
     }
     for(size_t i=0;i<in.size();++i){auto r=publication->in_refs[i];auto* p=static_cast<const char*>(data[outputs+r.argument]);in[i]=p?p+r.offset:nullptr;}
-    if(!borrowed)for(size_t i=0;i<out.size();++i){auto r=publication->out_refs[i];auto* p=static_cast<char*>(data[r.argument]);out[i]=p?p+r.offset:nullptr;}
+    if(!borrowed)for(size_t i=0;i<out.size();++i){auto r=publication->out_refs[i];auto* p=r.bound()?static_cast<char*>(data[r.argument]):nullptr;out[i]=p?p+r.offset:nullptr;}
     if(borrowed) {
       TORCH_CHECK(!direct_source || in[0]==direct_source->producers[0].const_data_ptr(),
                   "borrowed input does not match its shared source");
@@ -261,9 +242,8 @@ struct ResidentLease {
   explicit ResidentLease(ResidentKernel* p):kernel(p){}
   ~ResidentLease(){kernel->abi.destroy(kernel);}
   uint64_t address()const{return reinterpret_cast<uintptr_t>(&kernel->abi);}
-  void configure_route(std::vector<int> modes){kernel->configure_route(std::move(modes));}
   void bind_shared_source(int64_t handle){kernel->bind_shared_source(handle);}
-  std::vector<int> route_modes()const{return kernel->configured_modes;}
+  std::vector<int> route_modes()const{return kernel->publication->specification.copy_levels;}
   std::string capacity_provider_id()const{return "comm-capacity/"+std::to_string(kernel->queue->capacity_provider_id);}
   bool provision_capacity(bool allow_growth){std::lock_guard lock(kernel->mutex);return kernel->queue->provision_capacity(allow_growth);}
   bool preparation_consensus(bool success){std::lock_guard lock(kernel->mutex);return kernel->queue->preparation_consensus(success);}
@@ -332,7 +312,7 @@ struct GraphPublicationAction {
   GraphPublicationAction(std::shared_ptr<GraphPublication>,bool,uint32_t);
   void bind(const VecopsCall*,bool checked);
   void enter();
-  void check_aliases(const std::vector<std::tuple<size_t,size_t,std::string>>&);
+  void check_aliases(const std::vector<std::tuple<size_t,size_t,std::string>>&,bool);
   bool producer_consensus(bool) const;
   void bind_producer(const py::object&,size_t,uintptr_t);
   py::list receipt() const;
@@ -409,7 +389,7 @@ void GraphPublicationAction::enter() {
   const auto outputs=bound.plan->output_metadata.size();
   for(size_t i=0;i<bound.out.size();++i) {
     const auto& ref=bound.plan->out_refs[i];
-    auto* base=static_cast<char*>(bound.arguments[ref.argument]);
+    auto* base=ref.bound() ? static_cast<char*>(bound.arguments[ref.argument]) : nullptr;
     bound.out[i]=base ? base+ref.offset : nullptr;
   }
   for(size_t i=0;i<bound.in.size();++i) {
@@ -423,7 +403,7 @@ void GraphPublicationAction::enter() {
 }
 
 void GraphPublicationAction::check_aliases(
-    const std::vector<std::tuple<size_t,size_t,std::string>>& relations) {
+    const std::vector<std::tuple<size_t,size_t,std::string>>& relations,bool local_only) {
   TORCH_CHECK(submit,"graph transfer aliases are bound on submission");
   auto& bound=*publication;
   const auto output_count=bound.plan->output_metadata.size();
@@ -450,8 +430,12 @@ void GraphPublicationAction::check_aliases(
   }
   auto context=bound.plan->context.lock();
   TORCH_CHECK(context,"expired graph transfer process group");
-  const auto local=bound.queue->preparation_consensus(safe);
-  TORCH_CHECK(group_preparation_consensus(*context,*bound.queue,local),
+  // Model binding already votes across the declared cohort before making
+  // the executable visible. Its local-only path keeps the same operand
+  // proof and avoids a separate round trip for each publication.
+  if (!local_only)
+    safe=group_preparation_consensus(*context,*bound.queue,bound.queue->preparation_consensus(safe));
+  TORCH_CHECK(safe,
               "cannot certify disjoint physical collective operands with the planned staging");
   bound.aliases_checked=true;
 }
@@ -558,8 +542,10 @@ py::list GraphPublicationAction::receipt() const {
     return "graph-grid";
   };
   size_t index=0;
+  std::map<size_t,size_t> ingress_publications;
   for(const auto& effect:transfer.rank_effects()) {
     const auto& edge=effect.transfer;
+    const auto& logical=transfer.logical_edge(index);
     const bool outgoing=edge.source.rank==transfer.rank();
     const auto kind=edge.kind==TransferKind::mpi ? outgoing ? "mpi-send" : "mpi-receive" :
         effect.local_slot ? outgoing ? "shared-publish" : "shared-read" : "local-copy";
@@ -574,9 +560,54 @@ py::list GraphPublicationAction::receipt() const {
     row["local_slot"]=effect.local_slot;
     row["ingress_publication"]=effect.ingress_publication;
     row["data_action"]=transfer.has_direct_source() && edge.kind==TransferKind::local &&
-        effect.local_slot && outgoing && !edge.source.output ? "publish-only" : copy_candidate(effect);
+        effect.local_slot && outgoing && !edge.source.output && !logical.destination.domain_ingress
+        ? "publish-only" : copy_candidate(effect);
     row["receipt"]=outgoing && edge.kind==TransferKind::mpi ? "source-reusable" :
         effect.ingress_publication ? "ingress-visible" : "target-visible";
+    if (logical.destination.domain_ingress) {
+      const auto id=*logical.destination.domain_ingress;
+      const auto& ingress=transfer.route().ingresses.at(id);
+      row["target_slice"]=py::none();
+      row["target_ingress"]=id;
+      row["ingress_writer"]=ingress.writer;
+      row["ingress_backing_owner"]=ingress.backing_owner;
+      row["ingress_pool"]=ingress.pool;
+      if (edge.kind==TransferKind::local) {
+        row["destination_binding"]="shared-publication";
+        row["receipt"]="ingress-visible";
+        row["source_receipt"]="copy-complete";
+        row["reuse_after"]="local-reader-ack";
+      } else if (!outgoing) {
+        row["destination_binding"]="ingress-or-private-spill";
+        row["data_action"]="none";
+        row["receipt"]="transport-complete";
+      }
+    }
+    if (logical.source.domain_ingress) {
+      const auto id=*logical.source.domain_ingress;
+      row["source_slice"]=py::none();
+      row["source_ingress"]=id;
+      if (outgoing && effect.local_slot) {
+        ingress_publications.try_emplace(id,index-1);
+        row["data_action"]="graph-grid-if-spilled";
+        row["receipt"]="ingress-visible";
+      }
+    }
+    records.append(std::move(row));
+  }
+  for (const auto& edge:transfer.route().transfers) {
+    if (!edge.source.domain_ingress || edge.destination.rank!=transfer.rank() ||
+        edge.source.rank!=transfer.rank()) continue;
+    const auto id=*edge.source.domain_ingress;
+    py::dict row;
+    row["edge"]=index++;
+    row["kind"]="ingress-materialize";
+    row["source_ingress"]=id;
+    row["target_slice"]=address(edge.destination);
+    row["bytes"]=edge.bytes;
+    row["producer"]=ingress_publications.at(id);
+    row["data_action"]="graph-grid-if-shared";
+    row["receipt"]="target-visible";
     records.append(std::move(row));
   }
   add_layout();
@@ -630,7 +661,7 @@ py::object resident_publication_actions(int64_t id,const std::vector<at::Tensor>
       transfer=plan->distributed->prepare_graph_transfer(workers,copy,copy_layout);
     else
       transfer=DistributedPlan::prepare_local_graph_transfer(
-          plan->context.lock(),plan->specification,workers,copy,copy_layout);
+          plan->context.lock(),plan->specification,plan->gather_counts,workers,copy,copy_layout);
   }
   if(!transfer)return py::none();
   auto binding=std::make_shared<GraphPublication>(std::move(artifact),std::move(plan),std::move(queue),
@@ -775,8 +806,14 @@ void register_resident(py::module_& m) {
     auto context=plan->context.lock();
     TORCH_CHECK(queue && context,"expired graph publication process group");
     const auto& spec=plan->specification;
-    const uint64_t signature=0x5643500000000000ULL |
+    uint64_t signature=0x5643500000000000ULL |
         (static_cast<uint64_t>(spec.operation)<<32) | static_cast<uint32_t>(spec.root);
+    if(!spec.gather_receivers.empty()) {
+      const auto add=[&](uint64_t value){signature=(signature^value)*1099511628211ULL;};
+      add(spec.gather_receivers.size());
+      for(int receiver:spec.gather_receivers)add(receiver);
+      for(int64_t count:plan->gather_counts)add(count);
+    }
     return group_preparation_consensus(*context,*queue,
         queue->preparation_consensus(ready,signature),signature);
   },py::call_guard<py::gil_scoped_release>());
@@ -795,7 +832,8 @@ void register_resident(py::module_& m) {
       TORCH_CHECK(action.submit && lock.owns_lock(),"graph transfer workspace is busy");
       binding.transfer->bind_workspace(reinterpret_cast<void*>(address),bytes);
     })
-    .def("check_aliases",&GraphPublicationAction::check_aliases,py::call_guard<py::gil_scoped_release>())
+    .def("check_aliases",&GraphPublicationAction::check_aliases,py::arg("relations"),
+         py::arg("local_only")=false,py::call_guard<py::gil_scoped_release>())
     .def_property_readonly("producer_geometry",[](const GraphPublicationAction& action) -> py::object {
       if (!action.submit || !action.publication->transfer->supports_direct_source()) return py::none();
       return py::make_tuple(action.publication->transfer->direct_source_bytes(),action.publication->queue->payload_page);
@@ -839,7 +877,6 @@ void register_resident(py::module_& m) {
     .def("workspace_sizes",&ResidentLease::workspace_sizes)
     .def("provision_capacity",&ResidentLease::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())
     .def("preparation_consensus",&ResidentLease::preparation_consensus,py::call_guard<py::gil_scoped_release>())
-    .def("configure_route",&ResidentLease::configure_route)
     .def("set_logical_site",[](ResidentLease& lease,uint64_t site){lease.kernel->set_logical_site(site);});
 }
 

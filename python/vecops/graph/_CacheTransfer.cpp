@@ -8,27 +8,56 @@
 #include "vecops/ops/ByteLayout.h"
 #include "vecops/ops/ByteTransfer.h"
 #include "vecops/ops/ByteTransferAbi.h"
+#include "vecops/platform/Isolation.h"
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 using namespace vecops;
 
-void __kernel__(execution::KernelBuilder& builder, auto source, auto target) {
-  constexpr nint_t workers = std::min(static_cast<nint_t>(spec::Parallelism),
-                                      static_cast<nint_t>(spec::TransferWorkers));
-  const nint_t rows = source.size(0);
-  const nint_t width = source.size(1);
+void __kernel__(execution::KernelBuilder& builder, auto source, auto target, auto lanes, auto grain) {
+  constexpr nint_t parallelism = static_cast<nint_t>(spec::Parallelism);
+  const nint_t rows = source.size(0), width = source.size(1);
   if (rows > 1 && target.stride(0) < width)
     throw std::invalid_argument("byte transfer target rows overlap");
-  const nint_t bytes = rows * width;
-  builder.grid<workers>("transfer", nint_t{0}, bytes, meta::cint<65536>,
-    execution::kernel_bind(execution::read(source), execution::write(target)),
-    [](auto, const auto& item, auto source, auto target) VECOPS_INLINE_LAMBDA_NOEXCEPT {
-      const nint_t width = source.size(1);
-      for (nint_t at = item.begin(); at < item.end();) {
-        const nint_t row = at / width;
-        const nint_t column = at % width;
-        const nint_t count = std::min(width - column, item.end() - at);
+  if (width && rows > std::numeric_limits<nint_t>::max() / width)
+    throw std::overflow_error("byte transfer range overflows");
+  builder.indirect_grid<parallelism>(
+    // Logical shards remain valid if the execution provider grants fewer
+    // workers than planned. The grid visits all shards on the live team.
+    "transfer", meta::cint<std::numeric_limits<nint_t>::max()>, lanes,
+    execution::kernel_bind(execution::read(source), execution::write(target), grain),
+    [](auto, const auto& item, auto source, auto target, nint_t grain) VECOPS_INLINE_LAMBDA_NOEXCEPT {
+      const nint_t width = source.size(1), bytes = source.size(0) * width;
+      if (!bytes)
+        return;
+      const auto base = reinterpret_cast<std::uintptr_t>(target.data());
+      const auto alignment = platform::isolation().line_bytes;
+      const nint_t workers = item.program_count(), stride = target.stride(0);
+      const auto cut = [&](nint_t lane) -> nint_t {
+        if (!lane)
+          return 0;
+        if (lane == workers)
+          return bytes;
+        if (grain > 0) {
+          const nint_t tiles = 1 + (bytes - 1) / grain;
+          const nint_t tile = (tiles / workers) * lane + std::min(lane, tiles % workers);
+          return tile == tiles ? bytes : tile * grain;
+        }
+        // A variable physical grant balances the full payload, without
+        // concurrent writes to the same destination cache line.
+        const nint_t offset = (bytes / workers) * lane + std::min(lane, bytes % workers);
+        const auto address = base + (offset / width) * stride + offset % width;
+        const auto aligned = address - address % alignment;
+        if (aligned <= base)
+          return 0;
+        const nint_t delta = aligned - base;
+        return source.size(0) == 1 ? delta : (delta / stride) * width + std::min(delta % stride, width);
+      };
+      const nint_t end = cut(item.program_id() + 1);
+      for (nint_t at = cut(item.program_id()); at < end;) {
+        const nint_t row = at / width, column = at % width;
+        const nint_t count = std::min(width - column, end - at);
         ops::copy_bytes(target.data() + row * target.stride(0) + column,
                         source.data() + row * source.stride(0) + column, count);
         at += count;

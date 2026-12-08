@@ -106,6 +106,13 @@ public:
   /** Submit from the producer thread. False means the queue is full, the
    * batch is still in flight, or it belongs to another engine. */
   [[nodiscard]] bool try_submit(MpiBatch& batch) noexcept;
+  /** Ingress capacity available to the single producer. The owner only
+   * frees slots between producer submissions. */
+  [[nodiscard]] size_t submission_slots() const noexcept;
+  /** Submit a ready prefix in matching order with one publication to the
+   * owner. Each batch retains its own completion and request-window credit.
+   * Entries outside the admitted prefix remain untouched. */
+  [[nodiscard]] size_t try_submit_prefix(std::span<MpiBatch* const> batches) noexcept;
   /** Submit a ready batch, applying backpressure if its ingress is saturated.
    * Only the producer may wait for queue space.
    * A caller-driven executor performs one bounded progress visit immediately.

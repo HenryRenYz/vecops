@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """MPI harness for ordered rank and host folds in one resident reduction."""
+from contextlib import contextmanager
 import json
 import os
 import sys
+from threading import get_native_id
 from time import perf_counter
 
 import torch
@@ -11,6 +13,7 @@ import torch.distributed as dist
 
 from vecops import distributed
 from vecops.distributed._mpi_session import _launcher_hosts
+from vecops.distributed._progress import communication_cpu
 from vecops.graph import GraphCapture
 from vecops.graph._metadata import bind_metadata, metadata_mode
 
@@ -33,12 +36,40 @@ def check_async_order(rank, size):
         assert torch.equal(gathered, torch.arange(size, dtype=value.dtype) + 23)
 
 
+@contextmanager
+def expected_owner(owner, dedicated):
+    bridge = distributed.load_communication()
+    counts = dict(cpu=0, mpi=0)
+    bridge.begin_phase_trace()
+    try:
+        yield counts
+    finally:
+        receipt = bridge.end_phase_trace()
+    assert not receipt['dropped_intervals']
+    for interval in receipt['intervals']:
+        if interval['kind'] == 'mpi':
+            counts['mpi'] += 1
+            assert interval['thread'] == owner, interval
+        if interval['kind'] == 'cpu':
+            counts['cpu'] += 1
+            if dedicated:
+                assert interval['thread'] != owner, interval
+    assert counts['cpu'], 'the nonempty reduction produced no CPU operation intervals'
+
+
 def run(case='float32'):
+    os.environ['VECOPS_COMM_PROFILE_PHASES'] = '1'
     session = distributed.initialize_mpi()
     rank, size = session.rank, session.size
     assert not distributed.backend().is_local
-    dedicated = 'VECOPS_COMM_CPU' in os.environ
-    if case == 'float32' and not dedicated:
+    comm_cpu = communication_cpu()
+    dedicated = comm_cpu >= 0
+    owner = distributed.statistics()['progress_owner_tid']
+    if dedicated:
+        assert owner != get_native_id() and os.sched_getaffinity(owner) == {comm_cpu}
+    else:
+        assert owner == get_native_id()
+    if case == 'float32':
         check_async_order(rank, size)
     dtype, kind, reduction = {
         'float32': (torch.float32, 'sum', dist.ReduceOp.SUM),
@@ -91,38 +122,26 @@ def run(case='float32'):
     with metadata_mode() as mode:
         plan.capture_torch_metadata(function, mode.from_tensor(target), mode.from_tensor(source))
     bind_metadata(plan, (target, source))
-    try:
-        graph = plan.compile_torch(native_operators=distributed.native_operators())
-    except RuntimeError as error:
-        if not dedicated or 'copy-free MPI owner' not in str(error):
-            raise
-        original = inputs(reference, 0).clone()
-        try:
-            dist.all_reduce(reference, op=reduction)
-        except RuntimeError as eager_error:
-            assert 'copy-free MPI owner' in str(eager_error), eager_error
-            assert torch.allclose(reference, original, rtol=0, atol=0, equal_nan=True)
-        else:
-            raise AssertionError('eager reduction accepted an unqualified MPI owner')
-        print(json.dumps(dict(rank=rank, size=size, rejected=str(error), eager_rejected=True)), flush=True)
-        dist.destroy_process_group()
-        session.finalize()
-        return
-    assert not dedicated
+    graph = plan.compile_torch(native_operators=distributed.native_operators())
     try:
         assert any(key.endswith('/reduction-scratch') for key in graph.memory_program.program.bindings)
         distributed.seal()
         assert [action[1] for action in graph.native_graph_actions()] == ['comm.reduce']
         intervals = []
+        eager_mpi = graph_mpi = 0
         for generation in range(4):
             expect = inputs(reference, generation)
-            dist.all_reduce(expect, op=reduction)
+            with expected_owner(owner, dedicated) as eager:
+                dist.all_reduce(expect, op=reduction)
+            eager_mpi += eager['mpi']
             independent = numerical_reference(generation)
             assert torch.allclose(expect, independent, rtol=0, atol=0, equal_nan=True), rank
             inputs(source, generation)
-            started = perf_counter()
-            actual = graph.run_tensors((target, source))
-            intervals.append(perf_counter()-started)
+            with expected_owner(owner, dedicated) as replay:
+                started = perf_counter()
+                actual = graph.run_tensors((target, source))
+                intervals.append(perf_counter()-started)
+            graph_mpi += replay['mpi']
             assert actual.data_ptr() == target.data_ptr()
             assert torch.allclose(actual, expect, rtol=0, atol=0, equal_nan=True), rank
             if dtype.is_floating_point:
@@ -130,7 +149,9 @@ def run(case='float32'):
             source, target = views()
         actions = graph.native_graph_actions()
         assert len(actions) == 1 and actions[0][-1] >= 4 * 3, actions
-        print(json.dumps(dict(rank=rank, size=size, case=case, actions=actions, wall_seconds=intervals)), flush=True)
+        print(json.dumps(dict(rank=rank, size=size, case=case, dedicated=dedicated,
+                              progress_owner_tid=owner, eager_mpi=eager_mpi, graph_mpi=graph_mpi,
+                              actions=actions, wall_seconds=intervals)), flush=True)
     finally:
         graph.close()
         dist.destroy_process_group()

@@ -10,6 +10,7 @@
 
 #include "DistributedPlan.h"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -24,7 +25,11 @@ std::shared_ptr<vecops::memory::model::MemoryRuntime> import_runtime_bridge(py::
 std::shared_ptr<vecops::memory::model::SharedBacking> import_backing_bridge(py::handle value);
 std::vector<vc::SharedWorkspaceRange> import_workspace(const std::vector<std::pair<py::object,size_t>>& values);
 vc::Layout layout(const at::Tensor&);
-struct Ref {size_t argument,offset;};
+struct Ref {
+  static constexpr size_t absent=SIZE_MAX;
+  size_t argument,offset;
+  bool bound() const noexcept { return argument!=absent; }
+};
 struct Queue;
 struct EagerReduction;
 std::shared_ptr<EagerReduction> prepare_eager_reduction(const struct Prepared&,const std::string&,uint32_t workers);
@@ -37,6 +42,7 @@ struct Prepared {
   std::shared_ptr<EagerReduction> reduction;
   std::weak_ptr<DistributedContext> context;
   vc::Specification specification;
+  std::vector<int64_t> gather_counts;
   std::vector<Ref> in_refs,out_refs;
   std::vector<const void*> in_pointers;
   std::vector<void*> out_pointers;
@@ -54,16 +60,27 @@ struct Prepared {
       return;
     }
     if (distributed) distributed->execute(out_pointers.data(),in_pointers.data(),
-                                          default_cpu_output_storage(outputs));
+                                          eager_operand_storage(outputs,inputs));
     else plan->execute(out_pointers.data(),in_pointers.data());
   }
-  static bool default_cpu_output_storage(at::TensorList outputs) {
-    // Range addresses alone cannot tell whether two custom storages map
-    // the same backing. Only the ordinary CPU allocation owns its range.
+  EagerOperandStorage eager_operand_storage(at::TensorList outputs,at::TensorList inputs) const {
     const auto* allocator=c10::GetDefaultCPUAllocator();
-    for(const auto& output:outputs)
-      if(output.numel() && output.storage().allocator()!=allocator)return false;
-    return true;
+    const auto allocated=[&](const at::Tensor& tensor) {
+      return !tensor.numel() || tensor.storage().allocator()==allocator;
+    };
+    const bool default_outputs=std::ranges::all_of(outputs,allocated);
+    if (!default_outputs || !distributed->can_attach_eager_copies()) return {default_outputs,false};
+    // Storage allocator metadata can wrap an existing mapping. Also require
+    // the default CPU DataPtr ownership contract before two transfers can run together.
+    const auto deleter=allocator->raw_deleter();
+    if (!deleter) return {default_outputs,false};
+    const auto owned=[&](const at::Tensor& tensor) {
+      if (!tensor.numel()) return true;
+      if (!allocated(tensor)) return false;
+      const auto& data=tensor.storage().data_ptr();
+      return data.get_deleter()==deleter && data.get_context()==data.get();
+    };
+    return {default_outputs,std::ranges::all_of(outputs,owned) && std::ranges::all_of(inputs,owned)};
   }
   void bind_tensors(at::TensorList outputs,at::TensorList inputs) {
     TORCH_CHECK(inputs.size()==input_metadata.size() && outputs.size()==output_metadata.size(),"prepared communication arity changed");
@@ -81,7 +98,7 @@ struct Prepared {
     }
     for(size_t i=0;i<out_refs.size();++i) {
       const auto& r=out_refs[i];
-      auto* base=static_cast<char*>(outputs[r.argument].mutable_data_ptr());
+      auto* base=r.bound() ? static_cast<char*>(outputs[r.argument].mutable_data_ptr()) : nullptr;
       out_pointers[i]=base?base+r.offset:nullptr;
     }
   }

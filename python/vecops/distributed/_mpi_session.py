@@ -62,7 +62,7 @@ def _file_store(dist, size):
   return dist.FileStore(str(path), size)
 
 
-def initialize_mpi(*, rank=None, world_size=None):
+def initialize_mpi(*, rank=None, world_size=None, options=None):
   """Initialize a launcher-provided MPI world under the single VecOps backend.
 
   Multi-host jobs provide a JSON list of Linux boot IDs in MPI rank order.
@@ -96,7 +96,7 @@ def initialize_mpi(*, rank=None, world_size=None):
     session.bind_rank_hosts(hosts)
     _session, _rank_hosts = session, hosts
     register_backend()
-    dist.init_process_group('vecops', store=store, rank=session.rank, world_size=session.size)
+    dist.init_process_group('vecops', store=store, rank=session.rank, world_size=session.size, pg_options=options)
   except BaseException:
     import traceback
     traceback.print_exc()

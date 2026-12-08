@@ -72,7 +72,7 @@ def validate_replay_leases(execution, tape, functions):
     from vecops.distributed._p2p_replay import validate_p2p_leases
     phases = {instruction.event_id: instruction.arguments for instruction in tape.instructions
               if instruction.function in p2p}
-    validate_p2p_leases(execution, phases, tape.output_leaves)
+    validate_p2p_leases(execution, phases, tape.output_leaves, tape.instructions)
   if tensor_transfers:
     from ._transfer_leases import validate_tensor_transfers
     from vecops.graph._torch_effects import effects

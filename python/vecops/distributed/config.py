@@ -9,6 +9,10 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from ..memory import PlacementHint
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,7 @@ class Options:
   threads: int = 0
   timeout_ms: int | None = None
   comm_cpu: int | None = None
+  payload_placement: PlacementHint | None = None
 
   @classmethod
   def from_file(cls, path, **kwargs):

@@ -100,6 +100,35 @@ def exercise_publication(rank, rendezvous, failed):
       finally:
         executable.close()
 
+      # Joining along an interior axis creates overlapping tensor envelopes.
+      # Padding on the last axis must survive the native receive/unpack grid.
+      values = (torch.arange(17 * 3 * 37).reshape(17, 3, 37) % 97).to(torch.bfloat16)
+      shard = values + rank * 100
+      backing = torch.full((17, 6, 74), -11, dtype=shard.dtype)
+
+      def padded_gather(x, out):
+        destination = out[..., ::2]
+        work = vd.launch('all_gather', list(destination.split(x.shape[1], dim=1)), [x], async_op=True)
+        side = x * 2
+        work.wait()
+        return destination, side
+
+      padded = GraphCapture('split-padded-all-gather')
+      with metadata_mode() as mode:
+        padded.capture_torch_metadata(padded_gather, mode.from_tensor(shard), mode.from_tensor(backing))
+      bind_metadata(padded, (shard, backing))
+      executable = compile_graph(padded)
+      try:
+        assert_native_actions(executable,1)
+        for step in range(3):
+          first, side = executable(shard + step, backing)
+          expected_gather = torch.cat([values + peer * 100 + step for peer in range(2)], dim=1)
+          torch.testing.assert_close(first, expected_gather, rtol=0, atol=0)
+          torch.testing.assert_close(side, (shard + step) * 2, rtol=0, atol=0)
+          assert (backing[..., 1::2] == -11).all()
+      finally:
+        executable.close()
+
       template_owner = torch.nn.Module()
       packet = export_capture(simple,template_owner,(source,indexes))
       restored = GraphCapture('split-all-to-all-restored')

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Dispatcher and pybind entry to the optional c10d adapter.
 #include "torch/Prepared.h"
+#include "vecops/comm/details/PhaseTrace.h"
 
 #include <torch/library.h>
 #include <pybind11/stl.h>
@@ -31,6 +32,36 @@ TORCH_LIBRARY_IMPL(vecops_comm,Meta,m){m.impl("start_publication",meta_start_pub
 // considering Meta, which would execute raw communication on fake addresses.
 TORCH_LIBRARY_IMPL(vecops_comm,CompositeExplicitAutograd,m){m.impl("run",run);m.impl("consume",consume);m.impl("exchange",exchange_phase);}
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
+  namespace trace = vecops::comm::detail::phase_trace;
+  using namespace py::literals;
+  m.def("begin_phase_trace", &trace::Trace::begin);
+  m.def("end_phase_trace", [] {
+    const auto receipt = trace::Trace::end();
+    const char* kinds[] = {"cpu", "mpi", "sdma", "wait"};
+    py::list intervals;
+    size_t id = 0;
+    for (const auto& item : receipt.intervals) {
+      intervals.append(py::dict("kind"_a=kinds[static_cast<unsigned>(item.kind)], "site"_a=item.site,
+                                "id"_a=id++,
+                                "start_ns"_a=item.begin_ns, "end_ns"_a=item.end_ns,
+                                "thread"_a=item.thread, "completed"_a=item.completed));
+    }
+    py::dict coverage;
+    for (const char* kind : kinds) coverage[py::str(kind)] = "partial";
+    if (!receipt.dropped && receipt.clock != trace::Clock::read_failed) {
+      coverage["mpi"] = "complete";
+      coverage["sdma"] = "complete";
+    }
+    py::dict result("intervals"_a=intervals, "coverage"_a=coverage, "dropped_intervals"_a=receipt.dropped);
+    if (receipt.clock == trace::Clock::monotonic) result["interval_clock"] = "CLOCK_MONOTONIC";
+    if (receipt.clock == trace::Clock::read_failed) {
+      result["reason"] = "native phase trace clock read failed";
+      result["interval_clock_reason"] = "native phase trace clock read failed";
+    } else if (receipt.dropped) {
+      result["reason"] = "native phase trace buffer exhausted";
+    }
+    return result;
+  });
   py::register_exception<vc::ExchangeCapacityError>(m,"ExchangeCapacityError",PyExc_RuntimeError);
   m.def("p2p_phase",p2p_phase,py::call_guard<py::gil_scoped_release>());
   m.def("abort_exchange",abort_exchange);

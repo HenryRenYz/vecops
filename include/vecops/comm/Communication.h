@@ -24,6 +24,7 @@
 namespace vecops::memory::model { class MemoryRuntime; class SharedBacking; }
 namespace vecops::comm {
 class ProgressExecutor;
+namespace detail { class CpuAffineCopy; }
 enum class Operation : uint32_t { Barrier, Broadcast, AllGather, AllToAll, SumFloat32 };
 struct Layout {
   std::vector<int64_t> sizes, strides; // nonnegative element strides
@@ -41,9 +42,8 @@ struct Specification {
   // For materialized AllGather, optionally deliver only to these ranks.
   // All ranks publish their local input. Nonreceivers declare zero outputs.
   std::vector<int> gather_receivers;
-  // Optional native lowering of the common transfer DAG. Its intermediate
-  // producers are placed in immutable SHM replicas. The native team retains
-  // the existing snapshot, fused reader, and retirement protocol.
+  // Optional prepared AllGather DAG. Every rank supplies the same logical
+  // plan and the executor validates its supported intermediate bindings.
   std::shared_ptr<const TransferPlan> gather_route;
   // For FP32 SUM, request owner shards and cap the local input publication
   // tasks. Zero selects the replicated reduction. A sharded plan needs a
@@ -108,6 +108,10 @@ struct Options {
   // Automatic mode may use the backend binding's eligible endpoints. An
   // explicit threshold with no list permits all placements on bound devices.
   std::vector<unsigned> sdma_numa_nodes;
+  // Ordered alternatives for dynamically admitted host-local backing when payload_pool
+  // has insufficient capacity. Each must be accessible to the host peers
+  // and support the preferred pool's logical page geometry.
+  std::vector<std::string> payload_fallback_pools;
 };
 struct Statistics {
   // Logical explicit-copy payload, not read+write traffic or fabric bytes.
@@ -121,6 +125,8 @@ struct Statistics {
   // Range copies run on the compute caller's team. These counters exclude
   // ownership publication and other metadata-only owner visits.
   uint64_t range_cpu_waves = 0, range_cpu_jobs = 0, range_cpu_dispatches = 0;
+  // Private bytes copied alongside a SHM batch, outside copy_bytes.
+  uint64_t range_cpu_direct_bytes = 0;
   uint64_t profile_range_cpu_ns = 0, profile_range_requested_lanes = 0, profile_range_nested = 0;
   uint64_t profile_range_dispatch_ns = 0, profile_range_payload_envelope_ns = 0;
   uint64_t profile_range_dispatch_gap_ns = 0, profile_range_worker_copy_ns = 0;
@@ -272,7 +278,7 @@ public:
                                          size_t bytes, uint64_t type);
   void point_to_point_phase(int peer, int tag, bool sending, PointToPointBinding binding,
                             PointToPointPhase phase);
-  /** Snapshot contiguous data and publish a tagged send before returning.
+  /** Snapshot data and publish a tagged send before returning.
    * If a bounded slot is busy, the caller can advance posted receives while
    * waiting for credit. The staging lease ends after receiver retirement.
    * Receives may copy during caller-side progress, and their result is readable
@@ -283,6 +289,8 @@ public:
    */
   PointToPointRequest send(int peer, int tag, const void* data, size_t bytes, uint64_t type);
   PointToPointRequest recv(int peer, int tag, void* data, size_t bytes, uint64_t type);
+  PointToPointRequest send(int peer, int tag, const void* data, const Layout&, uint64_t type);
+  PointToPointRequest recv(int peer, int tag, void* data, const Layout&, uint64_t type);
   /** Bind reusable storage and receipts for independent local transfer
    * ranges. The descriptors are collective and expressed in local ranks. */
   std::shared_ptr<LocalTransferSchedule> prepare_local_transfers(
@@ -308,7 +316,8 @@ private:
   std::unique_ptr<State> state_;
   explicit Communicator(std::unique_ptr<State>);
   PointToPointRequest eager_message(int peer,int tag,const void* source,void* destination,
-                                    size_t bytes,uint64_t type,bool sending);
+                                    size_t bytes,uint64_t type,bool sending,
+                                    std::shared_ptr<const detail::CpuAffineCopy> copy={});
   friend class Plan;
   friend class ExchangeBuffer;
   friend class CollectiveWorkspace;

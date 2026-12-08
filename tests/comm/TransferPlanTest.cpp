@@ -33,7 +33,7 @@ std::vector<TransferShard> gather(std::span<const std::size_t> sizes, std::size_
 void verify(const TransferPlan& plan, std::span<const RankLocation> ranks,
             std::span<const TransferShard> shards) {
   auto key = [](TransferAddress address) {
-    return std::tuple{address.rank, address.tensor, address.offset, address.output};
+    return std::tuple{address.rank, address.tensor, address.offset, address.output,address.domain_ingress};
   };
   std::map<decltype(key({})), std::size_t> owners;
   for (std::size_t i = 0; i < shards.size(); ++i)
@@ -102,6 +102,54 @@ void candidate_costs() {
   run(1, 1000, 1000, 16); // one ingress per shard per host
   run(16, 1000, .1, 32); // one ingress per socket
   run(16, .1, .1, 128); // direct fanout
+}
+
+void executable_domain_ingress() {
+  std::array ranks{RankLocation{0,0,0,0,0,0,"p0"}, RankLocation{0,1,0,8,1,1,"p1"},
+                   RankLocation{1,0,0,0,0,0,"p2"}, RankLocation{1,0,3,7,0,0,"p3"},
+                   RankLocation{1,1,1,12,1,1,"p4"}};
+  TransferShard shard{{0,0,0,false},1<<20,
+      {{{0,0,0,true}},{{2,0,0,true}},{{3,0,0,true}}}};
+  auto shards=std::span(&shard,1);
+  TransferCostModel cost;
+  cost.graph.resources={shared("network",1),shared("copy",1000)};
+  cost.estimate=[](const PlannedTransfer& edge) {
+    return TransferCost{0,{traffic(edge.kind==TransferKind::mpi?"network":"copy")}};
+  };
+  bool accessible=true;
+  cost.ingress_access=[&](int owner,int reader,std::string_view pool) {
+    return accessible && owner!=reader && ranks[owner].snapshot_pool==pool;
+  };
+  const auto run=[&](TransferCapabilities capabilities) {
+    auto result=plan_transfers(ranks,shards,&cost,capabilities);
+    verify(result,ranks,shards);
+    return result;
+  };
+  const auto old=run({});
+  auto plan=run({.domain_ingress=true});
+  check(old.ingresses.empty() && plan.ingresses.size()==1 && old.transfers.size()+1==plan.transfers.size(),
+        "certified receive fanout did not allocate one independent ingress");
+  check(plan.service_us && old.service_us && *plan.service_us>*old.service_us,
+        "ingress materialization was not included in the cost");
+  const auto& value=plan.ingresses.front();
+  check(value.writer==value.backing_owner && value.bytes==shard.bytes && value.pool==ranks[value.writer].snapshot_pool,
+        "ingress lost its writer or physical placement");
+  const auto def=std::ranges::find_if(plan.transfers,[](const auto& edge){return edge.destination.domain_ingress.has_value();});
+  check(def!=plan.transfers.end() && def->kind==TransferKind::mpi,"ingress has no transport writer");
+  check(std::ranges::count_if(plan.transfers,[&](const auto& edge){return edge.source==def->destination;})==2,
+        "ingress did not feed both the owner output and its local reader");
+  accessible=false;
+  check(run({.domain_ingress=true}).transfers==old.transfers,"inaccessible pool changed the ordinary route");
+  accessible=true;
+  ranks[3].compute_socket=-1;
+  check(run({.domain_ingress=true}).transfers==old.transfers,"unknown reader execution domain granted an ingress");
+  ranks[3].compute_socket=0;
+  shard.readers.push_back({{4,0,0,true}});
+  plan=run({.domain_ingress=true});
+  for (const auto& edge:plan.transfers)
+    if (edge.source.domain_ingress)
+      check(ranks[edge.destination.rank].compute_socket==ranks[edge.source.rank].snapshot_socket,
+            "ingress granted a cross-socket reader");
 }
 
 void domain_traffic_threshold() {
@@ -195,9 +243,10 @@ void native_barrier_costs() {
 }
 
 void local_method_costs() {
-  const std::array ranks{RankLocation{0, 0, 0, 0}, RankLocation{0, 1, 0, 1}};
+  const std::array ranks{RankLocation{0, 0, 0, 0, 0, 0, "source"},
+                         RankLocation{0, 1, 0, 1, 1, 1, "destination"}};
   TransferShard shard{{0, 0, 0, false, "source"}, 1 << 20,
-                      {{{1, 0, 0, true, "destination"}, true, true, true, 3}}};
+                      {{{1, 0, 0, true, "destination"}, TransferReaderBinding::scoped_readonly, true, true, 3}}};
   TransferCostModel cost;
   bool device_calibrated=true;
   cost.estimate = [&](const PlannedTransfer& edge) -> std::optional<TransferCost> {
@@ -226,10 +275,99 @@ void local_method_costs() {
   run(1, 4, 100, LocalTransferMethod::readonly_view);
   run(100, 4, 2, LocalTransferMethod::cpu_copy);
   device_calibrated=true;
-  shard.readers.front().allow_readonly_view = false;
+  shard.readers.front().binding = TransferReaderBinding::materialized;
   run(100, 4, 3000, LocalTransferMethod::cpu_copy);
   shard.source.pool.clear();
   run(100, 4, 3000, LocalTransferMethod::native);
+}
+
+void scoped_reader_binding() {
+  constexpr auto view = LocalTransferMethod::readonly_view;
+  constexpr auto copy = LocalTransferMethod::cpu_copy;
+  constexpr auto scoped = TransferReaderBinding::scoped_readonly;
+  std::array ranks{RankLocation{0, 0, 0, 0, 1, 0, "owner"},
+                   RankLocation{0, 0, 0, 1, 0, 0, "local"},
+                   RankLocation{0, 1, 0, 2, 1, 1, "remote"},
+                   RankLocation{0, 0, 0, 3, 0, 0, "reader"}};
+  TransferShard shard{{0, 0, 0, false, "owner"}, 4096,
+                      {{{1, 0, 0, true, "local"}, scoped, true},
+                       {{2, 0, 0, true, "remote"}, scoped, true},
+                       {{3, 0, 0, true, "reader"}, scoped, true}}};
+  const auto run = [&](const TransferCostModel* cost = nullptr) {
+    auto plan = plan_transfers(ranks, std::span(&shard, 1), cost);
+    check(plan.supports_scoped_consumers(), "planned reader lost its explicit storage contract");
+    return plan;
+  };
+  const auto method = [](const TransferPlan& plan, int reader) {
+    return std::ranges::find_if(plan.transfers, [reader](const auto& edge) {
+      return edge.destination.rank == reader;
+    })->local_method;
+  };
+  auto plan = run();
+  check(method(plan, 1) == copy && method(plan, 2) == view && method(plan, 3) == copy,
+        "view used publisher affinity instead of the snapshot pool's socket");
+  ranks[1].compute_socket = 1;
+  check(method(run(), 1) == view, "same-socket snapshots from another NUMA needed cost data");
+  ranks[0].snapshot_socket = -1;
+  check(method(run(), 1) == copy, "unknown physical placement granted a view");
+  ranks[0].snapshot_socket = 1;
+  ranks[1].compute_socket = 0;
+  shard.source.pool = "unproved";
+  check(method(run(), 2) == copy, "uncertified snapshot pool granted a view");
+  shard.source.pool = "owner";
+  plan = run();
+  auto altered = std::ranges::find_if(plan.transfers, [](const auto& edge) { return edge.local_method == view; });
+  altered->source.offset = 64;
+  check(!plan.supports_scoped_consumers(), "changed endpoint reused the planner's view grant");
+
+  TransferCostModel cost;
+  cost.graph.resources = {shared("copy", 1), shared("view", 100)};
+  cost.estimate = [](const PlannedTransfer& edge) -> std::optional<TransferCost> {
+    if (edge.local_method == view) return TransferCost{0, {traffic("view")}};
+    return std::nullopt;
+  };
+  cost.topology_proxy = [](const PlannedTransfer&) { return TransferCost{0, {traffic("copy")}}; };
+  for (auto& reader : shard.readers) reader.read_passes = 2;
+  check(method(run(&cost), 1) == copy, "topology proxy granted a view without an exact copy baseline");
+  cost.estimate = [](const PlannedTransfer& edge) -> std::optional<TransferCost> {
+    return TransferCost{0, {traffic(edge.local_method == view ? "view" : "copy")}};
+  };
+  check(method(run(&cost), 1) == copy && method(run(&cost), 3) == copy,
+        "multiple remote readers were granted a view of one source");
+  shard.readers.back().allow_cpu_copy = false;
+  try {
+    (void)run();
+  } catch (const std::invalid_argument&) {
+    return;
+  }
+  throw std::runtime_error("scoped reader had no CPU copy fallback");
+}
+
+void scoped_relay_uses_topology_proxy() {
+  constexpr auto scoped = TransferReaderBinding::scoped_readonly;
+  const std::array ranks{RankLocation{0,0,0,0}, RankLocation{0,0,0,1},
+                         RankLocation{1,0,0,0}, RankLocation{1,0,0,1}};
+  TransferShard shard{{0,0,0,false}, 1 << 20,
+                      {{{1,0,0,true},scoped,true}, {{2,0,0,true},scoped,true},
+                       {{3,0,0,true},scoped,true}}};
+  TransferCostModel cost;
+  cost.graph.resources = {shared("port", 1), shared("copy", 100)};
+  cost.estimate = [](const PlannedTransfer& edge) -> std::optional<TransferCost> {
+    if (edge.kind == TransferKind::mpi) return TransferCost{0, {traffic("port")}};
+    return std::nullopt;
+  };
+  cost.topology_proxy = [](const PlannedTransfer& edge) -> std::optional<TransferCost> {
+    if (edge.kind == TransferKind::local) return TransferCost{0, {traffic("copy")}};
+    return std::nullopt;
+  };
+  const auto plan = plan_transfers(ranks, std::span(&shard, 1), &cost);
+  verify(plan, ranks, std::span(&shard, 1));
+  check(plan.supports_scoped_consumers() && plan.service_us.has_value(), "proxy unavailable for route scoring");
+  check(std::ranges::count_if(plan.transfers, [](const auto& edge) { return edge.kind == TransferKind::mpi; }) == 1,
+        "explicit local copies disabled network fanout");
+  check(std::ranges::any_of(plan.transfers, [](const auto& edge) {
+    return edge.dependency && edge.local_method == LocalTransferMethod::cpu_copy;
+  }), "MPI relay output escaped local materialization");
 }
 
 void calibrated_materialization_costs() {
@@ -322,10 +460,13 @@ void ragged_reachability() {
 int main() {
   try {
     candidate_costs();
+    executable_domain_ingress();
     domain_traffic_threshold();
     balance_ports();
     native_barrier_costs();
     local_method_costs();
+    scoped_reader_binding();
+    scoped_relay_uses_topology_proxy();
     calibrated_materialization_costs();
     ragged_reachability();
   } catch (const std::exception& error) {

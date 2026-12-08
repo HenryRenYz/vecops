@@ -24,6 +24,11 @@ enum class ReadyPhase : unsigned { scan, enqueue, copy, retire, no_ready, count 
 using ReadyTiming=std::array<std::atomic<uint64_t>,static_cast<unsigned>(ReadyPhase::count)>;
 class ReadyVisit;
 
+struct EagerOperandStorage {
+  bool default_cpu_outputs = false;
+  bool private_allocations = false;
+};
+
 class GraphRemoteProgress {
 public:
   virtual ~GraphRemoteProgress() = default;
@@ -48,6 +53,7 @@ struct DistributedContext final : ProgressSource {
     bool enabled = false;
     int owner_tid = -1;
     std::atomic<uint64_t> bind_ns{0}, enqueue_ns{0}, local_stage_ns{0};
+    std::atomic<uint64_t> ingress_shared_receives{0}, ingress_spilled_receives{0};
     std::atomic<uint64_t> remote_wait_ns{0}, ready_wait_ns{0}, unpack_ns{0};
     ReadyTiming caller{}, owner{};
     std::atomic<uint64_t> caller_acquire_ns{0}, caller_cooperative_ns{0}, caller_lock_held_ns{0};
@@ -61,10 +67,18 @@ struct DistributedContext final : ProgressSource {
     std::atomic<uint64_t> graph_owner_slots_visited{0}, graph_owner_peak_active{0};
   } profile;
 
+  struct EagerScratch {
+    std::vector<at::Tensor> inputs, outputs;
+  };
+
   ~DistributedContext() override;
   std::shared_ptr<Communicator> local;
   std::shared_ptr<RemoteTransport> remote;
   std::shared_ptr<ProgressExecutor> progress;
+  // The local communicator retains this synchronous compute team. Transport
+  // progress never dispatches its payload kernels.
+  const VecopsThreadPoolV1* compute_executor = nullptr;
+  uint32_t compute_lanes = 1;
   std::vector<RankLocation> locations;
   std::vector<int> local_members;
   std::vector<int> representatives;
@@ -87,6 +101,7 @@ struct DistributedContext final : ProgressSource {
   int local_peer(int rank) const noexcept;
   int reserve_tag();
   void release_tag(int tag) noexcept;
+  bool agree_remote_preparation(int tag, bool local_success, uint64_t signature=0);
   std::unique_lock<std::mutex> acquire_for_compute();
   void admit(const std::shared_ptr<ReadyAdvance>&);
   bool advance();
@@ -100,8 +115,15 @@ struct DistributedContext final : ProgressSource {
   void attach_progress();
   void detach_progress();
   void abort_transfer() noexcept;
+  // Only completed eager invocations return private scratch. Keep
+  // one idle bundle per context, independent of the plan cache.
+  std::unique_ptr<EagerScratch> take_eager_scratch();
+  void cache_eager_scratch(std::unique_ptr<EagerScratch>);
+  void mark_closed();
 
 private:
+  std::mutex eager_scratch_mutex_;
+  std::unique_ptr<EagerScratch> idle_eager_scratch_;
   // Once a compute caller is waiting for the readiness lock, the owner yields
   // this DAG visit. Provider progress sources remain independently runnable.
   std::atomic<unsigned> waiting_compute_{0};
@@ -170,6 +192,8 @@ public:
     std::vector<LayoutEffect> layout_effects(bool pack) const;
     void close() noexcept;
     const std::vector<RankTransferEffect>& rank_effects() const noexcept;
+    const PlannedTransfer& logical_edge(std::size_t effect) const noexcept;
+    const TransferPlan& route() const noexcept;
     int rank() const noexcept;
 
   private:
@@ -182,10 +206,11 @@ public:
                   std::vector<int64_t> counts, bool borrow = false);
   ~DistributedPlan();
   std::shared_ptr<Invocation> start(void* const* outputs, const void* const* inputs,
-                                    bool outputs_use_default_cpu_storage = false);
+                                    EagerOperandStorage storage = {});
   void finish(Invocation&);
   void execute(void* const* outputs, const void* const* inputs,
-               bool outputs_use_default_cpu_storage = false);
+               EagerOperandStorage storage = {});
+  bool can_attach_eager_copies() const noexcept;
   const TransferPlan& route() const noexcept;
   bool supports_graph_transfer() const noexcept;
   std::unique_ptr<GraphTransfer> prepare_graph_transfer(uint32_t,VecopsByteCopyLaneFnV1,
@@ -194,7 +219,7 @@ public:
    * operation. The communicator's eager/resident collective remains intact. */
   static bool supports_local_graph_transfer(const Specification&) noexcept;
   static std::unique_ptr<GraphTransfer> prepare_local_graph_transfer(
-      std::shared_ptr<DistributedContext>,const Specification&,uint32_t,
+      std::shared_ptr<DistributedContext>,const Specification&,const std::vector<int64_t>&,uint32_t,
       VecopsByteCopyLaneFnV1,VecopsByteLayoutCopyLaneFnV1);
   void consume(const void* const* inputs,
                const std::function<void(const void* const*,size_t)>& consumer);

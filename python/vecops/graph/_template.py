@@ -498,6 +498,11 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
     raise ValueError('metadata template requires strict metadata_mode()')
   if payload['version'] != EFFECTS_VERSION:
     raise ValueError('unsupported metadata template version')
+  collectives = payload.get('collectives', {})
+  if collectives:
+    from vecops.distributed._template import COLLECTIVE_TEMPLATE_VERSION
+    if any(recipe.get('version') != COLLECTIVE_TEMPLATE_VERSION for recipe in collectives.values()):
+      raise ValueError('unsupported collective template contract')
   session = None
   if bool(payload.get('planned_state')) != (session is not None):
     raise ValueError('metadata template planner context changed')
@@ -589,7 +594,6 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
     tape.tensor_spans[identity] = (start, start+length)
   tape.instructions = []
   resolved = {}
-  collectives = payload.get('collectives', {})
   for ordinal, (event,name,overload,schema,arguments,result,precision) in enumerate(
       _instruction_rows(payload['instructions'])):
     recipe = collectives.get(str(ordinal))

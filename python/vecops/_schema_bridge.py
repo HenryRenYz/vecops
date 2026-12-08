@@ -49,7 +49,7 @@ _adapter = None
 _workspace_observer_factory: Any = lambda: ctypes.c_void_p(None)
 _native_thread_pool: Any = None
 _replay_plan_providers: dict[str, Any] = {}
-_replay_action_pairs: dict[str, tuple[str, bool, Any, bool]] = {}
+_replay_action_pairs: dict[str, tuple[str, bool, Any, bool, Any]] = {}
 
 
 def register_replay_plan_provider(name, provider):
@@ -64,7 +64,7 @@ def register_replay_plan_provider(name, provider):
   _replay_plan_providers[name] = provider
 
 
-def register_replay_action_pair(submit, await_, provider, *, describe_window=False):
+def register_replay_action_pair(submit, await_, provider, *, describe_window=False, candidate=None):
   """Register a cold provider for a Tensor ticket submit/await pair.
 
   Submit produces the capture ticket; await consumes it as its first argument.
@@ -72,11 +72,13 @@ def register_replay_action_pair(submit, await_, provider, *, describe_window=Fal
   Their runtime ABI does not allocate or dereference a ticket Tensor.
   A window-aware provider receives the intervening instructions as a keyword
   argument and can decide whether to admit the pair before it binds resources.
+  A candidate callback can separate local readiness from group agreement and
+  lease creation when the graph's preparation cohort owns the action.
   """
   if submit == await_:
     raise ValueError('graph action submit and await must have different operators')
-  pair = {submit:(submit,False,provider,describe_window),
-          await_:(submit,True,provider,describe_window)}
+  pair = {submit:(submit,False,provider,describe_window,candidate),
+          await_:(submit,True,provider,describe_window,candidate)}
   if any(_replay_action_pairs.get(name,value) != value for name,value in pair.items()):
     raise ValueError(f'conflicting graph action registration for {submit} and {await_}')
   _replay_action_pairs.update(pair)

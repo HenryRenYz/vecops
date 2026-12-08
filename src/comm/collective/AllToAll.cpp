@@ -9,7 +9,7 @@ void Plan::State::prepare_all_to_all() {
   if(inputs.empty())return;
   const auto bytes=inputs.front().bytes;
   const auto packed=[&](const auto& shape) {
-    return shape.bytes==bytes && shape.offsets.size()==1 && shape.offsets.front()==0;
+    return shape.bytes==bytes && shape.rows==1;
   };
   if(bytes && std::ranges::all_of(inputs,packed) && std::ranges::all_of(outputs,packed)) {
     const auto& state=*owner->state_;
@@ -23,7 +23,7 @@ bool Plan::State::build_local_all_to_all(const void* source,void* destination) {
   const auto& input=inputs.front();
   const auto& output=outputs.front();
   if(!source || !destination || input.bytes!=output.bytes ||
-     input.offsets.size()!=1 || output.offsets.size()!=1)
+     input.rows!=1 || output.rows!=1)
     return false;
   if(source==destination)return true;
   const auto from=reinterpret_cast<uintptr_t>(source);

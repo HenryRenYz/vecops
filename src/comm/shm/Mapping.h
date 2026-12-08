@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "vecops/memory/Placement.h"
 #include "Wire.h"
 #include "vecops/memory/LinuxBackend.h"
 
+#include <algorithm>
 #include <bit>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -18,6 +20,7 @@ struct MemoryFailure : std::runtime_error {
   explicit MemoryFailure(const mm::Error& error)
     : std::runtime_error(error.code+": "+error.message), code(error.code) {}
   std::string code;
+  bool capacity_exhausted() const { return mm::placement_capacity_rejected({code,{}}); }
 };
 template<class T>T take(mm::Result<T> result) {
   if(!result)throw MemoryFailure(std::get<mm::Error>(result.state));
@@ -32,10 +35,13 @@ struct PayloadStore {
   std::shared_ptr<mm::MemoryRuntime> runtime;
   mm::ResourceView view;
   std::string pool;
+  std::vector<std::string> payload_pools;
   size_t page=0;
   size_t base_page=0;
   mm::LinuxPageStore pages;
-  PayloadStore(std::shared_ptr<mm::MemoryRuntime> value,const std::string& id):runtime(std::move(value)),pool(id) {
+  PayloadStore(std::shared_ptr<mm::MemoryRuntime> value,const std::string& id,
+               const std::vector<std::string>& payload_fallbacks={})
+    :runtime(std::move(value)),pool(id),payload_pools{id} {
     if(!runtime || pool.empty())throw std::invalid_argument("communication requires a MemoryRuntime and explicit payload pool");
     view=take(runtime->view(take(runtime->current_scope())));
     const std::vector<std::string> pools{pool};
@@ -46,19 +52,43 @@ struct PayloadStore {
     base_page=static_cast<size_t>(sysconf(_SC_PAGESIZE));
     if(!page || page%base_page)
       throw std::invalid_argument("invalid communication backend page geometry");
+    for(const auto& fallback:payload_fallbacks) {
+      if(std::find(view.allocatable_pools.begin(),view.allocatable_pools.end(),fallback)==view.allocatable_pools.end() ||
+         std::find(payload_pools.begin(),payload_pools.end(),fallback)!=payload_pools.end())
+        throw std::invalid_argument("invalid host-local transfer fallback pool");
+      const std::vector<std::string> pair{pool,fallback};
+      const auto combined=take(runtime->mapping_capabilities(view,pair));
+      if(!combined.shareable || !combined.remappable || !combined.partial_backing_map || combined.page_bytes!=page)
+        throw std::invalid_argument("host-local transfer fallback changes the payload mapping contract");
+      payload_pools.push_back(fallback);
+    }
   }
   Root allocate(size_t bytes,PayloadWire& wire,size_t mapping_stride=0) {
+    return allocate_ordered(payload_pools,bytes,wire,mapping_stride);
+  }
+  Root allocate_bound(size_t bytes,PayloadWire& wire,const std::string& target,
+                      size_t mapping_stride=0) {
+    return allocate_ordered(std::span(&target,1),bytes,wire,mapping_stride);
+  }
+private:
+  Root allocate_ordered(std::span<const std::string> candidates,size_t bytes,PayloadWire& wire,
+                        size_t mapping_stride) {
     static std::atomic<uint64_t> sequence{1};
     mm::BackingRequest request{"comm-"+std::to_string(sequence.fetch_add(1)),runtime->participant(),
-      pool,bytes,page,mm::BackingMode::shareable_remappable,{}};
-    // A fixed mapping stride certifies the alignment of every whole slot.
-    // Callers that expose independently mapped subranges use logical pages.
+      {},bytes,page,mm::BackingMode::shareable_remappable,{}};
+    // Independently mapped subranges use logical pages. A fixed stride
+    // also certifies the alignment of every whole slot.
     const size_t alignment=mapping_stride ? size_t{1}<<std::countr_zero(mapping_stride) : 0;
-    auto allocation=std::make_shared<mm::Allocation>(take(runtime->allocate(view,request,alignment)));
+    auto result=mm::allocate_placement(candidates,[&](const std::string& pool) {
+      request.pool=pool;
+      return runtime->allocate(view,request,alignment);
+    });
+    auto allocation=std::make_shared<mm::Allocation>(take(std::move(result)));
     auto backing=take(allocation->export_backing());
     wire=describe(*backing,0,bytes);
     return {std::move(allocation),std::move(backing)};
   }
+public:
   PayloadWire describe(const mm::SharedBacking& backing,size_t offset,size_t bytes) const {
     const auto& info=backing.info();
     if(!bytes || bytes%page || offset%page || info.page_bytes!=page ||
@@ -94,7 +124,6 @@ struct PayloadStore {
 };
 struct PayloadWindow {
   std::unique_ptr<mm::VirtualReservation> reservation;
-  std::vector<std::unique_ptr<mm::MappedRange>> mappings;
   std::vector<std::shared_ptr<mm::ImportedMemory>> imports;
   char* address=nullptr;
   size_t bytes=0;
@@ -106,13 +135,8 @@ struct PayloadWindow {
            size_t physical_offset,bool write) {
     const std::vector<mm::AccessMode> access=write?std::vector{mm::AccessMode::read,mm::AccessMode::write}
                                                   :std::vector{mm::AccessMode::read};
-    auto mapping=take(store.pages.map(*reservation,backing,{physical_offset,offset,count},access));
-    const auto& info=backing->info();
-    mm::ExternalMemoryView external{"comm-page-alias",{info.address_space,
-      reinterpret_cast<uint64_t>(take(mapping->data()))},count,{},backing,!write,{}};
-    if(info.segments.size()==1)external.known_pool=info.segments[0].pool;
-    imports.push_back(take(store.runtime->import_memory(store.view,external)));
-    mappings.push_back(std::move(mapping));
+    auto mapping=take(store.pages.map(*reservation,std::move(backing),{physical_offset,offset,count},access));
+    imports.push_back(take(store.runtime->import_mapping(store.view,std::move(mapping),"comm-page-alias")));
   }
 };
 // Separate from communicator epochs so graphs can be destroyed in any order.

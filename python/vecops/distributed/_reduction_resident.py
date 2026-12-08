@@ -55,12 +55,12 @@ def prepare(module, identity, outputs, inputs, describe):
   from vecops._arm_vector_state import get_vector_state
   from vecops._dtype import normalize_dtype
   from vecops.graph._ordered_sum import prepare_ordered_sum_lane
-  from vecops.graph._output_transfer import prepare_byte_copy_lane
+  from vecops._byte_transfer import prepare_byte_copy_lane
 
   error, copy, sum_kernel, copy_code, sum_code = None, 0, 0, None, None
   try:
     token = get_vector_state().env_token
-    copy, copy_code = prepare_byte_copy_lane(workers, token)
+    copy, copy_code = prepare_byte_copy_lane(token)
     if ordered_sum:
       sum_kernel, sum_code = prepare_ordered_sum_lane(workers, token)
   except Exception as failure:

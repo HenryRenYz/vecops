@@ -511,3 +511,35 @@ def test_repeated_layer_relocates_packed_readonly_state(absolute):
         assert tape.tensor_spans[replayed_id] == tape.tensor_spans[second_id]
         projection.finish(replayed)
   parent.finish()
+
+
+@pytest.mark.parametrize('writes_row', [False, True])
+def test_repeated_layer_relocates_selected_scan_rows_only_when_read(writes_row):
+  from vecops.graph import GraphCapture
+  from vecops.graph._metadata import MetadataRegionProjection, metadata_mode
+  from vecops.graph._metadata_repeat import MetadataInvocation, MetadataRepeatUnsupported
+  from vecops.graph.torch import record_torch, register_inputs
+
+  owner = torch.nn.Module()
+  parent = GraphCapture('layer-input-offset')
+  with torch.inference_mode(), metadata_mode(), parent:
+    packed = torch.empty((2, 2, 3))
+    first, second = packed[0], packed[1]
+    register_inputs(parent, (first, second))
+    first_id = parent.tensor_id(first)
+    projection = MetadataRegionProjection(parent, owner, (first, second))
+    with record_torch(parent):
+      tape = parent._torch_replay_tape
+      boundary = len(parent.events), len(tape.instructions), len(parent.loops), parent.scope
+      result = first.select(0, 1)
+      if writes_row:
+        result.fill_(1)
+      recording = MetadataInvocation.from_interval(parent, *boundary, result)
+      if writes_row:
+        with pytest.raises(MetadataRepeatUnsupported, match='writes relocated layer state'):
+          recording.instantiate(parent, {first_id: second}, relocatable_inputs={first_id})
+      else:
+        result = recording.instantiate(parent, {first_id: second}, relocatable_inputs={first_id})
+        assert result.storage_offset() == second.storage_offset() + 3
+      projection.finish(result)
+  parent.finish()

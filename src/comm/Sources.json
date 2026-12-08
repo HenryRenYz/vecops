@@ -29,6 +29,7 @@
     "python/vecops/distributed/torch/Work.h",
     "python/vecops/distributed/torch/Transport.h",
     "python/vecops/distributed/torch/DistributedPlan.h",
+    "python/vecops/distributed/torch/LayoutProof.h",
     "python/vecops/distributed/torch/ReductionPlan.h",
     "python/vecops/distributed/torch/TransferTopology.h"
   ],

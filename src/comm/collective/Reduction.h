@@ -3,6 +3,7 @@
 #pragma once
 
 #include "vecops/comm/Copy.h"
+#include "vecops/comm/details/PhaseTrace.h"
 #include "vecops/ops/OrderedSum.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@ struct FloatSum {
     };
     const auto first=boundary(lane), end=boundary(lane+1);
     if (first==end) return;
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::cpu, "shm.reduce_lane");
     auto* out=sum.destination+first;
     ops::ordered_sum_float32(out,end-first,sum.sources->size(),[&](size_t rank) {
       const auto* in=static_cast<const float*>((*sum.sources)[rank])+first;
@@ -69,6 +71,8 @@ struct MaterializeReduction {
       return start-std::min(start,address&(job.shards.alignment-1));
     };
     const auto first=boundary(lane),last=boundary(lane+1);
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::cpu, "shm.reduce_materialize_lane",
+                                            first < last);
     for(size_t peer=0;peer<job.shards.ranks;++peer) {
       if(peer==job.rank)continue;
       const auto start=job.shards.boundary(peer);

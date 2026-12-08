@@ -138,6 +138,39 @@ def test_resident_sequence_preserves_version_counter_shared_with_an_input_view()
   assert x._version == output._version == version + 2
 
 
+def test_serial_dsl_resident_failure_releases_team_for_next_replay():
+  import vecops.language as T
+
+  @T.jit(out_idx=[1])
+  def checked_copy():
+    @T.template
+    def kernel(
+      x: T.Tensor((65536,), dtype=T.float32),
+      out: T.Tensor((65536,), dtype=T.float32, access="output"),
+    ):
+      assert T.load(x[0]) >= 0, "negative resident input"
+      T.store(out, T.load(x))
+    return kernel
+
+  def function(x, intermediate, out):
+    torch.neg(x, out=intermediate)
+    checked_copy().explicit_torch_function()(intermediate, out)
+    return out
+
+  x = torch.full((65536,), -2.0)
+  intermediate, out = torch.empty_like(x), torch.empty_like(x)
+  with torch.inference_mode():
+    capture = GraphCapture("serial-dsl-resident-failure")
+    capture.capture_torch(function, x, intermediate, out)
+    replay = capture.compile_torch(native_pointwise=True)
+    assert replay.allocator_policy["resident_island_sizes"] == [2]
+    x[0] = 1
+    with pytest.raises(RuntimeError, match="negative resident input"):
+      replay(x, intermediate, out)
+    x.fill_(-3)
+    assert torch.equal(replay(x, intermediate, out), torch.full_like(out, 3))
+
+
 def test_out_broadcast_reduction_and_tensor_fill_select_matching_kernels():
   def function(x, row, broad, reduction, fill_value):
     torch.mul(x, row, out=broad)

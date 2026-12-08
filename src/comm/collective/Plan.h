@@ -54,6 +54,7 @@ struct [[gnu::visibility("hidden")]] Plan::State {
   std::vector<std::vector<NativeCopy>> native_relay_copies;
   std::vector<NativeRead> native_readers;
   uint64_t native_route_signature = 0;
+  bool scoped_gather_route = false;
   void lower_gather_route();
   template<class Address,class Pool>
   void build_native_relay_jobs(size_t level,const Address& address,const Pool& pool);

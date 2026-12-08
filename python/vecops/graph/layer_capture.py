@@ -48,15 +48,17 @@ class LayerMetadataRecorder:
 
     parent = self.parent
     tape = parent._torch_replay_tape
-    moving = tree_leaves((carry, row))
+    carried = tree_leaves(carry)
+    inputs = tree_leaves(row)
+    moving = carried + inputs
     if any(not isinstance(value, torch.Tensor) for value in moving):
       return block()
     try:
       with torch._C.DisableTorchFunction():
         key, state = self.contract(module, index)
         geometry = tuple((tuple(value.shape), tuple(value.stride()), value.dtype,
-                          value.device, value.storage_offset(), value.untyped_storage().nbytes())
-                         for value in moving)
+                          value.device, value.storage_offset() if i < len(carried) else None,
+                          value.untyped_storage().nbytes()) for i, value in enumerate(moving))
       leaves, spec = tree_flatten((carry, row, state))
       if any(not isinstance(value, torch.Tensor) for value in leaves):
         return block()
@@ -88,11 +90,12 @@ class LayerMetadataRecorder:
         return arguments
 
       try:
-        # Only declared per-layer state can move within a packed storage.
-        # A Tensor also used as carry or row input keeps its exact geometry.
-        state = set(saved.boundary[len(moving):]).difference(saved.boundary[:len(moving)])
+        carry_ids = set(saved.boundary[:len(carried)])
+        row_ids = set(saved.boundary[len(carried):len(moving)]) - carry_ids
+        state = set(saved.boundary[len(moving):]) - carry_ids - row_ids
         result = saved.invocation.instantiate(
-            parent, replacements, instruction_scalar=relocate_seed, relocatable_state=state)
+            parent, replacements, instruction_scalar=relocate_seed, relocatable_state=state,
+            relocatable_inputs=row_ids)
       except MetadataRepeatUnsupported:
         return block()
       self.regions.recording_seed_count += saved.seed_count

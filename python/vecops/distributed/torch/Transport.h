@@ -40,6 +40,13 @@ public:
   virtual void check() const {}
 };
 
+// The caller provides distinct empty receipt slots. Admission updates only
+// the accepted prefix and does not retain references to the slots.
+struct RemoteAdmission {
+  RemoteTransfer transfer;
+  std::shared_ptr<RemoteRequest>& receipt;
+};
+
 class RemoteTransport {
 public:
   struct Profile {
@@ -64,6 +71,8 @@ public:
   // Owner-side DAG admission may fail transiently when its ingress is full.
   // It must not pump the executor or wait for the calling thread.
   virtual std::shared_ptr<RemoteRequest> try_start(const RemoteTransfer&) = 0;
+  // Publish an ordered ready prefix with one independent receipt per edge.
+  virtual std::size_t try_start_many(std::span<const RemoteAdmission>) = 0;
   virtual void drain() = 0;
   [[noreturn]] virtual void abort() = 0;
 };

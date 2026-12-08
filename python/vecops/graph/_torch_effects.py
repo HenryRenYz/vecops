@@ -13,7 +13,7 @@ from .ir import AccessKind
 
 
 # Bump when a serialized capture's effects or a prepared lowering can change.
-EFFECTS_VERSION = 2
+EFFECTS_VERSION = 3
 
 
 def schema_key(schema):
@@ -55,7 +55,9 @@ _TENSOR_INDEXED_VIEW = ('aten::narrow', 'Tensor')
 _MAY_COPY = _overloads('reshape', '') | _overloads('reshape_as', '') | _overloads('flatten', 'using_ints')
 # These operations have also proved safe for metadata-region offset relocation.
 _RELOCATABLE = {('aten::' + name, '') for name in
-                ('alias', 'detach', 'reshape', 'view', '_reshape_alias', '_unsafe_view')}
+                ('alias', 'detach', 'reshape', 'view', '_reshape_alias', '_unsafe_view')} | {
+    ('aten::select', 'int'),
+}
 _METADATA_ONLY = {
     ('prim::device', ''), ('prim::dtype', ''), ('prim::layout', ''),
     ('aten::size', 'int'), ('aten::size', ''), ('aten::sym_size', 'int'),

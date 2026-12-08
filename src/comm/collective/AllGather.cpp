@@ -12,8 +12,8 @@ void Plan::State::prepare_gather_rows() {
   // shapes retain generic scheduling; runtime checks only pointer rebinding.
   if(outputs.size()>1) {
     const auto& first=outputs.front();
-    bool regular=first.run>0 && first.offsets.size()>1 && first.offsets[0]==0;
-    const size_t stride=regular?first.offsets[1]:0;
+    bool regular=first.rows>1 && first.regular_row_stride.has_value();
+    const size_t stride=first.regular_row_stride.value_or(0);
     const size_t packed=mul(outputs.size(),first.run);
     regular &= stride>=packed;
     if(first.run>256) {
@@ -23,16 +23,15 @@ void Plan::State::prepare_gather_rows() {
       regular &= stride==packed && first.run%line==0;
       if(regular)packed_row_alignment=line;
     }
-    if(regular)for(size_t row=0;row<first.offsets.size();++row)
-      regular &= first.offsets[row]==mul(row,stride);
     if(regular)for(const auto& shape:outputs)
-      regular &= shape.run==first.run && shape.offsets==first.offsets;
-    if(regular){interleaved_rows=first.offsets.size();interleaved_stride=stride;}
+      regular &= shape.run==first.run && shape.rows==first.rows && shape.regular_row_stride==first.regular_row_stride;
+    if(regular){interleaved_rows=first.rows;interleaved_stride=stride;}
   }
 }
 
 void Plan::State::lower_gather_route() {
   const auto& route=*spec.gather_route;
+  scoped_gather_route=route.supports_scoped_consumers();
   const auto rank=owner->rank();
   std::vector<bool> intermediate(route.transfers.size(),false);
   std::vector<size_t> stages(route.transfers.size(),0);

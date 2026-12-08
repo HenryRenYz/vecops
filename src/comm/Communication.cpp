@@ -55,7 +55,8 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
   auto s=std::make_unique<State>(); s->rank=rank;s->size=size;s->options=std::move(options);s->executor=executor;s->exchange=exchange;
   s->p2p.mailbox=std::move(mailbox);
   if(executor && executor->retain) executor->retain(executor->context);
-  s->payload=std::make_unique<PayloadStore>(s->options.memory_runtime,s->options.payload_pool);
+  s->payload=std::make_unique<PayloadStore>(s->options.memory_runtime,s->options.payload_pool,
+                                           s->options.payload_fallback_pools);
   std::vector<std::string> sdma_devices;
   const auto& allowed_agents = s->payload->view.executable_agents;
   std::optional<std::vector<unsigned>> default_nodes;

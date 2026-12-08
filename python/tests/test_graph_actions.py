@@ -8,6 +8,34 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_graph_action_batch_agrees_order_and_keeps_per_action_fallback(monkeypatch):
+  import torch.distributed as dist
+  import vecops.distributed as vd
+  from vecops.graph._preparation import ActionCandidate, GraphPreparation
+
+  preparation = object.__new__(GraphPreparation)
+  preparation.group, preparation.members = object(), frozenset((0, 1))
+  votes, broadcasts = [], []
+
+  def agree(stage, ready):
+    votes.append(stage)
+    return ready
+
+  def broadcast(value, *, src, group):
+    assert group is preparation.group
+    broadcasts.append(src)
+    return value if src == 0 else [False, True, True]
+
+  monkeypatch.setattr(preparation, 'agree', agree)
+  monkeypatch.setattr(dist, 'get_rank', lambda _: 0)
+  monkeypatch.setattr(vd, 'broadcast_metadata', broadcast)
+  candidates = tuple(ActionCandidate(preparation.group, ('publication', index), ready, None, None)
+                     for index, ready in enumerate((True, False, True)))
+  assert preparation.agree_actions(candidates) == (False, False, True)
+  assert broadcasts == [0, 1]
+  assert votes[1] == ('action-batch-contract', tuple(value.signature for value in candidates))
+
+
 @pytest.fixture(scope='module')
 def native_fixture():
   from torch.utils.cpp_extension import load
@@ -553,3 +581,55 @@ def test_action_operand_aliases_use_real_double_mapped_backing(
     finally:
       graph.close()
       receipts.clear()
+
+def test_padded_strided_blocks_require_disjoint_payloads_and_complete_physical_ranges():
+  from vecops.graph._physical import disjoint_strided_runs
+  from vecops.graph.ir import TensorMetadata
+
+  metadata = TensorMetadata((17, 3, 37), (888, 74, 2), 'torch.bfloat16', 'cpu', element_size=2)
+  size = (16 * 888 + 2 * 74 + 36 * 2 + 1) * 2
+
+  def envelope(offset, extent=size):
+    return (('backing', offset, offset + extent),)
+
+  assert disjoint_strided_runs(envelope(0), metadata, envelope(444), metadata)
+  assert disjoint_strided_runs(envelope(1332), metadata, envelope(0), metadata)
+  assert not disjoint_strided_runs(envelope(0), metadata, envelope(296), metadata)
+  assert not disjoint_strided_runs(envelope(0), metadata, envelope(444, size - 2), metadata)
+  assert not disjoint_strided_runs(None, metadata, envelope(444), metadata)
+
+
+def test_indexed_action_conflicts_match_pairwise_alias_rules():
+  import random
+  from vecops.graph._physical import action_range_conflicts
+  from vecops.memory._physical import ranges_overlap
+
+  rng = random.Random(38943)
+  for _ in range(16):
+    effects = {}
+    for ordinal in range(19):
+      operands = []
+      for operand in range(rng.randint(0, 4)):
+        low = rng.randrange(13)
+        logical = (rng.randrange(5), low, low + rng.randint(1, 6))
+        backing = None
+        if rng.random() > 0.2:
+          low = rng.randrange(13)
+          backing = ((rng.randrange(7), low, low + rng.randint(1, 6)),)
+          if rng.random() > 0.7:
+            backing += ((rng.randrange(7), low + 13, low + 20),)
+        operands.append((operand, logical, backing, rng.randint(1, 3)))
+      effects[ordinal] = operands
+    actions = set(rng.sample(tuple(effects), 7))
+
+    def overlaps(left, right):
+      return any((a_access | b_access) & 2 and (
+          ranges_overlap((a_logical,), (b_logical,)) or a_physical is None or b_physical is None
+          or ranges_overlap(a_physical, b_physical))
+          for _, a_logical, a_physical, a_access in left
+          for _, b_logical, b_physical, b_access in right)
+
+    expected = {action: {other for other in effects
+                         if other != action and overlaps(effects[action], effects[other])}
+                for action in actions}
+    assert action_range_conflicts(effects, actions) == expected

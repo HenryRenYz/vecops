@@ -40,6 +40,7 @@ struct PointToPointState {
     void* destination;
     bool sending;
     PairedMessage* paired=nullptr;
+    std::shared_ptr<const detail::CpuAffineCopy> copy;
     bool complete=false;
     std::exception_ptr error;
   };

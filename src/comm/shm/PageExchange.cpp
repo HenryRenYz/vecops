@@ -63,7 +63,6 @@ struct [[gnu::visibility("hidden")]] ExchangeBuffer::State {
   }
   void unbind_local() {
     producer.imports.clear();consumer.imports.clear();
-    producer.mappings.clear();consumer.mappings.clear();
     store(&control(owner->rank()).termination().stopped,1);
   }
   void finish_unbinding(bool passive=false) {
@@ -269,8 +268,7 @@ std::shared_ptr<ExchangeBuffer> Communicator::prepare_exchange(size_t bytes,uint
     std::string status;
     try {action();}
     catch(const MemoryFailure& error) {
-      const bool capacity=capacity_allowed && (error.code=="capacity_exhausted" ||
-          error.code=="shared_capacity.exhausted" || error.code=="shared_capacity.physical_free");
+      const bool capacity=capacity_allowed && error.capacity_exhausted();
       status=(capacity?"capacity\n":"error\n")+std::string(error.what());
     } catch(const std::exception& error) {
       status="error\n"+std::string(error.what());

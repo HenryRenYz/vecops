@@ -14,10 +14,12 @@ using namespace shm;
 using namespace collective;
 
 Plan::State::State(std::shared_ptr<Communicator> comm, Specification value):owner(std::move(comm)),spec(std::move(value)) {
-    const auto& options = owner->state_->options;
+    const auto& context=*owner->state_;
+    const auto& options = context.options;
+    const auto dma_rows=context.transfers.dma ? context.transfers.dma->launch_window() : 0;
     copy_levels=spec.copy_levels.empty()?options.copy_levels:spec.copy_levels;
-    for(const auto& l:spec.inputs) inputs.emplace_back(l, options);
-    for(const auto& l:spec.outputs) outputs.emplace_back(l, options);
+    for(const auto& l:spec.inputs) inputs.emplace_back(l,options,dma_rows);
+    for(const auto& l:spec.outputs) outputs.emplace_back(l,options,dma_rows);
     if(spec.operation==Operation::AllToAll)prepare_all_to_all();
     if(spec.operation==Operation::AllGather)prepare_gather_rows();
     jobs.reserve(max_ranks); relay_shapes.reserve(max_ranks);
@@ -79,7 +81,7 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
   }
   if(op==Operation::SumFloat32 && (plan->state_->spec.inputs[0].element_bytes!=4 ||
       plan->state_->spec.outputs[0].element_bytes!=4 ||
-      (plan->state_->outputs[0].bytes && plan->state_->outputs[0].offsets.size()!=1)))
+      (plan->state_->outputs[0].bytes && plan->state_->outputs[0].rows!=1)))
     throw std::invalid_argument("FP32 SUM requires float32 input and contiguous float32 output");
   if(op==Operation::SumFloat32 && plan->state_->spec.sum_publication_tasks) {
     auto& p=*plan->state_;
@@ -95,11 +97,8 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
     const auto& readers=plan->state_->spec.gather_receivers;
     if(shape.bytes && !readers.empty() && !std::binary_search(readers.begin(),readers.end(),state_->rank))
       throw std::invalid_argument("directed gather nonreceiver has a nonempty output");
-    auto offsets=shape.offsets;
-    std::sort(offsets.begin(),offsets.end());
-    for(size_t i=1;i<offsets.size();++i)
-      if(offsets[i]-offsets[i-1]<shape.run)
-        throw std::invalid_argument("overlapping collective output view");
+    if(!shape.disjoint_rows())
+      throw std::invalid_argument("overlapping collective output view");
   }
   {
     std::lock_guard lock(state_->mutex);
@@ -181,6 +180,11 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
   const bool borrowed=consumer || team_consumer;
   if(borrowed && !p.spec.gather_receivers.empty())
     throw std::invalid_argument("directed gather requires materialized outputs");
+  if(borrowed && p.spec.gather_route && !p.scoped_gather_route)
+    throw std::invalid_argument("native AllGather consumer requires an explicit scoped route");
+  // A route-free native gather has its own lease: it snapshots into the
+  // communicator backing, rendezvouses before reading, and publishes done
+  // only after its callback and all team readers have joined.
   const auto op=p.spec.operation; const int rank=c.rank,size=c.size;
   const bool can_copy_locally=op==Operation::AllToAll && size==1;
   const auto* graph=workspace?workspace->state_.get():nullptr;
@@ -232,16 +236,11 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
   auto prepare_copy=[&]{if(team)p.team_tasks=c.transfers.prepare_batch(p.jobs,c.options,c.stats,c.payload->base_page);};
   auto copy=[&](unsigned copy_lanes=0) {
     if(!team){c.transfers.batch(p.jobs,copy_lanes,c.options,c.stats,c.payload->base_page,c.executor,c.collective.deadline,own);return;}
-    const uint32_t lanes=std::min<size_t>({copy_lanes?copy_lanes:c.options.threads,team->worker_count,p.team_tasks});
-    if(lane==0)c.transfers.start_dma(c.collective.deadline);
-    if(lane<lanes){
-      // Distinct lanes writing a contiguous graph range should not share the
-      // cache block at their chunk boundary, including writes to peer inboxes.
-      Batch b{&p.jobs,p.team_tasks,c.transfers.backend,site?c.control_stride:1};
-      Batch::work(&b,lane,lanes);
-    }
-    if(lane==0)c.transfers.finish_dma(c.stats,own);
-    sync();
+    const auto limit=std::min(copy_lanes?copy_lanes:c.options.threads,team->worker_count);
+    // Distinct lanes writing a contiguous graph range should not share the
+    // cache block at their chunk boundary, including writes to peer inboxes.
+    c.transfers.batch_on_team({p.jobs,p.team_tasks,c.transfers.backend,site?c.control_stride:1},
+                             lane,limit,c.stats,c.collective.deadline,own,sync);
   };
   // AllGather's source snapshot touches only its own private publication
   // slot. It can precede peer arrival; remote maps/descriptor checks must

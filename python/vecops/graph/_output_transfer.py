@@ -7,98 +7,27 @@ fixed, privately owned initializer outputs are eligible. The consumer proves
 read-only use; the caller additionally promises invocation-scoped immutability
 across other graphs. Transfers are explicit native vec grids, never SDMA/libc.
 """
-from functools import lru_cache
 import threading
-import os
-from ._physical import physical_ranges as _physical_ranges, ranges_overlap as _intersects
+
+from .._byte_transfer import byte_copy_arguments, byte_copy_kernel, byte_copy_parallelism, prepare_byte_rows
+from ..memory._physical import copy_range_conflict, describe_bound_slots, describe_host_ranges, physical_ranges
 
 
-@lru_cache(None)
-def _copy_kernel(parallelism, vector_token):
-  # Caller certifies physical independence of source and target rows.
-  # JIT specialization observes this context when the factory is constructed.
-  # A fresh graph owner may use a different team or ARM vector length.
-  from vecops import language as T
-  @T.jit(out_idx=[1])
-  def factory():
-    Rows, Width = T.dynamic(lower=0), T.dynamic(lower=0)
-    SourceStride, TargetStride = T.dynamic(lower=0), T.dynamic(lower=0)
-    TransferWorkers = T.Const(parallelism)
-    @T.template(source='_CacheTransfer.cpp',recipe_id='prepared-byte-transfer-v2')
-    def kernel(source:T.Tensor((Rows,Width),(SourceStride,1),T.uint8),
-               target:T.Tensor((Rows,Width),(TargetStride,1),T.uint8)):
-      TransferWorkers
-    return kernel
-  compiled = factory()
-  compiled.explicit_torch_function()
-  return compiled
-
-
-
-def prepare_byte_copy_lane(parallelism, vector_token=None):
-  """Resolve the raw-range entry of the same compiled byte-row artifact.
-
-  The returned owner must outlive every use of the native callback. Callers
-  supply certified host ranges and a live VecOps worker team context.
-  """
-  if vector_token is None:
-    from vecops._arm_vector_state import get_vector_state
-    vector_token = get_vector_state().env_token
-  return _prepare_byte_copy_lane(parallelism, vector_token)
-
-
-@lru_cache(None)
-def _prepare_byte_copy_lane(parallelism, vector_token):
-  from vecops import TensorAccess, TensorMeta
-
-  compiled = _copy_kernel(parallelism, vector_token)
-  source = TensorMeta((1, 1), dtype='uint8')
-  target = TensorMeta((1, 1), dtype='uint8', access=TensorAccess.output)
-  return _raw_lane(compiled, (source, target), 'vecops_graph_byte_copy_lane_v1')
-
-
-def _raw_lane(compiled, operands, symbol):
-  import ctypes
-  from vecops import _C
-
-  declaration = compiled.operator
-  call = _C.KernelCall([operand._native() for operand in operands], compiled._core.specialization_values)
-  compiler = declaration.compiler
-  if compiler.cache_mode == _C.ArtifactCacheMode.read_write:
-    from vecops._cache_lock import file_lock
-    from vecops._prepare_exchange import _artifact_request_key
-
-    # The native resolver already memoizes local threads and atomically
-    # publishes artifacts. Serialize cold compilers for this exact request
-    # across processes, including ranks on the same shared cache mount.
-    locks = compiler.cache_dir / '.compile-locks'
-    locks.mkdir(parents=True, exist_ok=True)
-    key = _artifact_request_key(declaration, call)
-    with file_lock(locks / (key + '.lock')):
-      artifact = declaration.native._resolve_artifact(call)
-  else:
-    artifact = declaration.native._resolve_artifact(call)
-  library = ctypes.CDLL(os.fspath(artifact.artifact_path))
-  address = ctypes.cast(getattr(library, symbol), ctypes.c_void_p).value
-  return address, (artifact, library)
-
-
-
-def _prepare_byte_rows(layouts):
-  """Prepare one byte-row executable for the supplied input/output metadata."""
+def collect_byte_copy_dependency():
+  """Include a needed graph copy in the same frontier as model operators."""
   import torch
-  import vecops
+  from vecops import _precompile
   from vecops._arm_vector_state import get_vector_state
 
-  parallelism = int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads()))
-  compiled = _copy_kernel(parallelism, get_vector_state().env_token)
-  with vecops.collect_compile_requests() as collector:
-    for (shape, source_stride, target_stride) in layouts:
-      source = vecops.TensorMeta(shape, strides=source_stride, dtype='uint8')
-      target = vecops.TensorMeta(shape, strides=target_stride, dtype='uint8', access=vecops.TensorAccess.output)
-      compiled(source, target)
-  vecops.compile_batch(collector.requests, execution_parallelism=parallelism)
-  return compiled.explicit_torch_function()
+  collector = _precompile._active_collector
+  if (collector is None or not collector.discover_graph_artifacts or
+      'byte-copy-lane' in collector.graph_dependencies or torch.get_num_threads() != byte_copy_parallelism()):
+    return
+  compiled = byte_copy_kernel(get_vector_state().env_token)
+  _precompile.maybe_collect_call(compiled.operator.native, compiled.kernel_def._native(),
+      byte_copy_arguments(), compiled._core.specialization_values,
+      source=str(compiled.operator.source), record_graph=False)
+  collector.graph_dependencies.add('byte-copy-lane')
 
 
 def _owned(producer):
@@ -136,46 +65,34 @@ def _check_targets(target_program,groups,targets,consumer,input_offset,*,values,
   """
   from vecops.memory import native as m
   runtime,view=target_program.runtime,target_program.view
-  context=m.InvocationContext()
-  stamp=m.InvocationStamp();stamp.id='output-transfer-alias-validation'
-  stamp.binding_generation=target_program.binding.generation
-  context.stamp=stamp
-  environment=runtime.resolve_operands(view,target_program.binding,context)
-  descriptors={memory.symbol:memory for memory in environment.memories}
+  descriptors = describe_bound_slots(runtime, view, target_program.binding, 'output-transfer-alias-validation')
   target_ranges=[]
   for entry,target in zip(groups,targets):
     binding=target_program.program.bindings[entry['key']]
     if binding.slot not in descriptors:
       raise ValueError('output transfer destination requires an owned physical binding')
-    ranges=_physical_ranges(descriptors[binding.slot],binding.view_offset_bytes,target.numel(),
-        required_access=m.AccessMode.write)
-    if any(_intersects(ranges,previous) for previous in target_ranges):
-      raise ValueError('distinct cache sources require physically independent targets')
-    target_ranges.append(ranges)
-
-  def external(address,size,owner):
-    if not size:
-      return ()
-    pointer=m.VirtualAddress();pointer.address_space='host';pointer.value=address
-    memory=m.ExternalMemoryView('output-transfer-live-range',pointer,size,owner,read_only=True)
-    descriptor=runtime.import_memory(view,memory).describe('output-transfer-live-range')
-    return _physical_ranges(descriptor,0,size)
+    target_ranges.extend(physical_ranges(descriptors[binding.slot],binding.view_offset_bytes,target.numel(),
+        required_access=m.AccessMode.write))
 
   import torch
-  source_storages={tensor.untyped_storage()._cdata:tensor.untyped_storage()
-      for tensor in values if isinstance(tensor,torch.Tensor)}
-  live=[external(storage.data_ptr(),storage.nbytes(),storage) for storage in source_storages.values()]
-  for span in getattr(producer,'_bound_storage_spans',()):
-    if span is not None:
-      live.append(external(*span,producer))
-  redirected={input_offset+index for entry in groups for index in entry['indices']}
-  for index,span in enumerate(consumer._input_storage_spans):
-    if index not in redirected and span is not None:
-      live.append(external(*span,consumer))
-  for span in consumer._bound_storage_spans:
-    if span is not None:
-      live.append(external(*span,consumer))
-  if any(_intersects(target,source) for target in target_ranges for source in live):
+  source_storages = {tensor.untyped_storage()._cdata: tensor.untyped_storage()
+                     for tensor in values if isinstance(tensor, torch.Tensor)}
+  live = [(storage.data_ptr(), storage.nbytes(), storage) for storage in source_storages.values()]
+  live.extend((*span, producer) for span in getattr(producer, '_bound_storage_spans', ()) if span is not None)
+  redirected = {input_offset + index for entry in groups for index in entry['indices']}
+  live.extend((*span, consumer) for index, span in enumerate(consumer._input_storage_spans)
+              if index not in redirected and span is not None)
+  live.extend((*span, consumer) for span in consumer._bound_storage_spans if span is not None)
+  live = [entry for entry in live if entry[1]]
+  descriptors = describe_host_ranges(runtime, view, live)
+  if any(descriptor is None for descriptor in descriptors):
+    raise ValueError('output transfer requires complete physical alias receipts')
+  live_ranges = (span for descriptor, (_, size, _) in zip(descriptors, live, strict=True)
+                 for span in physical_ranges(descriptor, 0, size))
+  conflict = copy_range_conflict(live_ranges, target_ranges)
+  if conflict == 'targets':
+    raise ValueError('distinct cache sources require physically independent targets')
+  if conflict == 'source':
     raise ValueError('output transfer target aliases a live source or consumer operand')
 
 
@@ -273,8 +190,7 @@ def prepare(producer,values,consumer,*,input_offset,target_program,target_bindin
     rows.append(dict(indices=entry['indices'],bytes=size,target_buffer=entry['key']))
   _check_targets(target_program,list(groups.values()),targets,consumer,input_offset,
       values=values,producer=producer)
-  operation = _prepare_byte_rows((tuple(source.shape), source.stride(), target.stride())
-                                 for source, target in zip(sources, targets))
+  operation = prepare_byte_rows()
   def copy(sources,targets):
     for source,target in zip(sources,targets):
       operation(source,target)

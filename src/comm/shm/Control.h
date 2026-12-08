@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "vecops/comm/details/PhaseTrace.h"
 
 #include "Mapping.h"
 #include "vecops/comm/Communication.h"
@@ -77,10 +78,12 @@ struct ControlWait {
     return false;
   }
   void epoch(const uint64_t* token,uint64_t expected) {
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::wait, "shm.epoch");
     if(!barriers::detail::receive(token,expected,{this,check,true}))
       throw std::runtime_error(failure);
   }
   void rendezvous(const RankRendezvous& group,size_t phase) {
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::wait, "shm.rendezvous");
     if(!group.phases[phase].lane.wait({this,check,true}))
       throw std::runtime_error(failure?failure:"vecops communication barrier epoch overflow");
   }

@@ -14,63 +14,18 @@ from ._mpi_session import initialize_mpi
 from ._p2p_replay import compile_recv, compile_recv_into, compile_send
 
 
-def _payload_runtime():
-  """Select an opaque runtime pool using public CPU access costs."""
-  import os
+def _payload_runtime(placement=None):
+  """Select a payload pool through the shared host placement policy."""
   from vecops import memory
-  runtime=memory.current_runtime() or memory.default_runtime()
-  native=runtime.native
-  view=runtime.view()
-  module=memory.native
-  def value(name,**fields):
-    result=getattr(module,name)()
-    for key,item in fields.items():setattr(result,key,item)
-    return result
-  requested=os.environ.get('VECOPS_COMM_POOL','').strip()
-  pools=[pool for pool in view.graph.pools if pool.id in view.allocatable_pools
-         and (not requested or pool.id==requested)]
-  if not pools:
-    raise ValueError('VECOPS_COMM_POOL does not name an allocatable runtime pool' if requested
-                     else 'communication requires an allocatable runtime pool')
-  consumers=[agent.id for agent in view.graph.agents if agent.id in view.executable_agents
-             and 'host_load_store' in agent.capabilities]
-  if not consumers:raise ValueError('CPU communication requires an executable host_load_store agent')
-  bindings=native.describe_bindings()
-  cpu_nodes={binding.labels['os_numa'] for binding in bindings
-             if binding.backend=='linux_cpu' and binding.object in consumers and 'os_numa' in binding.labels}
-  pool_nodes={binding.object:binding.labels['os_numa'] for binding in bindings
-              if binding.backend=='linux_numa' and 'os_numa' in binding.labels}
-  context=value('CostContext',view_epoch=view.epoch,execution_slots=view.execution_slots,active=[],
-                include_preparation=False)
-  choices=[]
-  for index,pool in enumerate(pools):
-    capability=native.mapping_capabilities(view,[pool.id])
-    if not (capability.shareable and capability.remappable and capability.partial_backing_map):continue
-    page=capability.page_bytes
-    placement=value('PlacementPlan',address_space=pool.address_space,stripe_bytes=page,weights={pool.id:1})
-    resolved=native.resolve_placement(view,placement,page,module.BackingMode.shareable_remappable,
-                                    [module.AccessMode.read,module.AccessMode.write])
-    endpoint=value('TransferEndpoint',address_space=resolved.address_space,segments=resolved.segments)
-    unknown=False;cost=0.0
-    for consumer in consumers:
-      for access in (module.AccessMode.read,module.AccessMode.write):
-        try:
-          estimate=native.costs.estimate_access(view,value('AccessQuery',agent=consumer,memory=endpoint,
-              access=access,payload_bytes=page),context)
-        except RuntimeError:
-          # The allocation/mapping backend has already certified this pool;
-          # an absent reference path is an unknown cost, not zero bandwidth.
-          unknown=True
-        else:
-          unknown|=estimate.quality==module.CostQuality.incomplete or bool(estimate.missing_facts)
-          cost+=estimate.total_us
-    # Discovery can expose equally uncalibrated pools on every NUMA node.
-    # Prefer the rank's CPU locality when the access-cost evidence is equal.
-    choices.append(((unknown,cost,pool_nodes.get(pool.id) not in cpu_nodes,index),pool.id,page))
-  if not choices:raise ValueError('no runtime pool supports shared communication page aliases')
-  _,pool,page=min(choices)
-  return runtime,pool,page
-
+  from vecops.memory._placement import single_pool_candidates
+  runtime = memory.current_runtime() or memory.default_runtime()
+  choices = single_pool_candidates(runtime, placement, mode=memory.native.BackingMode.shareable_remappable)
+  if not choices:
+    raise ValueError('no runtime pool supports shared communication page aliases')
+  pool, page, space = choices[0]
+  fallback = [name for name, quantum, address_space in choices[1:]
+              if page % quantum == 0 and space == address_space]
+  return runtime, pool, page, fallback
 
 
 def register_backend():
@@ -92,7 +47,7 @@ def _create(dist_options, pg_options=None):
   if not isinstance(options, Options):
     raise TypeError('vecops backend expects vecops.distributed.Options')
   platform = Policy.load(options.config)
-  runtime,payload_pool,payload_page=_payload_runtime()
+  runtime,payload_pool,payload_page,payload_fallbacks=_payload_runtime(options.payload_placement)
   rank, size = dist_options.group_rank, dist_options.group_size
   store = dist_options.store
   extension = load()
@@ -100,6 +55,16 @@ def _create(dist_options, pg_options=None):
   if pool_threads < 1:
     raise ValueError('vecops communication threads must be positive')
   threads=pool_threads
+  # Use the same executor as resident kernels. Capture placement from its
+  # worker masks before exchanging route facts. Unstable external teams do
+  # not certify a compute socket for borrowed snapshots.
+  if os.environ.get("VECOPS_THREAD_POOL", "native").strip().lower() == "torch-resident":
+    from vecops._torch_pool import address
+    pool_address = int(address().value)
+    compute_cpus = []
+  else:
+    pool_address = int(_C.native_thread_pool_address(pool_threads))
+    compute_cpus = extension._native_team_affinity(pool_address, pool_threads)
   policy = platform.communication
   from .tuning import context, load_profile, runtime_signature
   from .compiler import rank_facts, CommunicationCompiler
@@ -118,6 +83,7 @@ def _create(dist_options, pg_options=None):
            'threads':threads, 'runtime':runtime_signature(),
            'communication_cpu':comm_cpu,
            'payload_pool':payload_pool,'payload_page':payload_page,
+           'accessible_payload_pools':list(runtime.view().accessible_pools),
            'capacity_authority':runtime.native.capacity_authority(),
            'calibration':bool(policy.get('calibration')),
            'shared_page_profile':shared_digest,'shared_page_error':shared_error,
@@ -125,12 +91,15 @@ def _create(dist_options, pg_options=None):
            'shared_page_measure':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE'),
            'shared_page_measure_kinds':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_KINDS'),
            'shared_page_filter':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_CASES')}
+  local['resources']['compute_cpus'] = compute_cpus
   local['transfer'] = local_transfer_facts(comm_cpu, local['resources'])
   members, local_exchange, remote = collect_group_members(dist_options, local)
   if any(not member['host'] for member in members):
     raise ValueError('VecOps host identity is required for every participant')
   local_indices = [i for i, member in enumerate(members) if member['host'] == local['host']]
   local_members = [members[i] for i in local_indices]
+  payload_fallbacks = [pool for pool in payload_fallbacks
+      if all(pool in member['accessible_payload_pools'] for member in local_members)]
   host_count = len({member['host'] for member in members})
   if len(local_members)>1 and (any(x['capacity_authority'] is None for x in local_members)
                  or len({x['capacity_authority'] for x in local_members})!=1):
@@ -167,15 +136,6 @@ def _create(dist_options, pg_options=None):
     raise ValueError('vecops communication timeout must be positive')
   levels=[list(level) for level in compiler.topology.partitions]
   modes=[0]*len(levels)
-  # Use the identical process-local provider as source kernels when opting
-  # into Torch resident teams; pointer identity is part of island composition.
-  if os.environ.get("VECOPS_THREAD_POOL", "native").strip().lower() == "torch-resident":
-    from vecops._torch_pool import address
-    pool_address = int(address().value)
-  else:
-    # The native provider fixes its capacity at the first call.
-    # A smaller communication team must not shrink the process compute pool.
-    pool_address = int(_C.native_thread_pool_address(pool_threads))
   sdma_min_bytes = policy.get('sdma_min_bytes')
   sdma_configured = sdma_min_bytes != 0 and any(
       binding.backend == 'linux_sdma' and binding.object in runtime.view().executable_agents
@@ -198,7 +158,7 @@ def _create(dist_options, pg_options=None):
       remote_transport=remote, minimum_gain=policy.get('minimum_gain', .05),
       minimum_domain_traffic_bytes=(1 << 64)-1 if policy.get('algorithm') == 'flat' else
           policy.get('relay_threshold_bytes', 1 << 20),
-      small_copy=small_copy)
+      small_copy=small_copy, payload_fallback_pools=payload_fallbacks)
   backend.payload_page=payload_page
   if host_count == 1:
     from ._routing import install, for_backend
@@ -306,13 +266,13 @@ class _PointToPointRequest:
 
 
 def send(tensor, dst, *, tag=0, group=None, async_op=False):
-  """Submit a contiguous typed sequence of elements to a group-relative peer."""
+  """Snapshot a CPU tensor in logical element order and submit it to a group-relative peer."""
   work = _PointToPointRequest(backend(group).point_to_point([tensor], dst, tag, True), tensor)
   return work if async_op else work.wait()
 
 
 def recv(tensor, src, *, tag=0, group=None, async_op=False):
-  """Receive into a contiguous CPU tensor with the wire dtype and byte count.
+  """Receive into a disjoint CPU tensor view with the wire dtype and byte count.
 
   A dynamic cross-host dtype or size mismatch is reported at wait without
   modifying the destination. Rejection drains at most 64 MiB. The MPI group
@@ -355,7 +315,7 @@ def native_operators(group=None):
 
 
 def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits=(), root=0,
-           group=None, async_op=False, copy_levels=None, publish_source=False):
+           group=None, async_op=False, copy_levels=None, publish_source=False, gather_receivers=()):
   """Capture a prebound native plan and, when eligible, a separate publication.
 
   Used by a graph adapter only. Preparing the handle allocates layout state but
@@ -364,19 +324,23 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
   A source publication can precede peer readiness on host CPU AllGather.
   """
   import torch
+  gather_receivers = tuple(sorted(set(gather_receivers)))
+  if gather_receivers and kind not in {'all_gather', 'all_gather_into_tensor', 'all_gatherv'}:
+    raise ValueError('gather receivers require a Gather operation')
   if publish_source and (not async_op or kind != 'all_gather'):
     raise ValueError('source publication requires asynchronous list AllGather')
   if copy_levels is not None:
-    if kind != 'all_gather' or root or output_splits or input_splits:
+    if kind != 'all_gather' or root or output_splits or input_splits or gather_receivers:
       raise ValueError('per-operation replica hints currently require list AllGather')
     handle = backend(group).prepare_routed(kind, list(outputs), list(inputs), list(copy_levels))
   else:
     handle = backend(group).prepare(kind, list(outputs), list(inputs),
-        list(output_splits or ()), list(input_splits or ()), root)
+        list(output_splits or ()), list(input_splits or ()), root, list(gather_receivers))
   from ._template import remember
   remember('vecops_comm::run', handle, group, kind=kind,
       options=dict(output_splits=list(output_splits or ()), input_splits=list(input_splits or ()),
-                   root=root, copy_levels=None if copy_levels is None else list(copy_levels)))
+                   root=root, copy_levels=None if copy_levels is None else list(copy_levels),
+                   gather_receivers=list(gather_receivers)))
   from vecops.graph.capture import current_capture
   capture = current_capture()
   if capture is not None:
@@ -386,6 +350,9 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
   ticket = None
   if (async_op and capture is not None and tape is not None
       and kind in {'all_to_all', 'all_to_all_single', 'all_gather', 'all_gather_into_tensor', 'all_gatherv', 'scatter'}):
+    from vecops.graph._output_transfer import collect_byte_copy_dependency
+
+    collect_byte_copy_dependency()
     ticket = torch.ops.vecops_comm.start_publication.default(list(outputs), list(inputs), handle)
   class Work:
     def __init__(self):
@@ -411,11 +378,16 @@ def all_gatherv_into_tensor(output, input, counts, *, group=None, async_op=False
 
 
 def all_gatherv_to(output, input, counts, receivers, *, group=None, async_op=False):
-  """Gather all group shards only on the specified group-relative ranks."""
+  """Gather shards on group-relative receivers into a joined tensor or a list.
+
+  Nonreceivers pass ``None`` and may still contribute an input shard.
+  A strided joined tensor is one-dimensional. Each tensor in a list can
+  describe its shard with an independent shape and strides.
+  """
   receivers = tuple(sorted(set(receivers)))
   if not receivers:
     raise ValueError('directed gather requires at least one receiver')
-  work = backend(group).gatherv_to(output, input, list(counts), list(receivers))
+  work = backend(group).gatherv_to([] if output is None else output, input, list(counts), list(receivers))
   if async_op:
     return work
   work.wait()

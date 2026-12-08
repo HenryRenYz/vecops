@@ -9,6 +9,7 @@
 #include "vecops/comm/TransferPlan.h"
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/details/SharedCapacityAuthority.h"
+#include "vecops/platform/Isolation.h"
 #include "comm/collective/CopyEngine.h"
 #include "comm/shm/Mapping.h"
 #include <filesystem>
@@ -19,14 +20,17 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstring>
 #include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <mutex>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
@@ -46,6 +50,26 @@ struct Bootstrap {
 };
 void check(bool result, unsigned line = __builtin_LINE()) {
   if (!result) throw std::runtime_error("standalone communication assertion at line " + std::to_string(line));
+}
+
+std::vector<std::string> exchange_value(Bootstrap& store,int rank,size_t phase,const std::string& value) {
+  check(phase<phases);
+  auto& record=store.values[rank][phase];
+  check(value.size()<=sizeof(record.value));
+  record.bytes=value.size();
+  std::memcpy(record.value,value.data(),value.size());
+  record.ready.store(1,std::memory_order_release);
+  std::vector<std::string> values;
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  for (int peer=0;peer<ranks;++peer) {
+    const auto& completed=store.values[peer][phase];
+    while (!completed.ready.load(std::memory_order_acquire)) {
+      if (std::chrono::steady_clock::now()>deadline) throw std::runtime_error("test bootstrap timeout");
+      std::this_thread::yield();
+    }
+    values.emplace_back(completed.value,completed.bytes);
+  }
+  return values;
 }
 
 // The test releases all lanes at each phase and drops a lane if its body throws.
@@ -229,29 +253,64 @@ void deferred_device_cancel(int cpu) {
   } state;
   struct FakeDevice final:mm::details::SdmaCopy {
     Script& script;
-    DmaSpan span{};
+    std::array<DmaSpan,8> spans{};
+    size_t count=0;
     explicit FakeDevice(Script& value):script(value){}
     int device()const noexcept override{return 0;}
     bool local_controller()const noexcept override{return true;}
     void submit(std::span<const DmaSpan> batch,std::chrono::steady_clock::time_point)noexcept override {
-      if(batch.size()!=1)std::terminate();
-      span=batch.front();
+      if(batch.size()>spans.size())std::terminate();
+      count=batch.size();
+      std::copy(batch.begin(),batch.end(),spans.begin());
       script.submitted.store(true,std::memory_order_release);
     }
     std::optional<DmaResult> query()noexcept override {
       if(!script.confirmed.load(std::memory_order_acquire))return {};
       if(script.result==DmaResult::completed)
-        std::memcpy(span.destination,span.source,span.bytes);
+        for(size_t i=0;i<count;++i)std::memcpy(spans[i].destination,spans[i].source,spans[i].bytes);
       return script.result;
     }
   };
-  auto progress=std::make_shared<ProgressExecutor>(ProgressExecutor::Options{cpu,1,0});
+  if(cpu<0) {
+    const auto page=static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* mapping=static_cast<char*>(mmap(nullptr,2*page,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_ANONYMOUS,-1,0));
+    check(mapping!=MAP_FAILED);
+    const shm::Header header{mapping,vecops::platform::isolation().inter_numa};
+    auto* destination=mapping+page;
+    const auto child=fork();
+    check(child>=0);
+    if(!child) {
+      const rlimit no_core{0,0};
+      (void)setrlimit(RLIMIT_CORE,&no_core);
+      auto drive=std::make_shared<ProgressExecutor>(ProgressExecutor::Options{-1,1,0});
+      collective::CopyEngine unsafe;
+      state.result=DmaResult::unsafe;
+      state.confirmed.store(true,std::memory_order_release);
+      unsafe.dma=collective::SdmaProgress::bind(std::make_unique<FakeDevice>(state),drive);
+      std::array<char,64> source;
+      source.fill(23);
+      unsafe.dma_regions.push_back({destination,source.data(),source.size(),{},{}});
+      unsafe.start_dma(std::chrono::steady_clock::now()+std::chrono::seconds(2));
+      Statistics unsafe_stats;
+      (void)unsafe.finish_dma(unsafe_stats,header);
+      _exit(2);
+    }
+    int status=0;
+    check(waitpid(child,&status,0)==child && WIFSIGNALED(status) && WTERMSIG(status)==SIGABRT);
+    check(shm::load(&header.termination().aborted)==1 && !shm::load(&header.epochs().done));
+    check(std::all_of(destination,destination+64,[](auto value){return value==0;}));
+    munmap(mapping,2*page);
+  }
+  auto progress=std::make_shared<ProgressExecutor>(ProgressExecutor::Options{cpu,8,0});
   collective::CopyEngine engine;
   engine.sdma_min_bytes=1;
   engine.dma_devices={0,1};
   Options policy;
   const auto line=static_cast<int64_t>(vecops::platform::isolation().line_bytes);
-  collective::CopyShape strided(Layout{{2,line},{2*line,1},1},policy);
+  const Layout strided_layout{{2,line},{2*line,1},1};
+  const collective::CopyShape strided(strided_layout,policy,2);
+  const collective::CopyShape over_budget(strided_layout,policy,1);
+  check(!engine.qualifies_dma_shape(over_budget,1,policy,0,8));
   check(!engine.qualifies_dma_shape(strided,0,policy,0,8));
   check(!engine.qualifies_dma_shape(strided,1,policy,0,1));
   check(engine.qualifies_dma_shape(strided,1,policy,0,2));
@@ -292,7 +351,7 @@ void deferred_device_cancel(int cpu) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     release();
   });
-  engine.finish_dma(stats,{},collective::CopyEngine::DmaCompletion::deferred);
+  check(!engine.finish_dma(stats,{},collective::CopyEngine::DmaCompletion::deferred));
   check(output==source && stats.sdma_bytes==source.size() && stats.sdma_batches==1 &&
         stats.sdma_deferred_bytes==source.size() && stats.sdma_deferred_batches==1);
 
@@ -310,45 +369,108 @@ void deferred_device_cancel(int cpu) {
   check(tasks==dense.cpu_tasks && jobs[0].tasks==tasks && jobs[1].tasks==0);
   check(engine.dma_regions.size()==1 && engine.dma_regions.front().destination==dma_out.data());
   engine.start_dma(std::chrono::steady_clock::now()+std::chrono::seconds(2));
-  collective::Batch cpu_batch{&jobs,tasks,engine.backend};
+  collective::Batch cpu_batch{jobs,tasks,engine.backend};
   collective::Batch::work(&cpu_batch,0,1);
   release();
-  engine.finish_dma(stats,{});
+  check(!engine.finish_dma(stats,{}));
   check(cpu_out==payload && dma_out==payload);
-}
-void worker(int rank,Bootstrap* store,const std::string& directory) {
-  size_t phase=0;
-  std::array<shm::PayloadWire,ranks>* transfer_wires=nullptr;
-  Exchange exchange=[&](const std::string& value) {
-    check(phase<phases);
-    auto& record=store->values[rank][phase];
-    check(value.size()<=sizeof(record.value));
-    record.bytes=value.size();
-    std::memcpy(record.value,value.data(),value.size());
-    record.ready.store(1,std::memory_order_release);
-    std::vector<std::string> values;
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-    for(int peer=0;peer<ranks;++peer) {
-      while(!store->values[peer][phase].ready.load(std::memory_order_acquire)) {
-        if(std::chrono::steady_clock::now()>deadline)throw std::runtime_error("test bootstrap timeout");
-        std::this_thread::yield();
-      }
-      const auto& completed=store->values[peer][phase];
-      values.emplace_back(completed.value,completed.bytes);
-    }
-    if (transfer_wires && value.size()==sizeof(shm::PayloadWire)) {
-      for (int peer=0;peer<ranks;++peer) {
-        check(values[peer].size()==sizeof(shm::PayloadWire));
-        shm::PayloadWire wire;
-        std::memcpy(&wire,values[peer].data(),sizeof(wire));
-        (*transfer_wires)[peer]=wire;
-      }
-      transfer_wires=nullptr;
-    }
-    ++phase;return values;
+
+  struct CopyCalls {
+    size_t dense_bytes=0,strided_bytes=0,joins=0;
+    bool strided_before_receipt=false;
+    const std::atomic<bool>* confirmed=nullptr;
   };
-  Options options;options.early_snapshot=std::getenv("VECOPS_TEST_EARLY_SNAPSHOT")!=nullptr;options.timeout_ms=5000;options.relay_threshold=0;
-  const auto page=static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  static thread_local CopyCalls* observed=nullptr;
+  auto spy=detail::copy_backend();
+  spy.bytes=[](void* destination,const void* source,size_t bytes) noexcept {
+    observed->dense_bytes+=bytes;
+    detail::copy_backend().bytes(destination,source,bytes);
+  };
+  spy.layout=[](const VecopsByteLayoutCopyV1& copy) noexcept {
+    observed->strided_before_receipt|=!observed->confirmed->load(std::memory_order_acquire);
+    observed->strided_bytes+=(copy.end-copy.begin)*copy.element_bytes;
+    detail::copy_backend().layout(copy);
+  };
+  const auto run_batch=[&](DmaResult result,bool resident) {
+    constexpr uint32_t lanes=4;
+    const auto width=static_cast<size_t>(line);
+    alignas(4096) std::array<char,4096> input,plain,rebuilt;
+    check(2*lanes*width<=rebuilt.size());
+    for(size_t i=0;i<input.size();++i)input[i]=static_cast<char>(i%97);
+    plain.fill(99);
+    rebuilt.fill(99);
+    policy.chunk_bytes=width;
+    policy.sdma_min_strided_run_bytes=width;
+    const collective::CopyShape compact(Layout{{lanes*line},{1},1},policy);
+    const collective::CopyShape strided(Layout{{lanes,line},{2*line,1},1},policy,lanes);
+    std::vector<collective::Job> jobs{
+      {&compact,input.data(),plain.data(),false,0,1,LocalTransferMethod::cpu_copy},
+      {&strided,input.data(),rebuilt.data(),false,0,1,LocalTransferMethod::sdma},
+    };
+    reset();
+    state.result=result;
+    engine.backend=&spy;
+    std::array<CopyCalls,lanes> calls;
+    for(auto& lane:calls)lane.confirmed=&state.confirmed;
+    std::jthread confirm([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      release();
+    });
+    Statistics counts;
+    const auto stop=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    if(resident) {
+      const auto tasks=engine.prepare_batch(jobs,policy,counts,4096);
+      check(tasks==lanes && jobs[1].tasks==0 && engine.dma_regions.size()==1);
+      TestBarrier sync(lanes);
+      const auto run_lane=[&](uint32_t lane) {
+        observed=&calls[lane];
+        engine.batch_on_team({jobs,tasks,&spy,width},lane,lanes,counts,stop,{},[&] {
+          ++observed->joins;
+          sync.arrive_and_wait();
+        });
+        observed=nullptr;
+      };
+      std::vector<std::jthread> team;
+      for(uint32_t lane=1;lane<lanes;++lane)team.emplace_back(run_lane,lane);
+      // The resident caller is lane zero and owns caller-driven progress.
+      run_lane(0);
+    } else {
+      VecopsThreadPoolV1 executor{};
+      executor.context=calls.data();
+      executor.parallel_for=[](void* context,uint32_t workers,void* work,VecopsParallelTaskFn fn,VecopsError*) {
+        auto* lane_calls=static_cast<CopyCalls*>(context);
+        std::vector<std::jthread> team;
+        for(uint32_t lane=0;lane<workers;++lane)team.emplace_back([&,lane] {
+          observed=&lane_calls[lane];
+          fn(work,lane,workers);
+        });
+        return 0;
+      };
+      engine.batch(jobs,lanes,policy,counts,4096,&executor,stop,{});
+    }
+    confirm.join();
+    const auto failed=result==DmaResult::unavailable;
+    check(counts.sdma_fallbacks==failed && counts.sdma_batches==!failed);
+    check(counts.copy_bytes==2*lanes*width);
+    for(size_t lane=0;lane<lanes;++lane) {
+      check(calls[lane].dense_bytes==width && calls[lane].strided_bytes==(failed?width:0));
+      check(!calls[lane].strided_before_receipt);
+      check(calls[lane].joins==(resident?1+failed:0));
+      check(std::equal(input.data()+lane*width,input.data()+(lane+1)*width,rebuilt.data()+2*lane*width));
+      check(std::all_of(rebuilt.data()+(2*lane+1)*width,rebuilt.data()+(2*lane+2)*width,
+                        [](auto value){return value==99;}));
+    }
+    check(std::equal(input.data(),input.data()+lanes*width,plain.data()));
+  };
+  run_batch(DmaResult::unavailable,false);
+  run_batch(DmaResult::unavailable,true);
+  run_batch(DmaResult::completed,true);
+}
+Options test_options(int rank,size_t page,const std::string& directory,bool with_fallback=false) {
+  Options options;
+  options.early_snapshot=std::getenv("VECOPS_TEST_EARLY_SNAPSHOT")!=nullptr;
+  options.timeout_ms=5000;
+  options.relay_threshold=0;
   mm::LinuxDiscovery discovery;
   discovery.graph.agents={{"cpu",{"host_load_store"},"host"}};
   discovery.graph.capacity_groups={{"physical",64ULL<<20}};
@@ -358,13 +480,359 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   discovery.scope={{"cpu"},{"opaque-payload"},{"opaque-payload"},{{"cpu",1}}};
   std::vector<unsigned> nodes;
   const auto* requested_node=std::getenv("VECOPS_TEST_MEMORY_NODE");
-  if(requested_node)nodes.push_back(std::stoul(requested_node));
+  if (requested_node) nodes.push_back(std::stoul(requested_node));
   discovery.pool_bindings={{"opaque-payload",nodes,"host"}};
   discovery.pool_available_bytes={{"opaque-payload",64ULL<<20}};
+  if(with_fallback) {
+    constexpr auto fallback="alternate-payload";
+    discovery.graph.pools.front().capacity_bytes=page*16;
+    discovery.graph.pools.push_back({fallback,64ULL<<20,"host",page,{page},{},{},"physical"});
+    auto access=discovery.graph.access.front();
+    access.id="alternate-direct";
+    access.pool=fallback;
+    discovery.graph.access.push_back(std::move(access));
+    discovery.scope.allocatable_pools.push_back(fallback);
+    discovery.scope.accessible_pools.push_back(fallback);
+    discovery.pool_bindings.push_back({fallback,nodes,"host"});
+    discovery.pool_available_bytes.emplace(fallback,64ULL<<20);
+    options.payload_fallback_pools={fallback};
+  }
   mm::LinuxRuntimeOptions memory_options;
-  memory_options.participant="rank-"+std::to_string(rank);memory_options.capacity_directory=directory;
+  memory_options.participant="rank-"+std::to_string(rank);
+  memory_options.capacity_directory=directory;
   options.memory_runtime=take(mm::make_linux_runtime(std::move(discovery),memory_options));
   options.payload_pool="opaque-payload";
+  return options;
+}
+
+void local_payload_pool_fallback(const Options& options,size_t page) {
+  shm::PayloadStore store(options.memory_runtime,options.payload_pool,options.payload_fallback_pools);
+  shm::PayloadWire wire;
+  auto primary=store.allocate(page,wire);
+  check(shm::wire_text(wire.pool,sizeof(wire.pool))==options.payload_pool);
+  try {
+    (void)store.allocate_bound(page*32,wire,options.payload_pool);
+    check(false);
+  } catch(const shm::MemoryFailure& failure) {check(failure.capacity_exhausted());}
+  auto spilled=store.allocate(page*32,wire);
+  const auto pool=options.payload_fallback_pools.front();
+  check(shm::wire_text(wire.pool,sizeof(wire.pool))==pool);
+  auto imported=store.import(wire);
+  check(imported->info().segments.front().pool==pool);
+}
+
+void with_local_ranks(const Options& options,const auto& work) {
+  auto bootstrap=std::make_unique<Bootstrap>();
+  std::array<std::exception_ptr,ranks> failures{};
+  std::vector<std::jthread> workers;
+  for (int rank=0;rank<ranks;++rank) workers.emplace_back([&,rank] {
+    try {
+      size_t phase=0;
+      Exchange exchange=[&,rank](const std::string& value) {
+        return exchange_value(*bootstrap,rank,phase++,value);
+      };
+      auto comm=Communicator::create(rank,ranks,options,exchange);
+      work(rank,*comm,exchange);
+      comm->close();
+    } catch (...) {failures[rank]=std::current_exception();}
+  });
+  for (auto& worker:workers) worker.join();
+  for (const auto& failure:failures) if (failure) std::rethrow_exception(failure);
+}
+
+void producer_physical_ranges(const Options& options,size_t page) {
+  auto& runtime=*options.memory_runtime;
+  const auto view=take(runtime.view(take(runtime.current_scope())));
+  const auto bytes=2*page;
+  const mm::BackingRequest request{"graph-producer-shared-root",runtime.participant(),options.payload_pool,
+      ranks*bytes,page,mm::BackingMode::shareable_remappable,{}};
+  auto allocation=take(runtime.allocate(view,request));
+  auto backing=take(allocation.export_backing());
+  const auto* root=static_cast<const std::byte*>(take(allocation.data()));
+  const std::vector<LocalTransfer> transfers{{0,1,0,bytes},{0,2,0,bytes},{1,0,0,bytes},{2,0,0,bytes}};
+  const std::vector<size_t> slots{0,1,2,3}, omitted_reader{0,2,3};
+  with_local_ranks(options,[&](int rank,Communicator& comm,const Exchange& exchange) {
+    auto schedule=comm.prepare_local_transfers(transfers);
+    mm::LinuxPageStore pages;
+    const std::array access{mm::AccessMode::read,mm::AccessMode::write};
+    struct Attempt { const std::vector<size_t>& slots; bool overlap; std::string_view error; };
+    for (const auto& attempt : {Attempt{omitted_reader,false,"omits a reader of its publication"},
+                                Attempt{slots,true,"writer ranges physically overlap"},
+                                Attempt{slots,false,{}}}) {
+      // All ranks can export their ranges because one process owns the
+      // backing. Each rank maps its writable alias at a separate VA.
+      const size_t offset=rank*bytes-(rank==1 && attempt.overlap ? page : 0);
+      auto reserved=take(pages.reserve(bytes,page));
+      auto mapping=take(pages.map(*reserved,backing,{offset,0,bytes},access));
+      auto* data=static_cast<uint8_t*>(take(mapping->data()));
+      check(static_cast<const void*>(data)!=static_cast<const void*>(root+offset));
+      std::shared_ptr<const LocalTransferSchedule::ProducerBindings> bindings;
+      try {
+        bindings=schedule->bind_producers(attempt.slots,{backing,offset},data,bytes);
+      } catch (const std::runtime_error& failure) {
+        if (attempt.error.empty()) throw;
+        check(std::string_view(failure.what()).find(attempt.error)!=std::string_view::npos);
+      }
+      check(static_cast<bool>(bindings)==attempt.error.empty());
+      if (!bindings) continue;
+
+      const auto generation=schedule->begin(bindings);
+      std::fill_n(data,bytes,static_cast<uint8_t>(rank+41));
+      for (const auto i:slots) if (transfers[i].source==rank)
+        check(schedule->publish(i,generation,data,nullptr)==LocalTransferSchedule::Step::ready);
+      exchange("adjacent-physical-producers-published");
+      for (const auto i:slots) if (transfers[i].destination==rank) {
+        const auto* source=static_cast<const uint8_t*>(schedule->borrow(i,generation));
+        check(source && std::all_of(source,source+bytes,[&](uint8_t value){return value==transfers[i].source+41;}));
+        schedule->acknowledge(i,generation);
+      }
+      exchange("adjacent-physical-producers-read");
+      check(schedule->retire(generation));
+    }
+    schedule->close();
+  });
+}
+
+void local_publication_receipts(const Options& options) {
+  using Step=LocalTransferSchedule::Step;
+  constexpr size_t bytes=96, independent=0, first_reader=1, last_reader=2, third=3;
+  const std::vector<LocalTransfer> transfers{{0,1,0,bytes},{0,1,1,bytes},{0,2,1,bytes},{0,2,2,bytes}};
+  with_local_ranks(options,[&](int rank,Communicator& comm,const Exchange& exchange) {
+    auto schedule=comm.prepare_local_transfers(transfers);
+    const auto unpublished=schedule->begin();
+    if (rank==0) {
+      auto* output=schedule->receive_target(first_reader,unpublished);
+      check(output && output==schedule->receive_target(last_reader,unpublished));
+      check(schedule->receive_target(third,unpublished));
+    }
+    try {
+      schedule->close();
+      check(false);
+    } catch (const std::runtime_error& failure) {
+      check(std::string_view(failure.what()).find("active host-local transfer")!=std::string_view::npos);
+    }
+    check(schedule->cancel_unpublished(unpublished));
+    const auto first=schedule->begin();
+    auto second=schedule->begin();
+    check(first==unpublished && second==first+1);
+    LocalTransferSchedule::CopyWave wave;
+    std::array<uint8_t,bytes> buffer;
+    const auto produce=[&](size_t slot,uint64_t generation,uint8_t value) {
+      auto* output=static_cast<uint8_t*>(schedule->receive_target(slot,generation));
+      check(output);
+      std::fill_n(output,bytes,value);
+      check(schedule->publish(slot,generation,output,nullptr)==Step::ready);
+    };
+    const auto read=[&](size_t slot,uint64_t generation,uint8_t value) {
+      const auto* data=static_cast<const uint8_t*>(schedule->borrow(slot,generation));
+      check(data && std::all_of(data,data+bytes,[&](uint8_t byte){return byte==value;}));
+    };
+    if (rank==0) {
+      produce(first_reader,first,19);
+      produce(third,first,23);
+      buffer.fill(29);
+      check(schedule->publish(independent,first,buffer.data(),&wave)==Step::compute);
+      schedule->copy(wave);
+    }
+    exchange("first-wave-uncommitted");
+    if (rank==1) check(!schedule->borrow(independent,first));
+    exchange("first-wave-checked");
+    if (rank==0) schedule->commit(wave);
+    exchange("first-wave-visible");
+    if (rank==1) {
+      read(independent,first,29);
+      read(first_reader,first,19);
+      schedule->acknowledge(independent,first);
+      const auto before=comm.statistics();
+      schedule->acknowledge(first_reader,first,true);
+      schedule->acknowledge(first_reader,first,true);
+      const auto after=comm.statistics();
+      check(after.copy_bytes-before.copy_bytes==bytes && after.range_cpu_jobs-before.range_cpu_jobs==1);
+      try {
+        schedule->receive(first_reader,first,buffer.data(),LocalTransferMethod::cpu_copy,nullptr);
+        check(false);
+      } catch (const std::logic_error&) {}
+    } else if (rank==2) {
+      read(last_reader,first,19);
+      read(third,first,23);
+      schedule->acknowledge(third,first);
+    }
+    exchange("first-wave-one-pending-reader");
+    if (rank==0) {
+      check(!schedule->retire(first));
+      check(!schedule->receive_target(first_reader,second));
+      check(schedule->receive_target(independent,second));
+      check(!schedule->cancel_unpublished(first));
+    }
+    exchange("first-wave-pending-reader-checked");
+    check(schedule->cancel_unpublished(second));
+    second=schedule->begin();
+    check(second==first+1);
+    if (rank==2) schedule->acknowledge(last_reader,first);
+    exchange("first-wave-peer-acks-complete");
+    if (rank==0) {
+      check(!schedule->receive_target(last_reader,second));
+      check(schedule->materialize(last_reader,first,buffer.data(),wave));
+      schedule->copy(wave);
+      schedule->commit(wave);
+      check(std::ranges::all_of(buffer,[](auto value){return value==19;}));
+      produce(independent,second,31);
+      check(schedule->retire(first));
+      produce(first_reader,second,37);
+      produce(third,second,41);
+    }
+    exchange("second-wave-visible");
+    if (rank!=0) {
+      const auto shared=rank==1 ? first_reader : last_reader;
+      const auto separate=rank==1 ? independent : third;
+      try {
+        schedule->acknowledge(shared,first);
+        check(false);
+      } catch (const std::invalid_argument&) {}
+      check(schedule->retire(first));
+      read(shared,second,37);
+      read(separate,second,rank==1 ? 31 : 41);
+      schedule->acknowledge(shared,second);
+      schedule->acknowledge(separate,second);
+    }
+    exchange("second-wave-acked");
+    check(schedule->retire(second));
+    const auto next=schedule->begin();
+    if (rank==0) {
+      check(schedule->receive_target(independent,next));
+      check(schedule->receive_target(first_reader,next));
+      check(schedule->receive_target(third,next));
+    }
+    check(schedule->cancel_unpublished(next));
+    schedule->close();
+  });
+}
+
+void receiver_owned_publications(int rank,const std::shared_ptr<LocalTransferSchedule>& lease,const Exchange& exchange,
+                                 const std::array<shm::PayloadWire,ranks>& roots,size_t page) {
+  using Step=LocalTransferSchedule::Step;
+  constexpr size_t bytes=96,fanout=0,owner_reader=1,source_owned=2,other_writer=3;
+  auto& schedule=*lease;
+  const auto verify_mapping=[&](const void* data,int owner,size_t offset,bool write) {
+    check(data);
+    const auto& root=roots[owner];
+    const mm::ExternalMemoryView view{"publication-test",
+        {shm::wire_text(root.address_space,sizeof(root.address_space)),reinterpret_cast<uintptr_t>(data)},
+        bytes,{},lease,false,{}};
+    const auto description=take(mm::LinuxPageStore::describe_external(view,"publication-test",0));
+    check(description.spans.size()==1);
+    const auto& span=description.spans.front();
+    check(span.physical_identity==shm::wire_text(root.identity,sizeof(root.identity)) &&
+          span.physical_offset_bytes==root.offset+offset && span.size_bytes==bytes);
+    check(std::ranges::find(span.access,mm::AccessMode::read)!=span.access.end());
+    check((std::ranges::find(span.access,mm::AccessMode::write)!=span.access.end())==write);
+  };
+  const auto cancelled=schedule.begin();
+  if (rank==0) {
+    auto* target=schedule.receive_target(fanout,cancelled);
+    check(target && schedule.receive_target(owner_reader,cancelled)==target);
+  }
+  if (rank==1) check(schedule.receive_target(other_writer,cancelled));
+  if (rank==2) {
+    try {schedule.receive_target(owner_reader,cancelled);check(false);}
+    catch (const std::invalid_argument&) {}
+  }
+  check(schedule.cancel_unpublished(cancelled));
+  const auto first=schedule.begin();
+  const auto second=schedule.begin();
+  check(first==cancelled);
+
+  const auto writer_edge=rank==0 ? fanout : other_writer;
+  LocalTransferSchedule::CopyWave wave;
+  std::array<uint8_t,bytes> source,legacy,local;
+  if (rank<2) {
+    auto* target=schedule.receive_target(writer_edge,first);
+    verify_mapping(target,2,rank*page,true);
+    source.fill(static_cast<uint8_t>(rank+61));
+    check(schedule.publish(writer_edge,first,source.data(),&wave)==Step::compute);
+    if (rank==0) {
+      const mm::ExternalMemoryView inaccessible{"unbound-writer-region",
+          {shm::wire_text(roots[2].address_space,sizeof(roots[2].address_space)),
+              reinterpret_cast<uintptr_t>(target)+page},bytes,{},lease,false,{}};
+      check(!mm::LinuxPageStore::describe_external(inaccessible,"unbound-writer-region",0));
+      verify_mapping(schedule.receive_target(source_owned,first,false),0,page,true);
+      legacy.fill(63);
+      check(schedule.publish(source_owned,first,legacy.data(),&wave)==Step::compute);
+    }
+    schedule.copy(wave);
+  }
+  exchange("receiver-owned-data-written-before-ready");
+  if (rank==1) check(!schedule.borrow(fanout,first));
+  if (rank==2) {
+    check(!schedule.borrow(owner_reader,first));
+    check(!schedule.borrow(other_writer,first));
+    check(!schedule.borrow(source_owned,first));
+  }
+  exchange("receiver-owned-read-before-ready-rejected");
+  if (rank<2) schedule.commit(wave);
+  exchange("receiver-owned-ready");
+
+  const auto read=[&](size_t slot,uint64_t generation,int owner,size_t offset,uint8_t expected) {
+    const auto* data=static_cast<const uint8_t*>(schedule.borrow(slot,generation));
+    verify_mapping(data,owner,offset,false);
+    check(std::all_of(data,data+bytes,[&](auto byte){return byte==expected;}));
+  };
+  if (rank==1) {
+    read(fanout,first,2,0,61);
+    schedule.acknowledge(fanout,first);
+  } else if (rank==2) {
+    read(owner_reader,first,2,0,61);
+    read(other_writer,first,2,page,62);
+    read(source_owned,first,0,page,63);
+  }
+  exchange("backing-owner-reader-still-live");
+  if (rank<2) {
+    check(!schedule.receive_target(writer_edge,second));
+    check(!schedule.retire(first));
+  }
+  exchange("receiver-owned-writer-blocked-by-reader");
+  if (rank==2) for (const auto slot:{owner_reader,other_writer,source_owned}) schedule.acknowledge(slot,first);
+  exchange("receiver-owned-readers-acked");
+  if (rank<2) {
+    check(!schedule.receive_target(writer_edge,second));
+    check(schedule.materialize(writer_edge,first,local.data(),wave));
+    schedule.copy(wave);
+    schedule.commit(wave);
+    check(source==local);
+    if (rank==0) {
+      try {schedule.materialize(source_owned,first,local.data(),wave);check(false);}
+      catch (const std::invalid_argument&) {}
+    }
+  }
+  check(schedule.retire(first));
+  if (rank<2) check(schedule.receive_target(writer_edge,second));
+  check(schedule.cancel_unpublished(second));
+}
+
+void worker(int rank,Bootstrap* store,const std::string& directory) {
+  size_t phase=0;
+  std::array<shm::PayloadWire,ranks>* transfer_wires=nullptr;
+  bool corrupt_receiver_descriptor=false;
+  Exchange exchange=[&](const std::string& value) {
+    auto values=exchange_value(*store,rank,phase++,value);
+    if (transfer_wires && value.size()==sizeof(shm::PayloadWire)) {
+      for (int peer=0;peer<ranks;++peer) {
+        check(values[peer].size()==sizeof(shm::PayloadWire));
+        shm::PayloadWire wire;
+        std::memcpy(&wire,values[peer].data(),sizeof(wire));
+        (*transfer_wires)[peer]=wire;
+      }
+      if (rank==1 && corrupt_receiver_descriptor) {
+        auto invalid=(*transfer_wires)[2];
+        shm::wire_text(invalid.identity,sizeof(invalid.identity),"wrong receiver backing");
+        values[2].assign(reinterpret_cast<const char*>(&invalid),sizeof(invalid));
+      }
+      transfer_wires=nullptr;
+    }
+    return values;
+  };
+  const auto page=static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  auto options=test_options(rank,page,directory);
   auto authority=take(mm::details::SharedCapacityAuthority::open(directory,
       {{"physical",64ULL<<20,64ULL<<20}},{},"audit-rank-"+std::to_string(rank)));
   auto charged=[&] {
@@ -485,7 +953,7 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       const auto committed=charged();
       check(expected>=committed && remaining>expected-committed+page);
       auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
-      mm::BackingRequest request{"cold-near-capacity",memory_options.participant,"opaque-payload",
+      mm::BackingRequest request{"cold-near-capacity",options.memory_runtime->participant(),"opaque-payload",
           remaining-(expected-committed)-page,page,mm::BackingMode::private_memory,{}};
       filler=std::make_shared<mm::Allocation>(take(options.memory_runtime->allocate(view,request)));
     }
@@ -603,7 +1071,9 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       }
     }
     const auto generation=schedule->begin();
-    std::array<uint8_t,96> source, first{}, second{};
+    std::array<uint8_t,96> source;
+    alignas(4096) std::array<uint8_t,256> first{};
+    std::array<uint8_t,96> second{};
     source.fill(static_cast<uint8_t>(rank+31));
     LocalTransferSchedule::CopyWave copies;
     const auto before=comm->statistics();
@@ -611,6 +1081,7 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     if(rank==0) {
       check(!schedule->materialize(0,generation,first.data(),copies));
       check(copies.size()==0 && first.front()==0);
+      check(schedule->receive_target(0,generation));
       check(schedule->publish(0,generation,source.data(),nullptr)==Step::pending);
       check(schedule->publish(0,generation,source.data(),&copies)==Step::compute);
       check(schedule->publish(1,generation,source.data(),&copies)==Step::compute);
@@ -640,7 +1111,24 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       check(copy_lanes.empty());
     }
     exchange("range-copy-waves-receives-pending");
-    schedule->copy(copies);
+    if (rank==2) {
+      alignas(4096) std::array<uint8_t,96> direct_input,direct_output{};
+      direct_input.fill(55);
+      const LocalTransferSchedule::CopyRange independent{direct_output.data(),direct_input.data(),96};
+      const LocalTransferSchedule::CopyRange write_after_read{direct_output.data(),first.data(),96};
+      check(!schedule->copy(copies,{&write_after_read,1}));
+      const LocalTransferSchedule::CopyRange partial_alias{direct_input.data()+1,direct_input.data(),95};
+      check(!schedule->copy(copies,{&partial_alias,1}));
+      if (96%vecops::platform::isolation().inter_numa) {
+        const LocalTransferSchedule::CopyRange adjacent{first.data()+96,direct_input.data(),96};
+        check(!schedule->copy(copies,{&adjacent,1}));
+      }
+      check(copy_lanes.empty() && first.front()==0 && direct_output.front()==0);
+      check(schedule->copy(copies,{&independent,1}));
+      check(std::all_of(direct_output.begin(),direct_output.end(),[](auto byte){return byte==55;}));
+    } else {
+      schedule->copy(copies);
+    }
     exchange("range-copy-waves-copied-before-ack");
     if(rank==0)check(!schedule->retire(generation));
     exchange("range-copy-waves-inspected-before-ack");
@@ -650,8 +1138,9 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     schedule->close();
     const auto after=comm->statistics();
     check(after.range_cpu_jobs-before.range_cpu_jobs==2);
+    check(after.range_cpu_direct_bytes-before.range_cpu_direct_bytes==(rank==2 ? 96 : 0));
     check(copy_lanes==(rank==2 ? std::vector<uint32_t>{4} : std::vector<uint32_t>{3,3}));
-    check(std::all_of(first.begin(),first.end(),[](auto byte){return byte==31;}));
+    check(std::all_of(first.begin(),first.begin()+96,[](auto byte){return byte==31;}));
     if(rank==2)check(std::all_of(second.begin(),second.end(),[](auto byte){return byte==32;}));
   }
   {
@@ -698,6 +1187,62 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     }
     schedule->close();
   }
+  {
+    const std::vector<LocalTransfer> transfers{{0,1,1,96,2},{0,2,1,96,2},{0,2,2,96},{1,2,1,96,2}};
+    std::vector<LocalTransfer> incident;
+    std::vector<size_t> expected_slots;
+    for (size_t slot=0;slot<transfers.size();++slot) {
+      const auto& edge=transfers[slot];
+      if (edge.source!=rank && edge.destination!=rank) continue;
+      incident.push_back(edge);
+      expected_slots.push_back(slot);
+    }
+    auto incompatible=incident;
+    if (rank==1) incompatible.front().backing_owner=0;
+    try {comm->prepare_rank_local_transfers(incompatible);check(false);}
+    catch (const std::invalid_argument&) {}
+    auto mismatched=transfers;
+    mismatched[1].backing_owner=1;
+    try {comm->prepare_local_transfers(mismatched);check(false);}
+    catch (const std::invalid_argument&) {}
+
+    exchange("receiver-owned-before-failed-bind");
+    mm::LinuxPageStore::poll_retired_publications();
+    exchange("receiver-owned-baseline-polled");
+    const auto before=charged();
+    exchange("receiver-owned-baseline-observed");
+    std::array<shm::PayloadWire,ranks> failed{};
+    transfer_wires=&failed;
+    corrupt_receiver_descriptor=true;
+    try {comm->prepare_local_transfers(transfers);check(false);}
+    catch (const std::runtime_error& failure) {
+      check(std::string_view(failure.what()).find("shared backing identity mismatch")!=std::string_view::npos);
+    }
+    check(!transfer_wires);
+    corrupt_receiver_descriptor=false;
+    exchange("receiver-owned-after-failed-bind");
+    mm::LinuxPageStore::poll_retired_publications();
+    exchange("receiver-owned-failed-imports-released");
+    check(charged()==before);
+    if (rank==0) {
+      shm::PayloadStore verifier(options.memory_runtime,options.payload_pool);
+      for (const auto& root:failed) {
+        try {verifier.import(root);check(false);}
+        catch (const shm::MemoryFailure&) {}
+      }
+    }
+    exchange("receiver-owned-refund-observed");
+
+    std::array<shm::PayloadWire,ranks> publications{};
+    transfer_wires=&publications;
+    auto prepared=comm->prepare_rank_local_transfers(incident);
+    auto& schedule=prepared.schedule;
+    check(prepared.slots==expected_slots);
+    check(!transfer_wires && publications[2].bytes==2*page);
+    receiver_owned_publications(rank,schedule,exchange,publications,page);
+    schedule->close();
+    exchange("receiver-owned-backing-closed");
+  }
   for (int64_t bytes : {96, 97}) {
     Specification broadcast;
     broadcast.operation=Operation::Broadcast;
@@ -721,18 +1266,41 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     specification.operation=Operation::AllGather;
     specification.inputs={Layout{{bytes},{1},1}};
     specification.outputs.assign(ranks,specification.inputs.front());
-    auto route=std::make_shared<TransferPlan>();
-    for(int source=0;source<ranks;++source)
+    std::vector<RankLocation> locations(ranks,RankLocation{0,0,0,0,0,0,options.payload_pool});
+    std::vector<TransferShard> shards;
+    for(int source=0;source<ranks;++source) {
+      TransferShard shard{{source,0,0,false,options.payload_pool},bytes,{}};
       for(int receiver=0;receiver<ranks;++receiver) {
-        const auto method=source==(receiver+1)%ranks ? LocalTransferMethod::cpu_copy : LocalTransferMethod::readonly_view;
-        route->transfers.push_back({TransferKind::local,{source,0,0,false},
-                                    {receiver,static_cast<size_t>(source),0,true},bytes,{},method});
+        const auto binding=source==(receiver+1)%ranks ? TransferReaderBinding::scoped_copy
+                                                      : TransferReaderBinding::scoped_readonly;
+        shard.readers.push_back({{receiver,static_cast<size_t>(source),0,true,options.payload_pool},binding,true});
       }
+      shards.push_back(std::move(shard));
+    }
+    auto route=std::make_shared<TransferPlan>(plan_transfers(locations,shards));
     specification.gather_route=route;
     auto plan=comm->prepare(specification);
     std::array<uint8_t,bytes> payload;
     payload.fill(static_cast<uint8_t>(rank+11));
     const void* input[]={payload.data()};
+    for (auto method : {LocalTransferMethod::native, LocalTransferMethod::readonly_view}) {
+      auto manual=std::make_shared<TransferPlan>();
+      manual->transfers=route->transfers;
+      for (auto& edge : manual->transfers) edge.local_method=method;
+      specification.gather_route=manual;
+      auto manual_plan=comm->prepare(specification);
+      bool rejected=false;
+      try {
+        manual_plan->consume(input,[](const void* const*,size_t) {check(false);});
+      } catch (const std::invalid_argument&) {rejected=true;}
+      check(rejected);
+      std::array<std::array<uint8_t,bytes>,ranks> materialized{};
+      std::array<void*,ranks> output;
+      for(size_t peer=0;peer<ranks;++peer) output[peer]=materialized[peer].data();
+      manual_plan->execute(output.data(),input);
+      for(size_t peer=0;peer<ranks;++peer)
+        check(std::ranges::all_of(materialized[peer],[&](auto value){return value==peer+11;}));
+    }
     for(int iteration=0;iteration<2;++iteration) {
       const auto before=comm->statistics().copy_bytes;
       plan->consume(input,[&](const void* const* addresses,size_t count) {
@@ -821,7 +1389,7 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   std::vector<std::shared_ptr<ExchangeBuffer>> buffers;
   for(auto placement:{PagePlacement::Source,PagePlacement::Destination}) {
     auto buffer=comm->prepare_exchange(17*sizeof(float),2,placement);
-    if(requested_node)for(int peer=0;peer<ranks;++peer) {
+    if(const auto* requested_node=std::getenv("VECOPS_TEST_MEMORY_NODE"))for(int peer=0;peer<ranks;++peer) {
       int policy=0;unsigned long nodes[16]{};
       auto* address=static_cast<const char*>(buffer->consumer(0))+peer*buffer->block_stride();
       check(syscall(SYS_get_mempolicy,&policy,nodes,1024,address,MPOL_F_ADDR)==0);
@@ -944,7 +1512,39 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
 }
 }
 int main(int argc,char** argv) {
-  (void)argc;
+  const std::string_view selector=argc==2 ? argv[1] : "";
+  if (selector=="--producer-physical-ranges" || selector=="--local-publication-receipts" ||
+      selector=="--local-payload-pool-fallback") {
+    char directory[]="/dev/shm/vecops-comm-local-XXXXXX";
+    try {
+      shm::system_check(::mkdtemp(directory)!=nullptr,"create node-local communication test directory");
+      const auto page=static_cast<size_t>(sysconf(_SC_PAGESIZE));
+      {
+        const auto options=test_options(0,page,directory,selector=="--local-payload-pool-fallback");
+        if (selector=="--producer-physical-ranges") producer_physical_ranges(options,page);
+        else if (selector=="--local-publication-receipts") local_publication_receipts(options);
+        else local_payload_pool_fallback(options,page);
+      }
+      mm::LinuxPageStore::poll_retired_publications();
+      {
+        auto authority=take(mm::details::SharedCapacityAuthority::open(directory,
+            {{"physical",64ULL<<20,64ULL<<20}}, {}, "audit"));
+        const auto snapshot=take(authority->snapshot());
+        check(snapshot.roots.empty() && snapshot.groups.front().pending_bytes==0 &&
+              snapshot.groups.front().committed_bytes==0);
+      }
+      const std::filesystem::path path(directory);
+      for (const auto& entry:std::filesystem::directory_iterator(path)) {
+        const auto name=entry.path().filename();
+        if (name!="capacity.toml" && name!="lock")
+          throw std::runtime_error("unexpected communication test ledger entry "+name.string());
+      }
+      check(std::filesystem::remove(path/"capacity.toml"));
+      check(std::filesystem::remove(path/"lock"));
+      check(std::filesystem::remove(path));
+      return 0;
+    } catch (const std::exception& error) {std::cerr<<directory<<' '<<error.what()<<'\n';return 1;}
+  }
   try {
     deferred_device_cancel(-1);
     deferred_device_cancel(sched_getcpu());

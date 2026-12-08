@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT
 #include "Work.h"
 #include "TransferTopology.h"
+#include "vecops/comm/Copy.h"
 #include "vecops/comm/Progress.h"
+#include "vecops/comm/details/PhaseTrace.h"
 
+#include <algorithm>
 #include <array>
 #include <ATen/EmptyTensor.h>
 #include <ATen/ops/from_blob.h>
@@ -15,12 +18,78 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <sched.h>
 #include <sstream>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 namespace vecops::comm {
 namespace [[gnu::visibility("hidden")]] torch_bridge {
+
+// Read every worker's effective mask from the already initialized native
+// provider. A caller's affinity or a changed environment cannot describe it.
+std::vector<unsigned> native_team_affinity(uintptr_t address,uint32_t workers) {
+  const auto* pool=reinterpret_cast<const VecopsThreadPoolV1*>(address);
+  if (!pool || !pool->max_parallelism || !pool->parallel_for || !workers ||
+      pool->max_parallelism(pool->context)<workers ||
+      (pool->in_parallel_region && pool->in_parallel_region(pool->context)))
+    return {};
+  std::vector<cpu_set_t> masks(workers);
+  const auto read=[](void* argument,uint32_t lane,uint32_t) {
+    auto& mask=static_cast<cpu_set_t*>(argument)[lane];
+    if (sched_getaffinity(0,sizeof(mask),&mask)) CPU_ZERO(&mask);
+  };
+  char message[256]{};
+  VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
+  if (pool->parallel_for(pool->context,workers,masks.data(),read,&error)) return {};
+  cpu_set_t combined{};
+  for (const auto& mask : masks) {
+    if (!CPU_COUNT(&mask)) return {};
+    CPU_OR(&combined,&combined,&mask);
+  }
+  std::vector<unsigned> cpus;
+  for (unsigned cpu=0;cpu<CPU_SETSIZE;++cpu)
+    if (CPU_ISSET(cpu,&combined)) cpus.push_back(cpu);
+  return cpus;
+}
+
+static c10::DataPtr snapshot_point_to_point(const at::Tensor& source,size_t bytes,
+                                           const DistributedContext& context) {
+  if (!bytes) return {};
+  namespace trace=detail::phase_trace;
+  const trace::Scope snapshot(trace::Kind::cpu,"eager.p2p_snapshot");
+  auto result=c10::GetCPUAllocator()->allocate(bytes);
+  struct Copy {
+    std::byte* destination;
+    const std::byte* source;
+    const detail::CopyBackend& backend;
+    size_t bytes, chunk, chunks;
+  };
+  Copy copy{static_cast<std::byte*>(result.get()),
+            static_cast<const std::byte*>(source.const_data_ptr()),detail::copy_backend(),
+            bytes,context.chunk_bytes,1+(bytes-1)/context.chunk_bytes};
+  const auto run=[](void* argument,uint32_t lane,uint32_t lanes) noexcept {
+    const auto& work=*static_cast<const Copy*>(argument);
+    const auto chunks_per_lane=work.chunks/lanes;
+    const auto extra=work.chunks%lanes;
+    const auto first=(chunks_per_lane*lane+std::min<size_t>(lane,extra))*work.chunk;
+    const auto end=lane+1==lanes ? work.bytes
+        : (chunks_per_lane*(lane+1)+std::min<size_t>(lane+1,extra))*work.chunk;
+    const trace::Scope timing(trace::Kind::cpu,"eager.p2p_snapshot_copy");
+    work.backend.bytes(work.destination+first,work.source+first,end-first);
+  };
+  const auto* executor=context.compute_executor;
+  const auto lanes=static_cast<uint32_t>(std::min<size_t>(context.compute_lanes,copy.chunks));
+  if (!executor || lanes<2 || (executor->in_parallel_region && executor->in_parallel_region(executor->context))) {
+    run(&copy,0,1);
+  } else {
+    char message[256]{};
+    VecopsError error{sizeof(VecopsError),0,message,sizeof(message),0};
+    TORCH_CHECK(!executor->parallel_for(executor->context,lanes,&copy,run,&error),
+                "point-to-point snapshot copy failed: ",message);
+  }
+  return result;
+}
 
 struct RoutingLifetime {std::atomic<bool> alive{true};};
 std::atomic<uint64_t> next_routing_id{1};
@@ -87,7 +156,8 @@ public:
       std::optional<vc::SmallCopyChunks> small_copy,
       std::vector<vc::RankLocation> locations,
       std::shared_ptr<const vc::TransferCostModel> cost,
-      std::shared_ptr<RemoteTransport> remote):c10d::Backend(rank,size) {
+      std::shared_ptr<RemoteTransport> remote,
+      std::vector<std::string> payload_fallbacks):c10d::Backend(rank,size) {
     context_ = std::make_shared<DistributedContext>();
     context_->rank = rank;
     context_->timeout = std::chrono::milliseconds(timeout);
@@ -100,6 +170,8 @@ public:
     if (locations.empty()) locations.assign(size, vc::RankLocation{0});
     TORCH_CHECK(rank >= 0 && rank < size && locations.size() == static_cast<size_t>(size),
                 "communication rank does not match logical group topology");
+    TORCH_CHECK(locations[rank].snapshot_socket<0 || locations[rank].snapshot_pool==pool,
+                "observed snapshot placement does not match the communicator pool");
     std::set<int> hosts;
     for (int i=0; i<size; ++i) {
       if (locations[i].host == locations[rank].host)
@@ -126,6 +198,7 @@ public:
     payload_pool=pool;
     queue_->payload_pool=pool;
     options.memory_runtime=std::move(runtime);options.payload_pool=std::move(pool);
+    options.payload_fallback_pools=std::move(payload_fallbacks);
     options.locality_groups=std::move(groups);options.timeout_ms=timeout;
     options.initial_capacity=initial;options.relay_threshold=threshold;
     options.eager_point_to_point=true;
@@ -143,6 +216,8 @@ public:
     sample_options_.replica_levels.clear();sample_options_.copy_levels.clear();
     sample_options_.all_to_all_calibration.reset();
     sample_exchange_=exchange;executor_=reinterpret_cast<const VecopsThreadPoolV1*>(executor);
+    context_->compute_executor=executor_;
+    context_->compute_lanes=threads;
     vc::Mailbox mailbox{
       [store](const std::string& key,const std::string& value) {
         store->set(key,std::vector<uint8_t>(value.begin(),value.end()));
@@ -173,7 +248,7 @@ public:
   const std::string getBackendName()const override{return "vecops";}
   bool is_local() const { return context_->local_members.size() == context_->locations.size(); }
   std::shared_ptr<Prepared> prepare(const std::string& kind,at::TensorList outputs,
-      at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool materialized_calibration=true,
+      at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool scoped_consumer=false,
       std::vector<int> gather_receivers={},unsigned gather_read_passes=0) {
     std::ostringstream stream;stream<<kind<<':'<<root;
     for(auto list:{outputs,inputs})for(const auto& t:list) {
@@ -184,9 +259,12 @@ public:
     for(auto receiver:gather_receivers)stream<<'r'<<receiver;
     std::string base_key=stream.str(),key=base_key;
     std::lock_guard lock(plans_mutex_);
-    auto modes=requested_modes.empty()?route_override_:requested_modes;
-    if(materialized_calibration && modes.empty())if(auto it=routes_.find(base_key);it!=routes_.end())modes=it->second;
-    if(!materialized_calibration)key="borrowed/"+key;
+    std::vector<int> modes;
+    if (!scoped_consumer) {
+      modes=requested_modes.empty()?route_override_:requested_modes;
+      if(modes.empty())if(auto it=routes_.find(base_key);it!=routes_.end())modes=it->second;
+    }
+    if(scoped_consumer)key="borrowed/"+key;
     if(gather_read_passes)key+="@passes/"+std::to_string(gather_read_passes);
     for(int mode:modes)key+="@"+std::to_string(mode);
     uint32_t sum_tasks=0;
@@ -202,6 +280,8 @@ public:
     spec.sum_publication_tasks=sum_tasks;
     spec.gather_read_passes=gather_read_passes;
     spec.gather_receivers=std::move(gather_receivers);
+    const bool gather=kind=="all_gather" || kind=="all_gather_into_tensor" || kind=="all_gatherv";
+    TORCH_CHECK(gather || spec.gather_receivers.empty(),"gather receivers require a Gather operation");
     if(!inputs.empty())spec.element_type=static_cast<uint64_t>(inputs[0].scalar_type())+1;
     else if(!outputs.empty())spec.element_type=static_cast<uint64_t>(outputs[0].scalar_type())+1;
     for(const auto& t:inputs){p->input_metadata.push_back(layout(t));p->input_types.push_back(t.scalar_type());}
@@ -214,24 +294,50 @@ public:
     };
     require_type();
     if(kind=="barrier")spec.operation=vc::Operation::Barrier;
-    else if(kind=="all_gather" || kind=="all_gather_into_tensor" || kind=="all_gatherv") {
+    else if(gather) {
       TORCH_CHECK(inputs.size()==1,"AllGather requires one input");spec.operation=vc::Operation::AllGather;
       add_input(0,layout(inputs[0]));
-      if(kind=="all_gather")for(size_t i=0;i<outputs.size();++i)add_output(i,layout(outputs[i]));
-      else {
-        TORCH_CHECK(outputs.size()==1 && outputs[0].is_contiguous(),"joined AllGather output must be contiguous");
-        if(out_splits.empty())out_splits.assign(getSize(),inputs[0].numel());
-        TORCH_CHECK(out_splits.size()==getSize(),"invalid gather counts");
-        const bool receiving = spec.gather_receivers.empty() ||
-            std::binary_search(spec.gather_receivers.begin(),spec.gather_receivers.end(),getRank());
-        size_t offset = 0;
-        for(auto n:out_splits) {
-          TORCH_CHECK(n>=0,"negative gather count");
-          if (!receiving) n = 0;
-          add_output(0,{{n},{1},static_cast<size_t>(inputs[0].element_size())},offset);
-          offset += n * inputs[0].element_size();
+      const auto& receivers=spec.gather_receivers;
+      TORCH_CHECK(out_splits.empty() || out_splits.size()==getSize(),"invalid gather counts");
+      if(!receivers.empty()) {
+        TORCH_CHECK(receivers.front()>=0 && receivers.back()<getSize() &&
+                    std::adjacent_find(receivers.begin(),receivers.end(),std::greater_equal<int>{})==receivers.end(),
+                    "invalid directed gather receiver ranks");
+        TORCH_CHECK(out_splits.size()==getSize() &&
+                    std::all_of(out_splits.begin(),out_splits.end(),[](auto count){return count>=0;}) &&
+                    out_splits[getRank()]==inputs[0].numel(),"invalid directed gather counts");
+        p->gather_counts=out_splits;
+      }
+      const bool receiving=receivers.empty() || std::binary_search(receivers.begin(),receivers.end(),getRank());
+      const auto item=static_cast<size_t>(inputs[0].element_size());
+      if(!receiving) {
+        TORCH_CHECK(outputs.empty(),"directed gather nonreceiver has output tensors");
+        // Maintain the canonical shard ordinal without binding any user storage.
+        for(int peer=0;peer<getSize();++peer)add_output(Ref::absent,{{0},{1},item});
+      }else if(kind=="all_gather") {
+        TORCH_CHECK(outputs.size()==getSize(),"AllGather needs one output per shard");
+        for(size_t i=0;i<outputs.size();++i) {
+          TORCH_CHECK(out_splits.empty() || out_splits[i]==outputs[i].numel(),"gather output/count mismatch");
+          add_output(i,layout(outputs[i]));
         }
-        TORCH_CHECK(offset==outputs[0].nbytes(),"gather output capacity/count mismatch");
+      }else {
+        TORCH_CHECK(outputs.size()==1,"joined AllGather requires one output");
+        const auto& output=outputs.front();
+        const bool contiguous=output.is_contiguous();
+        TORCH_CHECK(contiguous || output.dim()==1,"strided joined AllGather output must be one-dimensional");
+        const auto stride=contiguous ? 1 : output.stride(0);
+        TORCH_CHECK(stride>0,"overlapping joined AllGather output view");
+        TORCH_CHECK(static_cast<size_t>(stride)<=SIZE_MAX/item,"gather output stride overflow");
+        const auto step=static_cast<size_t>(stride)*item;
+        if(out_splits.empty())out_splits.assign(getSize(),inputs[0].numel());
+        int64_t offset=0;
+        for(auto n:out_splits) {
+          TORCH_CHECK(n>=0 && n<=output.numel()-offset,"invalid gather count");
+          TORCH_CHECK(!step || static_cast<size_t>(offset)<=SIZE_MAX/step,"gather split offset overflow");
+          add_output(n ? 0 : Ref::absent,{{n},{stride},item},static_cast<size_t>(offset)*step);
+          offset+=n;
+        }
+        TORCH_CHECK(offset==output.numel(),"gather output capacity/count mismatch");
       }
     }else if(kind=="all_to_all" || kind=="all_to_all_single") {
       spec.operation=vc::Operation::AllToAll;
@@ -275,14 +381,14 @@ public:
     }else TORCH_CHECK(false,"unsupported vecops collective: ",kind);
     if (is_local() && spec.operation==Operation::AllGather &&
         spec.copy_levels.empty() && spec.gather_receivers.empty())
-      spec.gather_route=plan_native_gather(*context_,spec,!materialized_calibration);
+      spec.gather_route=plan_native_gather(*context_,spec,scoped_consumer);
     p->specification=spec;
     if (spec.operation==vc::Operation::SumFloat32)
       p->reduction=prepare_eager_reduction(*p,kind,sample_options_.threads);
     else if (is_local() && kind!="scatter")
       p->plan=communicator_->prepare(std::move(spec));
     else
-      p->distributed=std::make_shared<DistributedPlan>(context_,spec,kind,std::move(out_splits),!materialized_calibration);
+      p->distributed=std::make_shared<DistributedPlan>(context_,spec,kind,std::move(out_splits),scoped_consumer);
     p->in_pointers.resize(p->in_refs.size());p->out_pointers.resize(p->out_refs.size());
     p->id=next_id.fetch_add(1);
     {std::lock_guard guard(registry_mutex);registry[p->id]=p;}
@@ -304,6 +410,7 @@ public:
       const auto& plan=selected ? *selected : prepared->distributed->route();
       receipt["estimated_us"]=py::cast(plan.service_us);
       receipt["receive_depths"]=py::cast(plan.receive_depths);
+      std::set<size_t> used_ingresses;
       for (size_t index=0;index<plan.transfers.size();++index) {
         const auto& edge=plan.transfers[index];
         if (edge.source.rank!=getRank() && edge.destination.rank!=getRank()) continue;
@@ -327,7 +434,29 @@ public:
         row["destination_host"]=context_->locations.at(edge.destination.rank).host;
         row["bytes"]=edge.bytes;
         row["dependency"]=py::cast(edge.dependency);
+        if (edge.source.domain_ingress) {
+          row["source_ingress"]=*edge.source.domain_ingress;
+          used_ingresses.insert(*edge.source.domain_ingress);
+        }
+        if (edge.destination.domain_ingress) {
+          row["destination_ingress"]=*edge.destination.domain_ingress;
+          used_ingresses.insert(*edge.destination.domain_ingress);
+        }
         edges.append(std::move(row));
+      }
+      if (!used_ingresses.empty()) {
+        py::list ingresses;
+        for (const auto id:used_ingresses) {
+          const auto& ingress=plan.ingresses.at(id);
+          py::dict row;
+          row["id"]=id;
+          row["writer"]=ingress.writer;
+          row["backing_owner"]=ingress.backing_owner;
+          row["pool"]=ingress.pool;
+          row["bytes"]=ingress.bytes;
+          ingresses.append(std::move(row));
+        }
+        receipt["domain_ingresses"]=std::move(ingresses);
       }
     }
     receipt["edges"]=std::move(edges);
@@ -441,7 +570,7 @@ public:
                            std::vector<int64_t> specs,unsigned read_passes=0) {
     // Layout-only placeholders: no P-way full-result allocation.
     std::vector<at::Tensor> outputs(getSize(),source);
-    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},false,{},read_passes);
+    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},true,{},read_passes);
     std::ostringstream key_stream;key_stream<<publication->id<<'/'<<name<<'/'<<output.scalar_type()<<':'<<output.sizes()<<':'<<output.strides();
     for(auto value:specs)key_stream<<'/'<<value;
     auto key=key_stream.str();std::lock_guard lock(plans_mutex_);
@@ -455,7 +584,7 @@ public:
   c10::intrusive_ptr<c10d::Work> submit(const std::string& kind,at::TensorList out,at::TensorList in,
       std::vector<int64_t> os={},std::vector<int64_t> is={},int root=0,std::vector<int> gather_receivers={}) {
     std::shared_ptr<Prepared> p;
-    try {p=prepare(kind,out,in,std::move(os),std::move(is),root,{},true,std::move(gather_receivers));}
+    try {p=prepare(kind,out,in,std::move(os),std::move(is),root,{},false,std::move(gather_receivers));}
     catch(...){communicator_->abort();throw;}
     auto work=c10::make_intrusive<Pending>(getRank(),queue_,std::move(p),out,in);
     {
@@ -468,6 +597,14 @@ public:
   }
   c10::intrusive_ptr<c10d::Work> allgather(std::vector<std::vector<at::Tensor>>& out,std::vector<at::Tensor>& in,const c10d::AllgatherOptions&)override {
     TORCH_CHECK(out.size()==1,"vecops supports one CPU input per AllGather");return submit("all_gather",out[0],in);
+  }
+  c10::intrusive_ptr<c10d::Work> gather(std::vector<std::vector<at::Tensor>>& out,
+      std::vector<at::Tensor>& in,const c10d::GatherOptions& opts)override {
+    TORCH_CHECK(opts.rootRank>=0 && opts.rootRank<getSize() && in.size()==1 &&
+                out.size()==(getRank()==opts.rootRank ? 1 : 0),"invalid Gather operands or root");
+    return submit("all_gather",out.empty() ? at::TensorList{} : at::TensorList(out.front()),in,
+                  std::vector<int64_t>(getSize(),in.front().numel()),{},0,
+                  {static_cast<int>(opts.rootRank)});
   }
   c10::intrusive_ptr<c10d::Work> _allgather_base(at::Tensor& out,at::Tensor& in,const c10d::AllgatherOptions&)override{return submit("all_gather_into_tensor",{out},{in});}
   c10::intrusive_ptr<c10d::Work> alltoall(std::vector<at::Tensor>& out,std::vector<at::Tensor>& in,const c10d::AllToAllOptions&)override{return submit("all_to_all",out,in);}
@@ -492,9 +629,10 @@ public:
   c10::intrusive_ptr<c10d::Work> point_to_point(std::vector<at::Tensor>& tensors,int peer,int tag,bool sending) {
     TORCH_CHECK(tensors.size()==1,"vecops point-to-point requires one tensor");
     const auto& tensor=tensors.front();
-    layout(tensor);
-    TORCH_CHECK(tensor.device().is_cpu() && tensor.is_contiguous(),
-                "vecops point-to-point requires a contiguous CPU tensor");
+    const auto geometry=layout(tensor);
+    TORCH_CHECK(tensor.device().is_cpu(),"vecops point-to-point requires a CPU tensor");
+    const auto bytes=tensor.nbytes();
+    const bool strided=bytes && !tensor.is_contiguous();
     const auto type=static_cast<uint64_t>(tensor.scalar_type())+1;
     TORCH_CHECK(!context_->closed.load(std::memory_order_acquire),
                 "VecOps communication was already stopped");
@@ -502,21 +640,48 @@ public:
     const auto local_peer = context_->local_peer(peer);
     std::function<void()> operation;
     std::function<bool()> progress;
+    std::function<void()> materialize;
     if (local_peer >= 0) {
-      auto request = sending
-          ? communicator_->send(local_peer,tag,tensor.const_data_ptr(),tensor.nbytes(),type)
-          : communicator_->recv(local_peer,tag,tensor.mutable_data_ptr(),tensor.nbytes(),type);
+      vc::PointToPointRequest request;
+      if(sending)request=strided ? communicator_->send(local_peer,tag,tensor.const_data_ptr(),geometry,type)
+                                : communicator_->send(local_peer,tag,tensor.const_data_ptr(),bytes,type);
+      else request=strided ? communicator_->recv(local_peer,tag,tensor.mutable_data_ptr(),geometry,type)
+                           : communicator_->recv(local_peer,tag,tensor.mutable_data_ptr(),bytes,type);
       operation=std::move(request.wait);
       progress=std::move(request.test);
     } else {
       struct Message {
-        at::Tensor tensor;
-        std::byte empty;
+        at::Tensor receive;
+        c10::DataPtr wire;
+        std::byte empty{};
       };
-      auto message = std::make_shared<Message>(Message{sending ? tensor.clone(at::MemoryFormat::Contiguous)
-                                                               : tensor, {}});
-      auto* pointer = tensor.nbytes() ? message->tensor.mutable_data_ptr() : &message->empty;
-      const RemoteTransfer transfer{peer,tag,tensor.nbytes(),
+      auto message = std::make_shared<Message>();
+      // Capture the source before admitting MPI work. The request retains
+      // wire storage until MPI certifies completion. The Work retains any
+      // strided receive until its caller has written the user layout.
+      if(!sending)message->receive=tensor;
+      if(strided) {
+        auto copy=detail::prepare_cpu_affine_copy(geometry,sample_options_,sending);
+        if(sending) {
+          const detail::phase_trace::Scope snapshot(detail::phase_trace::Kind::cpu,"eager.p2p_snapshot");
+          message->wire=c10::GetCPUAllocator()->allocate(bytes);
+          detail::run_cpu_affine_copy(*copy,message->wire.get(),tensor.const_data_ptr(),
+              context_->compute_executor,context_->compute_lanes,"eager.p2p_snapshot_copy");
+        } else {
+          {
+            const detail::phase_trace::Scope allocate(detail::phase_trace::Kind::cpu,"eager.p2p_wire_allocate");
+            message->wire=c10::GetCPUAllocator()->allocate(bytes);
+          }
+          materialize=[message,destination=tensor.mutable_data_ptr(),copy=std::move(copy),context=context_] {
+            const detail::phase_trace::Scope unpack(detail::phase_trace::Kind::cpu,"eager.p2p_unpack");
+            detail::run_cpu_affine_copy(*copy,destination,message->wire.get(),
+                context->compute_executor,context->compute_lanes,"eager.p2p_unpack_copy");
+          };
+        }
+      } else if(sending)message->wire=snapshot_point_to_point(tensor,bytes,*context_);
+      auto* pointer=bytes ? (sending || strided ? message->wire.get() : message->receive.mutable_data_ptr())
+                          : &message->empty;
+      const RemoteTransfer transfer{peer,tag,bytes,
           sending ? pointer : nullptr, sending ? nullptr : pointer};
       std::shared_ptr<RemoteTransport> remote;
       std::shared_ptr<RemoteRequest> request;
@@ -530,7 +695,7 @@ public:
         const auto key=sending ? std::tuple(getRank(),peer,tag) : std::tuple(peer,getRank(),tag);
         const auto prepared=remote_user_edges_.find(key);
         TORCH_CHECK(prepared==remote_user_edges_.end() ||
-                    prepared->second==std::pair(tensor.nbytes(),tensor.scalar_type()),
+                    prepared->second==std::pair(bytes,tensor.scalar_type()),
                     "MPI point-to-point dtype or size mismatch with the prepared endpoint");
         request = prepared==remote_user_edges_.end()
             ? remote->start_user(transfer,type,message)
@@ -552,7 +717,7 @@ public:
       };
     }
     return c10::make_intrusive<PointToPointWork>(getRank(),peer,communicator_,tensor,
-                                               std::move(operation),std::move(progress),sending);
+                                               std::move(operation),std::move(progress),sending,std::move(materialize));
   }
   c10::intrusive_ptr<c10d::Work> send(std::vector<at::Tensor>& tensors,int peer,int tag) override {
     return point_to_point(tensors,peer,tag,true);
@@ -570,12 +735,15 @@ public:
     d["sdma_fallbacks"]=s.sdma_fallbacks;d["sdma_device"]=s.sdma_device;
     d["range_cpu_waves"]=s.range_cpu_waves;d["range_cpu_jobs"]=s.range_cpu_jobs;
     d["range_cpu_dispatches"]=s.range_cpu_dispatches;
+    d["range_cpu_direct_bytes"]=s.range_cpu_direct_bytes;
     if (context_->profile.enabled) {
       const auto& profile=context_->profile;
       const auto load=[](const auto& counter) {return counter.load(std::memory_order_relaxed);};
       d["progress_owner_tid"]=profile.owner_tid;
       d["profile_bind_ns"]=load(profile.bind_ns);d["profile_enqueue_ns"]=load(profile.enqueue_ns);
       d["profile_local_stage_ns"]=load(profile.local_stage_ns);
+      d["profile_ingress_shared_receives"]=load(profile.ingress_shared_receives);
+      d["profile_ingress_spilled_receives"]=load(profile.ingress_spilled_receives);
       d["profile_remote_wait_ns"]=load(profile.remote_wait_ns);
       d["profile_ready_wait_ns"]=load(profile.ready_wait_ns);d["profile_unpack_ns"]=load(profile.unpack_ns);
       d["profile_range_cpu_ns"]=s.profile_range_cpu_ns;
@@ -646,7 +814,7 @@ public:
       }
       context_->detach_progress();
       communicator_->close();
-      context_->closed.store(true,std::memory_order_release);
+      context_->mark_closed();
       context_->remote.reset();
       shutdown_confirmed_=true;sealed_=true;
     }catch(const std::exception& error) {
@@ -789,6 +957,7 @@ public:
 };
 
 void register_backend(py::module_& m) {
+  m.def("_native_team_affinity",&native_team_affinity,py::call_guard<py::gil_scoped_release>());
   py::class_<RemoteTransport,std::shared_ptr<RemoteTransport>>(m,"RemoteTransport");
   py::class_<vc::ProgressExecutor,std::shared_ptr<vc::ProgressExecutor>>(m,"ProgressExecutor")
     .def(py::init([](int cpu) {
@@ -828,7 +997,7 @@ void register_backend(py::module_& m) {
         std::optional<std::pair<size_t,size_t>> small_copy,
         const RankLocations& locations, const TransferResources& resources,
         const TransferPaths& paths, double minimum_gain, size_t minimum_domain_traffic_bytes,
-        std::shared_ptr<RemoteTransport> remote) {
+        std::shared_ptr<RemoteTransport> remote,std::vector<std::string> payload_fallbacks) {
       auto runtime=import_runtime_bridge(capsule);
       std::optional<vc::AllToAllCalibration> all_to_all;
       if(!calibration.is_none()) {
@@ -857,7 +1026,7 @@ void register_backend(py::module_& m) {
           std::move(progress),
           sdma_cross_engine_only,std::move(sdma_numa_nodes),std::move(all_to_all),
           small_copy ? std::optional{vc::SmallCopyChunks{small_copy->first, small_copy->second}} : std::nullopt,
-          std::move(topology),std::move(cost),std::move(remote));
+          std::move(topology),std::move(cost),std::move(remote),std::move(payload_fallbacks));
     }),py::arg("store"),py::arg("rank"),py::arg("size"),py::arg("timeout"),
         py::arg("threads"),py::arg("executor"),py::arg("capsule"),py::arg("pool"),py::arg("groups"),
         py::arg("initial"),py::arg("threshold"),py::arg("chunk"),py::arg("relay"),py::arg("levels"),
@@ -868,13 +1037,25 @@ void register_backend(py::module_& m) {
         py::arg("small_copy")=py::none(),
         py::arg("locations")=RankLocations{},py::arg("resources")=TransferResources{},
         py::arg("paths")=TransferPaths{},py::arg("minimum_gain")=0.05,
-        py::arg("minimum_domain_traffic_bytes")=0,py::arg("remote_transport")=nullptr)
+         py::arg("minimum_domain_traffic_bytes")=0,py::arg("remote_transport")=nullptr,
+         py::arg("payload_fallback_pools")=std::vector<std::string>{})
     .def_property_readonly("is_local",&Backend::is_local)
     .def("route_receipt",&Backend::route_receipt)
     .def("can_prepare_point_to_point_edges",&Backend::can_prepare_point_to_point_edges)
-    .def("prepare",[](Backend& b,const std::string& kind,const std::vector<at::Tensor>& out,const std::vector<at::Tensor>& in,std::vector<int64_t> os,std::vector<int64_t> is,int root){return b.prepare(kind,out,in,std::move(os),std::move(is),root)->id;})
+    .def("prepare",[](Backend& b,const std::string& kind,const std::vector<at::Tensor>& out,const std::vector<at::Tensor>& in,
+        std::vector<int64_t> os,std::vector<int64_t> is,int root,std::vector<int> receivers){
+      return b.prepare(kind,out,in,std::move(os),std::move(is),root,{},false,std::move(receivers))->id;
+    },py::arg("kind"),py::arg("outputs"),py::arg("inputs"),py::arg("output_splits"),py::arg("input_splits"),
+      py::arg("root"),py::arg("gather_receivers")=std::vector<int>{})
     .def("gatherv",[](Backend& b,at::Tensor out,at::Tensor in,std::vector<int64_t> counts){return b.submit("all_gatherv",{out},{in},std::move(counts));},py::call_guard<py::gil_scoped_release>())
-    .def("gatherv_to",[](Backend& b,at::Tensor out,at::Tensor in,std::vector<int64_t> counts,std::vector<int> receivers){
+    .def("gatherv_to",[](Backend& b,const std::vector<at::Tensor>& out,at::Tensor in,
+        std::vector<int64_t> counts,std::vector<int> receivers){
+      return b.submit("all_gather",out,{in},std::move(counts),{},0,std::move(receivers));
+    },py::call_guard<py::gil_scoped_release>())
+    .def("gatherv_to",[](Backend& b,at::Tensor out,at::Tensor in,
+        std::vector<int64_t> counts,std::vector<int> receivers){
+      if(!out.numel() && !std::binary_search(receivers.begin(),receivers.end(),b.getRank()))
+        return b.submit("all_gatherv",{},{in},std::move(counts),{},0,std::move(receivers));
       return b.submit("all_gatherv",{out},{in},std::move(counts),{},0,std::move(receivers));
     },py::call_guard<py::gil_scoped_release>())
     .def_property("tuning_context",&Backend::tuning_context,&Backend::set_tuning_context)

@@ -217,16 +217,17 @@ void sdma_geometry() {
   const vecops::comm::Options options;
   const auto line = static_cast<int64_t>(vecops::platform::isolation().line_bytes);
   const Layout strided{{2,2,2,2,line},{32*line,4*line,16*line,2*line,1},1};
-  const CopyShape qualified(strided, options);
+  constexpr size_t row_limit=16;
+  const CopyShape qualified(strided, options, row_limit);
   require(qualified.dma_rows && qualified.run == static_cast<size_t>(line) &&
-          qualified.offsets.size() == 16 && qualified.offsets[1] == static_cast<size_t>(2*line),
+          qualified.dma_offsets.size() == row_limit && qualified.dma_offsets[1] == static_cast<size_t>(2*line),
           "nonmonotonic, disjoint five-dimensional rows must retain their offsets");
   auto overlap = strided;
   overlap.strides[0] = overlap.strides[1];
-  require(!CopyShape(overlap, options).dma_rows, "overlapping device destination rows qualified");
+  require(!CopyShape(overlap, options, row_limit).dma_rows, "overlapping device destination rows qualified");
   auto unaligned = strided;
   unaligned.strides[0] += 1;
-  require(!CopyShape(unaligned, options).dma_rows, "a nonaligned row qualified for concurrent writes");
+  require(!CopyShape(unaligned, options, row_limit).dma_rows, "a nonaligned row qualified for concurrent writes");
 }
 
 void sdma_queued(int cpu) {

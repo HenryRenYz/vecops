@@ -334,7 +334,6 @@ working-tree changes following that commit. All files retain their original
 | `framework_budget.py` | `planner/framework_budget.py` | MIT |
 | `memory_state.py` | `graph/resident_state.py`, `graph/_resident_state.py` | MIT |
 | `memory_policy.py` | `memory/placement.py` | MIT |
-| `prepared_publication.py` | `distributed/torch_publication.py` | MIT |
 
 Local adaptations extract application policy into parameters and reuse the
 existing VecOps graph, allocator, and communication APIs. The CC-BY-NC-SA-4.0

@@ -177,7 +177,8 @@ class MetadataInvocation:
       relocated[identity] = replace(metadata, storage_offset=offset)
     return relocated
 
-  def instantiate(self, parent, bindings, *, instruction_scalar=None, relocatable_state=()):
+  def instantiate(self, parent, bindings, *, instruction_scalar=None, relocatable_state=(),
+                  relocatable_inputs=()):
     """Rebind a recording and append its events. Rejection leaves the graph intact."""
     mode = detect_fake_mode()
     if mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
@@ -202,7 +203,11 @@ class MetadataInvocation:
         expected, actual = source.metadata, target.metadata
         shift = 0
         if actual != expected:
-          if (identity not in relocatable_state or not source.read_only or not target.read_only
+          # Scan rows may be views of a larger input tensor. The relocated
+          # interval below checks that any shifted storage is only read.
+          permitted = identity in relocatable_inputs or (
+              identity in relocatable_state and source.read_only and target.read_only)
+          if (not permitted
               or type(expected.storage_offset) is not int or type(actual.storage_offset) is not int
               or type(expected.element_size) is not int or expected.element_size <= 0
               or replace(actual, storage_offset=expected.storage_offset) != expected):

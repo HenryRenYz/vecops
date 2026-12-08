@@ -392,6 +392,9 @@ if(TARGET vecops::comm)
     set_target_properties(VecopsCommunicationTest PROPERTIES
         CXX_EXTENSIONS OFF FOLDER communication)
     add_test(NAME VecopsCommunicationTest COMMAND VecopsCommunicationTest)
+    add_test(NAME VecopsProducerPhysicalRangeTest COMMAND VecopsCommunicationTest --producer-physical-ranges)
+    add_test(NAME VecopsLocalPublicationReceiptTest COMMAND VecopsCommunicationTest --local-publication-receipts)
+    add_test(NAME VecopsLocalPayloadPoolFallbackTest COMMAND VecopsCommunicationTest --local-payload-pool-fallback)
 
     add_executable(VecopsTransferPlanTest comm/TransferPlanTest.cpp)
     target_link_libraries(VecopsTransferPlanTest PRIVATE vecops::comm)

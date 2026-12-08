@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "Work.h"
+#include "LayoutProof.h"
 #include "ReductionPlan.h"
 
 #include "vecops/comm/Copy.h"
 #include "vecops/comm/LocalTransfer.h"
+#include "vecops/comm/details/PhaseTrace.h"
 #include "vecops/ops/ByteLayout.h"
 #include "vecops/ops/OrderedSum.h"
 #include "vecops/ops/OrderedSumAbi.h"
@@ -19,6 +21,7 @@
 #include <cstdio>
 #include <dlfcn.h>
 #include <pybind11/stl.h>
+#include <span>
 #include <thread>
 
 namespace vecops::comm::torch_bridge {
@@ -26,6 +29,10 @@ namespace {
 
 using Clock=std::chrono::steady_clock;
 constexpr size_t no_slot=SIZE_MAX;
+constexpr char host_admission_wait[]="graph.reduction_host_admission_wait";
+constexpr char host_receipts_wait[]="graph.reduction_host_receipts_wait";
+constexpr char host_target_wait[]="graph.reduction_host_target_wait";
+constexpr char host_results_wait[]="graph.reduction_host_results_wait";
 
 bool agree(DistributedContext& context,Queue& queue,bool local) {
   return group_preparation_consensus(context,queue,queue.preparation_consensus(local));
@@ -90,8 +97,30 @@ struct ChunkSlot {
   size_t chunk=0, posted=0;
   std::vector<const void*> partials;
   std::vector<std::shared_ptr<RemoteRequest>> requests;
+  std::vector<RemoteAdmission> admissions;
 
   explicit ChunkSlot(size_t hosts=0) : partials(hosts) {}
+
+  void prepare_admissions(const ReductionChunk& tile,int tag,size_t bytes) {
+    for (const auto& peer:tile.peers) {
+      auto* row=const_cast<void*>(partials[peer.row]);
+      admissions.push_back({{peer.peer,tag,bytes,peer.send ? row : nullptr,peer.send ? nullptr : row},
+                            requests[admissions.size()]});
+    }
+    state=State::posting;
+  }
+
+  bool ready() const noexcept {
+    const auto active=std::span(requests).first(admissions.size());
+    return std::all_of(active.begin(),active.end(),[](const auto& receipt){return receipt->ready();});
+  }
+
+  void reset() noexcept {
+    for (auto& receipt:std::span(requests).first(posted)) receipt.reset();
+    admissions.clear();
+    posted=0;
+    state=State::free;
+  }
 };
 
 struct HostFold {
@@ -115,10 +144,17 @@ struct HostFold {
        partial_bytes(route.hosts>1 ? pipeline.size()*slot_bytes : 0),
        snapshot_bytes(local_members==1 ? input_bytes : 0),
        workspace_bytes(partial_bytes+snapshot_bytes+(staged_output ? input_bytes : 0)) {
+    size_t max_admissions=0;
     for (size_t i=0;i<route.chunks.size();++i) {
       if (route.chunks[i].local_owner!=rank) continue;
       owned.push_back(i);
-      for (auto& slot:pipeline) slot.requests.reserve(route.chunks[i].peers.size());
+      max_admissions=std::max(max_admissions,route.chunks[i].peers.size());
+    }
+    for (auto& slot:pipeline) {
+      // Admissions bind references to these slots for one tile. Size the
+      // receipt array once, then keep its addresses stable across all retries.
+      slot.requests.resize(max_admissions);
+      slot.admissions.reserve(max_admissions);
     }
   }
 
@@ -126,10 +162,7 @@ struct HostFold {
     next=0;
     readers_done=false;
     std::fill(placed.begin(),placed.end(),false);
-    for (auto& slot:pipeline) {
-      slot.state=ChunkSlot::State::free;
-      slot.requests.clear();
-    }
+    for (auto& slot:pipeline) slot.reset();
   }
 
   std::byte* row(size_t slot,size_t host) const noexcept {
@@ -195,6 +228,9 @@ struct ResidentReduction {
   uint64_t materialized_bytes=0;
   bool active=false;
   bool owns_tag=false;
+  bool trace_waits=false;
+  detail::phase_trace::Stamp wait_started;
+  const char* wait_site=nullptr;
   Clock::time_point deadline;
   Phase phase=Phase::publish;
   VecopsExecutionContext execution{};
@@ -400,10 +436,12 @@ struct ResidentReduction {
     result=output_dense ? destination : host_fold->packed_output();
     active=true;
     deadline=Clock::now()+timeout;
+    trace_waits=detail::phase_trace::Trace::start().generation;
     lock.release();
   }
 
   void leave() noexcept {
+    finish_wait(false);
     if (active) {
       // A peer may already be reading this generation. Preserve its backing
       // through group shutdown even if the local graph cancelled a grid.
@@ -414,6 +452,39 @@ struct ResidentReduction {
     }
     transfer_lease={};
     gate.unlock();
+  }
+
+  void finish_wait(bool completed=true) noexcept {
+    if (!wait_site) return;
+    detail::phase_trace::Trace::record(wait_started,detail::phase_trace::Kind::wait,wait_site,completed);
+    wait_site=nullptr;
+  }
+
+  void start_wait(const char* site) noexcept {
+    wait_started=detail::phase_trace::Trace::start();
+    if (wait_started.generation) wait_site=site;
+  }
+
+  bool observe_ready(bool ready,const char* site) noexcept {
+    if (trace_waits) {
+      // A wait spans the first failed readiness check through success. A
+      // controller retry can recheck earlier gates before reaching this one.
+      if (ready) {
+        if (wait_site==site) finish_wait();
+      } else if (!wait_site) start_wait(site);
+    }
+    return ready;
+  }
+
+  template<bool TraceWaits>
+  uint32_t host_pending(const char* site) noexcept {
+    if constexpr (TraceWaits) {
+      if (wait_site!=site) {
+        finish_wait();
+        if (site) start_wait(site);
+      }
+    }
+    return VECOPS_GRAPH_ACTION_PENDING;
   }
 
   bool borrow(const std::vector<size_t>& slots,std::vector<const void*>& pointers) {
@@ -442,33 +513,43 @@ struct ResidentReduction {
                      : result+tile.element_offset*element_bytes;
   }
 
+  template<bool TraceWaits>
   uint32_t advance_hosts() {
     auto& host=*host_fold;
     using SlotState=ChunkSlot::State;
     if (context->mixed() && !context->progress->dedicated()) context->progress->progress_once();
     for (auto& slot:host.pipeline) {
       if (slot.state!=SlotState::posting) continue;
-      const auto& tile=host.route.chunks[slot.chunk];
-      while (slot.posted<tile.peers.size()) {
-        const auto& peer=tile.peers[slot.posted];
-        auto* row=const_cast<void*>(slot.partials[peer.row]);
-        const RemoteTransfer transfer{peer.peer,host.tag,tile.elements*element_bytes,
-            peer.send ? row : nullptr,peer.send ? nullptr : row};
-        auto receipt=context->remote->try_start(transfer);
-        if (!receipt) return VECOPS_GRAPH_ACTION_PENDING;
-        slot.requests.push_back(std::move(receipt));
-        ++slot.posted;
+      while (slot.posted<slot.admissions.size()) {
+        const auto accepted=context->remote->try_start_many(std::span(slot.admissions).subspan(slot.posted));
+        if (!accepted) return host_pending<TraceWaits>(host_admission_wait);
+        if constexpr (TraceWaits)
+          if (wait_site==host_admission_wait) finish_wait();
+        slot.posted+=accepted;
       }
       slot.state=SlotState::waiting;
     }
+    // A blocked slot is not a wait if this visit can dispatch another grid.
+    // When no grid is ready, keep the first blocking check in traversal order.
+    const char* blocked=nullptr;
+    const auto note_blocked=[&](const char* site) {
+      if constexpr (TraceWaits)
+        if (!blocked) blocked=site;
+    };
     for (size_t index=0;index<host.pipeline.size();++index) {
       auto& slot=host.pipeline[index];
-      if (slot.state!=SlotState::waiting ||
-          !std::all_of(slot.requests.begin(),slot.requests.end(),[](const auto& receipt){return receipt->ready();}))
+      if (slot.state!=SlotState::waiting) continue;
+      if (!slot.ready()) {
+        note_blocked(host_receipts_wait);
         continue;
+      }
       const auto& tile=host.route.chunks[slot.chunk];
       auto* output=chunk_target(slot.chunk);
-      if (!output) continue;
+      if (!output) {
+        note_blocked(host_target_wait);
+        continue;
+      }
+      if constexpr (TraceWaits) finish_wait();
       fold={output,slot.partials.data(),host.route.hosts,0,tile.elements,true};
       fold_slot=index;
       phase=Phase::host_partial_grid;
@@ -479,17 +560,18 @@ struct ResidentReduction {
         auto& slot=host.pipeline[index];
         if (slot.state!=SlotState::free) continue;
         slot.chunk=host.owned[host.next];
-        slot.posted=0;
         const auto& tile=host.route.chunks[slot.chunk];
         if (!context->mixed()) {
           auto* output=chunk_target(slot.chunk);
-          if (!output) return VECOPS_GRAPH_ACTION_PENDING;
+          if (!output) return host_pending<TraceWaits>(host_target_wait);
+          if constexpr (TraceWaits) finish_wait();
           ++host.next;
           fold={output,rows.data(),peers,tile.element_offset,tile.elements};
           fold_slot=index;
           phase=Phase::host_partial_grid;
           return VECOPS_GRAPH_ACTION_GRID;
         }
+        if constexpr (TraceWaits) finish_wait();
         ++host.next;
         for (size_t row=0;row<host.route.hosts;++row) slot.partials[row]=host.row(index,row);
         fold={host.row(index,host.route.local_host),rows.data(),peers,tile.element_offset,tile.elements};
@@ -510,23 +592,30 @@ struct ResidentReduction {
       if (const auto* data=transfers->borrow(host.publications[index],generation)) {
         output_copies.push_back({result+tile.element_offset*element_bytes,data,tile.elements*element_bytes});
         copy_completions.push_back(index);
-      }
+      } else note_blocked(host_results_wait);
     }
     if (!output_copies.empty()) {
+      if constexpr (TraceWaits) finish_wait();
       phase=Phase::output_chunks_grid;
       return VECOPS_GRAPH_ACTION_GRID;
     }
     if (!std::all_of(host.placed.begin(),host.placed.end(),[](bool placed){return placed;}))
-      return VECOPS_GRAPH_ACTION_PENDING;
+      return host_pending<TraceWaits>(blocked);
+    if constexpr (TraceWaits) finish_wait();
     phase=Phase::retire;
     return VECOPS_GRAPH_ACTION_PENDING;
+  }
+
+  [[gnu::noinline]] uint32_t advance_hosts_traced() {
+    return advance_hosts<true>();
   }
 
   uint32_t advance() {
     TORCH_CHECK(active && Clock::now()<=deadline,"resident reduction timed out");
     if (transfers && !generation && phase==Phase::publish) {
       transfer_lease=std::unique_lock(*transfer_gate,std::try_to_lock);
-      if (!transfer_lease.owns_lock()) return VECOPS_GRAPH_ACTION_PENDING;
+      if (!observe_ready(transfer_lease.owns_lock(),"graph.reduction_transfer_lease_wait"))
+        return VECOPS_GRAPH_ACTION_PENDING;
       generation=transfers->begin();
     }
     using TransferStep=LocalTransferSchedule::Step;
@@ -536,7 +625,7 @@ struct ResidentReduction {
       switch (phase) {
       case Phase::publish: {
         auto* target=transfers ? transfers->receive_target(input_publication,generation) : host_fold->snapshot();
-        if (!target) return VECOPS_GRAPH_ACTION_PENDING;
+        if (!observe_ready(target,"graph.reduction_input_target_wait")) return VECOPS_GRAPH_ACTION_PENDING;
         rows[rank]=target;
         phase=Phase::publication_grid;
         return VECOPS_GRAPH_ACTION_GRID;
@@ -549,7 +638,8 @@ struct ResidentReduction {
         phase=Phase::fold;
         break;
       case Phase::fold:
-        if (transfers && !borrow(input_slots,rows)) return VECOPS_GRAPH_ACTION_PENDING;
+        if (transfers && !observe_ready(borrow(input_slots,rows),"graph.reduction_input_rows_wait"))
+          return VECOPS_GRAPH_ACTION_PENDING;
         if (host_fold) {
           phase=Phase::host_exchange;
           break;
@@ -558,7 +648,7 @@ struct ResidentReduction {
           fold={result,rows.data(),peers,0,bytes/element_bytes};
         } else {
           auto* output=static_cast<std::byte*>(transfers->receive_target(result_publication,generation));
-          if (!output) return VECOPS_GRAPH_ACTION_PENDING;
+          if (!observe_ready(output,"graph.reduction_output_target_wait")) return VECOPS_GRAPH_ACTION_PENDING;
           fold={output,rows.data(),peers,boundaries[rank]/element_bytes,
                 (boundaries[rank+1]-boundaries[rank])/element_bytes};
         }
@@ -576,7 +666,8 @@ struct ResidentReduction {
         }
         break;
       case Phase::materialize:
-        if (!borrow(result_slots,results)) return VECOPS_GRAPH_ACTION_PENDING;
+        if (!observe_ready(borrow(result_slots,results),"graph.reduction_output_rows_wait"))
+          return VECOPS_GRAPH_ACTION_PENDING;
         for (size_t peer=0;peer<peers;++peer)
           output_copies.push_back({result+boundaries[peer],
                                   results[peer],boundaries[peer+1]-boundaries[peer]});
@@ -588,11 +679,14 @@ struct ResidentReduction {
         phase=Phase::retire;
         break;
       case Phase::host_exchange:
-        return advance_hosts();
-      case Phase::local_partial_grid:
-        host_fold->pipeline[fold_slot].state=ChunkSlot::State::posting;
+        return trace_waits ? advance_hosts_traced() : advance_hosts<false>();
+      case Phase::local_partial_grid: {
+        auto& slot=host_fold->pipeline[fold_slot];
+        const auto& tile=host_fold->route.chunks[slot.chunk];
+        slot.prepare_admissions(tile,host_fold->tag,tile.elements*element_bytes);
         phase=Phase::host_exchange;
         break;
+      }
       case Phase::host_partial_grid: {
         auto& slot=host_fold->pipeline[fold_slot];
         if (transfers) {
@@ -602,8 +696,7 @@ struct ResidentReduction {
           output_copies.push_back({result+tile.element_offset*element_bytes,fold.output,tile.elements*element_bytes});
           copy_completions.push_back(slot.chunk);
         } else host_fold->placed[slot.chunk]=true;
-        slot.requests.clear();
-        slot.state=ChunkSlot::State::free;
+        slot.reset();
         phase=Phase::host_exchange;
         break;
       }
@@ -623,7 +716,8 @@ struct ResidentReduction {
           if (transfers) acknowledge(input_slots);
           host_fold->readers_done=true;
         }
-        if (transfers && !transfers->retire(generation)) return VECOPS_GRAPH_ACTION_PENDING;
+        if (transfers && !observe_ready(transfers->retire(generation),"graph.reduction_retire_wait"))
+          return VECOPS_GRAPH_ACTION_PENDING;
         if (host_fold && owns_tag) context->release_tag(host_fold->tag);
         if (host_fold) host_fold->tag=-1;
         owns_tag=false;
@@ -658,11 +752,12 @@ struct ResidentReduction {
   }
 
   int32_t copy_lane(const VecopsByteCopyRangeV1& range,const VecopsTeamContextV1& team,VecopsError* error,
-                    uint32_t maximum=UINT32_MAX) const noexcept {
+                    const char* trace_site,uint32_t maximum=UINT32_MAX) const noexcept {
     const auto [first,last]=lane_span(range.destination,range.bytes,team,maximum);
     if (first==last) return VECOPS_STATUS_OK;
     const VecopsByteCopyRangeV1 slice{static_cast<std::byte*>(range.destination)+first,
         static_cast<const std::byte*>(range.source)+first,last-first};
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::cpu,trace_site);
     return copy_contiguous(slice,team,error);
   }
 
@@ -683,6 +778,8 @@ struct ResidentReduction {
         input ? dense_strides.data() : layout.strides.data(),
         input ? layout.strides.data() : dense_strides.data(),
         layout.sizes.size(),element_bytes,first/element_bytes,last/element_bytes};
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::cpu,
+        input ? "graph.reduction_publication_pack" : "graph.reduction_layout_export");
     if (strided_copy)
       return reinterpret_cast<VecopsByteLayoutCopyLaneFnV1>(strided_copy)(&span,1,&team,error);
     ops::copy_byte_layout(span,native_copy.bytes);
@@ -732,6 +829,7 @@ struct ResidentReduction {
     if (phase==Phase::fold_grid || phase==Phase::local_partial_grid || phase==Phase::host_partial_grid) {
       const auto [first,last]=lane_span(fold.output,fold.elements*element_bytes,team);
       if (first==last) return VECOPS_STATUS_OK;
+      const detail::phase_trace::Scope timing(detail::phase_trace::Kind::cpu, "graph.reduction_lane");
       if (!fp32_sum) {
         switch (dtype) {
         case at::kByte: return integer_fold<uint8_t>(first,last);
@@ -758,14 +856,16 @@ struct ResidentReduction {
       return VECOPS_STATUS_OK;
     }
     if (phase==Phase::publication_grid) {
-      return input_dense ? copy_lane({const_cast<void*>(rows[rank]),source,bytes},team,error,publication_tasks)
+      return input_dense ? copy_lane({const_cast<void*>(rows[rank]),source,bytes},team,error,
+                                    "graph.reduction_publication_copy",publication_tasks)
                          : copy_layout_lane(true,team,error);
     }
     if (phase==Phase::export_grid) return copy_layout_lane(false,team,error);
     if (phase!=Phase::output_grid && phase!=Phase::output_chunks_grid)
       return fail(error,"resident reduction has no grid to execute");
     for (const auto& range:output_copies)
-      if (const auto status=copy_lane(range,team,error);status!=VECOPS_STATUS_OK) return status;
+      if (const auto status=copy_lane(range,team,error,"graph.reduction_output_materialize");
+          status!=VECOPS_STATUS_OK) return status;
     return VECOPS_STATUS_OK;
   }
 
@@ -896,24 +996,17 @@ LayoutFacts layout_facts(const Layout& layout) {
 }
 
 bool independent_output(const Layout& layout,size_t count) {
+  const auto proof=prove_layout_injectivity(layout.sizes,layout.strides);
+  if (proof!=LayoutInjectivity::unproven) return proof==LayoutInjectivity::disjoint;
+  // Unusual interleaved strides can still be injective. Certify their exact
+  // logical elements at preparation without retaining a replay offset table.
   std::vector<std::pair<size_t,size_t>> axes;
   for (size_t axis=0;axis<layout.sizes.size();++axis)
     if (layout.sizes[axis]>1) axes.emplace_back(layout.strides[axis],layout.sizes[axis]);
-  std::sort(axes.begin(),axes.end());
-  size_t span=1;
-  bool separable=true;
-  for (const auto [stride,extent]:axes) {
-    if (!stride || stride>(SIZE_MAX-span)/(extent-1)) return false;
-    separable &= stride>=span;
-    span+=stride*(extent-1);
-  }
-  if (separable) return true;
-  // Unusual interleaved strides can still be injective. Certify their exact
-  // logical elements at preparation without retaining a replay offset table.
   std::vector<size_t> offsets(count);
   for (size_t index=0;index<count;++index) {
     size_t value=index;
-    for (const auto [stride,extent]:axes) {
+    for (const auto& [stride,extent]:axes) {
       offsets[index]+=(value%extent)*stride;
       value/=extent;
     }

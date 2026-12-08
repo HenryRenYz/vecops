@@ -92,6 +92,36 @@ def _worker(rank, rendezvous, capacity, mode):
                 with pytest.raises(ValueError, match="complete prepared payload"):
                     compile_send(peer, 7, shape, x.dtype, lambda slot: None, ())
 
+                if dtype == torch.int32:
+                    from vecops import language as T
+                    from vecops._byte_transfer import prepare_affine_byte_copy
+
+                    @T.template
+                    def update(slot: T.Tensor(shape, dtype=T.int32, access="inout")):
+                        T.store(slot[0, :], T.load(slot[0, :]) + 1)
+
+                    @T.template
+                    def incomplete(slot: T.Tensor(shape, dtype=T.int32, access="output"),
+                                   source: T.Tensor(shape, dtype=T.int32)):
+                        T.store(slot[0, :], T.load(source[0, :]))
+
+                    for kernel, arguments in ((update, ()), (incomplete, (x,))):
+                        mutate = T.compile(kernel).explicit_torch_function()
+                        with pytest.raises(ValueError, match="must populate|complete prepared payload"):
+                            compile_send(peer, 7, shape, dtype, mutate, arguments)
+
+                    copy = prepare_affine_byte_copy(x)
+                    with pytest.raises(ValueError, match="must populate|complete prepared payload"):
+                        compile_send(peer, 7, shape, dtype,
+                                     lambda slot, source: copy(source[1:], slot[1:]), (x,))
+                    bytes_copy = prepare_affine_byte_copy(x.view(torch.uint8))
+                    with pytest.raises(ValueError, match="must populate|complete prepared payload"):
+                        compile_send(peer, 7, shape, dtype,
+                                     lambda slot, source: bytes_copy(source.view(torch.uint8), slot.view(torch.uint8)),
+                                     (x,))
+                    with pytest.raises(ValueError, match="read-only"):
+                        compile_recv(peer, 7, shape, dtype, lambda slot, source: copy(source, slot), (x,))
+
                 send, wait = compile_send(peer, 7, shape, x.dtype, produce, (x, y))
                 post, recv = compile_recv(peer, 7, shape, x.dtype, lambda slot: slot * 2, ())
                 distributed.seal()

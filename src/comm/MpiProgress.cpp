@@ -5,6 +5,7 @@
 #include "vecops/runtime/detail/ControlSlots.h"
 #include "vecops/platform/Isolation.h"
 #include "vecops/comm/MpiProgress.h"
+#include "vecops/comm/details/PhaseTrace.h"
 
 #include <mpi.h>
 
@@ -25,6 +26,8 @@
 
 namespace vecops::comm {
 namespace {
+
+namespace trace = detail::phase_trace;
 
 using ProfileClock=std::chrono::steady_clock;
 
@@ -57,6 +60,7 @@ struct RequestOwner {
   MpiBatch* batch;
   bool receive;
   int receive_bytes;
+  trace::Stamp posted;
 };
 
 void require_world() {
@@ -299,6 +303,7 @@ void MpiProgress::wait(const MpiBatch& batch) const noexcept {
 }
 
 bool MpiProgress::wait_until(const MpiBatch& batch, std::chrono::steady_clock::time_point deadline) const noexcept {
+  const trace::Scope timing(trace::Kind::wait, "mpi.wait", !batch.ready());
   while (!batch.ready() && std::chrono::steady_clock::now() < deadline) {
     if (executor_ && executor_->on_owner()) executor_->progress_once();
     else std::this_thread::yield();
@@ -328,6 +333,30 @@ bool MpiProgress::try_submit(MpiBatch& batch) noexcept {
   s.tail().store(tail + 1, std::memory_order_release);
   if (executor_) executor_->notify();
   return true;
+}
+
+size_t MpiProgress::submission_slots() const noexcept {
+  auto& s = *state_;
+  const auto tail = s.tail().load(std::memory_order_relaxed);
+  return s.queue.size() - (tail - s.head().load(std::memory_order_acquire));
+}
+
+size_t MpiProgress::try_submit_prefix(std::span<MpiBatch* const> batches) noexcept {
+  auto& s = *state_;
+  const auto tail = s.tail().load(std::memory_order_relaxed);
+  const auto limit = std::min(batches.size(), s.queue.size() - (tail - s.head().load(std::memory_order_acquire)));
+  size_t count = 0;
+  for (; count < limit; ++count) {
+    auto* batch = batches[count];
+    if (!batch || batch->state_.owner != this || !batch->ready()) break;
+    batch->mark_submitted();
+    s.queue[(tail + count) % s.queue.size()] = batch;
+  }
+  if (count) {
+    s.tail().store(tail + count, std::memory_order_release);
+    if (executor_) executor_->notify();
+  }
+  return count;
 }
 
 void MpiProgress::submit(MpiBatch& batch) {
@@ -384,7 +413,7 @@ void MpiProgress::post(MpiBatch& batch) noexcept {
       --request.remaining;
       if (receive) --request.receive_remaining;
     }
-    else s.owners[s.active++] = {&batch, receive, receive_bytes};
+    else s.owners[s.active++] = {&batch, receive, receive_bytes, trace::Trace::start()};
   };
   for (const auto& t : request.transfers) {
     auto* request = &s.requests[s.active];
@@ -445,6 +474,7 @@ ProgressResult MpiProgress::advance(std::size_t submit_budget) noexcept {
   check_mpi(result,s.comm);
   if (!completed) return {progressed, true};
   if (completed == MPI_UNDEFINED) check_mpi(MPI_ERR_REQUEST, s.comm);
+  const auto observed = trace::Trace::start();
   bool batch_ready = false;
   for (int i = 0; i < completed; ++i) {
     const auto request = s.owners[s.indices[i]];
@@ -453,6 +483,7 @@ ProgressResult MpiProgress::advance(std::size_t submit_budget) noexcept {
       check_mpi(MPI_Get_count(&s.statuses[i], MPI_BYTE, &bytes), s.comm);
       if (bytes != request.receive_bytes) check_mpi(MPI_ERR_TRUNCATE, s.comm);
     }
+    trace::Trace::record(request.posted, trace::Kind::mpi, "mpi.request", true, observed.ns);
     batch_ready |= complete_request(*request.batch, request.receive);
   }
   if (batch_ready) {

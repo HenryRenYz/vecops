@@ -53,17 +53,3 @@ def test_inventory_preserves_observed_order_and_rejects_stale_contract(monkeypat
   with pytest.raises(ValueError,match='platform/runtime'):tuning.consumer_requests([capture])
   recipes['0']['context']='live';tape._collective_relocations={'00':recipes['0']}
   with pytest.raises(ValueError,match='instruction index'):tuning.consumer_requests([capture])
-
-
-def test_calibration_options_are_detached_policy_facts(monkeypatch):
-  import vecops.distributed as vd
-  from vecops.distributed import _routing,tuning
-  planner=SimpleNamespace(policy={'algorithm':'auto'},consumer_routes={'measured':[1]},
-      compiler=SimpleNamespace(topology=SimpleNamespace(partitions=((0,0,1,1),)),
-          candidates=lambda:((0,),(1,))))
-  monkeypatch.setattr(vd,'backend',lambda group:object())
-  monkeypatch.setattr(_routing,'for_backend',lambda native:planner)
-  result=tuning.consumer_calibration_options()
-  assert result['installed_consumer_profiles']==1 and result['candidates']==[[0],[1]]
-  result['policy']['algorithm']='flat';result['partitions'][0][0]=99
-  assert planner.policy['algorithm']=='auto'and planner.compiler.topology.partitions==((0,0,1,1),)

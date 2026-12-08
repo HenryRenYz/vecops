@@ -505,6 +505,11 @@ class PlanSequenceBinding {
   };
   using ProfileRow = std::tuple<int64_t, std::string, int64_t, int64_t, int64_t, int64_t, int64_t>;
 
+  std::vector<std::string> operators() const {
+    // A varying scan may omit a suffix of the nominal operator sequence.
+    return {operators_.begin(), operators_.begin() + plans_.size()};
+  }
+
   void bind_cross_stages(const std::unordered_map<const PlanBinding*,CrossActionSlot>& slots) {
     crossed_.resize(plans_.size());
     for (size_t i=0;i<plans_.size();++i)
@@ -1323,18 +1328,20 @@ class Executor : public torch::CustomClassHolder {
              plans = std::move(plans), profile_name, arity, scan_plan, progress](torch::jit::Stack& stack) {
               size_t row = 0;
               if (scan_plan) { row = stack.back().toInt(); stack.pop_back(); }
-              RECORD_FUNCTION(profile_name, c10::ArrayRef<c10::IValue>(stack).slice(stack.size() - arity));
               try {
-                if (precision_code >= 0) {
-                  TORCH_INTERNAL_ASSERT(active_math_precision != nullptr);
-                  active_math_precision->set(static_cast<at::Float32MatmulPrecision>(precision_code));
-                }
-                if (plans.empty()) {
-                  kernel.callBoxed(handle, keys, &stack);
-                } else if (const auto& plan = plan_at(plans,row)) {
-                  plan->call(stack);
-                } else {
-                  stack.resize(stack.size() - arity);
+                {
+                  RECORD_FUNCTION(profile_name, c10::ArrayRef<c10::IValue>(stack).slice(stack.size() - arity));
+                  if (precision_code >= 0) {
+                    TORCH_INTERNAL_ASSERT(active_math_precision != nullptr);
+                    active_math_precision->set(static_cast<at::Float32MatmulPrecision>(precision_code));
+                  }
+                  if (plans.empty()) {
+                    kernel.callBoxed(handle, keys, &stack);
+                  } else if (const auto& plan = plan_at(plans,row)) {
+                    plan->call(stack);
+                  } else {
+                    stack.resize(stack.size() - arity);
+                  }
                 }
                 progress();
               } catch (c10::Error& error) {
@@ -1584,6 +1591,12 @@ class Executor : public torch::CustomClassHolder {
   int64_t native_islands() const { return native_islands_; }
   int64_t prologue_views() const { return prologue_views_; }
   std::vector<int64_t> native_island_sizes() const { return native_island_sizes_; }
+  std::vector<std::vector<std::string>> native_island_operators() const {
+    std::vector<std::vector<std::string>> result;
+    result.reserve(sequences_.size());
+    for (const auto& sequence : sequences_) result.push_back(sequence->operators());
+    return result;
+  }
   std::vector<std::tuple<int64_t,double>> shared_page_samples() const {
     std::vector<std::tuple<int64_t,double>> samples;
     for (const auto& [id,timing] : shared_timings_) samples.emplace_back(id,timing->elapsed_us);
@@ -1754,6 +1767,7 @@ VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
       .def("prologue_views", &Executor::prologue_views)
       .def("shared_page_samples", &Executor::shared_page_samples)
       .def("native_island_sizes", &Executor::native_island_sizes)
+      .def("native_island_operators", &Executor::native_island_operators)
       .def("native_graph_actions",&Executor::native_graph_actions);
   m.class_<CaptureLease>("CaptureLease")
       .def(torch::init<>())

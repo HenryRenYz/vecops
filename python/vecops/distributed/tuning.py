@@ -87,21 +87,6 @@ def consumer_requests(captures):
   return tuple(result)
 
 
-def consumer_calibration_options(group=None):
-  """Detached routing policy and generated candidates for a cold planner.
-
-  Return None when this group has no live resource routing compiler. No
-  hardware names, native handles or mapping permissions enter this query.
-  """
-  from . import backend
-  from ._routing import for_backend
-  planner=for_backend(backend(group))
-  if planner is None:return None
-  return dict(policy=dict(planner.policy),partitions=[list(row)for row in planner.compiler.topology.partitions],
-      candidates=[list(row)for row in planner.compiler.candidates()],
-      installed_consumer_profiles=len(planner.consumer_routes))
-
-
 def runtime_signature():
   policy={}
   for path in sorted(Path('/sys/devices/system/cpu/cpufreq').glob('policy*')):
@@ -265,11 +250,6 @@ def _profile_routes(data):
         raise ValueError('invalid calibrated FP32 SUM byte count or publication task limit')
     elif not isinstance(modes,(list,tuple)) or any(type(v) is not int or v not in (0,1) for v in modes):
       raise ValueError('invalid calibrated communication route')
-    if key.startswith('consumer/'):
-      from ._routing import consumer_profile_key
-      if (record.get('measurement')!='borrowed-consumer' or
-          consumer_profile_key(record.get('consumer_contract',[]))!=key):
-        raise ValueError('consumer calibration contract does not match its key')
     if key in routes:
       raise ValueError('duplicate calibrated communication case')
     routes[key]=modes
@@ -423,134 +403,3 @@ def write_profile(path, cases, *, group=None):
   from ._routing import install_profiles
   install_profiles(native,routes)
   return data
-
-
-def tune_consumer(source, output, operator_name, specs=(), *, candidates, group=None,
-                  output_placement=None, iterations=10, rounds=5, warmup=3,
-                  minimum_gain=.05, rtol=1e-5, atol=1e-6):
-  """Measure the real borrowed-source native consumer, including its workspace.
-
-  Call collectively before capture/seal. The consumer must already be compiled.
-  Its metadata-only lease is activated with a new memory Program, so native
-  workspace allocation is charged by the same runtime as communication payload.
-  Output pages must be observable or supplied as an actual Program placement
-  (pool-to-byte weights, not a framework capacity-budget declaration).
-
-  Each block restores the caller's initial output before timing, including
-  read-modify-write consumers. All candidates execute the same repeat count;
-  every block is numerically checked against the flat candidate outside timing.
-  Both tuning entry points use the same paired robust/mean selection and one
-  bounded fixed-best confirmation batch; no model inference is warmed here.
-  Profiles match exact consumer DSO/metadata/specs/output placement and all-rank
-  runtime context. Publisher input copying is a common term across these routes.
-  """
-  import torch
-  import torch.distributed as dist
-  from types import SimpleNamespace
-  from vecops import _schema_bridge
-  from vecops.graph.capture import current_capture
-  from vecops.memory import current_runtime, default_runtime
-  from vecops.planner.compiler import GraphMemoryCompiler,native_workspace_requirements,activate_native_buffers
-  from . import backend
-  from ._routing import for_backend,consumer_contract,consumer_profile_key
-  if current_capture() is not None:
-    raise RuntimeError('communication tuning must precede graph capture')
-  if iterations<1 or rounds<3 or warmup<1 or not 0<=minimum_gain<1:
-    raise ValueError('invalid communication tuning parameters')
-  native=backend(group);planner=for_backend(native)
-  if planner is None:
-    raise ValueError('consumer tuning requires a live resource routing compiler')
-  candidates=list(dict.fromkeys(tuple(row) for row in candidates))
-  levels=len(planner.compiler.topology.partitions) or 1
-  if (not candidates or any(len(row)!=levels or any(type(v) is not int or v not in (0,1) for v in row)
-                            for row in candidates) or any(candidates[0])):
-    raise ValueError('consumer candidates must start with the flat route and match generated levels')
-  runtime=current_runtime() or default_runtime();view=runtime.view()
-  if output_placement is None:
-    if output.device.type!='cpu' or not output.is_contiguous() or output.nbytes==0:
-      raise ValueError('consumer tuning requires explicit placement for a noncontiguous/empty output')
-    from vecops.memory import native as model
-    address=model.VirtualAddress();address.address_space='host';address.value=output.data_ptr()
-    external=model.ExternalMemoryView('consumer-tuning-output',address,output.nbytes,output,None,False)
-    observation=runtime.observe_external(view,external)
-    if not observation.complete:
-      raise ValueError('consumer output placement is not observable; supply actual Program placement')
-    output_placement={}
-    for segment in observation.observed_placement:
-      output_placement[segment.pool]=output_placement.get(segment.pool,0)+segment.size_bytes
-  if (not isinstance(output_placement,dict) or not output_placement or
-      any(not isinstance(pool,str) or type(size) is not int or size<=0 for pool,size in output_placement.items())):
-    raise ValueError('consumer output placement must contain positive exact pool byte counts')
-  local={'kind':'borrowed-consumer','bytes':source.nbytes,'inputs':[None],
-         'outputs':[output_placement],'consumer':consumer_contract(operator_name,source,output,specs)}
-  ordinal=planner.ordinal;planner.ordinal+=1
-  prefix=f'vecops/consumer-tune/{ordinal}/'
-  planner.store.set(prefix+str(planner.rank),json.dumps(local,sort_keys=True))
-  rows=[json.loads(planner.store.get(prefix+str(rank)).decode()) for rank in range(planner.size)]
-  key=consumer_profile_key(rows)
-  if key is None:
-    raise ValueError('consumer profile lacks an exact DSO or output placement contract')
-  namespace,name=operator_name.split('::',1)
-  operation=getattr(getattr(torch.ops,namespace),name).default
-  addresses=torch.empty(planner.size,dtype=torch.int64)
-  def metadata(tensor):
-    return SimpleNamespace(shape=tuple(tensor.shape),strides=tuple(tensor.stride()),dtype=str(tensor.dtype),device=str(tensor.device))
-  described=_schema_bridge.prepare_replay_plan(operation,(addresses,output,*specs),metadata,
-                                               describe_only=True,for_eager=True)
-  if described is None:
-    raise ValueError('consumer has no metadata-only native workspace description')
-  lease=described[0];prepared=None
-  try:
-    consumers=tuple(agent.id for agent in view.graph.agents if agent.id in view.executable_agents
-                    and 'host_load_store' in agent.capabilities)
-    failure=None
-    try:
-      requirements=native_workspace_requirements(lease,prefix='consumer',consumers=consumers)
-      program=GraphMemoryCompiler(runtime,view,runtime.snapshot(view)).compile(requirements)
-      prepared=program.prepare(runtime,view);prepared.materialize()
-      activate_native_buffers(lease,prepared,prefix='consumer')
-    except Exception as error:
-      failure=error
-    if not native.preparation_consensus(failure is None):
-      if failure is not None:raise failure
-      raise RuntimeError('peer consumer workspace preparation failed')
-    # These recipes contain offsets and pool identities, never live pointers.
-    # Keep all ranks' actual workspace tiers alongside the measured evidence.
-    planner.store.set(prefix+'workspace/'+str(planner.rank),program.dumps())
-    workspace_recipes=[planner.store.get(prefix+'workspace/'+str(rank)).decode()for rank in range(planner.size)]
-    initial=output.clone();handles=[];reference=None
-    for modes in candidates:
-      native.set_route(list(modes))
-      handle=native.prepare_consumer(source,output,operator_name,list(specs));handles.append(handle)
-      output.copy_(initial)
-      for _ in range(warmup):torch.ops.vecops_comm.consume.default(handle,output,source)
-      if reference is None:reference=output.clone()
-      else:torch.testing.assert_close(output,reference,rtol=rtol,atol=atol)
-    records=[[] for _ in candidates]
-    samples=[torch.empty(1,dtype=torch.float64) for _ in range(planner.size)]
-    value=torch.empty(1,dtype=torch.float64)
-    def measure_round(round_index,indices):
-      results={}
-      for index in _rotated_route_indices(indices,round_index):
-        output.copy_(initial);dist.barrier(group=group)
-        started=time.perf_counter_ns()
-        for _ in range(iterations):torch.ops.vecops_comm.consume.default(handles[index],output,source)
-        value[0]=(time.perf_counter_ns()-started)/1e9/iterations
-        dist.all_gather(samples,value,group=group)
-        records[index].append(max(sample.item() for sample in samples))
-        results[index]=output.clone()
-      for result in results.values():torch.testing.assert_close(result,results[0],rtol=rtol,atol=atol)
-    for round_index in range(rounds):measure_round(round_index,tuple(range(len(candidates))))
-    selected,selection=_select_route_with_confirmation(records,minimum_gain,measure_round)
-    medians=list(map(statistics.median,records))
-    noise=selection['noise_fraction']
-    return dict(key=key,measurement='borrowed-consumer',selected=list(candidates[selected]),baseline=list(candidates[0]),
-                consumer_contract=rows,publisher_input='common to all routes',
-                workspace_recipes=workspace_recipes,
-                gain=1-medians[selected]/medians[0],noise_fraction=noise,selection=selection,
-                candidates=[dict(modes=list(mode),maxrank_seconds=row,median=median)
-                            for mode,row,median in zip(candidates,records,medians)])
-  finally:
-    native.set_route([])
-    lease.close()
-    if prepared is not None:prepared.close()

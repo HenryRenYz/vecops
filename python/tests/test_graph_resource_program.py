@@ -205,6 +205,240 @@ def test_shared_slot_owner_pins_each_logical_storage_after_close(runtime):
   assert committed(runtime) == 0
 
 
+def state_initializations(runtime, sizes, *, shared=False):
+  view = runtime.view(runtime.current_scope())
+  placement = value('PlacementPlan', address_space='host', stripe_bytes=4096, weights={'opaque-bank': 1})
+  requirements = [BufferRequirement(name, size, placement=placement, boundary='external',
+      external_role='state', ownership='borrowed', may_redirect=True, read_only=True, retained=True,
+      backing=m.BackingMode.shareable_remappable if shared else None) for name, size in sizes]
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  return compiler.compile(requirements), view
+
+
+def test_materialize_state_uses_one_dynamic_byte_operator_and_real_receipts(runtime):
+  from torch.utils._python_dispatch import TorchDispatchMode
+  from vecops import collect_compile_requests
+
+  class AuditRuntime:
+    def __getattr__(self, name):
+      return getattr(runtime, name)
+
+    def resolve_operands(self, view, binding, context):
+      self.generations.append((binding.generation, context.stamp.binding_generation))
+      return runtime.resolve_operands(view, binding, context)
+
+    def describe_external_batch(self, view, ranges):
+      self.external_batches.append(len(ranges))
+      return runtime.describe_external_batch(view, ranges)
+
+  class AuditCopies(TorchDispatchMode):
+    def __torch_dispatch__(self, op, types, args=(), kwargs=None):
+      name = op._schema.name
+      assert name not in {'aten::copy_', 'aten::clone'}
+      if name.startswith('vecops_graph_transfer::copy_'):
+        grids.append((name, tuple(args[0].shape)))
+      return op(*args, **(kwargs or {}))
+
+  a = torch.arange(101, dtype=torch.uint8)
+  b = torch.tensor([0x7fc0a005, -0x80000000, 1] * 997, dtype=torch.int32)
+  expected = dict(a=a, b=b.view(torch.uint8))
+  plan, view = state_initializations(runtime, [(key, tensor.numel()) for key, tensor in expected.items()])
+  audited = AuditRuntime()
+  audited.generations, audited.external_batches = [], []
+  grids = []
+  prepared = plan.prepare(audited, view)
+  try:
+    # The first state is a nonzero-offset alias. The initializer copies its
+    # complete storage, so earlier aliases still see the original leading bytes.
+    with collect_compile_requests() as collector, AuditCopies():
+      prepared.materialize(external={'a': a[9:], 'b': b[3:].view(torch.float32)})
+    assert not collector.requests
+    assert audited.generations == [(prepared.binding.generation, prepared.binding.generation)]
+    assert audited.external_batches == [2]
+    assert len({name for name, _ in grids}) == 1
+    assert sorted(shape for _, shape in grids) == [(1, 101), (1, b.numel()*b.element_size())]
+    for name, tensor in expected.items():
+      result = prepared.tensor(name, tensor.shape, torch.uint8)
+      assert torch.equal(result, tensor)
+      del result
+  finally:
+    prepared.close()
+  assert committed(runtime) == 0
+
+
+@pytest.fixture
+def external_state_windows():
+  import ctypes
+  import mmap
+  import os
+  import subprocess
+  import sys
+
+  from contextlib import contextmanager, ExitStack
+
+  libc = ctypes.CDLL(None, use_errno=True)
+  libc.memfd_create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+  libc.memfd_create.restype = ctypes.c_int
+  libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
+  libc.mmap.restype = ctypes.c_void_p
+  libc.munmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+  libc.munmap.restype = ctypes.c_int
+  page = os.sysconf('SC_PAGESIZE')
+  failed = ctypes.c_void_p(-1).value
+  map_fixed = 0x10  # Linux MAP_FIXED; only used inside the reservation below.
+
+  @contextmanager
+  def mapped(*, second_page):
+    with ExitStack() as handles:
+      files = []
+      for i in range(1 + second_page):
+        fd = libc.memfd_create(f'vecops-state-source-{i}'.encode(), 1)
+        assert fd >= 0
+        handles.callback(os.close, fd)
+        files.append(fd)
+      subprocess.run([sys.executable, '-c',
+          'import os, sys\nsize = int(sys.argv[1])\n'
+          'for i, fd in enumerate(sys.argv[2:]):\n'
+          '    os.write(int(fd), bytes([17 + i]) * size)\n', str(page), *(str(fd) for fd in files)],
+          pass_fds=tuple(files), check=True)
+      address = libc.mmap(None, 2*page, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
+      assert address != failed
+      try:
+        for i, fd in enumerate(files):
+          start = address + i*page
+          assert libc.mmap(start, page, mmap.PROT_READ, mmap.MAP_SHARED | map_fixed, fd, 0) == start
+        # The second page stays PROT_NONE in the hole case. Reserving it keeps
+        # unrelated allocators from filling the gap before proof validation.
+        yield torch.frombuffer((ctypes.c_uint8 * (2*page)).from_address(address), dtype=torch.uint8), page
+      finally:
+        assert libc.munmap(address, 2*page) == 0
+
+  return mapped
+
+
+def test_materialize_state_copies_shared_readonly_cross_backing_spans(runtime, external_state_windows):
+  from vecops.memory._physical import describe_host_ranges, physical_ranges
+
+  with external_state_windows(second_page=True) as (source, page):
+    plan, view = state_initializations(runtime, [('state', 2*page)])
+    descriptor, = describe_host_ranges(runtime, view, [(source.data_ptr(), source.numel(), source)])
+    spans = physical_ranges(descriptor, 0, 2*page, required_access=m.AccessMode.read)
+    assert len({identity for identity, _, _ in spans}) == 2
+    prepared = plan.prepare(runtime, view)
+    try:
+      prepared.materialize(external={'state': source})
+      result = prepared.tensor('state', (2, page), torch.uint8)
+      assert torch.all(result[0] == 17) and torch.all(result[1] == 18)
+      del result
+    finally:
+      prepared.close()
+  assert committed(runtime) == 0
+
+
+def test_materialize_state_rejects_inaccessible_source_before_copy(runtime, external_state_windows, monkeypatch):
+  from vecops import _byte_transfer
+
+  monkeypatch.setattr(_byte_transfer, 'prepare_byte_rows', lambda **unused: pytest.fail('invalid source reached JIT'))
+  with external_state_windows(second_page=False) as (source, page):
+    first = torch.arange(17, dtype=torch.uint8)
+    plan, view = state_initializations(runtime, [('first', first.numel()), ('state', 2*page)])
+    prepared = plan.prepare(runtime, view)
+    with pytest.raises(ValueError, match='complete host mapping'):
+      prepared.materialize(external={'first': first, 'state': source})
+    assert prepared.binding is None and prepared.backings is None and prepared.external == {}
+    assert committed(runtime) == 0
+    prepared.close()
+
+
+def test_materialize_state_rejects_distinct_va_alias_of_target_backing(runtime, monkeypatch):
+  from dataclasses import replace
+  from vecops import _byte_transfer
+
+  plan, view = state_initializations(runtime, [('state', 4096)], shared=True)
+  owner = replace(plan, initializations=()).prepare(runtime, view).materialize()
+  source = owner.tensor('state', (4096,), torch.uint8)
+  source.fill_(19)
+
+  class SharedBackingFixture:
+    def __getattr__(self, name):
+      return getattr(runtime, name)
+
+    def acquire_backing(self, *unused):
+      return owner.backings
+
+  prepared = plan.prepare(SharedBackingFixture(), view)
+  target = prepared.tensor('state', (4096,), torch.uint8)
+  assert target.data_ptr() != source.data_ptr()
+  monkeypatch.setattr(_byte_transfer, 'prepare_byte_rows', lambda **unused: pytest.fail('physical alias reached JIT'))
+  with pytest.raises(ValueError, match='source and destination physically overlap'):
+    prepared.materialize(external={'state': source})
+  assert prepared.binding is None and prepared.external == {} and torch.all(source == 19)
+  prepared.close()
+  del target, source
+  owner.close()
+  assert committed(runtime) == 0
+
+
+def test_materialize_state_rejects_a_stale_binding_receipt(runtime, monkeypatch):
+  from vecops import _byte_transfer
+
+  class StaleSlotFixture:
+    def __getattr__(self, name):
+      return getattr(runtime, name)
+
+    def resolve_operands(self, view, binding, context):
+      environment = runtime.resolve_operands(view, binding, context)
+      descriptors = environment.memories
+      descriptors[0].generation += 1
+      environment.memories = descriptors
+      return environment
+
+  source = torch.arange(17, dtype=torch.uint8)
+  plan, view = state_initializations(runtime, [('state', source.numel())])
+  prepared = plan.prepare(StaleSlotFixture(), view)
+  monkeypatch.setattr(_byte_transfer, 'prepare_byte_rows', lambda **unused: pytest.fail('stale proof reached JIT'))
+  with pytest.raises(ValueError, match='stale physical slot receipt'):
+    prepared.materialize(external={'state': source})
+  assert prepared.binding is None and prepared.external == {} and committed(runtime) == 0
+  prepared.close()
+
+
+def test_materialize_state_releases_capacity_and_can_retry_after_grid_error(runtime, monkeypatch):
+  from vecops import _byte_transfer
+
+  a = torch.arange(65, dtype=torch.uint8)
+  b = torch.arange(129, dtype=torch.uint8)
+  plan, view = state_initializations(runtime, [('a', a.numel()), ('b', b.numel())])
+  prepared = plan.prepare(runtime, view)
+  target = prepared.tensor('a', a.shape, torch.uint8)
+  prepare_copy = _byte_transfer.prepare_byte_rows
+  seen = []
+
+  def prepare_injected_copy(**options):
+    execute = prepare_copy(**options)
+
+    def run(source, destination):
+      if seen:
+        raise RuntimeError('injected initialization grid failure')
+      execute(source, destination)
+      seen.append(source.numel())
+    return run
+
+  with monkeypatch.context() as patch:
+    patch.setattr(_byte_transfer, 'prepare_byte_rows', prepare_injected_copy)
+    with pytest.raises(RuntimeError, match='injected initialization grid failure'):
+      prepared.materialize(external={'a': a, 'b': b})
+  assert len(seen) == 1 and prepared.binding is None and prepared.backings is None
+  assert prepared.external == {} and committed(runtime) == 0
+  prepared.materialize(external={'a': a, 'b': b})
+  assert torch.equal(target, a)
+  assert torch.equal(prepared.tensor('b', b.shape, torch.uint8), b)
+  prepared.close()
+  assert committed(runtime) > 0
+  del target
+  assert committed(runtime) == 0
+
+
 def test_imported_view_and_last_reader_limit_physical_reuse(runtime):
   from dataclasses import replace
 
@@ -338,7 +572,7 @@ def test_dsl_workspace_description_binds_nested_scratch_without_running_kernel(r
 
   @T.template
   def kernel(A: T.Tensor((128,), dtype=T.float32), Y: T.Tensor((128,), dtype=T.float32, access="output")):
-    full = T.workspace((128,), dtype=T.float32)
+    full = T.alloc((128,), dtype=T.float32)
     T.store(full, T.load(A) + 1)
     T.compiler_fence()
     for half in T.serial(2, unroll=1):

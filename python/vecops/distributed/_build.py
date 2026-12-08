@@ -116,6 +116,8 @@ def load():
   from torch.utils.cpp_extension import include_paths, library_paths
   from vecops._compiler import _sdk, default_cache_dir
   from vecops import _C
+  if _C._artifact_read_only():
+    raise ImportError("cache-only execution requires the prepared communication extension")
   from vecops._build_session import build_parallelism, current_build_session
   from vecops._cache_lock import file_lock
   sdk, _ = _sdk()

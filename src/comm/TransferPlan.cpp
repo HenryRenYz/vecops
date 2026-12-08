@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -25,13 +26,19 @@ Domain prefix(Domain domain, unsigned depth) {
   return domain;
 }
 
+std::optional<TransferCost> topology_cost(const TransferCostModel& model, const PlannedTransfer& edge) {
+  if (auto exact = model.estimate(edge)) return exact;
+  return model.topology_proxy ? model.topology_proxy(edge) : std::nullopt;
+}
+
 std::vector<Domain> validate(std::span<const RankLocation> ranks,
                              std::span<const TransferShard> shards) {
   if (ranks.empty() || ranks.size() > std::numeric_limits<int>::max())
     throw std::invalid_argument("communication plan needs a representable group");
   std::vector<Domain> domains;
   for (const auto& rank : ranks) {
-    if (rank.host < 0 || rank.socket < -1 || rank.die < -1 || rank.numa < -1)
+    if (rank.host < 0 || rank.socket < -1 || rank.die < -1 || rank.numa < -1 ||
+        rank.snapshot_socket < -1 || rank.compute_socket < -1)
       throw std::invalid_argument("communication plan has invalid domain membership");
     const auto id = int(domains.size());
     // Unknown subdomains cannot certify two ranks are in one socket or die.
@@ -46,6 +53,8 @@ std::vector<Domain> validate(std::span<const RankLocation> ranks,
       throw std::invalid_argument("communication plan references a rank outside the group");
     if (address.offset > std::numeric_limits<std::size_t>::max() - bytes)
       throw std::overflow_error("communication range exceeds size_t");
+    if (address.domain_ingress)
+      throw std::invalid_argument("caller operands cannot name a planned domain ingress");
     return std::pair{address.offset, address.offset + bytes};
   };
   for (const auto& shard : shards) {
@@ -55,6 +64,8 @@ std::vector<Domain> validate(std::span<const RankLocation> ranks,
     for (const auto& reader : shard.readers) {
       if (!reader.address.output)
         throw std::invalid_argument("communication reader must name an output slice");
+      if (reader.binding != TransferReaderBinding::materialized && !reader.allow_cpu_copy)
+        throw std::invalid_argument("scoped communication reader needs a CPU copy fallback");
       const auto bounds = extent(reader.address, shard.bytes);
       if (shard.bytes)
         outputs[{reader.address.rank, reader.address.tensor}].push_back(bounds);
@@ -117,8 +128,9 @@ class Fanout {
   using Readers = std::vector<const TransferReader*>;
 
 public:
-  Fanout(const std::vector<Domain>& domains, const Cuts& depths, const TransferCostModel* model)
-    : domains_(domains), depths_(depths), model_(model) {
+  Fanout(const std::vector<Domain>& domains, std::span<const RankLocation> ranks,
+         const Cuts& depths, const TransferCostModel* model)
+    : domains_(domains), ranks_(ranks), depths_(depths), model_(model) {
     for (auto& loads : incoming_)
       loads.resize(domains.size());
     if (model_)
@@ -133,8 +145,14 @@ public:
         continue;
       Readers readers;
       readers.reserve(shard.readers.size());
-      for (const auto& reader : shard.readers)
+      foreign_readers_ = 0;
+      const auto& source = ranks_[shard.source.rank];
+      for (const auto& reader : shard.readers) {
         readers.push_back(&reader);
+        const auto& destination = ranks_[reader.address.rank];
+        if (source.host == destination.host && source.snapshot_socket != destination.compute_socket)
+          ++foreign_readers_;
+      }
       if (!distribute(shard.source, std::nullopt, 0, readers, shard.bytes))
         return std::nullopt;
     }
@@ -143,12 +161,14 @@ public:
 
 private:
   const std::vector<Domain>& domains_;
+  const std::span<const RankLocation> ranks_;
   const Cuts& depths_;
   const TransferCostModel* model_;
   std::array<std::vector<long double>, rank_depth + 1> incoming_;
   std::map<std::string_view, const mm::Resource*> resources_;
   std::map<std::string_view, long double> allocated_work_;
   TransferPlan plan_;
+  std::size_t foreign_readers_ = 0;
 
   bool reachable(int source, int destination) const {
     return domains_[source][0] == domains_[destination][0] ||
@@ -159,52 +179,76 @@ private:
   PlannedTransfer edge(TransferAddress source, const TransferReader& target,
                        std::optional<std::size_t> dependency, std::size_t bytes,
                        bool relay = false) const {
-    const bool local = domains_[source.rank][0] == domains_[target.address.rank][0];
+    const auto& origin = ranks_[source.rank];
+    const auto& destination = ranks_[target.address.rank];
+    const bool local = origin.host == destination.host;
+    const bool scoped = local && target.binding != TransferReaderBinding::materialized;
+    const bool can_view = scoped && target.binding == TransferReaderBinding::scoped_readonly &&
+                          !relay && !source.output && !dependency &&
+                          !source.pool.empty() && source.pool == origin.snapshot_pool &&
+                          origin.snapshot_socket >= 0 && destination.compute_socket >= 0;
+    const bool nearby_view = can_view && origin.snapshot_socket == destination.compute_socket;
+    const bool priced_foreign_view = foreign_readers_ == 1;
+    const auto fallback = !scoped ? LocalTransferMethod::native :
+        nearby_view ? LocalTransferMethod::readonly_view : LocalTransferMethod::cpu_copy;
     PlannedTransfer transfer{local ? TransferKind::local : TransferKind::mpi, source, target.address,
-                             bytes, dependency, LocalTransferMethod::native, target.read_passes};
+                             bytes, dependency, fallback, target.read_passes};
     if (!local || !model_ || !model_->estimate || source.pool.empty() || target.address.pool.empty())
       return transfer;
     const std::array alternatives{
       std::pair{LocalTransferMethod::cpu_copy, target.allow_cpu_copy},
       std::pair{LocalTransferMethod::sdma, target.allow_sdma},
-      std::pair{LocalTransferMethod::readonly_view, !relay && target.allow_readonly_view && target.read_passes}};
+      std::pair{LocalTransferMethod::readonly_view,
+                can_view && target.read_passes && (nearby_view || priced_foreign_view)}};
     auto baseline = transfer;
     std::optional<std::pair<long double, long double>> baseline_score;
+    bool copy_comparable = false;
     unsigned comparable = 0;
     for (const auto& [method, eligible] : alternatives) {
       if (!eligible) continue;
       auto candidate = transfer;
       candidate.local_method = method;
-      if (!model_->estimate(candidate))
+      const auto path = work(candidate);
+      if (!path.estimated || (scoped && !path.comparable))
         continue;
-      const auto score = resource_load(candidate);
+      if (method == LocalTransferMethod::cpu_copy) copy_comparable = true;
+      // A cross-socket view must beat a measured materialization, even when
+      // another candidate has a rate and the CPU copy estimate is missing.
+      if (method == LocalTransferMethod::readonly_view && !nearby_view && !copy_comparable)
+        continue;
+      const auto score = resource_load(path);
       if (!baseline_score || score.first < baseline_score->first * (1 - model_->minimum_gain)) {
         baseline = std::move(candidate);
         baseline_score = score;
       }
       ++comparable;
     }
-    // A single validated path cannot certify that changing the existing
-    // native mechanism is faster. The native fallback remains its own rule.
+    // A single path cannot certify a change from the binding's fallback.
     return comparable >= 2 ? baseline : transfer;
   }
 
   struct Work {
     double startup_us = 0;
     std::map<std::string_view, long double> resources;
+    bool estimated = false;
+    bool comparable = false;
   };
-  Work work(const PlannedTransfer& transfer) const {
+  Work work(const PlannedTransfer& transfer, bool for_topology = false) const {
     Work result;
     if (!model_ || !model_->estimate)
       return result;
-    const auto path = model_->estimate(transfer);
+    const auto path = for_topology ? topology_cost(*model_, transfer) : model_->estimate(transfer);
     if (!path)
       return result;
+    result.estimated = true;
     result.startup_us = path->startup_us;
+    result.comparable = std::isfinite(path->startup_us) && path->startup_us >= 0;
     for (const auto& demand : path->demands) {
       const auto position = resources_.find(demand.resource);
-      if (position == resources_.end() || demand.service == mm::DemandKind::occupancy)
+      if (position == resources_.end() || demand.service == mm::DemandKind::occupancy) {
+        result.comparable = false;
         continue;
+      }
       const auto& resource = *position->second;
       auto rate = resource.bandwidth;
       if (resource.sharing == mm::SharingMode::read_write) {
@@ -217,12 +261,15 @@ private:
         result.resources[position->first] +=
             (static_cast<long double>(transfer.bytes) * demand.amount + demand.per_invocation_bytes) /
             (*rate * (1ULL << 30) / 1e6);
+      if (!rate || !std::isfinite(*rate) || *rate <= 0 ||
+          !std::isfinite(demand.amount) || demand.amount < 0)
+        result.comparable = false;
     }
+    result.comparable &= std::ranges::any_of(result.resources, [](const auto& entry) { return entry.second > 0; });
     return result;
   }
 
-  std::pair<long double, long double> resource_load(const PlannedTransfer& transfer) const {
-    const auto path = work(transfer);
+  std::pair<long double, long double> resource_load(const Work& path) const {
     long double peak = 0, sum = 0;
     for (const auto& [resource, additional_work] : path.resources) {
       const auto existing = allocated_work_.find(resource);
@@ -238,7 +285,7 @@ private:
                      bool relay = false) {
     const auto index = plan_.transfers.size();
     const auto transfer = edge(source, destination, dependency, bytes, relay);
-    for (const auto& [resource, demand] : work(transfer).resources)
+    for (const auto& [resource, demand] : work(transfer, true).resources)
       allocated_work_[resource] += demand;
     plan_.transfers.push_back(transfer);
     return index;
@@ -285,7 +332,7 @@ private:
           const auto rank = (*it)->address.rank;
           if (!reachable(source.rank, rank))
             continue;
-          const auto score = resource_load(edge(source, **it, dependency, bytes, true));
+          const auto score = resource_load(work(edge(source, **it, dependency, bytes, true), true));
           if (ingress == targets.end() ||
               std::pair{score, std::pair{loads[rank], rank}} <
                 std::pair{ingress_load, std::pair{loads[(*ingress)->address.rank], (*ingress)->address.rank}}) {
@@ -307,12 +354,66 @@ private:
   }
 };
 
+std::optional<TransferPlan> bind_domain_ingresses(const TransferPlan& plan,
+    std::span<const RankLocation> ranks,const TransferCostModel& cost) {
+  if (!cost.ingress_access) return std::nullopt;
+  const auto& transfers=plan.transfers;
+  std::vector<bool> has_local_reader(transfers.size()), uncertified(transfers.size());
+  for (const auto& edge:transfers) {
+    if (!edge.dependency) continue;
+    const auto i=*edge.dependency;
+    const auto& producer=transfers[i];
+    if (producer.kind!=TransferKind::mpi) continue;
+    const auto owner=producer.destination.rank;
+    const auto& placement=ranks[owner];
+    const auto& reader=ranks[edge.destination.rank];
+    if (edge.kind!=TransferKind::local || edge.destination.rank==owner || placement.snapshot_pool.empty() ||
+        placement.snapshot_socket<0 ||
+        placement.snapshot_socket!=placement.compute_socket || placement.snapshot_socket!=reader.compute_socket ||
+        edge.local_method==LocalTransferMethod::readonly_view || edge.source!=producer.destination ||
+        !cost.ingress_access(owner,edge.destination.rank,placement.snapshot_pool)) {
+      uncertified[i]=true;
+      continue;
+    }
+    has_local_reader[i]=true;
+  }
+  if (std::none_of(has_local_reader.begin(),has_local_reader.end(),[](bool found){return found;}))
+    return std::nullopt;
+  TransferPlan result;
+  result.receive_depths=plan.receive_depths;
+  result.transfers.reserve(transfers.size());
+  std::vector<std::size_t> definitions(transfers.size());
+  for (std::size_t i=0;i<transfers.size();++i) {
+    auto edge=transfers[i];
+    if (edge.dependency) {
+      edge.dependency=definitions[*edge.dependency];
+      edge.source=result.transfers[*edge.dependency].destination;
+    }
+    definitions[i]=result.transfers.size();
+    if (!has_local_reader[i] || uncertified[i] || edge.destination.offset) {
+      result.transfers.push_back(std::move(edge));
+      continue;
+    }
+    auto output=edge.destination;
+    const auto writer=output.rank;
+    const auto& pool=ranks[writer].snapshot_pool;
+    edge.destination={writer,0,0,true,pool,result.ingresses.size()};
+    result.ingresses.push_back({writer,writer,edge.bytes,pool});
+    result.transfers.push_back(std::move(edge));
+    const auto& producer=result.transfers.back();
+    result.transfers.push_back({TransferKind::local,producer.destination,std::move(output),
+                                producer.bytes,definitions[i],LocalTransferMethod::cpu_copy});
+  }
+  if (result.ingresses.empty()) return std::nullopt;
+  return result;
+}
+
 std::optional<double> estimate(const TransferPlan& plan, const TransferCostModel& cost,
                               const mm::ResourceModel& model, const mm::ResourceView& view) {
   mm::CostPlan schedule;
   schedule.activities.reserve(plan.transfers.size());
   for (const auto& transfer : plan.transfers) {
-    auto path = cost.estimate(transfer);
+    auto path = topology_cost(cost, transfer);
     if (!path)
       return std::nullopt;
     std::vector<std::string> dependencies;
@@ -362,35 +463,66 @@ std::optional<double> estimate(const TransferPlan& plan, const TransferCostModel
 
 } // namespace
 
+bool TransferPlan::supports_scoped_consumers() const {
+  auto grant = readonly_grants_.begin();
+  for (const auto& edge : transfers) {
+    if (!edge.bytes) continue;
+    if (edge.dependency && (*edge.dependency >= transfers.size() ||
+        transfers[*edge.dependency].local_method == LocalTransferMethod::readonly_view))
+      return false;
+    if (edge.kind == TransferKind::mpi || edge.local_method == LocalTransferMethod::cpu_copy ||
+        edge.local_method == LocalTransferMethod::sdma)
+      continue;
+    if (edge.local_method != LocalTransferMethod::readonly_view ||
+        grant == readonly_grants_.end() || *grant != edge)
+      return false;
+    ++grant;
+  }
+  return grant == readonly_grants_.end();
+}
+
 TransferPlan plan_transfers(std::span<const RankLocation> ranks,
                             std::span<const TransferShard> shards,
-                            const TransferCostModel* cost) {
+                            const TransferCostModel* cost,TransferCapabilities capabilities) {
+  const auto certify = [](TransferPlan plan) {
+    std::ranges::copy_if(plan.transfers, std::back_inserter(plan.readonly_grants_),
+                         [](const PlannedTransfer& edge) {
+      return edge.local_method == LocalTransferMethod::readonly_view;
+    });
+    return plan;
+  };
   const auto domains = validate(ranks, shards);
   if (cost && (!std::isfinite(cost->minimum_gain) || cost->minimum_gain < 0 || cost->minimum_gain >= 1))
     throw std::invalid_argument("communication minimum gain must be in [0, 1)");
   if (cost && cost->native_stage_us &&
       (!std::isfinite(*cost->native_stage_us) || *cost->native_stage_us < 0))
     throw std::invalid_argument("communication native barrier cost must be nonnegative");
-  auto direct = Fanout(domains, direct_cuts, cost).plan(shards);
+  auto direct = Fanout(domains, ranks, direct_cuts, cost).plan(shards);
   if (!cost || (!cost->estimate && direct))
-    return std::move(*direct);
+    return certify(std::move(*direct));
   if (direct && !qualifies_fanout(*direct, domains, cost->minimum_domain_traffic_bytes))
-    return std::move(*direct);
+    return certify(std::move(*direct));
   const auto cuts = candidate_cuts();
   const mm::ResourceModel model(cost->graph);
   const mm::ResourceView view{.graph = cost->graph, .epoch = 0};
   if (direct && cost->estimate) {
     direct->service_us = estimate(*direct, *cost, model, view);
     if (!direct->service_us)
-      return std::move(*direct);
+      return certify(std::move(*direct));
   }
   std::optional<TransferPlan> best;
   for (std::size_t index = 1; index < cuts.size(); ++index) {
-    auto candidate = Fanout(domains, cuts[index], cost).plan(shards);
+    auto candidate = Fanout(domains, ranks, cuts[index], cost).plan(shards);
     if (!candidate || (direct && candidate->transfers == direct->transfers) ||
         (best && candidate->transfers == best->transfers))
       continue;
-    if (cost->estimate)
+    if (cost->estimate && capabilities.domain_ingress && !cost->native_barriers) {
+      if (auto bound=bind_domain_ingresses(*candidate,ranks,*cost)) {
+        bound->service_us=estimate(*bound,*cost,model,view);
+        if (bound->service_us) candidate=std::move(bound);
+      }
+    }
+    if (cost->estimate && !candidate->service_us)
       candidate->service_us = estimate(*candidate, *cost, model, view);
     if (candidate->service_us && direct &&
         *candidate->service_us >= *direct->service_us * (1 - cost->minimum_gain))
@@ -400,9 +532,9 @@ TransferPlan plan_transfers(std::span<const RankLocation> ranks,
       best = std::move(candidate);
   }
   if (best && (best->service_us || !direct))
-    return std::move(*best);
+    return certify(std::move(*best));
   if (direct)
-    return std::move(*direct);
+    return certify(std::move(*direct));
   throw std::invalid_argument("communication plan has no reachable transfer schedule");
 }
 

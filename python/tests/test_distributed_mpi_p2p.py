@@ -59,6 +59,39 @@ def _independent_tags(vd, torch, peer):
     assert earlier.item() == 47
 
 
+def _snapshot_before_wait(vd, torch, rank, peer):
+    count = (1 << 18) + 13
+    backing = torch.full((count + 6,), -1, dtype=torch.int32)
+    payload = backing[3:3 + count]
+    empty = backing[3:3]
+    signal = torch.zeros((), dtype=torch.int32)
+    expected = torch.arange(count, dtype=torch.int32)
+    edges = [(0, 1, 221, payload.nbytes, payload.dtype), (0, 1, 222, 0, empty.dtype)]
+    for prepared in (False, True):
+        if prepared:
+            vd.prepare_point_to_point_edges(edges)
+        if rank == 0:
+            payload.copy_(expected)
+            data_work = vd.send(payload, peer, tag=221, async_op=True)
+            empty_work = vd.send(empty, peer, tag=222, async_op=True)
+            payload.fill_(-2)
+            # The receiver does not post the payload receive until mutation
+            # has happened. This independent tag does not wait for either send.
+            vd.send(signal, peer, tag=223)
+            empty_work.wait()
+            data_work.wait()
+        else:
+            vd.recv(signal, peer, tag=223)
+            data_work = vd.recv(payload, peer, tag=221, async_op=True)
+            empty_work = vd.recv(empty, peer, tag=222, async_op=True)
+            empty_work.wait()
+            data_work.wait()
+            assert torch.equal(payload, expected)
+            assert backing[:3].eq(-1).all() and backing[-3:].eq(-1).all()
+            payload.fill_(-1)
+    vd.prepare_point_to_point_edges([])
+
+
 def _prepared_and_reconfigured(vd, torch, rank, peer):
     tag = 211
     scalar = torch.float32
@@ -140,6 +173,7 @@ def test_mpi_tagged_tensor_contract():
         assert replay_owner().dedicated == (communication_cpu() >= 0)
         _mismatched_and_valid_messages(vd, torch, 1 - session.rank)
         _independent_tags(vd, torch, 1 - session.rank)
+        _snapshot_before_wait(vd, torch, session.rank, 1 - session.rank)
         _prepared_and_reconfigured(vd, torch, session.rank, 1 - session.rank)
     except BaseException:
         traceback.print_exc()

@@ -13,6 +13,7 @@ import json
 import weakref
 
 _plans = {}
+COLLECTIVE_TEMPLATE_VERSION = 2
 
 
 @lru_cache(maxsize=16)
@@ -59,15 +60,32 @@ def live_group(operation, handle):
   return entry[0]() if entry is not None else None
 
 
+def publication_agreement(handle):
+  """Return the live group and the rank-common publication contract."""
+  entry = _plans.get(('vecops_comm::run', int(handle)))
+  if entry is None or entry[0]() is None:
+    return None, ()
+  recipe = entry[1]
+  options = recipe['options']
+  receivers = options['gather_receivers']
+  if receivers:
+    return entry[0](), ('gather', tuple(receivers), tuple(options['output_splits']))
+  return entry[0](), (recipe['kind'], options['root'])
+
+
 def routing_for(operation, handle):
   """Read the live route planner and operation kind from the same plan."""
   entry = _plans.get((operation, int(handle)))
   group = entry[0]() if entry is not None else None
   if group is None:
     return None, None
+  recipe = entry[1]
+  if recipe.get('options', {}).get('gather_receivers'):
+    # Placement tuning for replicas assumes every rank materializes each shard.
+    return None, recipe['kind']
   from . import backend
   from ._routing import for_backend
-  return for_backend(backend(group)), entry[1].get('kind')
+  return for_backend(backend(group)), recipe.get('kind')
 
 
 def describe(operation, handle):
@@ -76,11 +94,11 @@ def describe(operation, handle):
   if entry is None or entry[0]() is None:
     raise ValueError('collective plan has no relocatable logical recipe')
   group = entry[0]()
-  return dict(version=1, operation=operation, **group_contract(group), **entry[1])
+  return dict(version=COLLECTIVE_TEMPLATE_VERSION, operation=operation, **group_contract(group), **entry[1])
 
 
 def _group_selector(recipe):
-  if recipe.get('version') != 1 or recipe.get('backend') != 'vecops':
+  if recipe.get('version') != COLLECTIVE_TEMPLATE_VERSION or recipe.get('backend') != 'vecops':
     raise ValueError('unsupported collective template contract')
   ranks = recipe['ranks']
   if not isinstance(ranks, list) or not ranks or any(type(x) is not int for x in ranks):
@@ -184,7 +202,7 @@ def rebind(tape, execution):
       levels = options.pop('copy_levels')
       if levels is None:
         handle = backend(group).prepare(recipe['kind'], outputs, inputs,
-            options['output_splits'], options['input_splits'], options['root'])
+            options['output_splits'], options['input_splits'], options['root'], options['gather_receivers'])
       else:
         handle = backend(group).prepare_routed(recipe['kind'], outputs, inputs, levels)
       remember('vecops_comm::run', handle, group, kind=recipe['kind'], options=recipe['options'])
@@ -260,7 +278,7 @@ def record_deferred_consumer(source, output, operator_name, specs, group, owners
   tape.record(function,(None,output,source),{},None,event)
   relocations = getattr(tape,'_collective_relocations',None)
   if relocations is None:relocations=tape._collective_relocations={}
-  relocations[str(ordinal)] = dict(version=1, operation=function._schema.name,
+  relocations[str(ordinal)] = dict(version=COLLECTIVE_TEMPLATE_VERSION, operation=function._schema.name,
       **contract, operator_name=operator_name, specs=list(specs), read_passes=read_passes)
   tape.native_operators[function._schema.name] = (load_communication(),group,tuple(owners))
   return True

@@ -58,7 +58,6 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   collective::CopyEngine transfers;
   void prepare_eager_messages(size_t small_slots,size_t small_bytes,size_t slots,size_t bytes);
   void validate_message_peer(int peer,int tag) const;
-  void check_message_compute_caller() const;
   bool progress_message(shm::PointToPointState::PendingMessage&);
   void retire_overflow_messages();
   bool has_eager_publications();

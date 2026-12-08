@@ -161,48 +161,17 @@ def test_partial_executor_assignment_and_unobserved_bandwidth_are_unknown():
   assert any('bridge-reverse' in fact for fact in missing)
 
 
-def test_consumer_profile_exact_contract_does_not_accept_materialization_evidence():
-  from vecops.distributed._routing import consumer_profile_key
-  from vecops.distributed.tuning import _profile_routes
-  rows=[dict(kind='borrowed-consumer',bytes=4096,inputs=[None],outputs=[{'opaque-pool':8192}],
-    consumer={'operator':'example::consumer','specs':[3],'binary_sha256':'a'*64,
-              'source':{'shape':[1024],'strides':[1],'dtype':'torch.float32','device':'cpu'},
-              'output':{'shape':[2,1024],'strides':[1024,1],'dtype':'torch.float32','device':'cpu'}})]
-  key=consumer_profile_key(rows)
-  assert key.startswith('consumer/')
-  common=deepcopy(rows);common[0]['inputs']=[{'other-source-pool':4096}]
-  assert consumer_profile_key(common)==key  # publication is an explicitly common stage
-  for mutate in ('binary','specs','output','placement'):
-    changed=deepcopy(rows)
-    if mutate=='binary':changed[0]['consumer']['binary_sha256']='b'*64
-    elif mutate=='specs':changed[0]['consumer']['specs']=[4]
-    elif mutate=='output':changed[0]['consumer']['output']['strides']=[1025,1]
-    else:changed[0]['outputs']=[{'other-pool':8192}]
-    assert consumer_profile_key(changed)!=key
-  unknown=deepcopy(rows);unknown[0]['outputs']=[None]
-  assert consumer_profile_key(unknown) is None
-  assert consumer_profile_key([]) is None
-  case=dict(key=key,selected=[1],consumer_contract=rows)
-  with pytest.raises(ValueError,match='consumer calibration contract'):_profile_routes({'cases':[case]})
-  case['measurement']='borrowed-consumer'
-  assert _profile_routes({'cases':[case]})=={key:[1]}
-  case['consumer_contract'][0]['consumer']['specs']=[99]
-  with pytest.raises(ValueError,match='consumer calibration contract'):_profile_routes({'cases':[case]})
-
-
-def test_consumer_and_materialization_profiles_are_installed_separately(monkeypatch):
+def test_materialization_and_sum_profiles_are_installed_separately(monkeypatch):
   from types import SimpleNamespace
   from vecops.distributed import _routing
   class Backend:
     def configure_routes(self,routes,sums):self.routes,self.sums=routes,sums
-  backend=Backend();planner=SimpleNamespace(consumer_routes={},_cache={'old':1})
+  backend=Backend();planner=SimpleNamespace(_cache={'old':1})
   monkeypatch.setattr(_routing,'for_backend',lambda _:planner)
-  _routing.install_profiles(backend,{'all_gather:layout':[1],'consumer/exact':[0]})
+  _routing.install_profiles(backend,{'all_gather:layout':[1],'sum/4096':2})
   assert backend.routes=={'all_gather:layout':[1]}
-  assert backend.sums=={}
-  assert planner.consumer_routes=={'consumer/exact':[0]}
+  assert backend.sums=={4096:2}
   assert planner._cache=={}
-
 
 
 def test_laminar_fabric_preserves_intermediate_levels_and_unequal_branches():

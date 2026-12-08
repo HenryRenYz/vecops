@@ -84,6 +84,63 @@ void dedicated_waiters(ProgressExecutor& executor) {
   require(first->ready(), "MPI readers returned before completion");
 }
 
+void ingress_wave(ProgressExecutor& executor) {
+  MpiProgress mpi(executor,2,4);
+  if (mpi.size()<2) return;
+  const auto previous=(mpi.rank()+mpi.size()-1)%mpi.size();
+  const std::array sent{mpi.rank(),mpi.rank()+100,mpi.rank()+200};
+  std::array received{-1,-1,-1};
+  auto first=ring(mpi,5,sent[0],received[0]);
+  auto second=ring(mpi,5,sent[1],received[1]);
+  auto deferred=ring(mpi,5,sent[2],received[2]);
+  const std::array batches{first.get(),second.get(),deferred.get()};
+
+  executor.pause_after_drain();
+  require(mpi.submission_slots()==2 && mpi.try_submit_prefix(batches)==2 &&
+          mpi.submission_slots()==0,"MPI wave did not respect the ingress window");
+  require(!first->ready() && !second->ready() && deferred->ready(),
+          "MPI wave changed the completion of an unadmitted batch");
+  executor.resume();
+  first->wait();
+  second->wait();
+  require(received[0]==previous && received[1]==previous+100,
+          "MPI wave changed matching order for one peer and tag");
+  mpi.submit(*deferred);
+  deferred->wait();
+  require(received[2]==previous+200,"single MPI submission did not progress after a wave");
+}
+
+void independent_wave_receipts(ProgressExecutor& executor) {
+  MpiProgress mpi(executor,2,4);
+  if (mpi.size()<2 || mpi.rank()>1) return;
+  const int peer=1-mpi.rank(), sent=mpi.rank();
+  int received=-1, held=-1;
+  const std::array started{
+      MpiTransfer{peer,9,sizeof(received),nullptr,&received},
+      MpiTransfer{peer,9,sizeof(sent),&sent}};
+  const MpiTransfer deferred{peer,mpi.rank()==0 ? 10 : 11,sizeof(held),nullptr,&held};
+  auto first=mpi.prepare(started);
+  auto second=mpi.prepare(std::span(&deferred,1));
+  const std::array batches{first.get(),second.get()};
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  require(mpi.try_submit_prefix(batches)==2 && first->wait_until(deadline) && received==peer,
+          "first MPI completion waited for an independent unpaired receive");
+  if (mpi.rank()==0) {
+    require(!second->ready(),"deferred receive prematurely completed");
+    const MpiTransfer release{peer,11,sizeof(sent),&sent,nullptr};
+    auto signal=mpi.prepare(std::span(&release,1));
+    mpi.submit(*signal);
+    require(signal->wait_until(deadline),"MPI wave release did not reach peer");
+  } else {
+    require(second->wait_until(deadline),"MPI wave did not receive release");
+    const MpiTransfer finish{peer,10,sizeof(sent),&sent,nullptr};
+    auto signal=mpi.prepare(std::span(&finish,1));
+    mpi.submit(*signal);
+    require(signal->wait_until(deadline),"MPI wave response did not reach peer");
+  }
+  require(second->wait_until(deadline) && held==peer,"independent MPI receive returned the wrong result");
+}
+
 void mixed(std::shared_ptr<ProgressExecutor> executor) {
   using namespace vecops::memory::model::details;
   using vecops::comm::collective::DmaRegion;
@@ -188,6 +245,8 @@ int main(int argc, char** argv) {
       MpiProgress subgroup(*executor, members, 17, 16, 8);
       run(subgroup);
     }
+    ingress_wave(*executor);
+    independent_wave_receipts(*executor);
     mixed(executor);
     if (dedicated) dedicated_waiters(*executor);
     executor->pause_after_drain();

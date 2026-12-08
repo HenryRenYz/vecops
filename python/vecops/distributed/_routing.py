@@ -33,27 +33,13 @@ def consumer_contract(operator,source,output,specs):
   return result
 
 
-def consumer_profile_key(rows):
-  """Publisher input copy is identical for all routes and excluded explicitly.
-
-  Actual consumer identity, output placement, per-rank byte counts and all-rank
-  runtime context remain exact. Unknown output placement cannot certify a case.
-  """
-  if not rows or any(row.get('consumer') is None or not row.get('outputs') or
-         any(not endpoint for endpoint in row['outputs']) for row in rows):
-    return None
-  contract=[{key:row[key] for key in ('kind','bytes','outputs','consumer')} for row in rows]
-  return 'consumer/'+hashlib.sha256(json.dumps(contract,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-
-
 def install_profiles(backend,routes):
   """Install the different collective schedules from the same matched context."""
   backend.configure_routes(
-      {key:value for key,value in routes.items() if not key.startswith(('consumer/','sum/'))},
+      {key:value for key,value in routes.items() if not key.startswith('sum/')},
       {int(key.removeprefix('sum/')):value for key,value in routes.items() if key.startswith('sum/')})
   planner=for_backend(backend)
   if planner is not None:
-    planner.consumer_routes={key:value for key,value in routes.items() if key.startswith('consumer/')}
     planner._cache.clear()
 
 
@@ -73,7 +59,6 @@ class RoutePlanner:
     self.ordinal=0
     self.records=[]
     self._cache={}
-    self.consumer_routes={}
     self.shared_profile={}
     self.shared_ordinal=0
     from ._publication import PublicationState
@@ -85,10 +70,10 @@ class RoutePlanner:
     self.shared_cases=()
     self.shared_kinds=frozenset()
 
-  def configure(self, native, *, kind, inputs, outputs, input_bytes, consumer=None, previous=None, logical_site=0):
+  def configure(self, native, *, kind, inputs, outputs, input_bytes, consumer=None, logical_site=0):
     # Explicit per-operation routes and applicable empirical profiles already
     # selected by Backend.prepare are authoritative user performance policy.
-    if native.route_modes and (previous is None or previous.get('source')=='explicit-or-calibrated'):
+    if native.route_modes:
       return {'source':'explicit-or-calibrated','modes':list(native.route_modes)}
     if self.policy.get('algorithm','auto')=='flat' or not self.compiler.topology.partitions:
       return {'source':'flat','quality':self.compiler.topology.quality,
@@ -106,10 +91,6 @@ class RoutePlanner:
     if key not in self._cache:
       if max((row['bytes'] for row in rows),default=0)<self.policy.get('relay_threshold_bytes',1<<20):
         result={'source':'native-transfer-plan','quality':'reference','modes':None}
-      elif kind=='borrowed-consumer' and (profile_key:=consumer_profile_key(rows)) in self.consumer_routes:
-        result={'source':'empirical-consumer','quality':'measured',
-                'modes':list(self.consumer_routes[profile_key]),'profile_key':profile_key,
-                'cancelled_common_terms':['publisher input copy (same for every measured route)']}
       elif kind=='borrowed-consumer':
         # Its fused consumer may have private writes/compute overlapping loads.
         # A plain AllGather-copy estimate cannot certify those differences.
@@ -120,10 +101,6 @@ class RoutePlanner:
         result={'source':'native-transfer-plan','quality':'reference','modes':None}
       self._cache[key]=result
     result=self._cache[key]
-    if result['modes'] is not None:
-      current=list(native.route_modes) or [0]*len(result['modes'])
-      if current!=result['modes']:
-        native.configure_route(result['modes'])
     self.records.append(result)
     return result
 

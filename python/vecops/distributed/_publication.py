@@ -191,6 +191,35 @@ def _readonly_tensor(buffer, dtype):
         return torch.frombuffer(buffer, dtype=dtype)
 
 
+def _bytes(tensor):
+    import torch
+
+    return tensor.reshape(-1).view(torch.uint8)
+
+
+def _copy_payloads(pairs):
+    """Copy disjoint byte spans synchronously on the caller's compute team."""
+    from vecops._byte_transfer import prepare_byte_rows
+
+    copy = None
+    for source, target in pairs:
+        if not source.numel():
+            continue
+        if copy is None:
+            copy = prepare_byte_rows(grain=0, bytes_per_lane=65536)
+        copy(source.unsqueeze(0), target.unsqueeze(0))
+
+
+def _packed_payloads(sources, ends, target, first, end):
+    # Only the payload ranges are exposed in the returned tensor mappings.
+    for i in range(bisect_right(ends, first), len(sources)):
+        start, source = sources[i]
+        if start >= end:
+            break
+        a, b = max(first, start), min(end, ends[i])
+        yield source[a - start:b - start], target[a - first:b - first]
+
+
 def _source_alloc(runtime, allocation):
     from vecops.memory import native
 
@@ -211,7 +240,7 @@ def _source_alloc(runtime, allocation):
         'bytes': info.mapped_bytes, 'page': info.page_bytes}
 
 
-def _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, readers):
+def _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, readers, *, private_copy=False):
     import torch
 
     views = None
@@ -226,6 +255,10 @@ def _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, readers)
         views = tuple(_readonly_tensor(base[offset:offset + count], getattr(torch, dtype)).reshape(shape)
                       if count else torch.empty(shape, dtype=getattr(torch, dtype))
                       for shape, dtype, offset, count in metadata)
+        if private_copy:
+            result = tuple(torch.empty_like(view) for view in views)
+            _copy_payloads((_bytes(view), _bytes(target)) for view, target in zip(views, result))
+            views = result
 
     try:
         _exchange(planner, prefix + 'map/', map_local)
@@ -269,7 +302,8 @@ def _pool_bytes(receipt):
 
 
 def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=None, layout=None,
-             source_error=None, optimize_placement=False, across_domains=False, placements=None):
+             source_error=None, optimize_placement=False, across_domains=False, placements=None,
+             private_copy=False):
     import torch
 
     from ._publication_placement import shared_read_cost
@@ -321,13 +355,14 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
                     'participant': runtime.participant,
                     'size': size, 'metadata': metadata, 'stripe': stripe_bytes,
                     'borrow': layout is not None, 'optimize_placement': optimize_placement,
-                    'across_domains': across_domains}
+                    'across_domains': across_domains, 'private_copy': private_copy}
 
         rows = _exchange(planner, prefix + 'plan/', prepare)
         if any(row['kind'] != 'broadcast' for row in rows):
             raise ValueError('ranks disagree about read-only publication operation')
-        if any((row['src'], row['stripe'], row['borrow'], row['optimize_placement'], row['across_domains']) !=
-               (src, stripe_bytes, layout is not None, optimize_placement, across_domains)
+        if any((row['src'], row['stripe'], row['borrow'], row['optimize_placement'], row['across_domains'],
+                row['private_copy']) !=
+               (src, stripe_bytes, layout is not None, optimize_placement, across_domains, private_copy)
                or (layout is not None and row['metadata'] is not None and row['metadata'] != rows[src]['metadata'])
                for row in rows):
             raise ValueError('ranks disagree about read-only publication parameters')
@@ -365,14 +400,7 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
                 return receipt
 
             def write(target, first, end):
-                # Copy only payload bytes. Alignment gaps are not exposed.
-                for i in range(bisect_right(ends, first), len(sources)):
-                    start, tensor = sources[i]
-                    stop = start + tensor.numel()
-                    if start >= end:
-                        break
-                    a, b = max(first, start), min(end, stop)
-                    target[a - first:b - first].copy_(tensor[a - start:b - start])
+                _copy_payloads(_packed_payloads(sources, ends, target, first, end))
 
             roots, receipt = replica_for(source_group, write)
             return receipt
@@ -384,13 +412,15 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
             if rank != own_group[0] or rank == src:
                 return None
             source_bytes = _readonly_tensor(memoryview(_map(runtime, source)), torch.uint8)
-            roots, receipt = replica_for(own_group, lambda target, first, end: target.copy_(source_bytes[first:end]))
+            roots, receipt = replica_for(own_group,
+                lambda target, first, end: _copy_payloads(((source_bytes[first:end], target),)))
             return receipt
 
         replicas = _exchange(planner, prefix + 'write-replicas/', make_replica)
         leader = own_group[0]
         receipt = source if leader == src else replicas[leader]
-        views = _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, own_group[1])
+        views = _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, own_group[1],
+                                private_copy=private_copy)
         copied = 0
         if leader == rank and layout is None:
             copied = sum(item[3] for item in metadata) if rank == src else size
@@ -419,10 +449,10 @@ def _broadcast_private_copies(native, tensors, src, group):
     rank = dist.get_rank(group)
     source = rank == src
     description = None
+    packed = ()
     try:
         if source:
-            tensors = tuple(tensors)
-            _, metadata, _, _ = _pack(tensors)
+            _, metadata, packed, _ = _pack(tensors)
             description = {'tensors': [(shape, dtype) for shape, dtype, _, _ in metadata]}
         elif tensors is not None:
             raise ValueError('only the publication root may supply tensor values')
@@ -436,15 +466,18 @@ def _broadcast_private_copies(native, tensors, src, group):
     global_src = dist.get_global_rank(group, src) if group is not None else src
 
     try:
-        result = [tensor.detach().resolve_conj().resolve_neg().clone() for tensor in tensors] if source else [
+        result = [
             torch.empty(shape, dtype=getattr(torch, dtype), device='cpu')
             for shape, dtype in description['tensors']]
-    except (MemoryError, RuntimeError) as error:
+        if source:
+            _copy_payloads((payload, _bytes(target)) for (_, payload), target in
+                           zip(packed, (tensor for tensor in result if tensor.numel()), strict=True))
+    except Exception as error:
         local_error = error
     else:
         local_error = None
     if not native.preparation_consensus(local_error is None):
-        raise RuntimeError('could not allocate private publication tensors') from local_error
+        raise RuntimeError('could not materialize private publication tensors') from local_error
     for local in result:
         storage = local.reshape(-1).view(torch.uint8)
         for chunk in storage.split(64 << 20):
@@ -477,10 +510,9 @@ def publish_readonly_tensors(tensors, *, src=0, group=None, preferred_pool=None,
         native = backend(group)
         if not native.is_local:
             return _broadcast_private_copies(native, tensors, src, group)
-    views = _publish(tensors, src=src, group=group, preferred_pool=preferred_pool,
-                     stripe_bytes=stripe_bytes, optimize_placement=optimize_placement,
-                     across_domains=across_domains, placements=placements)
-    return tuple(view.clone() for view in views) if private_copy else views
+    return _publish(tensors, src=src, group=group, preferred_pool=preferred_pool,
+                    stripe_bytes=stripe_bytes, optimize_placement=optimize_placement,
+                    across_domains=across_domains, placements=placements, private_copy=private_copy)
 
 
 def publish_readonly(tensor, *, src=0, group=None, preferred_pool=None, stripe_bytes=2 << 20,

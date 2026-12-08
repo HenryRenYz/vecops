@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "Group.h"
-#include "vecops/comm/Progress.h"
 
 #include <limits>
 #include <set>
@@ -106,11 +105,6 @@ void Communicator::State::validate_message_peer(int peer,int tag) const {
     throw std::runtime_error("vecops point-to-point peer aborted");
   if(closed || load(&peers[rank].header.termination().aborted))
     throw std::runtime_error("vecops point-to-point communicator is stopped");
-}
-
-void Communicator::State::check_message_compute_caller() const {
-  if(options.progress && options.progress->dedicated() && options.progress->on_owner())
-    throw std::logic_error("eager point-to-point payload work requires a compute caller");
 }
 
 void Communicator::State::wait_message_epoch(const uint64_t* token,uint64_t expected,int peer) {
@@ -439,6 +433,12 @@ void Communicator::point_to_point_phase(int peer,int tag,bool sending,
 bool Communicator::State::progress_message(Message& message) {
   validate_message_peer(message.peer,message.tag);
   auto& peer=peers[message.peer];
+  const auto copy=[&](void* destination,const void* source) {
+    if(!message.bytes)return;
+    if(message.copy)
+      detail::run_cpu_affine_copy(*message.copy,destination,source,executor,options.threads,"shm.p2p_layout_copy");
+    else transfers.backend->bytes(destination,source,message.bytes);
+  };
   if(message.paired) {
     auto& pair=*message.paired;
     auto* published=reinterpret_cast<uint64_t*>(pair.address);
@@ -448,7 +448,7 @@ bool Communicator::State::progress_message(Message& message) {
       if(load(&peer.header.termination().stopped))
         throw std::runtime_error("vecops point-to-point peer already stopped");
       if(load(acknowledged)!=pair.sent)return false;
-      if(message.bytes)transfers.backend->bytes(data,message.source,message.bytes);
+      copy(data,message.source);
       store(published,++pair.sent);
       ++stats.sends;stats.p2p_send_bytes+=message.bytes;
       ++stats.p2p_prepared_sends;
@@ -459,7 +459,7 @@ bool Communicator::State::progress_message(Message& message) {
           throw std::runtime_error("vecops point-to-point peer stopped without publishing this message");
         return false;
       }
-      if(message.bytes)transfers.backend->bytes(message.destination,data,message.bytes);
+      copy(message.destination,data);
       store(acknowledged,epoch);
       pair.received=epoch;
       ++stats.receives;stats.p2p_receive_bytes+=message.bytes;
@@ -488,7 +488,7 @@ bool Communicator::State::progress_message(Message& message) {
       if(epoch!=load(consumed(slot,control_stride)))continue;
       if(epoch==std::numeric_limits<uint64_t>::max())
         throw std::overflow_error("vecops point-to-point publication generation overflow");
-      if(message.bytes)transfers.backend->bytes(slot.address+paired_message_offset(),message.source,message.bytes);
+      copy(slot.address+paired_message_offset(),message.source);
       store(&header.peer,peer_id);
       store(&header.tag,tag);
       store(&header.sequence,message.sequence);
@@ -512,7 +512,7 @@ bool Communicator::State::progress_message(Message& message) {
     const auto capacity=align_bytes(add(message.bytes,message_offset()),payload->page);
     auto root=payload->allocate(capacity,wire.backing);
     auto* address=static_cast<char*>(take(root.allocation->data()));
-    if(message.bytes)transfers.backend->bytes(address+message_offset(),message.source,message.bytes);
+    copy(address+message_offset(),message.source);
     store(reinterpret_cast<uint64_t*>(address),1);
     // Keep the backing before advertising it: a failing Store operation
     // gives no proof that no receiver saw the key.
@@ -536,8 +536,7 @@ bool Communicator::State::progress_message(Message& message) {
     if(epoch!=load(&header.epoch) || epoch<=load(acknowledged))continue;
     if(bytes!=message.bytes || type!=message.type || bytes>slot.capacity)
       throw std::runtime_error("vecops point-to-point dtype or size mismatch");
-    if(bytes)transfers.backend->bytes(static_cast<char*>(message.destination),
-          slot.address+paired_message_offset(),bytes);
+    copy(message.destination,slot.address+paired_message_offset());
     store(acknowledged,epoch);
     ++stats.receives;stats.p2p_receive_bytes+=bytes;
     return true;
@@ -557,8 +556,7 @@ bool Communicator::State::progress_message(Message& message) {
         window.map(*payload,0,wire.backing.bytes,payload->import(wire.backing),0,false);
         if(load(reinterpret_cast<uint64_t*>(window.address))!=1)
           throw std::runtime_error("vecops point-to-point payload is not published");
-        if(message.bytes)transfers.backend->bytes(static_cast<char*>(message.destination),
-              window.address+message_offset(),message.bytes);
+        copy(message.destination,window.address+message_offset());
       }
       p2p.mailbox.erase(key);
       p2p.mailbox.publish(key+"/done","1");
@@ -573,9 +571,9 @@ bool Communicator::State::progress_message(Message& message) {
 }
 
 PointToPointRequest Communicator::eager_message(int peer,int tag,const void* source,void* destination,
-                                               size_t bytes,uint64_t type,bool sending) {
+                                               size_t bytes,uint64_t type,bool sending,
+                                               std::shared_ptr<const detail::CpuAffineCopy> copy) {
   auto& c=*state_;
-  c.check_message_compute_caller();
   std::unique_lock lock(c.mutex);
   c.validate_message_peer(peer,tag);
   auto edge=c.p2p.paired_messages.find(sending?std::tuple(c.rank,peer,tag):std::tuple(peer,c.rank,tag));
@@ -588,7 +586,7 @@ PointToPointRequest Communicator::eager_message(int peer,int tag,const void* sou
   if(sequence && *sequence==std::numeric_limits<uint64_t>::max())
     throw std::overflow_error("vecops point-to-point message sequence overflow");
   auto message=std::make_shared<Message>(Message{
-      peer,tag,sequence?*sequence:0,type,bytes,source,destination,sending,paired});
+      peer,tag,sequence?*sequence:0,type,bytes,source,destination,sending,paired,std::move(copy)});
   auto owner=shared_from_this();
   auto abandon=[owner,message] {
     auto& state=*owner->state_;
@@ -601,7 +599,6 @@ PointToPointRequest Communicator::eager_message(int peer,int tag,const void* sou
   };
   auto advance=[owner,message] {
     auto& state=*owner->state_;
-    state.check_message_compute_caller();
     std::lock_guard lock(state.mutex);
     auto& pending=state.p2p.pending;
     auto complete=[&](auto item) {
@@ -652,6 +649,20 @@ PointToPointRequest Communicator::send(int peer,int tag,const void* data,size_t 
 PointToPointRequest Communicator::recv(int peer,int tag,void* data,size_t bytes,uint64_t type) {
   if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point destination");
   return eager_message(peer,tag,nullptr,data,bytes,type,false);
+}
+
+PointToPointRequest Communicator::send(int peer,int tag,const void* data,const Layout& layout,uint64_t type) {
+  auto copy=detail::prepare_cpu_affine_copy(layout,state_->options,true);
+  const auto bytes=detail::cpu_affine_copy_bytes(*copy);
+  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point source");
+  return eager_message(peer,tag,data,nullptr,bytes,type,true,std::move(copy));
+}
+
+PointToPointRequest Communicator::recv(int peer,int tag,void* data,const Layout& layout,uint64_t type) {
+  auto copy=detail::prepare_cpu_affine_copy(layout,state_->options,false);
+  const auto bytes=detail::cpu_affine_copy_bytes(*copy);
+  if(bytes && !data)throw std::invalid_argument("missing vecops point-to-point destination");
+  return eager_message(peer,tag,nullptr,data,bytes,type,false,std::move(copy));
 }
 
 } // namespace vecops::comm

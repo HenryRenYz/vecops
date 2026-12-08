@@ -37,7 +37,7 @@ class _Lease:
       self.routing=self.route_planner.configure(self.native,kind=self.kind,
           inputs=[endpoints.get(path) for path in self.input_paths],
           outputs=[endpoints.get(path) for path in self.output_paths],input_bytes=self.input_bytes,
-          consumer=self.consumer_contract,previous=self.routing,logical_site=self.logical_site)
+          consumer=self.consumer_contract,logical_site=self.logical_site)
 
   @property
   def collective_workspace_provider(self):
@@ -141,6 +141,10 @@ class _TransferAction:
     if self.graph_action_name == 'comm.submit':
       self.native.check_aliases(relations)
 
+  def bind_local_graph_action_aliases(self, relations):
+    if self.graph_action_name == 'comm.submit':
+      self.native.check_aliases(relations, local_only=True)
+
 
 def validate_exchange_leases(execution, phases, boundary_tensors):
   """Verify phase order and storage permissions before preparing native plans."""
@@ -199,7 +203,10 @@ def install(module):
   from ._reduction_resident import prepare as prepare_reduction
   register_tensor_transfer('vecops_comm::start_publication', 'vecops_comm::wait_publication', match_binding=True)
 
-  def prepare_publication_pair(start, wait, describe, *, window, describe_only=False):
+  def publication_candidate(start, wait, describe, *, window):
+    from ._template import publication_agreement
+    from vecops.graph._preparation import ActionCandidate
+
     out, inputs, identity = start
     _, wait_out, wait_inputs, wait_id = wait
     if identity != wait_id or tuple(out) != tuple(wait_out) or tuple(inputs) != tuple(wait_inputs):
@@ -207,7 +214,7 @@ def install(module):
     workers = module.graph_publication_workers(identity)
     import torch
     from vecops._dtype import normalize_dtype
-    from vecops.graph._output_transfer import prepare_byte_copy_lane
+    from vecops._byte_transfer import prepare_byte_copy_lane
 
     def meta(ref):
       tensor = describe(ref)
@@ -225,25 +232,35 @@ def install(module):
         ready = not any(value.is_complex() for value in out_meta + in_meta)
         if ready:
           types = [int(normalize_dtype(str(t.dtype).removeprefix('torch.'))) for t in out_meta + in_meta]
-          address,code = prepare_byte_copy_lane(workers)
+          address,code = prepare_byte_copy_lane()
       except (OSError, RuntimeError, ValueError, TypeError):
         ready=False
-    if not module.graph_publication_consensus(identity,bool(ready)):
-      return None
-    actions = module.resident_publication_actions(identity, out_meta, in_meta, types, address)
-    if actions is None:
-      return None
-    result = []
-    for index, name in enumerate(('comm.submit', 'comm.await')):
-      paths = tuple(f'{i}:{j}' for i, refs in enumerate((out, inputs), index)
-                    for j in range(len(refs)))
-      result.append((_TransferAction(actions[index], paths, name, code),
-                     [2] * len(out) + [1] * len(inputs), [0] * len(types), []))
-    return tuple(result)
+    def finish(accepted):
+      if not accepted:
+        return None
+      actions = module.resident_publication_actions(identity, out_meta, in_meta, types, address)
+      if actions is None:
+        return None
+      result = []
+      for index, name in enumerate(('comm.submit', 'comm.await')):
+        paths = tuple(f'{i}:{j}' for i, refs in enumerate((out, inputs), index)
+                      for j in range(len(refs)))
+        result.append((_TransferAction(actions[index], paths, name, code),
+                       [2] * len(out) + [1] * len(inputs), [0] * len(types), []))
+      return tuple(result)
+
+    group, signature = publication_agreement(identity)
+    ready = bool(ready)
+    return ActionCandidate(group, ('publication', *signature), ready,
+                           lambda: module.graph_publication_consensus(identity, ready), finish)
+
+  def prepare_publication_pair(start, wait, describe, *, window, describe_only=False):
+    candidate = publication_candidate(start, wait, describe, window=window)
+    return candidate.finish(candidate.agree())
 
   _schema_bridge.register_replay_action_pair(
       'vecops_comm::start_publication', 'vecops_comm::wait_publication',
-      prepare_publication_pair, describe_window=True)
+      prepare_publication_pair, describe_window=True, candidate=publication_candidate)
 
   def prepare(function, arguments, describe, *, describe_only=False):
     import torch

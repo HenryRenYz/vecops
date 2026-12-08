@@ -139,7 +139,15 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
           throw std::invalid_argument("missing or unexpected graph workspace slice");
         if(!bytes)continue;
         append(segment);
-        append(c.payload->describe(*range.backing,range.offset,bytes));
+        const auto backing=c.payload->describe(*range.backing,range.offset,bytes);
+        const auto& plan=*input.plan->state_;
+        if (!segment && plan.scoped_gather_route && plan.spec.gather_route &&
+            std::ranges::any_of(plan.spec.gather_route->transfers,[&](const PlannedTransfer& edge) {
+              return edge.local_method==LocalTransferMethod::readonly_view && edge.source.rank==c.rank &&
+                  edge.source.pool!=wire_text(backing.pool,sizeof(backing.pool));
+            }))
+          throw std::invalid_argument("graph workspace does not match the scoped AllGather snapshot pool");
+        append(backing);
         scope->roots.push_back({{},range.backing});
       }
     }

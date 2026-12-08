@@ -32,6 +32,13 @@ def test_pci_identity_is_observed_without_device_order(tmp_path, monkeypatch):
   monkeypatch.setenv('UCX_NET_DEVICES', 'roceroh3:1')
   facts = local_transfer_facts(11, sysfs=sysfs)
   assert facts['location'] == (3, 0, 3)
+  assert facts['compute_socket'] == facts['snapshot_socket'] == -1
+  worker_facts = {'graph': {}, 'payload_cpu_numa': 7, 'compute_cpus': [11, 93]}
+  worker_placement = local_transfer_facts(11, worker_facts, sysfs=sysfs)
+  assert worker_placement['snapshot_socket'] == 7
+  assert worker_placement['compute_socket'] == -1
+  worker_facts['compute_cpus'] = [93]
+  assert local_transfer_facts(11, worker_facts, sysfs=sysfs)['compute_socket'] == 7
   assert [(port['id'], port['location'], port['tx']) for port in facts['ports']] == [
       ('0040:91:00.0/1', (3, 0, 3), 25e9 / (1 << 30))]
   monkeypatch.setenv('UCX_NET_DEVICES', 'unverified_netdev')
@@ -73,7 +80,8 @@ def _member(host, socket, active):
       for slot in active]
   return {
       'host': host,
-      'transfer': {'location': (socket, 0, socket), 'ports': ports},
+      'transfer': {'location': (socket, 0, socket), 'ports': ports,
+                   'snapshot_socket': 1 - socket, 'compute_socket': socket},
       'resources': {'agents': [f'cpu{socket}'], 'accessible_pools': ['p0', 'p1'],
                     'payload_pool': f'p{socket}', 'graph': {
                         'resources': [
@@ -94,7 +102,8 @@ def test_opaque_and_scoped_flows_share_port_and_numa_budgets():
   members = [_member('node0', 0, [0, 1]), _member('node1', 0, [0]),
              _member('node0', 1, [0]), _member('node1', 1, [0, 1])]
   locations, resources, paths = transfer_model_inputs(members)
-  assert locations == [(0, 0, 0, 0), (1, 0, 0, 0), (0, 1, 0, 1), (1, 1, 0, 1)]
+  assert locations == [(0, 0, 0, 0, 1, 0, 'p0'), (1, 0, 0, 0, 1, 0, 'p0'),
+                       (0, 1, 0, 1, 0, 1, 'p1'), (1, 1, 0, 1, 0, 1, 'p1')]
   rates = {resource[0]: resource[1] for resource in resources}
   demands = {(src, dst): set(demands) for src, dst, _, demands, *_ in paths}
   assert rates['0/nic-envelope/tx'] == 40

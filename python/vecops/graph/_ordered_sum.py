@@ -3,11 +3,12 @@
 """Runtime-compiled ordered FP32 fold for immutable shared rank rows."""
 from functools import lru_cache
 
+from .._lane_artifact import resolve_lane
+
 
 @lru_cache(None)
 def prepare_ordered_sum_lane(parallelism, vector_token):
-  from vecops import language as T, TensorAccess, TensorMeta
-  from ._output_transfer import _raw_lane
+  from vecops import _C, language as T, TensorAccess, TensorMeta
 
   @T.jit(out_idx=[1])
   def factory():
@@ -22,8 +23,8 @@ def prepare_ordered_sum_lane(parallelism, vector_token):
     return kernel
 
   compiled = factory()
-  compiled.explicit_torch_function()
-  return _raw_lane(compiled, (
+  arguments = (
       TensorMeta((1, 1), dtype='float32'),
-      TensorMeta((1,), dtype='float32', access=TensorAccess.output)),
-      'vecops_graph_ordered_sum_float32_lane_v1')
+      TensorMeta((1,), dtype='float32', access=TensorAccess.output))
+  call = _C.KernelCall([argument._native() for argument in arguments], compiled._core.specialization_values)
+  return resolve_lane(compiled.operator, call, parallelism, 'vecops_graph_ordered_sum_float32_lane_v1')

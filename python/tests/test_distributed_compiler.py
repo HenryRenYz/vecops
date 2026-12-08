@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def _worker(rank,size,store):
-  os.environ.update(VECOPS_NUM_THREADS='1',VECOPS_THREAD_POOL='native',VECOPS_COMM_POOL=f'bank-{rank}')
+  os.environ.update(VECOPS_NUM_THREADS='1',VECOPS_THREAD_POOL='native')
   import torch
   import torch.distributed as dist
   import vecops.distributed as vd
@@ -49,7 +49,8 @@ def _worker(rank,size,store):
   with memory.use_runtime(runtime):
     vd.register_backend()
     dist.init_process_group('vecops',init_method='file://'+store,rank=rank,world_size=size,
-      pg_options=vd.Options.from_file(store+'.toml',threads=1,timeout_ms=15000))
+      pg_options=vd.Options.from_file(store+'.toml',threads=1,timeout_ms=15000,
+                                      payload_placement=memory.require(f'bank-{rank}')))
     try:
       source=torch.arange(1<<18,dtype=torch.float32)+rank*1000000
       def function(x):
@@ -107,9 +108,8 @@ def _worker(rank,size,store):
       barrier=vd.backend().prepare('barrier',[],[],[],[],0)
       def flat_call():torch.ops.vecops_comm.run.default(flat,outputs,[source])
       def auto_call():return executable(source)
-      # Measure the real borrowed-source operator and then consume its exact
-      # profile through the graph frontend. Ordinary AllGather calibration is
-      # deliberately present and must never substitute for consumer evidence.
+      # Ordinary AllGather calibration must not override the scoped planner
+      # used by a native borrowed-source operator in the graph frontend.
       import vecops.language as T
       @T.jit(out_idx=[1])
       def pack_factory(peers,delay):
@@ -124,14 +124,12 @@ def _worker(rank,size,store):
       pack.explicit_torch_function()(torch.tensor([source.data_ptr()]*size),output)
       operation,specs=pack.explicit_torch_binding()
       from vecops.distributed import tuning
-      case=tuning.tune_consumer(source,output,operation._schema.name,specs,candidates=[[0],[1]],
-          output_placement={f'bank-{rank}':output.nbytes},iterations=2,rounds=3,warmup=1)
       copy_key=vd.backend().plan_key('all_gather',outputs,[source])
-      tuning.write_profile(store+'.profile.json',[case,{'key':copy_key,'selected':[1]}])
+      tuning.write_profile(store+'.profile.json',[{'key':copy_key,'selected':[1]}])
       def borrowed(x):
         result=torch.empty((size,x.numel()),dtype=x.dtype)
         return vd.consume_all_gather(x,result,operation._schema.name,specs,owners=(pack,))
-      borrowed_capture=GraphCapture('exact-consumer-profile')
+      borrowed_capture=GraphCapture('scoped-all-gather-consumer')
       with metadata_mode():borrowed_capture.capture_torch_metadata(borrowed,source)
       inventory=tuning.consumer_requests([borrowed_capture,borrowed_capture])
       assert len(inventory)==1 and inventory[0].operator_name==operation._schema.name
@@ -140,9 +138,9 @@ def _worker(rank,size,store):
       borrowed_plan=borrowed_capture.prepare_torch(borrow_outputs=True,native_operators=vd.native_operators())
       borrowed_prepared,borrowed_replay,_=prepare(borrowed_plan)
       consumer_record=vd.statistics()['routing']['plans'][-1]
-      assert consumer_record['source']=='empirical-consumer',vd.statistics()['routing']['plans']
-      assert consumer_record['profile_key']==case['key']
-      assert consumer_record['modes']==case['selected']
+      assert consumer_record['source']=='native-transfer-plan',vd.statistics()['routing']['plans']
+      assert consumer_record['quality']=='incomplete'
+      assert consumer_record['modes'] is None
       vd.seal()
       for _ in range(3):flat_call();actual=auto_call()
       for peer in range(size):torch.testing.assert_close(actual[peer],torch.arange(source.numel(),dtype=torch.float32)+peer*1000000,rtol=0,atol=0)

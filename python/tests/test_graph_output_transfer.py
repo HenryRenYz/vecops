@@ -144,7 +144,7 @@ def test_copy_guard_rejects_overlapping_targets_before_jit(runtime,monkeypatch,m
     assert destination.tensor('a',(4096,),torch.uint8).data_ptr() != destination.tensor('b',(4096,),torch.uint8).data_ptr()
   def forbidden(*args):
     raise AssertionError('invalid copy reached JIT')
-  monkeypatch.setattr(transfer,'_copy_kernel',forbidden)
+  monkeypatch.setattr(transfer,'prepare_byte_rows',forbidden)
   with pytest.raises(ValueError,match='physically independent targets'):
     transfer.prepare(producer,values,consumer(values),input_offset=0,
         target_program=destination,target_bindings=bindings)
@@ -155,7 +155,7 @@ def test_copy_guard_rejects_target_remapped_over_source(runtime,monkeypatch):
   program = guard_program(runtime,remapped=True)
   producer,values,consumer = guard_endpoints(program)
   assert values[0].data_ptr() != values[1].data_ptr()
-  monkeypatch.setattr(transfer,'_copy_kernel',lambda *args:pytest.fail('invalid copy reached JIT'))
+  monkeypatch.setattr(transfer,'prepare_byte_rows',lambda *args:pytest.fail('invalid copy reached JIT'))
   with pytest.raises(ValueError,match='aliases a live source'):
     transfer.prepare(producer,values[:1],consumer(values[:1]),input_offset=0,
         target_program=program,target_bindings={0:'b'})
@@ -166,7 +166,7 @@ def test_copy_guard_rejects_readonly_target_before_jit(runtime,monkeypatch):
   source = guard_program(runtime)
   destination = guard_program(runtime,read_only=True)
   producer,values,consumer = guard_endpoints(source)
-  monkeypatch.setattr(transfer,'_copy_kernel',lambda *args:pytest.fail('invalid copy reached JIT'))
+  monkeypatch.setattr(transfer,'prepare_byte_rows',lambda *args:pytest.fail('invalid copy reached JIT'))
   with pytest.raises(ValueError,match='writable physical binding'):
     transfer.prepare(producer,values[:1],consumer(values[:1]),input_offset=0,
         target_program=destination,target_bindings={0:'a'})
@@ -176,7 +176,7 @@ def test_copy_guard_protects_unselected_canonical_outputs(runtime,monkeypatch):
   from vecops.graph import _output_transfer as transfer
   program = guard_program(runtime)
   producer,values,consumer = guard_endpoints(program)
-  monkeypatch.setattr(transfer,'_copy_kernel',lambda *args:pytest.fail('invalid copy reached JIT'))
+  monkeypatch.setattr(transfer,'prepare_byte_rows',lambda *args:pytest.fail('invalid copy reached JIT'))
   with pytest.raises(ValueError,match='aliases a live source'):
     transfer.prepare(producer,values,consumer(values[:1]),input_offset=0,
         target_program=program,target_bindings={0:'b'})
@@ -189,7 +189,7 @@ def test_copy_guard_protects_producer_bound_state(runtime,monkeypatch):
   producer,values,consumer = guard_endpoints(source)
   state = destination.tensor('b',(4096,),torch.uint8)
   producer._bound_storage_spans = ((state.untyped_storage().data_ptr(),state.untyped_storage().nbytes()),)
-  monkeypatch.setattr(transfer,'_copy_kernel',lambda *args:pytest.fail('invalid copy reached JIT'))
+  monkeypatch.setattr(transfer,'prepare_byte_rows',lambda *args:pytest.fail('invalid copy reached JIT'))
   with pytest.raises(ValueError,match='aliases a live source'):
     transfer.prepare(producer,values[:1],consumer(values[:1]),input_offset=0,
         target_program=destination,target_bindings={0:'a'})
@@ -203,14 +203,15 @@ def test_copy_guard_rejects_target_remapped_over_other_consumer_operand(runtime,
   alias = destination.tensor('b',(4096,),torch.uint8)
   assert alias.data_ptr() != destination.tensor('a',(4096,),torch.uint8).data_ptr()
   producer,values,consumer = guard_endpoints(source,extra=() if bound else (alias,),bound=(alias,) if bound else ())
-  monkeypatch.setattr(transfer,'_copy_kernel',lambda *args:pytest.fail('invalid copy reached JIT'))
+  monkeypatch.setattr(transfer,'prepare_byte_rows',lambda *args:pytest.fail('invalid copy reached JIT'))
   with pytest.raises(ValueError,match='aliases a live source or consumer operand'):
     transfer.prepare(producer,values[:1],consumer(values[:1]),input_offset=0,
         target_program=destination,target_bindings={0:'a'})
 
 
 def test_copy_guard_accepts_complete_disjoint_receipts_and_shared_source_aliases(runtime):
-  from vecops.graph._output_transfer import _check_targets, _physical_ranges
+  from vecops.graph._output_transfer import _check_targets
+  from vecops.memory._physical import physical_ranges
   source = guard_program(runtime)
   destination = guard_program(runtime)
   producer,values,consumer = guard_endpoints(source)
@@ -223,7 +224,7 @@ def test_copy_guard_accepts_complete_disjoint_receipts_and_shared_source_aliases
   descriptor = value('MemoryDescriptor',spans=[value('ResolvedMemorySpan',offset_bytes=0,
       size_bytes=4096,physical_identity=None,physical_offset_bytes=0)])
   with pytest.raises(ValueError,match='physical independence receipts'):
-    _physical_ranges(descriptor,0,4096)
+    physical_ranges(descriptor,0,4096)
 
 
 def test_explicit_readonly_copy_preserves_layout_without_hot_allocation(runtime, monkeypatch):
@@ -386,14 +387,14 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
   import ctypes
   from vecops import _C, _schema_bridge
   from vecops._arm_vector_state import get_vector_state
-  from vecops.graph._output_transfer import _copy_kernel
+  from vecops._byte_transfer import byte_copy_kernel
   previous_threads = torch.get_num_threads()
   previous_budget = _C.cpu_thread_limit(provider_workers)
   try:
     torch.set_num_threads(provider_workers)
     # The ordinary native bridge factory is first-call-fixed. Select the public
     # adaptive provider explicitly, and certify its actual capacity independently
-    # of TransferWorkers=2. A one-lane provider must clamp this request to one.
+    # of the requested width. A one-lane provider must clamp the request.
     monkeypatch.setattr(_schema_bridge,'_native_thread_pool',
         ctypes.c_void_p(_C.cpu_thread_pool_address()))
     monkeypatch.setenv('VECOPS_NUM_THREADS','2')
@@ -406,10 +407,10 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
       consumer = capture(lambda x:x+1,values,runtime,'width-copy-consumer')
       destination, bindings = targets(runtime,values)
       vector = get_vector_state().env_token
-      four = _copy_kernel(4,vector)
+      operation = byte_copy_kernel(vector)
       transfer = producer.prepare_output_transfer(values,consumer,input_offset=0,
           target_program=destination,target_bindings=bindings)
-      assert _copy_kernel(2,vector) is not four
+      assert byte_copy_kernel(vector) is operation
       leases = [owner for owner in transfer.executable._owners
                 if hasattr(owner,'workers') and hasattr(owner,'grids')]
       assert leases and {owner.workers for owner in leases} == {provider_workers}
@@ -422,15 +423,17 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
 
 def test_recorded_byte_kernel_reuses_artifact_for_dynamic_rows_and_strides():
   from vecops._arm_vector_state import get_vector_state
-  from vecops.graph._output_transfer import _copy_kernel
+  from vecops._byte_transfer import byte_copy_kernel
 
-  compiled = _copy_kernel(2, get_vector_state().env_token)
+  compiled = byte_copy_kernel(get_vector_state().env_token)
   copy = compiled.explicit_torch_function()
   artifacts = None
-  for rows, width, padding in ((3, 371, 14), (5, 131071, 17), (1, 294912, 0), (0, 4, 1), (4, 0, 1)):
+  for case, (rows, width, padding) in enumerate(
+      ((3, 371, 14), (5, 131071, 17), (1, 294912, 0), (0, 4, 1), (4, 0, 1))):
     src = torch.randint(256, (rows, width + padding), dtype=torch.uint8)
     out = torch.full((rows, width + padding + 1), 87, dtype=torch.uint8)
-    copy(src[:, :width], out[:, :width])
+    lanes = torch.tensor([min(torch.get_num_threads(), 1 + case % 2)], dtype=torch.int64)
+    copy(src[:, :width], out[:, :width], lanes, (0, 65536, 131072)[case % 3])
     assert torch.equal(out[:, :width], src[:, :width])
     assert torch.all(out[:, width:] == 87)
     active = compiled.debug.artifacts()
@@ -443,13 +446,13 @@ def test_recorded_byte_kernel_reuses_artifact_for_dynamic_rows_and_strides():
   source = torch.empty((2, 8), dtype=torch.uint8)
   target = torch.as_strided(torch.empty(15, dtype=torch.uint8), (2, 8), (7, 1))
   with pytest.raises(RuntimeError, match='target rows overlap'):
-    copy(source, target)
+    copy(source, target, torch.ones(1, dtype=torch.int64), 65536)
 
 
 def test_raw_graph_copy_lane_shares_compiled_artifact_and_validates_before_write():
   import ctypes as c
   from pathlib import Path
-  from vecops.graph._output_transfer import prepare_byte_copy_lane
+  from vecops._byte_transfer import prepare_byte_copy_lane
 
   class Range(c.Structure):
     _fields_ = [('destination', c.c_void_p), ('source', c.c_void_p), ('bytes', c.c_size_t)]
@@ -458,7 +461,7 @@ def test_raw_graph_copy_lane_shares_compiled_artifact_and_validates_before_write
     _fields_ = [('size', c.c_uint32), ('worker_id', c.c_uint32), ('worker_count', c.c_uint32),
                 ('context', c.c_void_p), ('barrier', c.c_void_p)]
 
-  address, (artifact, library) = prepare_byte_copy_lane(2)
+  address, (artifact, library) = prepare_byte_copy_lane()
   assert c.cast(library.vecops_graph_byte_copy_lane_v1, c.c_void_p).value == address
   assert Path(artifact.artifact_path).is_file()
   invoke = c.CFUNCTYPE(c.c_int32, c.POINTER(Range), c.c_size_t, c.POINTER(Team), c.c_void_p)(address)
@@ -491,3 +494,24 @@ def test_static_bitcast_follows_storage_and_nonzero_byte_offset():
     assert actual.data_ptr() == replacement.data_ptr()
     assert actual.storage_offset() == replacement.storage_offset() * replacement.element_size()
     assert torch.equal(bitcast(replacement), actual)
+
+
+def test_affine_copy_validates_rebound_target_geometry(runtime):
+  from vecops._byte_transfer import prepare_affine_byte_copy
+
+  first_source = torch.arange(15, dtype=torch.int32).reshape(3, 5)
+  first_target = torch.empty((5, 3), dtype=first_source.dtype).T
+  copy = prepare_affine_byte_copy(first_source, first_target)
+  copy(first_source, first_target)
+  assert torch.equal(first_source, first_target)
+
+  source = torch.arange(48, dtype=torch.int32).reshape(4, 12)[:, ::2]
+  backing = torch.full((4, 13), -1, dtype=source.dtype)
+  target = backing[:, 1::2]
+  copy(source, target)
+  assert torch.equal(source, target) and backing[:, ::2].eq(-1).all()
+
+  overlap = torch.full((4, 1), -1, dtype=source.dtype)
+  with pytest.raises((RuntimeError, ValueError), match='affine copy target layout overlaps'):
+    copy(source, overlap.expand_as(source))
+  assert overlap.eq(-1).all()

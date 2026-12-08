@@ -164,7 +164,7 @@ def test_readonly_publication_multiprocess(tmp_path):
              nprocs=2, join=True)
 
 
-def _striped_worker(rank, rendezvous, capacity):
+def _striped_worker(rank, rendezvous, capacity, separate_domains=False):
     import os
     import torch
     import torch.distributed as dist
@@ -183,7 +183,8 @@ def _striped_worker(rank, rendezvous, capacity):
                      granularity_bytes=page, page_sizes_bytes=[page], capacity_group=pool)
                for pool in banks],
         capacity_groups=[value('CapacityGroup', id=pool, capacity_bytes=maximum) for pool in banks],
-        domains=[value('AllocationDomain', id='custom-domain', rule='opaque', members=banks)],
+        domains=[] if separate_domains else
+                [value('AllocationDomain', id='custom-domain', rule='opaque', members=banks)],
         access=[value('AccessConnection', id=f'direct/{pool}', rule='opaque', agent=executor,
                       pool=pool, access=[native.AccessMode.read, native.AccessMode.write],
                       mapping=native.MappingMode.direct) for pool in banks])
@@ -200,6 +201,10 @@ def _striped_worker(rank, rendezvous, capacity):
         dist.init_process_group('vecops', init_method='file://' + rendezvous,
                                 rank=rank, world_size=2, timeout=timedelta(seconds=45))
         try:
+            if separate_domains:
+                _exercise_domain_copies(rank, banks[rank], runtime)
+                return
+
             def by_pool():
                 from collections import Counter
                 counts = Counter()
@@ -266,6 +271,99 @@ def test_readonly_publication_stripes_one_slab(tmp_path):
     import torch.multiprocessing as mp
 
     mp.spawn(_striped_worker, args=(str(tmp_path / 'rendezvous'), str(tmp_path / 'capacity')),
+             nprocs=2, join=True)
+
+
+def _exercise_domain_copies(rank, pool, runtime):
+    import torch
+    import torch.distributed as dist
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unittest.mock import patch
+    from vecops import _byte_transfer, collect_compile_requests, distributed
+
+    def mapping_permissions(address):
+        with open('/proc/self/maps') as maps:
+            for row in maps:
+                address_range, permissions, *_ = row.split()
+                start, stop = (int(bound, 16) for bound in address_range.split('-'))
+                if start <= address < stop:
+                    return permissions
+        raise AssertionError('copy source has no live mapping')
+
+    class CopyAudit(TorchDispatchMode):
+        def __init__(self):
+            self.calls = []
+
+        def __torch_dispatch__(self, function, types, args=(), kwargs=None):
+            name = function._schema.name
+            assert name not in {'aten::copy_', 'aten::clone'}, f'{name} copied publication payload'
+            if name.startswith('vecops_graph_transfer::copy_'):
+                source = args[0]
+                self.calls.append((name, source.numel(), mapping_permissions(source.data_ptr())))
+            return function(*args, **(kwargs or {}))
+
+    dist.barrier()
+    baseline = sum(row.committed_bytes for row in runtime.observe(runtime.view()).allocations
+                   if row.charged_to_this_runtime)
+    dtype_bits = torch.tensor([0x7fc000a5, -0x80000000, 0x00000001], dtype=torch.int32)
+    empty = torch.empty(0, dtype=torch.int16)
+    names = set()
+    for length, private in ((65537, False), (131077, True)):
+        expected = torch.arange(length, dtype=torch.uint8)
+        tensors = (dtype_bits.view(torch.float32), expected, empty) if rank == 0 else None
+        with collect_compile_requests() as collector, CopyAudit() as audit:
+            floats, payload, unused = distributed.publish_readonly_tensors(
+                tensors, preferred_pool=pool, private_copy=private)
+        assert not collector.requests
+        assert torch.equal(floats.view(torch.int32), dtype_bits) and torch.equal(payload, expected)
+        assert unused.shape == (0,) and unused.dtype == torch.int16
+        route = distributed.statistics()['read_only_publication']
+        assert route['readers'] == [rank]
+        assert route['pool_bytes'].keys() == {pool}
+        if rank == 1:
+            _, size, permissions = audit.calls[0]
+            assert size == ((64 + length + 63) // 64) * 64 and permissions == 'r--s'
+            assert route['copied_bytes'] == size
+        else:
+            assert [size for _, size, _ in audit.calls[:2]] == [12, length]
+            assert route['copied_bytes'] == 12 + length
+        if private:
+            assert [size for _, size, _ in audit.calls[-2:]] == [12, length]
+            assert all(permissions == 'r--s' for _, _, permissions in audit.calls[-2:])
+            payload[0] = 9
+            assert expected[0] == 0
+        else:
+            assert mapping_permissions(payload.data_ptr()) == 'r--s'
+        assert len(audit.calls) == (2 if rank == 0 else 1) + (2 if private else 0)
+        names.update(name for name, _, _ in audit.calls)
+        del floats, payload, unused
+        gc.collect()
+        dist.barrier()
+        distributed.reap_readonly_publications()
+        assert sum(row.committed_bytes for row in runtime.observe(runtime.view()).allocations
+                   if row.charged_to_this_runtime) == baseline
+    assert len(names) == 1
+
+    def reject_kernel(**unused):
+        raise RuntimeError('test rejected replica byte kernel')
+
+    if rank == 1:
+        context = patch.object(_byte_transfer, 'prepare_byte_rows', reject_kernel)
+    else:
+        from contextlib import nullcontext
+        context = nullcontext()
+    with context, pytest.raises(RuntimeError, match='rank 1: RuntimeError: test rejected replica byte kernel'):
+        distributed.publish_readonly(expected if rank == 0 else None, preferred_pool=pool)
+    gc.collect()
+    dist.barrier()
+    assert sum(row.committed_bytes for row in runtime.observe(runtime.view()).allocations
+               if row.charged_to_this_runtime) == baseline
+
+
+def test_readonly_publication_copies_cross_process_bytes_with_native_grid(tmp_path):
+    import torch.multiprocessing as mp
+
+    mp.spawn(_striped_worker, args=(str(tmp_path / 'rendezvous'), str(tmp_path / 'capacity'), True),
              nprocs=2, join=True)
 
 def test_placement_slices_exclude_padding_and_span_pool_boundaries():

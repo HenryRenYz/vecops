@@ -4,6 +4,7 @@
 
 #include "vecops/comm/Progress.h"
 #include "vecops/memory/details/LinuxSdmaCopy.h"
+#include "vecops/comm/details/PhaseTrace.h"
 #include "vecops/platform/Isolation.h"
 #include "vecops/runtime/detail/AtomicWait.h"
 #include "vecops/runtime/detail/ControlSlots.h"
@@ -145,6 +146,8 @@ public:
     if (batch.channel_ != this) std::terminate();
     auto& status = batch.status();
     auto value = status.load(std::memory_order_acquire);
+    const detail::phase_trace::Scope timing(detail::phase_trace::Kind::wait, "sdma.wait",
+                                            value == Status::pending);
     while (value == Status::pending) {
       if (executor_ && executor_->dedicated()) status.wait(value, std::memory_order_acquire);
       else drive();
@@ -170,6 +173,8 @@ public:
     if (inflight_) {
       const auto result = driver_->query();
       if (!result) return {false, true};
+      detail::phase_trace::Trace::record(submitted_, detail::phase_trace::Kind::sdma, "sdma.batch",
+                                          *result == DmaResult::completed);
       if (*result == DmaResult::unsafe) {
         unsafe_channel_ = true;
         return publish(Status::unsafe);
@@ -196,6 +201,7 @@ public:
       }
     }
     driver_->submit(std::span<const DmaSpan>(spans_.data(), count), deadline);
+    submitted_ = detail::phase_trace::Trace::start();
     inflight_ = true;
     return {true, true};
   }
@@ -262,6 +268,7 @@ private:
   std::array<DmaSpan, max_batch> spans_{};
   std::size_t region_ = 0;
   std::size_t row_ = 0;
+  detail::phase_trace::Stamp submitted_;
   bool inflight_ = false;
   bool unsafe_channel_ = false;
   bool registered_ = false;
