@@ -716,6 +716,8 @@ TEST(LinuxPageStore, PrivateMovableWholeRootParkingContentAndLifetime) {
   auto* data = static_cast<unsigned char*>(take(mapping->data()));
   for (std::uint64_t i = 0; i < bytes; ++i) data[i] = static_cast<unsigned char>((i * 17 + 3) % 251);
   EXPECT_FALSE(os.map(*other, backing, {0, 0, bytes}));
+  // Registration providers can restore inheritance for only the pages they used.
+  ASSERT_EQ(::madvise(data+bytes-q,q,MADV_DOFORK),0);
   mapping.reset(); // Returns the same physical root to parking, preserving bytes.
   mapping = take(os.map(*other, backing, {0, 0, bytes}));
   data = static_cast<unsigned char*>(take(mapping->data()));

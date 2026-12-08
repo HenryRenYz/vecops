@@ -188,6 +188,8 @@ if(VECOPS_BUILD_PYTHON)
     install(FILES "${_vecops_comm_manifest}" DESTINATION vecops/_sdk/comm-native/src/comm COMPONENT python)
     install(DIRECTORY configs/communication/
         DESTINATION vecops/_sdk/share/vecops/communication COMPONENT python)
+    install(DIRECTORY configs/memory/
+        DESTINATION vecops/_sdk/share/vecops/memory COMPONENT python)
     if(TARGET vecops_comm)
         install(FILES "$<TARGET_FILE:vecops_comm>"
             DESTINATION vecops/_sdk/lib COMPONENT python)
@@ -233,6 +235,8 @@ endif()
 # ------------------------------- Installation --------------------------------
 install(DIRECTORY configs/communication/
     DESTINATION "${CMAKE_INSTALL_DATADIR}/vecops/communication")
+install(DIRECTORY configs/memory/
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/vecops/memory")
 install(FILES LICENSE THIRD_PARTY_NOTICES.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/vecops")
 install(DIRECTORY LICENSES/

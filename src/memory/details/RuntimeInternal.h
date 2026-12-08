@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <set>
 
@@ -118,7 +119,7 @@ struct Core : std::enable_shared_from_this<Core> {
   std::vector<BackendDescriptor> descriptors;
   std::shared_ptr<CapacityLedger> ledger;
   std::shared_ptr<SharedCapacityAuthority> authority;
-  mutable std::map<std::pair<std::string, U>, std::shared_ptr<SharedCapacityBatch>> capacity_batches;
+  std::map<std::pair<std::string, U>, std::shared_ptr<SharedCapacityBatch>> capacity_batches;
   mutable std::pair<U, U> budget_signature{0, 0};
   mutable U budget_epoch = 0;
   mutable U snapshot_shared_epoch = 0;
@@ -153,7 +154,12 @@ struct Core : std::enable_shared_from_this<Core> {
                                                    bool allow_credit_growth);
   bool has_physical_capacity() const;
   std::map<std::string, U> physical_free(bool require_bindings = false, U physical_page = 0) const;
+  std::map<std::string, U> physical_free(bool require_bindings, U physical_page,
+                                        std::string_view group_filter) const;
   U available_after_headroom(const std::string& group, U free) const;
+  std::map<std::string, U> committed_by_pool() const;
+  void project_pool_budgets(const ResourceView&, BudgetSnapshot&) const;
+  U capacity_hint(const ResourceView&, std::span<const std::string>) const;
   BudgetSnapshot snapshot(const ResourceView&) const;
 };
 struct PoolQuota {
@@ -161,6 +167,11 @@ struct PoolQuota {
   std::map<std::string, U> remaining;
   ~PoolQuota();
   void consume(const BackingRequest&);
+};
+struct ArenaBudget {
+  std::unique_ptr<RootGrant> grant;
+  std::unique_ptr<PoolQuota> quota;
+  U redeemed = 0;
 };
 struct AllocationStorage {
   std::shared_ptr<SharedBacking> backing;
@@ -196,6 +207,8 @@ public:
   virtual U reclaim(const std::string& pool, U bytes) = 0;
   virtual std::vector<CachedBlock> blocks() const = 0;
   virtual std::optional<CachedBacking> claim(const BackingRequest&) = 0;
+  virtual bool budget_active() const = 0;
+  virtual void activate_budget(std::unique_ptr<ArenaBudget>) = 0;
 };
 std::shared_ptr<MemoryArena> make_arena(std::shared_ptr<Core>, std::shared_ptr<HostEventService>, const ResourceView&,
                                         const ArenaOptions&);

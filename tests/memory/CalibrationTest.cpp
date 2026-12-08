@@ -326,28 +326,28 @@ TEST(Calibration, CompiledOverlayCannotAttachToDifferentlyConnectedSameNames) {
   ResourceModel other(g);
   EXPECT_THROW(CalibratedCostModel(other, c), std::invalid_argument);
 }
-std::string read_document_file(const std::string& relative) {
+std::string read_memory_config(const std::string& relative) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  std::ifstream file(root / "docs/memory-resource-model" / relative);
+  std::ifstream file(root / "configs/memory" / relative);
   if (!file)
-    throw std::runtime_error("missing document input: " + relative);
+    throw std::runtime_error("missing memory config: " + relative);
   return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 TEST(Calibration, PortableDocumentHardwareSupportsQualifiedSubsetAndRejectsBroaderHistoricalProfiles) {
   for (const auto name : {"a800", "h800"}) {
-    const auto hardware_text = read_document_file(std::string("configs/") + name + ".toml");
+    const auto hardware_text = read_memory_config(std::string("hardware/") + name + ".toml");
     auto compiled = take(expand_calibrated_hardware_template(
       hardware_text, overlay("'transfer:p2p'='p'", "[profiles.p]\nsize=['64 KiB','128 MiB']\nbandwidth=[13.95,21.16]"),
       {{"node", 1}}));
     ASSERT_EQ(calibration_database(*compiled.calibration).bindings.size(), 1u);
     EXPECT_EQ(calibration_database(*compiled.calibration).bindings[0].target, "p2p");
     const auto historic = expand_calibrated_hardware_template(
-      hardware_text, read_document_file(std::string("calibration/") + name + ".toml"), {{"node", 1}});
+      hardware_text, read_memory_config(std::string("calibration/reference/") + name + ".toml"), {{"node", 1}});
     ASSERT_FALSE(historic);
     EXPECT_EQ(std::get<Error>(historic.state).code, "calibration.unsupported");
   }
   const auto compiled = take(expand_calibrated_hardware_template(
-    read_document_file("configs/920f-lx.toml"),
+    read_memory_config("hardware/920f-lx.toml"),
     overlay("'access:ddr_local'='p'", "[profiles.p]\nread={cpu_cores=[16],bandwidth=[149.29]}"), {{"node", 1}}));
   EXPECT_EQ(calibration_database(*compiled.calibration).bindings.size(), 16u);
 }
@@ -428,6 +428,86 @@ samples=[{method='async_move',executor='requester[1]',source='bank:any',target='
   TransferQuery q{
     {"host", {{0, GiB, route.source}}}, {"host", {{0, GiB, route.target}}}, "async_move", entry.executor, GiB, {}};
   EXPECT_NEAR(take(model.estimate(v, q, {v.epoch, {}, {}, false})).total_us, 31250, 1e-6);
+}
+TEST(Calibration, CopySamplesMatchExactPayloadAndCoreCountTogether) {
+  auto h = topology;
+  const auto at = h.find("by='engine'");
+  ASSERT_NE(at, std::string::npos);
+  h.replace(at, 11, "by='request.agent'");
+  const auto point = [](const std::string& fields) {
+    return "{method='async_move',executor='requester[1]',source='bank:same(uma)&!local',"
+           "target='bank:local',operation='copy'," + fields + "}";
+  };
+  const auto calibration = [](const std::string& points) {
+    return overlay("'transfer:async_move'='p'", "[profiles.p]\n"
+      "provenance={quality='calibrated',source='copy-matrix-fixture',implementation='copy-stream'}\n"
+      "samples=[" + points + "]");
+  };
+  const auto at_48m_4 = point("size='48 MiB',cpu_cores=4,bandwidth=32");
+  const auto at_48m_8 = point("size='48 MiB',cpu_cores=8,bandwidth=40");
+  const auto at_24m_4 = point("size='24 MiB',cpu_cores=4,bandwidth=24");
+  const auto compiled = take(expand_calibrated_hardware_template(h,
+      calibration(at_48m_4 + "," + at_48m_8 + "," + at_24m_4), {{"uma", 1}}));
+  const auto& entry = calibration_database(*compiled.calibration).cases.front();
+  auto graph = compiled.hardware.graph;
+  for (auto& a : graph.agents)
+    a.address_space = "host";
+  for (auto& p : graph.pools)
+    p.address_space = "host";
+  const auto& method = graph.methods.front();
+  const auto route = std::find_if(method.routes.begin(), method.routes.end(),
+      [&](const auto& r) { return r.id == entry.route; });
+  ASSERT_NE(route, method.routes.end());
+  ASSERT_TRUE(entry.executor);
+  Scope scope;
+  for (const auto& a : graph.agents)
+    scope.executable_agents.push_back(a.id);
+  for (const auto& p : graph.pools)
+    scope.allocatable_pools.push_back(p.id);
+  ResourceModel base(graph);
+  const auto v = take(base.view(scope));
+  const CostContext context{v.epoch, {}, {}, false};
+  constexpr auto mib = GiB / 1024;
+  TransferQuery q{{"host", {{0, GiB, route->source}}}, {"host", {{0, GiB, route->target}}},
+                  method.id, entry.executor, 48 * mib, {}};
+  const CalibratedCostModel four(base, compiled.calibration, {{*entry.executor, {4, "copy-stream"}}});
+  const CalibratedCostModel eight(base, compiled.calibration, {{*entry.executor, {8, "copy-stream"}}});
+  auto qualified=q;
+  qualified.source.segments.front().size_bytes=q.payload_bytes;
+  qualified.target.segments.front().size_bytes=q.payload_bytes;
+  const std::vector<std::pair<U,double>> qualified_points{{4,32},{8,40}};
+  EXPECT_EQ(four.copy_core_samples(v,qualified,"copy-stream"),qualified_points);
+  EXPECT_TRUE(four.copy_core_samples(v,qualified,"copy-temporal").empty());
+  EXPECT_TRUE(four.copy_core_samples(v,q,"copy-stream").empty());
+  auto reversed=qualified;
+  std::swap(reversed.source,reversed.target);
+  EXPECT_TRUE(four.copy_core_samples(v,reversed,"copy-stream").empty());
+  const auto time_for = [](U bytes, double rate) { return static_cast<double>(bytes) * 1e6 / (rate * GiB); };
+  EXPECT_NEAR(take(four.estimate(v, q, context)).total_us, time_for(q.payload_bytes, 32), 1e-9);
+  EXPECT_NEAR(take(eight.estimate(v, q, context)).total_us, time_for(q.payload_bytes, 40), 1e-9);
+  const CalibratedCostModel wrong_kernel(base, compiled.calibration, {{*entry.executor, {4, "copy-temporal"}}});
+  const CalibratedCostModel wrong_width(base, compiled.calibration, {{*entry.executor, {6, "copy-stream"}}});
+  const CalibratedCostModel unknown_width(base, compiled.calibration, {{*entry.executor, {{}, "copy-stream"}}});
+  const auto reference = take(base.estimate(v, q, context)).total_us;
+  for (const auto* model : {&wrong_kernel, &wrong_width, &unknown_width})
+    EXPECT_DOUBLE_EQ(take(model->estimate(v, q, context)).total_us, reference);
+  q.payload_bytes = 24 * mib;
+  EXPECT_NEAR(take(four.estimate(v, q, context)).total_us, time_for(q.payload_bytes, 24), 1e-9);
+  EXPECT_DOUBLE_EQ(take(eight.estimate(v, q, context)).total_us, take(base.estimate(v, q, context)).total_us);
+  q.payload_bytes = 36 * mib;
+  EXPECT_DOUBLE_EQ(take(four.estimate(v, q, context)).total_us, take(base.estimate(v, q, context)).total_us);
+  q.payload_bytes += 48 * mib;
+  q.source.segments = {{0, 48 * mib, route->source}, {48 * mib, 36 * mib, route->source}};
+  EXPECT_DOUBLE_EQ(take(four.estimate(v, q, context)).total_us, take(base.estimate(v, q, context)).total_us);
+
+  EXPECT_TRUE(expand_calibrated_hardware_template(h,
+      calibration(at_48m_4 + "," + point("size='24 MiB',bandwidth=24")), {{"uma", 1}}));
+  EXPECT_TRUE(expand_calibrated_hardware_template(h,
+      calibration(at_48m_4 + "," + point("cpu_cores=8,bandwidth=40")), {{"uma", 1}}));
+  for (const auto& conflicting : {at_48m_4, point("size='48 MiB',bandwidth=24"),
+                                 point("cpu_cores=4,bandwidth=40"), point("bandwidth=40")})
+    EXPECT_FALSE(expand_calibrated_hardware_template(h,
+        calibration(at_48m_4 + "," + conflicting), {{"uma", 1}}));
 }
 TEST(Calibration, OpenRuntimeLoadsOverlayBeforeDiscoveryAndDoesNotAllocatePayload) {
   const auto probe = take(probe_linux_topology());

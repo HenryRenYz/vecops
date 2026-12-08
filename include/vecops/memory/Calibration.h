@@ -30,8 +30,9 @@ struct CalibrationUse {
 };
 class Calibration;
 /** Strict memory-calibration/0.4 subset: read/write access curves, copy
- * transfer curves/cases, and copy write_cost. Unsupported compute/triad
- * semantics are errors. Historical profiles default to reference provenance.
+ * transfer curves/cases, and copy write_cost. A copy case can constrain its
+ * exact size and core count together. Unsupported compute/triad semantics
+ * are errors. Historical profiles default to reference provenance.
  */
 Result<std::shared_ptr<const Calibration>> parse_calibration(std::string_view, const ResourceGraph&,
                                                              const CalibrationSelectors&);
@@ -64,6 +65,9 @@ public:
   Result<CostEstimate> estimate_schedule(const ResourceView&, const CostPlan&, const CostContext&) const override;
   Result<CostPlan> cost_plan(const ResourceView&, const MemoryCommandPlan&, const OperandEnvironment&) const;
   Result<std::vector<CalibrationUse>> explain_access(const ResourceView&, const AccessQuery&) const;
+  /** Qualified exact (bytes, cores) points for one requester-bound copy. */
+  std::vector<std::pair<std::uint64_t, double>> copy_core_samples(const ResourceView&, const TransferQuery&,
+                                                              std::string_view implementation) const;
 
 private:
   const ResourceModel& base_; // must outlive the facade

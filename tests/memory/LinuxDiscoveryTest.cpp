@@ -44,7 +44,7 @@ LinuxTopologySnapshot lx2() {
 }
 HardwareExpansion lx2_template(std::filesystem::path source = {}) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  if (source.empty()) source = root / "docs/memory-resource-model/configs/920f-lx.toml";
+  if (source.empty()) source = root / "configs/memory/hardware/920f-lx.toml";
   std::ifstream file(source);
   if (!file.good()) throw std::runtime_error("Missing LX2 test template: " + source.string());
   std::ostringstream text;

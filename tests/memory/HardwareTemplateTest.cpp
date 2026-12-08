@@ -40,7 +40,7 @@ move = {from='memory', to='memory', by='source.compute', within='uma', traffic={
 )toml";
 std::string read_config(const std::string& name) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  std::ifstream file(root / "docs/memory-resource-model/configs" / (name + ".toml"));
+  std::ifstream file(root / "configs/memory/hardware" / (name + ".toml"));
   EXPECT_TRUE(file.good());
   std::ostringstream text;
   text << file.rdbuf();

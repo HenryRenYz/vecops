@@ -6,6 +6,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstddef>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
@@ -17,6 +18,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <system_error>
+#include <type_traits>
 #include <unistd.h>
 
 namespace vecops::memory::model::details {
@@ -450,7 +452,7 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
     }
     return parse(text);
   }
-  void store(const Metadata& m) {
+  void store(const Metadata& m, bool* replaced = nullptr) {
     const auto text = serialize(m);
     const auto temp = ".capacity-" + instance + "-" + std::to_string(m.epoch) + ".tmp";
     Fd fd(::openat(directory.value, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
@@ -465,6 +467,7 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
     }
     if (::fsync(fd.value)) os_error("fsync capacity metadata");
     if (::renameat(directory.value, temp.c_str(), directory.value, "capacity.toml")) os_error("commit capacity metadata");
+    if (replaced) *replaced = true;
     if (::fsync(directory.value)) fail("commit_uncertain", "metadata rename committed, directory durability sync failed");
   }
   SharedCapacitySnapshot summary(const Metadata& m, bool owners) {
@@ -485,16 +488,23 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       return it->second->read(limit);
     });
   }
-  template <class F>
-  auto transaction(F&& fn, bool write) {
+  template <class F, class FailureHandler = std::nullptr_t>
+  auto transaction(F&& fn, bool write, FailureHandler on_failure = nullptr) {
     check_process();
     std::lock_guard thread_lock(mutex); Lock process_lock(lock_file.value);
     auto m = *load(); check_host(m);
     check(equal(m.config, config), "config_changed", "authority configuration changed; reopen this authority");
     summary(m, false);
-    auto result = fn(m);
-    if (write) { advance(m); summary(m, false); store(m); }
-    return result;
+    bool replaced = false;
+    try {
+      auto result = fn(m);
+      if (write) { advance(m); summary(m, false); store(m, &replaced); }
+      return result;
+    } catch (...) {
+      if constexpr (!std::is_same_v<FailureHandler, std::nullptr_t>)
+        on_failure(replaced);
+      throw;
+    }
   }
   bool refund(const std::string& id, bool root) {
     if (owner.pid != static_cast<U>(::getpid())) return false; // inherited copies never own a child's refund
@@ -568,7 +578,8 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   std::unique_ptr<SharedCapacityBatch> reserve_batch(const std::string&, U required, U preferred,
       const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page);
   std::map<std::string, std::shared_ptr<SharedCapacityBatch>> reserve_exact_batches(
-      const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler);
+      const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler,
+      std::span<SharedCapacityBatch* const> releasable);
   void register_batch(Metadata&, SharedCapacityBatchState&, const std::string&, U capacity, U physical_page);
   void reap_dead_batches(Metadata& m, std::vector<std::string>& removed) {
     for (auto it = m.grants.begin(); it != m.grants.end();) {
@@ -628,9 +639,25 @@ struct SharedCapacityBatchState {
       ::unlinkat(authority->directory.value, file_name.c_str(), 0);
   }
 
-  void update() {
+  void update() noexcept {
     const U pending = closed ? held : capacity - issued;
     counters->publish(pending, live);
+  }
+
+  void close() {
+    std::lock_guard lock(mutex);
+    close_locked();
+  }
+
+  void close_locked() noexcept {
+    if (!closed) {
+      closed = true;
+      update();
+    }
+  }
+
+  U available_locked() const {
+    return closed ? 0 : capacity - issued - held;
   }
 };
 
@@ -701,10 +728,62 @@ std::unique_ptr<SharedCapacityBatch> SharedCapacityState::reserve_batch(
 }
 
 std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState::reserve_exact_batches(
-    const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler) {
+    const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler,
+    std::span<SharedCapacityBatch* const> releasable) {
   std::map<std::string, std::shared_ptr<SharedCapacityBatch>> batches;
+  struct Credit {
+    SharedCapacityBatchState& state;
+    std::unique_lock<std::mutex> lock;
+    U available;
+    bool selected = false;
+
+    explicit Credit(SharedCapacityBatchState& batch)
+      : state(batch), lock(batch.mutex), available(batch.available_locked()) {}
+  };
+  // Retain these locks until publication or rollback, so no claimant can
+  // observe the temporary withdrawal of credit during metadata validation.
+  std::map<std::string, Credit> credits;
+  bool credits_closed = false;
+  auto mark_published = [&] {
+    for (const auto& [group, batch] : batches) {
+      (void)group;
+      batch->batch_->registered = true;
+    }
+  };
+  auto on_failure = [&](bool replaced) noexcept {
+    if (replaced) {
+      // Destruction refunds the published plan after the transaction unlocks.
+      mark_published();
+      return;
+    }
+    if (credits_closed)
+      for (const auto& [group, credit] : credits) {
+        (void)group;
+        if (credit.selected) {
+          credit.state.closed = false;
+          credit.state.update();
+        }
+      }
+    for (const auto& [group, batch] : batches) {
+      (void)group;
+      const auto& state = *batch->batch_;
+      if (state.witness.value >= 0)
+        ::unlinkat(directory.value, state.file_name.c_str(), 0);
+    }
+  };
   transaction([&](Metadata& m) {
     check(epoch == m.epoch, "stale", "stale shared capacity snapshot");
+    for (auto* batch : releasable) {
+      const auto& state = *batch->batch_;
+      auto receipt = m.grants.find(state.id);
+      check(state.authority.get() == this && receipt != m.grants.end() && receipt->second.batch &&
+                receipt->second.physical_page == 0,
+            "request", "plan cannot return unrelated automatic credit");
+      check(credits.try_emplace(state.group, *batch->batch_).second,
+            "request", "duplicate group in automatic credit return");
+    }
+    // Snapshot pending before observing physical memory. Concurrent commits
+    // can conservatively double-charge a page, never increase availability.
     const auto snapshot = summary(m, false);
     const auto samples = take(sampler());
     for (const auto& [group, amount] : bytes) {
@@ -712,11 +791,19 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
       const auto sample = samples.find(group);
       check(g != snapshot.groups.end() && sample != samples.end() && sample->second <= g->capacity_bytes,
             "sample", "missing or oversized physical free sample for plan");
-      check(amount && amount <= g->hard_remaining_bytes, "exhausted", "shared group hard capacity exhausted");
       const auto configured = std::find_if(config.groups.begin(), config.groups.end(), [&](const auto& x) { return x.id == group; });
       const U free = sample->second > configured->min_free_bytes ? sample->second - configured->min_free_bytes : 0;
       const auto page = g->pending_pages.find(0);
-      const U pending = page == g->pending_pages.end() ? 0 : page->second;
+      U pending = page == g->pending_pages.end() ? 0 : page->second;
+      U hard = g->hard_remaining_bytes;
+      if (amount > hard || pending > free || amount > free - pending)
+        if (auto credit = credits.find(group); credit != credits.end() && credit->second.available) {
+          check(credit->second.available <= pending, "metadata", "unaccounted automatic credit");
+          credit->second.selected = true;
+          pending -= credit->second.available;
+          hard = add(hard, credit->second.available);
+        }
+      check(amount && amount <= hard, "exhausted", "shared group hard capacity exhausted");
       if (pending > free || amount > free - pending)
         fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
              ", requested_bytes=" + std::to_string(amount) + ", sampled_free_bytes=" + std::to_string(free) +
@@ -724,9 +811,23 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
     }
     for (const auto& constraint : snapshot.constraints) {
       U demand = 0;
-      for (const auto& group : constraint.capacity_groups)
+      U available = constraint.remaining_bytes;
+      for (const auto& group : constraint.capacity_groups) {
         if (auto amount = bytes.find(group); amount != bytes.end()) demand = add(demand, amount->second);
-      check(demand <= constraint.remaining_bytes, "exhausted", "overlapping shared capacity constraint exhausted");
+        if (auto credit = credits.find(group); credit != credits.end() && credit->second.selected)
+          available = add(available, credit->second.available);
+      }
+      // A joint limit can make an otherwise unrelated group relevant.
+      for (const auto& group : constraint.capacity_groups) {
+        if (demand <= available)
+          break;
+        if (auto credit = credits.find(group);
+            credit != credits.end() && credit->second.available && !credit->second.selected) {
+          credit->second.selected = true;
+          available = add(available, credit->second.available);
+        }
+      }
+      check(demand <= available, "exhausted", "overlapping shared capacity constraint exhausted");
     }
     for (const auto& [group, amount] : bytes) {
       auto credit = std::make_shared<SharedCapacityBatchState>();
@@ -735,12 +836,17 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
       batches.emplace(group, batch);
       register_batch(m, *credit, group, amount, 0);
     }
+    // Every check has succeeded. Release only the selected unused credit
+    // before publishing the new receipts. Live and held backing stays charged.
+    credits_closed = true;
+    for (const auto& [group, credit] : credits) {
+      (void)group;
+      if (credit.selected)
+        credit.state.close_locked();
+    }
     return 0;
-  }, true);
-  for (auto& [group, batch] : batches) {
-    (void)group;
-    batch->batch_->registered = true;
-  }
+  }, true, on_failure);
+  mark_published();
   return batches;
 }
 
@@ -748,20 +854,18 @@ SharedCapacityBatch::SharedCapacityBatch(std::shared_ptr<SharedCapacityBatchStat
   : batch_(std::move(state)) {}
 SharedCapacityBatch::~SharedCapacityBatch() {
   if (!batch_->registered || batch_->authority->owner.pid != static_cast<U>(::getpid())) return;
-  std::lock_guard lock(batch_->mutex);
-  batch_->closed = true;
-  batch_->update();
+  batch_->close();
 }
 U SharedCapacityBatch::available() const {
   batch_->authority->check_process();
   std::lock_guard lock(batch_->mutex);
-  return batch_->capacity - batch_->issued - batch_->held;
+  return batch_->available_locked();
 }
 Result<std::shared_ptr<SharedCapacityCharge>> SharedCapacityBatch::claim(U bytes) {
   return checked([&] {
     batch_->authority->check_process();
     std::lock_guard lock(batch_->mutex);
-    check(bytes && bytes <= batch_->capacity - batch_->issued - batch_->held, "request", "capacity batch exhausted");
+    check(bytes && bytes <= batch_->available_locked(), "request", "capacity batch exhausted");
     auto result = std::shared_ptr<SharedCapacityCharge>(new SharedCapacityCharge(batch_, bytes));
     batch_->held += bytes;
     result->active_ = true;
@@ -857,8 +961,9 @@ Result<std::unique_ptr<SharedCapacityBatch>> SharedCapacityAuthority::reserve_ba
 }
 Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> SharedCapacityAuthority::reserve_exact_batches(
     const std::map<std::string, U>& bytes, U epoch,
-    const std::function<Result<std::map<std::string, U>>()>& sampler) {
-  return checked([&] { return state_->reserve_exact_batches(bytes, epoch, sampler); });
+    const std::function<Result<std::map<std::string, U>>()>& sampler,
+    std::span<SharedCapacityBatch* const> releasable) {
+  return checked([&] { return state_->reserve_exact_batches(bytes, epoch, sampler, releasable); });
 }
 const std::string& SharedCapacityAuthority::participant() const noexcept { return state_->owner.participant; }
 const std::string& SharedCapacityAuthority::namespace_id() const noexcept { return state_->namespace_id; }

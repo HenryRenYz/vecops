@@ -189,6 +189,10 @@ void attach_anonymous(AnonymousRoot& root, void* target, int prot) {
 void park_anonymous(AnonymousRoot& root, void* target, int old_prot) {
   same_process(root);
   require(root.active && root.location == target, "private_movable active mapping differs");
+  // An external registration provider may restore inheritance on a subrange.
+  // Reapply the root's fork policy while quiescent, before moving any pages.
+  os_require(::madvise(target,root.bytes,MADV_DONTFORK)==0,
+             "restore private_movable fork policy");
   move_anonymous(target, root.parking, root.bytes);
   if (::mprotect(root.parking, root.bytes, PROT_READ | PROT_WRITE)) {
     const int error = errno;
@@ -573,14 +577,17 @@ int protection(std::span<const AccessMode> access) {
   }
   return p;
 }
-class Mapping final : public MappedRange {
+} // namespace
+class details::LinuxMappedRange final : public MappedRange {
 public:
   std::shared_ptr<ReservationState> reservation;
   std::shared_ptr<Backing> backing;
   MapRequest request{};
   int prot = PROT_READ | PROT_WRITE;
   std::atomic<U> version{1};
-  ~Mapping() override {
+  mutable std::weak_ptr<void> view_owner; // protected by reservation->mutex
+  bool complete = true;
+  ~LinuxMappedRange() override {
     if (!reservation || reservation->creator != ::getpid())
       return;
     std::lock_guard lock(reservation->mutex);
@@ -607,7 +614,12 @@ public:
   U generation() const override {
     return version.load();
   }
+
+private:
+  Result<PinnedMapping> pin_view(std::shared_ptr<MappedRange>, const std::string& id) const override;
 };
+namespace {
+using Mapping = details::LinuxMappedRange;
 std::shared_ptr<Backing> as_backing(std::shared_ptr<SharedBacking> b) {
   auto p = std::dynamic_pointer_cast<Backing>(std::move(b));
   require(p != nullptr, "backing belongs to a different backend");
@@ -1138,6 +1150,7 @@ Result<void> LinuxPageStore::replace_quiescent(MappedRange& target, std::shared_
     auto state = range->reservation;
     std::lock_guard lock(state->mutex);
     validate_map(*state, *b, request);
+    require(range->view_owner.expired(), "cannot replace an imported mapping");
     require(range->request.target_offset_bytes == request.target_offset_bytes &&
               range->request.size_bytes == request.size_bytes,
             "rebind must preserve reserved range");
@@ -1177,6 +1190,7 @@ Result<void> LinuxPageStore::replace_quiescent(MappedRange& target, std::shared_
     range->prot = prot;
     range->backing = std::move(b);
     range->request.backing_offset_bytes = request.backing_offset_bytes;
+    range->complete = true;
     ++range->version;
 #else
     (void)target;
@@ -1192,9 +1206,11 @@ Result<void> discard_idle_file_mapping(MappedRange& source, U offset, U bytes) {
   return checked([&] {
 #if defined(__linux__)
     auto* range = dynamic_cast<Mapping*>(&source);
-    require(range && !range->backing->anonymous, "idle discard requires a file-backed mapping");
+    require(range, "idle discard requires a Linux page mapping");
     auto& reservation = *range->reservation;
     const std::lock_guard lock(reservation.mutex);
+    require(!range->backing->anonymous, "idle discard requires a file-backed mapping");
+    require(range->view_owner.expired(), "cannot discard an imported mapping");
     require(end(offset, bytes) <= range->request.size_bytes && offset % reservation.q == 0 &&
             bytes % reservation.q == 0 && reservation.creator == ::getpid(), "invalid idle discard range");
     const MapRequest part{range->request.backing_offset_bytes + offset,
@@ -1215,6 +1231,7 @@ Result<void> discard_idle_file_mapping(MappedRange& source, U offset, U bytes) {
       catch (...) { std::terminate(); }
       throw;
     }
+    range->complete = false;
 #else
     (void)source;
     (void)offset;
@@ -1305,61 +1322,134 @@ Result<void*> LinuxPageStore::address(VirtualReservation& reservation) {
 #endif
   });
 }
-Result<MemoryDescriptor> LinuxPageStore::describe_external(const ExternalMemoryView& view, const std::string& symbol,
-                                                           U generation) {
-  return checked([&] {
+
 #if defined(__linux__)
-    require(!symbol.empty() && !view.address.address_space.empty() && view.owner != nullptr,
-            "external memory needs symbol, address space and stable owner");
-    const U stop = end(view.address.value, view.bytes);
+Result<PinnedMapping> details::LinuxMappedRange::pin_view(std::shared_ptr<MappedRange> mapping,
+                                                        const std::string& id) const {
+  return checked([&] {
+    require(reservation->creator == ::getpid(), "mapping cannot be inherited across fork");
+    const std::lock_guard lock(reservation->mutex);
+    require(complete, "mapped import needs a complete mapping");
+    const auto& info = backing->info();
+    TransferEndpoint endpoint{info.address_space, {}};
+    const U limit = end(request.backing_offset_bytes, request.size_bytes);
+    U cursor = request.backing_offset_bytes;
+    for (const auto& segment : info.segments) {
+      const auto begin = std::max(request.backing_offset_bytes, segment.offset_bytes);
+      const auto stop = std::min(limit, end(segment.offset_bytes, segment.size_bytes));
+      if (begin < stop) {
+        require(begin == cursor, "mapped import placement contains a hole or overlap");
+        endpoint.segments.push_back({begin - request.backing_offset_bytes, stop - begin, segment.pool});
+        cursor = stop;
+      }
+    }
+    require(cursor == limit, "mapped import placement does not cover the mapping");
+    auto owner = view_owner.lock();
+    if (!owner) {
+      owner = std::make_shared<std::shared_ptr<MappedRange>>(mapping);
+      view_owner = owner;
+    }
+    const auto* address = static_cast<char*>(reservation->address) + request.target_offset_bytes;
+    ExternalMemoryView view{id, {info.address_space, reinterpret_cast<std::uintptr_t>(address)},
+                            request.size_bytes, {}, std::move(owner), !(prot & PROT_WRITE), {}};
+    if (endpoint.segments.size() == 1)
+      view.known_pool = endpoint.segments.front().pool;
+    return PinnedMapping{std::move(view), std::move(endpoint)};
+  });
+}
+#endif
+namespace {
+#if defined(__linux__)
+class ExternalMappings {
+  struct Mapping {
+    U begin, end, offset;
+    std::string permissions;
+    std::optional<std::string> identity;
+  };
+  std::vector<Mapping> mappings_;
+
+public:
+  ExternalMappings(U first, U limit) {
     std::ifstream maps("/proc/self/maps");
     require(maps.good(), "cannot inspect external mappings");
     std::ifstream boot("/proc/sys/kernel/random/boot_id");
     std::string host;
     std::getline(boot, host);
     require(!host.empty(), "cannot certify external host identity");
-    MemoryDescriptor out{MemoryRefKind::external, symbol, view.address.address_space, view.bytes, generation, {}};
-    U cursor = view.address.value;
+    const auto private_identity = "linux-private:" + host + ":" + std::to_string(::getpid());
     std::string line;
-    while (cursor < stop && std::getline(maps, line)) {
+    while (std::getline(maps, line)) {
       std::istringstream row(line);
-      std::string extent, permissions, off, device;
+      std::string extent, permissions, offset, device;
       U inode = 0;
-      row >> extent >> permissions >> off >> device >> inode;
+      row >> extent >> permissions >> offset >> device >> inode;
       const auto dash = extent.find('-');
       if (dash == std::string::npos)
         continue;
-      const U a = std::stoull(extent.substr(0, dash), nullptr, 16),
-              b = std::stoull(extent.substr(dash + 1), nullptr, 16);
-      if (b <= cursor)
+      const U begin = std::stoull(extent.substr(0, dash), nullptr, 16);
+      const U finish = std::stoull(extent.substr(dash + 1), nullptr, 16);
+      if (begin >= limit)
+        break;
+      if (finish <= first)
         continue;
-      require(a <= cursor, "external memory crosses an unmapped hole");
-      const U n = std::min(stop, b) - cursor;
-      std::vector<AccessMode> access;
-      if (permissions[0] == 'r')
-        access.push_back(AccessMode::read);
-      if (permissions[1] == 'w' && !view.read_only)
-        access.push_back(AccessMode::write);
-      require(!access.empty(), "external memory has no requested accessible bytes");
+      require(permissions.size() >= 4 && begin < finish &&
+              (mappings_.empty() || mappings_.back().end <= begin), "invalid external mapping observation");
       std::optional<std::string> identity;
-      U physical = cursor;
-      if (permissions.size() >= 4 && permissions[3] == 'p') {
-        // A private/COW VMA has process-private byte identity even when resident
-        // pages happen to be shared. Writes cannot alter another private alias.
-        identity = "linux-private:" + host + ":" + std::to_string(::getpid());
+      U physical = begin;
+      if (permissions[3] == 'p') {
+        // Private/COW writes cannot alter another private alias.
+        identity = private_identity;
       } else if (inode) {
         const auto colon = device.find(':');
         require(colon != std::string::npos, "invalid shared mapping device");
         const auto dev = ::makedev(static_cast<unsigned>(std::stoul(device.substr(0, colon), nullptr, 16)),
                                    static_cast<unsigned>(std::stoul(device.substr(colon + 1), nullptr, 16)));
         identity = "linux:" + host + ":" + std::to_string(dev) + ":" + std::to_string(inode);
-        physical = std::stoull(off, nullptr, 16) + cursor - a;
+        physical = std::stoull(offset, nullptr, 16);
       }
-      out.spans.push_back({cursor - view.address.value, n, identity, physical, std::move(access), view.known_pool});
-      cursor += n;
+      mappings_.push_back({begin, finish, physical, std::move(permissions), std::move(identity)});
+      if (finish >= limit)
+        break;
+    }
+  }
+
+  MemoryDescriptor describe(const ExternalMemoryView& view, const std::string& symbol, U generation) const {
+    require(!symbol.empty() && !view.address.address_space.empty() && view.owner != nullptr,
+            "external memory needs symbol, address space and stable owner");
+    const U stop = end(view.address.value, view.bytes);
+    MemoryDescriptor out{MemoryRefKind::external, symbol, view.address.address_space, view.bytes, generation, {}};
+    U cursor = view.address.value;
+    auto row = std::partition_point(mappings_.begin(), mappings_.end(),
+                                    [cursor](const auto& mapping) { return mapping.end <= cursor; });
+    for (; cursor < stop && row != mappings_.end(); ++row) {
+      require(row->begin <= cursor, "external memory crosses an unmapped hole");
+      const U bytes = std::min(stop, row->end) - cursor;
+      std::vector<AccessMode> access;
+      if (row->permissions[0] == 'r')
+        access.push_back(AccessMode::read);
+      if (row->permissions[1] == 'w' && !view.read_only)
+        access.push_back(AccessMode::write);
+      require(!access.empty(), "external memory has no requested accessible bytes");
+      const U delta = cursor - row->begin;
+      require(delta <= std::numeric_limits<U>::max() - row->offset, "external mapping offset overflows");
+      const U physical = row->offset + delta;
+      out.spans.push_back({cursor - view.address.value, bytes, row->identity, physical,
+                           std::move(access), view.known_pool});
+      cursor += bytes;
     }
     require(cursor == stop, "external memory is not completely mapped");
     return out;
+  }
+};
+#endif
+} // namespace
+
+Result<MemoryDescriptor> LinuxPageStore::describe_external(const ExternalMemoryView& view, const std::string& symbol,
+                                                           U generation) {
+  return checked([&] {
+#if defined(__linux__)
+    const ExternalMappings mappings(view.address.value, end(view.address.value, view.bytes));
+    return mappings.describe(view, symbol, generation);
 #else
     (void)view;
     (void)symbol;
@@ -1367,6 +1457,32 @@ Result<MemoryDescriptor> LinuxPageStore::describe_external(const ExternalMemoryV
     throw std::invalid_argument("Linux page store unavailable");
     return MemoryDescriptor{};
 #endif
+  });
+}
+
+Result<std::vector<Result<MemoryDescriptor>>> LinuxPageStore::describe_external_batch(
+    std::span<const ExternalMemoryView> views) {
+  return checked([&] {
+    std::vector<Result<MemoryDescriptor>> results;
+#if defined(__linux__)
+    if (views.empty())
+      return results;
+    U first = std::numeric_limits<U>::max(), limit = 0;
+    for (const auto& view : views) {
+      if (view.owner && view.bytes && view.bytes <= std::numeric_limits<U>::max() - view.address.value) {
+        first = std::min(first, view.address.value);
+        limit = std::max(limit, view.address.value + view.bytes);
+      }
+    }
+    const ExternalMappings mappings(first, limit);
+    results.reserve(views.size());
+    for (const auto& view : views)
+      results.push_back(checked([&] { return mappings.describe(view, view.id, 0); }));
+#else
+    (void)views;
+    throw std::invalid_argument("Linux page store unavailable");
+#endif
+    return results;
   });
 }
 Result<ResidencyObservation> LinuxPageStore::observe_external(

@@ -26,18 +26,18 @@ concept illustration, not an installed C++ planner example. The mapping is:
 ModelExecutor, ModelExecutionInstance, LayoutProvider, DistributedLayoutLinker
 and ReuseProof are conceptual responsibilities, not delivered C++ interfaces.
 
-configs/*.toml describe portable hardware resources and reference rates.
+../../configs/memory/hardware/*.toml describe portable hardware resources and reference rates.
 Bandwidth is GiB/s; unknown latency/startup values are omitted. Groups and IDs
 are arbitrary names, without reserved CPU hierarchy labels. HardwareTemplate
 performs generic expansion; backend discovery binds physical objects. Linux CPU
 allocation/mapping and optional SDMA execution are implemented. A800/H800
 configs support topology/cost modelling; they do not supply a GPU runtime backend.
 
-calibration/*.toml are historical reference data containing the broader design
-models, not directly loadable production overlays. calibration/README.md lists
+../../configs/memory/calibration/reference/*.toml are historical reference data containing the broader design
+models, not directly loadable production overlays. ../../configs/memory/calibration/README.md lists
 the strict supported subset and links an executable-schema example. Historical
 measurements are not reclassified as measurements of the current executor.
-policies/*.toml configure arena budgets and preallocation separately from hardware.
+../../configs/memory/policies/*.toml configure arena budgets and preallocation separately from hardware.
 examples/offset-audit.txt is a pointer-free two-owner mapping illustration.
 references/*.toml and manifest.json preserve historical inputs and source hashes.
 The retired Python reference parsers/checkers are not production dependencies;

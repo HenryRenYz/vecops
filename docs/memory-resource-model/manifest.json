@@ -41,13 +41,13 @@
   "files": [
     {
       "path": "ARTIFACTS.license",
-      "bytes": 710,
-      "sha256": "18bfd8ea4fa6a180658d4f2b19dae9f7079d41a4013884bb2cbb10785f60659d"
+      "bytes": 518,
+      "sha256": "ad7dbeed801ab7489b01286b8a7ad9701849f18829e91aa578ee944704a23493"
     },
     {
       "path": "README.txt",
-      "bytes": 2850,
-      "sha256": "6f41837584c9000defb5725db5697c065aa5ca146e8a8c9f113b19f030e9a9c1"
+      "bytes": 2945,
+      "sha256": "db0e43b76be96273cf57c7775e689348fb94f37970f25f93df2af41efbccce51"
     },
     {
       "path": "api/Examples.cpp",
@@ -70,42 +70,42 @@
       "sha256": "a27cd6ea86774e37af483d58e3d7ca878895c6a83bde1bf5b33eb87d49a47d3a"
     },
     {
-      "path": "calibration/920f-lx.toml",
+      "path": "../../configs/memory/calibration/reference/920f-lx.toml",
       "bytes": 5813,
       "sha256": "ccf3a2e69e81f8cc56098adb2df6b2ef2533b98f40e9edf941e9f006cfad95ca"
     },
     {
-      "path": "calibration/README.md",
-      "bytes": 1264,
-      "sha256": "4f1cf756463efb8a4f966d9dbce0573c0089e17e54d182bb8fbf89034f1a0a5b"
+      "path": "../../configs/memory/calibration/README.md",
+      "bytes": 1310,
+      "sha256": "dd3e608dd51a4981458b8c6bb2095ccd007c091070d56672996eef0f35de3f2b"
     },
     {
-      "path": "calibration/a800.toml",
+      "path": "../../configs/memory/calibration/reference/a800.toml",
       "bytes": 861,
       "sha256": "253de5a9dbb37d4659e1cf11cc219f6a314422f2f0721fb9fe0643050efd5037"
     },
     {
-      "path": "calibration/h800.toml",
+      "path": "../../configs/memory/calibration/reference/h800.toml",
       "bytes": 865,
       "sha256": "b06b6ec8c926de142b4b207497ede53b61684cfece6c97aeb7cb0964ba2c0004"
     },
     {
-      "path": "configs/920f-lx.toml",
-      "bytes": 3061,
-      "sha256": "589f4033a79ece12255c337aa8c15e56106a444b1d516f40ff03998e564c7272"
+      "path": "../../configs/memory/hardware/920f-lx.toml",
+      "bytes": 3388,
+      "sha256": "0d4248ee7c36b8997cd46be0f31f9d38345019395ed8fdee8ebfffb4c1858052"
     },
     {
-      "path": "configs/a800.toml",
+      "path": "../../configs/memory/hardware/a800.toml",
       "bytes": 1356,
       "sha256": "a01df81edff8a3fea80d9683011c03da9d952adbe4eb0b5a825ec69b8e0ccf1d"
     },
     {
-      "path": "configs/custom-uma.toml",
+      "path": "../../configs/memory/hardware/custom-uma.toml",
       "bytes": 842,
       "sha256": "6d6d346d164424c848b44b4bdcb0902c1c2ce46c784510c4992281f97a7c3886"
     },
     {
-      "path": "configs/h800.toml",
+      "path": "../../configs/memory/hardware/h800.toml",
       "bytes": 1454,
       "sha256": "90c51d8d8c5e04e80cf7f093723b1ef79652212fe9382dd1ff5f2790fe41a0ee"
     },
@@ -156,16 +156,16 @@
     },
     {
       "path": "index.html",
-      "bytes": 586003,
-      "sha256": "14492c57ed100b9a9ff3d0a7566d8181d56258454591ca57e91eed68ea0caf31"
+      "bytes": 590841,
+      "sha256": "388b688690695c8c74d5d7d7e2d99b18e984dc269aa9be7bf9bc5c9d675c42e3"
     },
     {
-      "path": "policies/eager.toml",
+      "path": "../../configs/memory/policies/eager.toml",
       "bytes": 470,
       "sha256": "1ec0367283ef6c1b06a8b6fefbef88a6dd58d48f26f7a0c416a91e1a9fcdbb3a"
     },
     {
-      "path": "policies/planned.toml",
+      "path": "../../configs/memory/policies/planned.toml",
       "bytes": 385,
       "sha256": "e1aa04dc3f8fbd6d0265c51ab0f8d7f3156a1867af77320509efbc759ca82de9"
     },

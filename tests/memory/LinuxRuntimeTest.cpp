@@ -10,12 +10,16 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -125,6 +129,19 @@ struct Directory {
     path = result;
   }
   ~Directory() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+};
+
+struct InvalidCapacityMetadata {
+  std::filesystem::path path;
+  std::string original;
+  explicit InvalidCapacityMetadata(const Directory& directory) : path(directory.path / "capacity.toml") {
+    std::ifstream input(path);
+    original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    if (!input || original.empty())
+      throw std::runtime_error("cannot read capacity metadata");
+    std::ofstream(path) << "invalid = [";
+  }
+  ~InvalidCapacityMetadata() { std::ofstream(path) << original; }
 };
 
 // Each child owns a separately opened runtime. The parent advances every rank
@@ -437,17 +454,196 @@ TEST(LinuxRuntime, ArenaCacheHotPathDoesNotTouchSharedAuthorityMetadata) {
   Directory d;
   Fixture f(4, d.path.string());
   auto arena = f.arena(4,4);
-  const auto path = d.path / "capacity.toml";
-  std::ifstream input(path);
-  const std::string original{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
-  { std::ofstream file(path); file << "invalid = ["; }
   // Cached suballocation and return only touch the local free-list/ledger.
   {
+    InvalidCapacityMetadata invalid(d);
     auto a = take(arena->allocate({f.q,"a",false}));
     std::memset(take(a.data()), 19, f.q);
   }
-  { std::ofstream file(path); file << original; }
   EXPECT_EQ(take(arena->trim(0)),4*f.q);
+}
+
+TEST(LinuxRuntime, BudgetQueriesKeepAutomaticCreditAndWorkspaceDoesNotConsultAuthority) {
+  Directory dir;
+  constexpr U pages = 256;
+  Fixture f(pages, dir.path.string());
+  auto request = f.request("live");
+  request.mode = BackingMode::private_memory;
+  auto live = take(f.runtime->allocate(f.view, request));
+  auto authority = take(details::SharedCapacityAuthority::open(
+      dir.path, {{"cap-a", pages*f.q, pages*f.q}, {"cap-b", pages*f.q, pages*f.q}}, {}, "observer"));
+  const auto before = take(authority->snapshot());
+  ASSERT_EQ(before.groups[0].pending_bytes, 7*f.q);
+  for (int i = 0; i < 3; ++i) {
+    const auto budget = f.runtime->snapshot(f.view);
+    EXPECT_EQ(budget.groups[0].shared_remaining_bytes, (pages-1)*f.q);
+  }
+  const auto after = take(authority->snapshot());
+  EXPECT_EQ(after.epoch, before.epoch);
+  EXPECT_EQ(after.groups[0].pending_bytes, before.groups[0].pending_bytes);
+
+  InvalidCapacityMetadata invalid(dir);
+  const std::array pools{std::string{"a"}};
+  EXPECT_GE(f.runtime->capacity_hint(f.view, pools), f.q);
+  for (int i = 0; i < 4; ++i) {
+    request.id = "reuse-credit/" + std::to_string(i);
+    EXPECT_TRUE(f.runtime->allocate(f.view, request));
+  }
+}
+
+TEST(LinuxRuntime, ExactPlanCanReturnOnlyOwnCreditInDemandedGroup) {
+  Directory dir;
+  constexpr U pages = 256;
+  Fixture f(pages, dir.path.string(), 2*pages*static_cast<U>(::sysconf(_SC_PAGESIZE)));
+  for (const auto& pool : {"a", "b"}) {
+    auto req = f.request(std::string("automatic/") + pool, pool);
+    req.mode = BackingMode::private_memory;
+    // Keep the unissued batch but return its first physical root.
+    EXPECT_TRUE(f.runtime->allocate(f.view, req));
+  }
+  auto authority = take(details::SharedCapacityAuthority::open(
+      dir.path, {{"cap-a", pages*f.q, pages*f.q}, {"cap-b", pages*f.q, pages*f.q}},
+      {{"joint", {"cap-a", "cap-b"}, 2*pages*f.q}}, "observer"));
+  const auto draft = f.runtime->snapshot(f.view);
+  EXPECT_EQ(draft.constraints.front().remaining_bytes, 2*pages*f.q);
+  const auto before = take(authority->snapshot());
+  ASSERT_EQ(before.groups[0].pending_bytes, 7*f.q);
+  ASSERT_EQ(before.groups[1].pending_bytes, 7*f.q);
+
+  auto recipe = f.recipe(pages);
+  auto lease = take(f.runtime->reserve(f.view, recipe, draft.epoch));
+  const auto reserved = take(authority->snapshot());
+  EXPECT_EQ(reserved.groups[0].pending_bytes, pages*f.q);
+  EXPECT_EQ(reserved.groups[1].pending_bytes, 7*f.q);
+  EXPECT_EQ(reserved.constraints.front().remaining_bytes, (pages-7)*f.q);
+  auto backing = take(f.runtime->acquire_backing(f.view, recipe, *lease));
+  EXPECT_EQ(backing->owned_allocations().front().mapped_bytes, pages*f.q);
+}
+
+TEST(LinuxRuntime, ExactPlanCanUseCreditFromAnOverlappingSharedLimit) {
+  Directory dir;
+  constexpr U pages = 256;
+  const U page = static_cast<U>(::sysconf(_SC_PAGESIZE));
+  Fixture f(pages, dir.path.string(), 8*page);
+  auto request = f.request("live-b", "b");
+  request.mode = BackingMode::private_memory;
+  auto live = take(f.runtime->allocate(f.view, request));
+  auto authority = take(details::SharedCapacityAuthority::open(
+      dir.path, {{"cap-a", pages*page, pages*page}, {"cap-b", pages*page, pages*page}},
+      {{"joint", {"cap-a", "cap-b"}, 8*page}}, "observer"));
+  EXPECT_EQ(take(authority->snapshot()).constraints.front().remaining_bytes, 0u);
+  const auto budget = f.runtime->snapshot(f.view);
+  EXPECT_EQ(budget.constraints.front().remaining_bytes, 7*page);
+  auto recipe = f.recipe(7);
+  auto lease = take(f.runtime->reserve(f.view, recipe, budget.epoch));
+  const auto reserved = take(authority->snapshot());
+  EXPECT_EQ(reserved.groups[0].pending_bytes, 7*page);
+  EXPECT_EQ(reserved.groups[1].pending_bytes, 0u);
+  EXPECT_EQ(reserved.groups[1].committed_bytes, page);
+  EXPECT_EQ(reserved.constraints.front().remaining_bytes, 0u);
+}
+
+TEST(LinuxRuntime, ArenaFallbackReusesAlignedAndContiguousCacheBeforeSharedAdmission) {
+  Directory d;
+  Fixture f(8, d.path.string());
+  auto arena = f.arena();
+  std::uintptr_t address{};
+  {
+    auto warm = take(arena->allocate({2*f.q, "b", false}));
+    address = reinterpret_cast<std::uintptr_t>(take(warm.data()));
+  }
+  const auto committed = f.committed();
+  {
+    InvalidCapacityMetadata invalid(d);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+      {
+        AllocateRequest small{8, "a", true};
+        small.suballocation_alignment_bytes = 64;
+        auto cached = take(arena->allocate(small));
+        ASSERT_EQ(cached.info().segments.size(), 1u);
+        EXPECT_EQ(cached.info().segments.front().pool, "b");
+        EXPECT_EQ(cached.info().requested_bytes, 8u);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(cached.data())), address);
+        EXPECT_EQ(address % 64, 0u);
+        EXPECT_FALSE(cached.export_backing());
+      }
+      auto contiguous = take(arena->allocate({2*f.q, "a", true, true}));
+      ASSERT_EQ(contiguous.info().segments.size(), 1u);
+      EXPECT_EQ(contiguous.info().segments.front().pool, "b");
+      EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(contiguous.data())), address);
+    }
+    EXPECT_FALSE(arena->allocate({f.q, "a", false}));
+    AllocateRequest restrict_to_a{f.q, "a", true, true};
+    restrict_to_a.allowed_pools = {"a"};
+    EXPECT_FALSE(arena->allocate(restrict_to_a));
+  }
+  EXPECT_EQ(f.committed(), committed);
+  auto fresh = take(arena->allocate({f.q, "a", false}));
+  EXPECT_EQ(fresh.info().segments.front().pool, "a");
+  EXPECT_GT(f.committed(), committed);
+}
+
+TEST(LinuxRuntime, ArenaFallbackCacheHitDoesNotWaitForSharedCapacityLock) {
+  Directory d;
+  Fixture f(8, d.path.string());
+  auto arena = f.arena();
+  { auto warm = take(arena->allocate({2*f.q, "b", false})); }
+  const int fd = ::open((d.path / "lock").c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  auto close_fd = [](const int* descriptor) { ::close(*descriptor); };
+  std::unique_ptr<const int, decltype(close_fd)> lock(&fd, close_fd);
+  ASSERT_EQ(::flock(fd, LOCK_EX), 0);
+  auto result = std::async(std::launch::async, [&] {
+    return arena->allocate({2*f.q, "a", true, true});
+  });
+  const auto readiness = result.wait_for(std::chrono::seconds(2));
+  lock.reset();
+  EXPECT_EQ(readiness, std::future_status::ready);
+  auto cached = take(result.get());
+  ASSERT_EQ(cached.info().segments.size(), 1u);
+  EXPECT_EQ(cached.info().segments.front().pool, "b");
+}
+
+TEST(LinuxRuntime, ArenaFallbackSplitUsesChargedFragmentsAndPreservesOtherViews) {
+  Directory d;
+  Fixture f(4, d.path.string());
+  auto arena = f.arena(0, 8);
+  auto a_live = take(arena->allocate({3*f.q, "a", false}));
+  auto a_idle = take(arena->allocate({f.q, "a", false}));
+  auto b_idle_first = take(arena->allocate({f.q, "b", false}));
+  auto b_live_first = take(arena->allocate({f.q, "b", false}));
+  auto b_idle_second = take(arena->allocate({f.q, "b", false}));
+  auto b_live_second = take(arena->allocate({f.q, "b", false}));
+  std::memset(take(a_idle.data()), 11, f.q);
+  std::memset(take(b_idle_first.data()), 22, f.q);
+  std::memset(take(b_idle_second.data()), 33, f.q);
+  std::memset(take(a_live.data()), 41, 3*f.q);
+  std::memset(take(b_live_first.data()), 42, f.q);
+  std::memset(take(b_live_second.data()), 43, f.q);
+  { auto release = std::move(a_idle); }
+  { auto release = std::move(b_idle_first); }
+  { auto release = std::move(b_idle_second); }
+  {
+    InvalidCapacityMetadata invalid(d);
+    EXPECT_FALSE(arena->allocate({4*f.q, "b", true, true}));
+    EXPECT_FALSE(arena->allocate({3*f.q, "b", false, true}));
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      auto combined = take(arena->allocate({3*f.q, "b", true, true}));
+      const auto& parts = combined.info().segments;
+      ASSERT_EQ(parts.size(), 3u);
+      EXPECT_EQ(parts[0].pool, "b");
+      EXPECT_EQ(parts[1].pool, "b");
+      EXPECT_EQ(parts[2].pool, "a");
+      auto* data = static_cast<unsigned char*>(take(combined.data()));
+      EXPECT_EQ(data[0], 22);
+      EXPECT_EQ(data[f.q], 33);
+      EXPECT_EQ(data[2*f.q], 11);
+      EXPECT_EQ(*static_cast<unsigned char*>(take(a_live.data())), 41);
+      EXPECT_EQ(*static_cast<unsigned char*>(take(b_live_first.data())), 42);
+      EXPECT_EQ(*static_cast<unsigned char*>(take(b_live_second.data())), 43);
+    }
+  }
+  EXPECT_EQ(f.committed(), 8*f.q);
 }
 TEST(LinuxRuntime, DirectOwnershipAliasesAndCapacityRelease) {
   Fixture f;
@@ -1001,11 +1197,70 @@ TEST(LinuxRuntime, LowLevelRemapRequiresCurrentProvenance) {
   EXPECT_FALSE(f.runtime->rebind(*mapping, take(a.export_backing()), {0, 0, f.q}, proof));
 }
 
-TEST(LinuxRuntime, PreferredPoolWinsOverFallbackCacheWhileItHasCapacity) {
+TEST(LinuxRuntime, MappingImportPinsGenerationAndRetainsActualBacking) {
+  Fixture f;
+  auto a = take(f.runtime->allocate(f.view, f.request("mapped-import", "a", 2)));
+  auto backing = take(a.export_backing());
+  auto va = take(f.runtime->reserve_address("host", 2 * f.q, f.q));
+  std::shared_ptr<MappedRange> mapping = take(f.runtime->map(*va, backing, {f.q, f.q, f.q}));
+  auto imported = take(f.runtime->import_mapping(f.view, mapping, "alias"));
+  const auto& view = imported->view();
+  EXPECT_EQ(view.address.value, reinterpret_cast<std::uintptr_t>(take(mapping->data())));
+  EXPECT_EQ(view.bytes, f.q);
+  EXPECT_FALSE(view.read_only);
+  EXPECT_EQ(take(imported->endpoint()).segments.front().pool, "a");
+  const auto span = take(imported->describe("alias")).spans.front();
+  EXPECT_EQ(span.physical_identity, take(LinuxPageStore::physical_identity(*backing)));
+  EXPECT_EQ(span.physical_offset_bytes, take(LinuxPageStore::physical_offset(*backing)) + f.q);
+
+  auto owner = view.owner;
+  imported.reset();
+  auto proof = take(f.runtime->quiesce(*mapping, {}));
+  EXPECT_FALSE(f.runtime->rebind(*mapping, backing, {0, f.q, f.q}, proof));
+  owner.reset();
+  take(f.runtime->rebind(*mapping, backing, {0, f.q, f.q}, proof));
+
+  auto held = take(f.runtime->import_mapping(f.view, mapping, "new-generation"));
+  mapping.reset();
+  va.reset();
+  EXPECT_EQ(take(held->describe("new-generation")).spans.front().physical_offset_bytes,
+            take(LinuxPageStore::physical_offset(*backing)));
+
+  LinuxPageStore pages;
+  auto read_va = take(pages.reserve(f.q, f.q));
+  const std::array read_only{AccessMode::read};
+  auto read_mapping = take(pages.map(*read_va, backing, {0, 0, f.q}, read_only));
+  auto read_import = take(f.runtime->import_mapping(f.view, std::move(read_mapping), "read-only"));
+  EXPECT_TRUE(read_import->view().read_only);
+  EXPECT_EQ(take(read_import->describe("read-only")).spans.front().access,
+            std::vector{AccessMode::read});
+  auto external = read_import->view();
+  external.address.value = 0;
+  EXPECT_FALSE(f.runtime->import_memory(f.view, external));
+}
+
+TEST(LinuxRuntime, PreferredPoolOrdersReuseButDoesNotForceGrowthWithFallback) {
   Fixture f(4);
   auto arena = f.arena(4, 8);
-  auto allocation = take(arena->allocate({f.q, "b", true}));
-  EXPECT_EQ(allocation.info().segments.front().pool, "b");
+  auto reused = take(arena->allocate({f.q, "b", true}));
+  EXPECT_EQ(reused.info().segments.front().pool, "a");
+  EXPECT_EQ(f.committed(), 4*f.q);
+  auto strict = take(arena->allocate({f.q, "b", false}));
+  EXPECT_EQ(strict.info().segments.front().pool, "b");
+  EXPECT_EQ(f.committed(), 8*f.q);
+  auto preferred = take(arena->allocate({f.q, "b", true}));
+  EXPECT_EQ(preferred.info().segments.front().pool, "b");
+}
+
+TEST(LinuxRuntime, ArenaPolicyCanRequirePreferredPoolGrowth) {
+  Fixture f(4);
+  auto options = f.options(4, 8);
+  options.allow_domain_fallback = false;
+  auto arena = take(f.runtime->create_arena(f.view, options));
+  EXPECT_EQ(take(arena->allocation_pools({f.q, "b", true})), (std::vector<std::string>{"b"}));
+  auto strict = take(arena->allocate({f.q, "b", true}));
+  EXPECT_EQ(strict.info().segments.front().pool, "b");
+  EXPECT_EQ(f.committed(), 8*f.q);
 }
 
 TEST(LinuxRuntime, RefreshFreePhysicalCapacityHasAnExplicitSamplingBoundary) {

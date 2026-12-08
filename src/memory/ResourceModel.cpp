@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "vecops/memory/ResourceModel.h"
+#include "vecops/memory/details/PhysicalRange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -281,10 +282,13 @@ void nonoverlap(const std::vector<ResolvedMemorySpan>& a, const std::vector<Reso
     const auto it = intervals.find(*s.physical_identity);
     if (it == intervals.end())
       continue;
-    const auto stop = std::lower_bound(it->second.begin(), it->second.end(),
-                                       std::pair<U, U>{add(s.physical_offset_bytes, s.size_bytes), 0});
-    if (stop != it->second.begin())
-      require(std::prev(stop)->second <= s.physical_offset_bytes, "copy operands physically overlap");
+    const auto end = add(s.physical_offset_bytes, s.size_bytes);
+    const auto stop = std::lower_bound(it->second.begin(), it->second.end(), std::pair<U, U>{end, 0});
+    if (stop != it->second.begin()) {
+      const auto& [begin, prefix_end] = *std::prev(stop);
+      require(!details::physical_intervals_overlap(begin, prefix_end, s.physical_offset_bytes, end),
+              "copy operands physically overlap");
+    }
   }
 }
 std::string physical_key(const MemoryRecipe& r, const BackingRequest& b) {

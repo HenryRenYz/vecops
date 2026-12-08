@@ -33,11 +33,13 @@ def _capacity_worker(rank, size, rendezvous, case):
       return
     dist.init_process_group('vecops',init_method='file://'+rendezvous,rank=rank,world_size=size)
     try:
-      assert committed()==1<<20  # source only; no potential relay allocation
+      startup_bytes=committed()
+      assert startup_bytes>0
+      assert distributed.statistics()['p2p_staging_slots']>0
       exchange=distributed.PageExchange((17,),torch.float32,slots=2)
       stride=exchange.producer().stride(0)*4
       exchange_bytes = 2*size*stride
-      assert committed()==(1<<20)+exchange_bytes
+      assert committed()==startup_bytes+exchange_bytes
       for iteration in range(3):
         exchange.begin()
         exchange.producer().fill_(rank+iteration)
@@ -47,7 +49,7 @@ def _capacity_worker(rank, size, rendezvous, case):
         exchange.retire()
       gather=distributed.PageExchange((17,),torch.float32,slots=2,operation='all_gather')
       gather_stride=gather.consumer().stride(0)*4
-      assert committed()==(1<<20)+exchange_bytes+2*gather_stride
+      assert committed()==startup_bytes+exchange_bytes+2*gather_stride
       for slot in (0,1):
         gather.begin(slot)
         gather.producer(slot).fill_(rank+slot*100)
@@ -71,16 +73,16 @@ def test_transport_capacity_authority_and_shutdown(tmp_path,case):
   mp.spawn(_capacity_worker,args=(2,str(tmp_path/'store'),case),nprocs=2,join=True)
 
 
-@pytest.mark.parametrize('local_cost,override,expected',[
-    (1.0, '', 'near'),
-    (2.0, '', 'far'),
-    (1.0, 'far', 'far'),
+@pytest.mark.parametrize('local_cost,override,expected,fallbacks',[
+    (1.0, '', 'near', ['far']),
+    (2.0, '', 'far', ['near']),
+    (1.0, 'far', 'far', []),
 ])
-def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,override,expected):
+def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,override,expected,fallbacks):
   from vecops import distributed, memory
 
   # The IDs are opaque and the far pool comes first in discovery order.
-  pools=[SimpleNamespace(id=name,address_space=name) for name in ('far','near')]
+  pools=[SimpleNamespace(id=name,address_space='host') for name in ('far','near')]
   cpu=SimpleNamespace(id='process',capabilities=['host_load_store'])
   bindings=[
       SimpleNamespace(object='process',backend='linux_cpu',labels={'os_numa':'9'}),
@@ -91,15 +93,22 @@ def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,o
       allocatable_pools={'near','far'},executable_agents={'process'},epoch=1,execution_slots={})
   capability=SimpleNamespace(shareable=True,remappable=True,partial_backing_map=True,page_bytes=4096)
 
+  def resolve_placement(view, plan, *_):
+    segment=memory.native.PlacedSegment()
+    segment.pool=next(iter(plan.weights))
+    segment.offset_bytes=0
+    segment.size_bytes=4096
+    return SimpleNamespace(address_space=plan.address_space,segments=[segment])
+
   def estimate_access(view, query, context):
     return SimpleNamespace(quality=memory.native.CostQuality.incomplete,missing_facts=[],
-                           total_us=local_cost if query.memory.address_space=='near' else 1.0)
+                           total_us=local_cost if query.memory.segments[0].pool=='near' else 1.0)
 
   native=SimpleNamespace(describe_bindings=lambda:bindings,
       mapping_capabilities=lambda *_:capability,
-      resolve_placement=lambda view,plan,*_:SimpleNamespace(address_space=plan.address_space,segments=[]),
+      resolve_placement=resolve_placement,
       costs=SimpleNamespace(estimate_access=estimate_access))
   runtime=SimpleNamespace(native=native,view=lambda:view)
   monkeypatch.setattr(memory,'current_runtime',lambda:runtime)
-  monkeypatch.setenv('VECOPS_COMM_POOL',override)
-  assert distributed._payload_runtime()==(runtime,expected,4096)
+  placement = memory.require(override) if override else None
+  assert distributed._payload_runtime(placement)==(runtime,expected,4096,fallbacks)

@@ -407,6 +407,13 @@ class GraphCapture:
       return
 
     old_storage = self.storages[alias_tensor.storage_id]
+    new_storage = self.storages[base_tensor.storage_id]
+    hints = old_storage.annotations.get('placement_hints')
+    if hints:
+      if new_storage.external or new_storage.persistent:
+        raise ValueError('placement hint cannot be transferred to a borrowed alias')
+      retained = new_storage.annotations.setdefault('placement_hints', [])
+      retained.extend(hint for hint in hints if hint not in retained)
     live_alias_objects = sum(
       1
       for reference, tensor_id in self._objects.values()

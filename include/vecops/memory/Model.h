@@ -174,8 +174,8 @@ struct PoolBudget {
   std::uint64_t retired_bytes;
   std::uint64_t unbacked_reserved_bytes;
   std::uint64_t largest_cached_block_bytes;
-  // Shared authority headroom after every participant's roots and grants.
-  // Ownership counters above remain local; cached bytes are already charged.
+  // Shared authority headroom usable by this runtime, including its unused
+  // ordinary-page credit. Ownership counters above remain local.
   std::optional<std::uint64_t> shared_remaining_bytes = std::nullopt;
 };
 struct BudgetConstraint {
@@ -461,6 +461,8 @@ struct ArenaOptions {
 };
 struct AllocateRequest {
   std::uint64_t bytes;
+  /// First candidate for reuse or growth. With fallback enabled, eligible
+  /// existing ranges are tried before growing backing in the preferred pool.
   std::optional<std::string> preferred_pool;
   bool allow_domain_fallback = true; // request may narrow the arena policy
   /// Assemble a continuous virtual range from cached or new pages in eligible pools.
@@ -601,11 +603,19 @@ public:
   virtual std::uint64_t size_bytes() const = 0;
   virtual std::uint64_t page_bytes() const = 0;
 };
+class PinnedMapping;
 class MappedRange {
 public:
   virtual ~MappedRange() = default;
   virtual Result<void*> data() const = 0;
   virtual std::uint64_t generation() const = 0;
+  /** Read backend mapping metadata while pinning the active generation. */
+  static Result<PinnedMapping> pin(std::shared_ptr<MappedRange>, const std::string& id);
+
+private:
+  // Dispatch in the DSO that created the mapping. Native implementations may
+  // be private types in independently linked runtime and provider extensions.
+  virtual Result<PinnedMapping> pin_view(std::shared_ptr<MappedRange>, const std::string& id) const;
 };
 struct MapRequest {
   std::uint64_t backing_offset_bytes;
@@ -667,6 +677,28 @@ struct ExternalMemoryView {
   bool read_only;
   std::optional<PhysicalAllocationRecord> accounting;
 };
+namespace details { class LinuxMappedRange; }
+class PinnedMapping {
+public:
+  const ExternalMemoryView& view() const { return view_; }
+  const TransferEndpoint& endpoint() const { return endpoint_; }
+
+private:
+  friend class details::LinuxMappedRange;
+  PinnedMapping(ExternalMemoryView view, TransferEndpoint endpoint)
+      : view_(std::move(view)), endpoint_(std::move(endpoint)) {}
+  ExternalMemoryView view_;
+  TransferEndpoint endpoint_;
+};
+inline Result<PinnedMapping> MappedRange::pin(std::shared_ptr<MappedRange> mapping, const std::string& id) {
+  if (!mapping || !mapping.use_count() || id.empty())
+    return {Error{"invalid_argument", "mapping pin needs an owning mapping and a label"}};
+  const auto* range = mapping.get();
+  return range->pin_view(std::move(mapping), id);
+}
+inline Result<PinnedMapping> MappedRange::pin_view(std::shared_ptr<MappedRange>, const std::string&) const {
+  return {Error{"invalid_argument", "this mapping does not support a pinned view"}};
+}
 class ImportedMemory {
 public:
   virtual ~ImportedMemory() = default;
@@ -696,10 +728,15 @@ public:
   virtual Result<std::vector<std::string>> allocation_pools(const AllocateRequest&) const = 0;
   virtual BudgetSnapshot snapshot() const = 0;
   virtual std::uint64_t page_bytes() const = 0;
+  /// Reuse eligible backing in candidate order before any growth.
+  /// A split request can combine cached ranges into one virtual allocation.
   virtual Result<Allocation> allocate(const AllocateRequest&) = 0;
   virtual Result<void> record_use(Allocation&, CompletionToken) = 0;
   virtual Result<void> release(Allocation&&, CompletionToken last_use) = 0;
   virtual Result<std::uint64_t> trim(std::uint64_t retain_idle_bytes) = 0;
+  virtual BackingMode backing_mode() const = 0;
+  /// Return unused active capacity and report bytes converted to arena backing.
+  virtual Result<std::uint64_t> finish_budget() = 0;
 };
 /** Identity namespace of a capacity comparison made during plan estimation. */
 enum class CapacityLimitKind { capacity_group, pool, constraint };
@@ -730,6 +767,10 @@ struct PlanEstimate {
 class MemoryQueries {
 public:
   virtual ~MemoryQueries() = default;
+  /** Sample the current budget for exact plan admission. Sampling retains
+   * issued automatic credits. The caller's unused ordinary-page credit in
+   * the requested groups can be applied when reserving a plan.
+   */
   virtual BudgetSnapshot snapshot(const ResourceView&, std::span<MemoryArena* const> caches = {}) const = 0;
   virtual Result<void> validate_recipe(const ResourceView&, const MemoryRecipe&) const = 0;
   virtual Result<PlanEstimate> estimate(const ResourceView&, const MemoryRecipe&,
@@ -789,6 +830,18 @@ public:
                                                      std::uint64_t budget_epoch,
                                                      std::span<MemoryArena* const> caches = {}) = 0;
   virtual Result<std::shared_ptr<ImportedMemory>> import_memory(const ResourceView&, const ExternalMemoryView&) = 0;
+  /** Import a complete, live backend mapping using its recorded access rights
+   * and backing placement. The import owns the mapping and pins its generation
+   * until all copies of the import and its owner are released. Use import_memory
+   * for independently owned addresses. Callers must leave the mapping under
+   * backend control for the lifetime of the import. */
+  virtual Result<std::shared_ptr<ImportedMemory>> import_mapping(const ResourceView&,
+    std::shared_ptr<MappedRange>, const std::string& id) = 0;
+  /** Describe current mappings for owned external ranges in one binding transaction.
+   * A failed entry does not attest any part of its range.
+   */
+  virtual Result<std::vector<Result<MemoryDescriptor>>> describe_external_batch(
+    const ResourceView&, std::span<const ExternalMemoryView>) = 0;
   virtual Result<std::shared_ptr<PreparedAddresses>> prepare_addresses(const ResourceView&, const AddressLayout&) = 0;
   virtual Result<std::unique_ptr<LayoutAgreement>> agree_layout(const DistributedLayout&) = 0;
   virtual Result<std::shared_ptr<BackingSet>> exchange_backing(const LayoutAgreement&,
@@ -819,6 +872,15 @@ public:
   // Kernel calls belong to the graph executor, not this byte-level runtime.
   virtual Result<Submission> submit(const ResourceView&, const MemoryCommandPlan&, MemoryBinding&,
                                     const InvocationContext&) = 0;
+  /** Estimate the capacity of one allocation across the requested pools
+   * using local accounting and the last available observation. This does
+   * not query other ranks or refresh physical capacity. Allocation still
+   * requires admission under the current budget.
+   */
+  virtual std::uint64_t capacity_hint(const ResourceView&, std::span<const std::string> pools) const = 0;
+  /// Transfer a backing-only lease to an arena. Growth can redeem bytes once
+  /// without taking a second physical-capacity reservation.
+  virtual Result<void> activate_arena_budget(MemoryArena&, const MemoryRecipe&, PlanLease&) = 0;
 };
 // The runtime policy installs shared domain caps before any arena/direct allocation.
 Result<std::unique_ptr<MemoryRuntime>>

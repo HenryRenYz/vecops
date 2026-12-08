@@ -17,6 +17,12 @@ The Linux runtime provides CPU allocation/mapping and optional SDMA copies.
 A800/H800 templates describe topology and costs; they do not install a GPU
 allocation or execution backend.
 
+`MemoryRuntime::import_mapping()` imports a complete backend-owned mapping
+using its recorded access rights and backing placement. Its owner keeps the
+virtual range and backing alive and pins the mapping generation against rebind.
+Independent addresses enter through `import_memory()` and retain validation
+against the live process mappings.
+
 ## Resource views and budgets
 
 `physical_graph()` retains the complete discovered machine. `current_scope()`
@@ -35,16 +41,19 @@ pending grants; the domain's `hard_limit_fraction` separately limits its
 managed capacity. `[arena].allow_domain_fallback` defaults to true. An
 allocation request may restrict the allowed pools or disable fallback.
 `MemoryArena::allocation_pools()` uses the same rule as allocation to put the
-preferred pool first. Only a capacity rejection can advance the allocator to
-another pool.
+preferred pool first. The arena searches existing aligned ranges in candidate
+order before growing backing. A request requiring one pool can disable
+fallback. When growth is needed, capacity rejection can advance the allocator
+to the next candidate.
 
-`Pool.empty(..., allow_split=True)` assembles fresh page-aligned ranges from
-eligible pools at consecutive virtual offsets. The runtime admits all ranges in
-one capacity transaction and charges the owning arena until the last backing
-reference retires. `Allocation::export_backings()` returns shareable backing
-ranges in virtual order. Torch storage and its aliases keep the allocation
-alive. Ordinary arena allocations can reuse cached chunks and keep one
-backing per allocation.
+`Pool.empty(..., allow_split=True)` can assemble page-aligned ranges from
+eligible pools at consecutive virtual offsets. A single cached range uses its
+existing address. A combination of cached ranges can be remapped into one
+contiguous virtual range without further capacity admission. When new backing
+is needed, the runtime admits the new ranges together and charges the owning
+arena until the last backing reference retires. `Allocation::export_backings()`
+returns shareable backing ranges in virtual order. Torch storage and its aliases
+keep the allocation alive.
 Same-host participants pass one private job-local `capacity_directory` and consistent physical limits; the
 C++ authority admits their physical roots atomically. `capacity_authority()`
 returns its opaque launch identity, or no identity for independent accounting.
@@ -58,6 +67,9 @@ that admission by committing another root between sampling and reservation.
 Pending grants continue to cover materializations until their physical roots are
 committed. Explicit graph reservations retain the supplied budget epoch and
 reject stale plans; automatic growth does not refresh an explicit plan's epoch.
+If admission needs to use a participant's unused automatic credit, it withdraws
+only the relevant credit when publishing the plan. A failure before publication
+restores that credit.
 
 `refresh_available()` takes a new Linux free-memory sample between physical
 materialization transactions and advances the local budget epoch. Call it before
@@ -271,3 +283,25 @@ This bridge does not serialize runtime handles and is not an ABI-stable C memory
 API. Its interface revision must change when the runtime vtable or argument and
 result ABI changes. All participants use matching SDK interfaces and a compatible
 C++ standard library; their Python binding registries may differ.
+
+
+## Placement requests and redeemable capacity
+
+Use `memory.empty(..., placement=memory.prefer("hbm", locality="local"))`
+for a soft preference or `memory.require(pool)` for an allowed pool constraint.
+A hardware key expands to the target's pool IDs. Local and die selectors are
+relative to the execution grant. `Pool.empty` further restricts candidates to
+that arena, and `memory.empty` can fall back to another authorized arena.
+`allow_split=True` can assemble a continuous range from multiple pools in
+one arena. Exact weighted layouts still use `PlacementPlan`.
+
+`set_placement_hint(tensor, hint)` applies to graph-owned storage during
+capture. Aliased tensor views share the hint. For a live tensor use
+`relocate(tensor, hint)`, which copies into a new contiguous storage and
+returns that tensor. Existing aliases and graph bindings keep the source.
+
+An arena-backed framework budget uses the graph's bound on overlapping phase
+lifetimes. Its pending reservation is transferred to the active arena before
+execution. Arena growth converts that reservation to backing with the same
+capacity charge. End the scope with `finish_budget` to release unused credit.
+Materialized ranges retain their allocation and ordinary arena lifetimes.

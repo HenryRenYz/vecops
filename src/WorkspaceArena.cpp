@@ -8,6 +8,7 @@
 #include <random>
 #ifdef VECOPS_HAS_MEMORY_RUNTIME
 #  include "vecops/memory/LinuxRuntime.h"
+#  include "vecops/memory/Placement.h"
 #  include "vecops/memory/ResourceModel.h"
 #  include <unistd.h>
 #endif
@@ -43,32 +44,38 @@ public:
     if (!runtime)
       throw std::invalid_argument("workspace runtime is null");
     view = checked(runtime->view(checked(runtime->current_scope())));
-    for (const auto& id : allowed)
-      if (std::find(view.allocatable_pools.begin(), view.allocatable_pools.end(), id) == view.allocatable_pools.end())
-        throw std::invalid_argument("workspace pool is outside allocation grant");
-    for (const auto& id : view.allocatable_pools) {
-      if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), id) == allowed.end())
-        continue;
+    const auto ordered = checked(m::order_placement_pools(view.allocatable_pools, allowed, {}));
+    std::vector<std::string> consumers;
+    for (const auto& agent : view.graph.agents)
+      if (std::find(view.executable_agents.begin(), view.executable_agents.end(), agent.id) !=
+            view.executable_agents.end() &&
+          std::find(agent.capabilities.begin(), agent.capabilities.end(), "host_load_store") !=
+            agent.capabilities.end())
+        consumers.push_back(agent.id);
+    std::vector<std::pair<std::pair<bool, double>, std::string>> ranked;
+    constexpr std::uint64_t probe_bytes = 1ULL << 20;
+    for (const auto& id : ordered) {
       const auto pool =
         std::find_if(view.graph.pools.begin(), view.graph.pools.end(), [&](const auto& p) { return p.id == id; });
-      bool host_executor = false, accessible = true;
-      for (const auto& agent : view.graph.agents) {
-        if (std::find(view.executable_agents.begin(), view.executable_agents.end(), agent.id) ==
-              view.executable_agents.end() ||
-            std::find(agent.capabilities.begin(), agent.capabilities.end(), "host_load_store") ==
-              agent.capabilities.end())
-          continue;
-        host_executor = true;
-        const bool direct = std::any_of(view.graph.access.begin(), view.graph.access.end(), [&](const auto& access) {
-          return access.pool == id && access.agent == agent.id && access.mapping == m::MappingMode::direct &&
+      const bool direct = !consumers.empty() && std::all_of(consumers.begin(), consumers.end(), [&](const auto& agent) {
+        return std::any_of(view.graph.access.begin(), view.graph.access.end(), [&](const auto& access) {
+          return access.pool == id && access.agent == agent && access.mapping == m::MappingMode::direct &&
                  std::find(access.access.begin(), access.access.end(), m::AccessMode::read) != access.access.end() &&
                  std::find(access.access.begin(), access.access.end(), m::AccessMode::write) != access.access.end();
         });
-        accessible &= direct;
+      });
+      if (!direct || pool->address_space != "host")
+        continue;
+      const auto bytes = std::min(probe_bytes, pool->capacity_bytes.value_or(probe_bytes));
+      if (bytes) {
+        auto cost = allowed.empty() ? m::host_placement_cost(runtime->costs(), view,
+          {"host", {{0, bytes, id}}}, bytes, consumers) : std::pair{false, 0.0};
+        ranked.emplace_back(cost, id);
       }
-      if (host_executor && accessible && pool->address_space == "host")
-        pools.push_back(id);
     }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& entry : ranked)
+      pools.push_back(std::move(entry.second));
     if (pools.empty())
       throw WorkspaceArenaUnavailable("no directly host-addressable workspace pool");
     std::random_device random;
@@ -77,22 +84,23 @@ public:
   }
   nint_t capacity(BufferTier) const noexcept override {
     try {
-      std::uint64_t largest = 0;
-      for (const auto& p : runtime->snapshot(view).pools)
-        if (std::find(pools.begin(), pools.end(), p.pool) != pools.end())
-          largest = std::max(largest, p.allocatable_bytes);
+      const auto largest = runtime->capacity_hint(view, pools);
       return static_cast<nint_t>(std::min<std::uint64_t>(largest, std::numeric_limits<nint_t>::max()));
     } catch (...) {
       return 0;
     }
+  }
+  BufferPlacement place(const LogicalBufferPlan& logical) override {
+    const auto available = capacity(BufferTier::Slow);
+    return place_buffers(logical, available, available);
   }
   WorkspaceArena allocate(BufferTier, nint_t bytes, nint_t alignment) override {
     if (bytes < 0 || alignment <= 0 || (alignment & (alignment - 1)))
       throw std::invalid_argument("invalid native workspace size/alignment");
     if (!bytes)
       return {};
-    std::string failure = "workspace capacity exhausted";
-    for (const auto& id : pools) {
+    const auto request_id = namespace_id + "/" + std::to_string(next.fetch_add(1));
+    auto allocation = m::allocate_placement(pools, [&](const std::string& id) -> m::Result<m::Allocation> {
       const auto& pool =
         *std::find_if(view.graph.pools.begin(), view.graph.pools.end(), [&](const auto& p) { return p.id == id; });
       auto quantum = pool.granularity_bytes.value_or(1);
@@ -101,24 +109,13 @@ public:
       const auto size = m::page_charge(bytes, quantum);
       if (size > static_cast<std::uint64_t>(std::numeric_limits<nint_t>::max()))
         throw std::overflow_error("native workspace exceeds host address range");
-      m::BackingRequest request{namespace_id + "/" + std::to_string(next.fetch_add(1)),
-                                runtime->participant(),
-                                id,
-                                size,
-                                quantum,
-                                m::BackingMode::private_memory,
-                                {}};
-      auto result = runtime->allocate(view, request, static_cast<std::uint64_t>(alignment));
-      if (!result) {
-        const auto& e = std::get<m::Error>(result.state);
-        failure = e.code + ": " + e.message;
-        continue;
-      }
-      auto owner = std::make_shared<m::Allocation>(std::move(result).value());
-      auto* address = checked(owner->data());
-      return {address, static_cast<nint_t>(size), std::move(owner)};
-    }
-    throw WorkspaceArenaUnavailable(failure);
+      m::BackingRequest request{request_id, runtime->participant(), id, size, quantum,
+                                m::BackingMode::private_memory, {}};
+      return runtime->allocate(view, request, static_cast<std::uint64_t>(alignment));
+    });
+    auto owner = std::make_shared<m::Allocation>(checked(std::move(allocation)));
+    auto* address = checked(owner->data());
+    return {address, static_cast<nint_t>(owner->info().mapped_bytes), std::move(owner)};
   }
 };
 #endif

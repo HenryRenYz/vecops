@@ -165,7 +165,8 @@ public:
       std::uint64_t physical_page = 0);
   Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> reserve_exact_batches(
       const std::map<std::string, std::uint64_t>& bytes, std::uint64_t expected_epoch,
-      const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler);
+      const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler,
+      std::span<SharedCapacityBatch* const> releasable = {});
   const std::string& participant() const noexcept;
   /** Host/boot and certified lock-inode identity; identical for participants
    * using the same coordinator through different filesystem path aliases. */

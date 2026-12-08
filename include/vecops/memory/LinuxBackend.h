@@ -71,6 +71,12 @@ public:
   static Result<void*> address(VirtualReservation&);
   static Result<MemoryDescriptor> describe_external(const ExternalMemoryView&, const std::string& symbol,
                                                     std::uint64_t generation);
+  /** Resolve a set of simultaneously live owned views against one mapping observation.
+   * Each result reports incomplete coverage independently. The observation
+   * belongs to this call and cannot be reused after remapping.
+   */
+  static Result<std::vector<Result<MemoryDescriptor>>> describe_external_batch(
+    std::span<const ExternalMemoryView>);
   /** Query page residency in bounded batches. Unfaulted pages, unavailable OS
    * permission and nodes without one unambiguous accessible pool remain unknown.
    */

@@ -116,7 +116,9 @@ transparent huge pages are a kernel capability, separate from the logical page
 quantum. The backing owns a parking reservation, keeps its capacity charge while
 parked, and moves only at bind/unbind or proven quiescent rebind. The Linux
 implementation retains the old VMA during a successful move, then makes that
-empty VMA inaccessible. A failed move may remove the target placeholder;
+empty VMA inaccessible. Parking restores the fork policy over the entire
+root before moving pages, including when a registration provider has changed
+inheritance for a subrange. A failed move may remove the target placeholder;
 restoration must not replace another mapping. A recoverable failure restores
 the prior content and mapping; unrecoverable rollback terminates, as in the FD
 replacement path. This mode excludes export, partial maps, concurrent VA aliases,
@@ -282,7 +284,7 @@ Supported profiles are access `read`/`write` curves, transfer size curves or
 explicit `operation="copy"` cases, and resource `write_cost.copy`. Unknown
 fields, unbound profiles, invalid selectors, conflicting cases, compute-only
 `methods`, `extra_write`, and triad models fail explicitly. Historical files in
-`docs/memory-resource-model/calibration/` preserve the broader design data and
+`configs/memory/calibration/reference/` preserve the broader design data and
 are not all executable overlays. Extract only supported, qualified fields into
 an application overlay; loading never silently discards the other fields.
 
@@ -313,6 +315,9 @@ the DMA agent. The case resolver follows the route's controller field.
 
 Size curves interpolate **service time**, with exact integer byte axes. They
 never extrapolate, and core-count curves currently require exact sample counts.
+An explicit copy case can specify both `size` and `cpu_cores`. It then matches
+only that payload size and core count. Cases for the same route and executor
+must describe disjoint matches, including when one case leaves a field open.
 An unmatched range or implementation uses the hardware reference estimate.
 `CalibratedCostModel::explain_access` reports selected profile, provenance,
 source, effective GiB/s and whether interpolation occurred. Python

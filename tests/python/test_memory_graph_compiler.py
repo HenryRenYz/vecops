@@ -453,6 +453,94 @@ def test_repack_prioritizes_a_buffer_with_only_one_allowed_pool(runtime):
     assert committed(runtime) == 0
 
 
+def test_ranked_placement_does_not_starve_a_required_pool_set():
+    runtime = packing_runtime(page_bytes=(Q, Q, Q), read_rates=(100., 80., 20.),
+                              pools=('fast-a', 'fast-b', 'spill'))
+    requests = [Buffer('flexible', 8*Q, read_bytes=80*Q, consumers=('compute',))]
+    requests.extend(Buffer(name, 8*Q, read_bytes=56*Q, consumers=('compute',),
+                           allowed_pools=('fast-a', 'fast-b')) for name in ('first','second'))
+    program = compile_buffers(runtime, requests)
+    slots = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
+    pools = {name: slots[binding.slot] for name, binding in program.bindings.items()}
+    assert pools['flexible'] == 'spill'
+    assert {pools['first'], pools['second']} == {'fast-a', 'fast-b'}
+
+
+
+def test_explicit_cpu_relocation_copies_strided_contents(runtime):
+    import torch
+    from vecops import memory
+    value, _ = runtime
+    source = torch.arange(40, dtype=torch.float32).reshape(5, 8)[:, 1::2]
+    owner = memory.Runtime(value)
+    moved = memory.relocate(source, memory.require('cowos_superdie'), runtime=owner)
+    assert moved.is_contiguous() and moved.data_ptr() != source.data_ptr()
+    torch.testing.assert_close(moved, source, rtol=0, atol=0)
+    moved.zero_()
+    assert source.count_nonzero() == source.numel()
+
+
+
+def test_soft_hint_uses_another_configured_arena(runtime):
+    from vecops import memory
+    owner = memory.Runtime(runtime[0])
+    arena = owner.create_arena('cowos_superdie', remappable=False)
+    owner._configuration['policy'] = 'configured'
+    allocation = memory.allocate(Q, placement=memory.prefer('uma'), runtime=owner)
+    assert allocation.info.segments[0].pool == 'cowos_superdie'
+    absent_tier = memory.allocate(Q, placement=memory.prefer('hbm'), runtime=owner)
+    assert absent_tier.info.segments[0].pool == 'cowos_superdie'
+    with pytest.raises(ValueError, match='no eligible host pools'):
+        memory.allocate(Q, placement=memory.require('uma'), runtime=owner)
+
+def test_capture_placement_hint_is_a_storage_constraint(runtime):
+    import torch
+    from vecops import memory
+    from vecops.graph import GraphCapture
+    value, view = runtime
+
+    def function(source):
+        temporary = source + 2
+        memory.set_placement_hint(temporary.view(-1), memory.require('cowos_superdie'))
+        return temporary * 3
+
+    capture = GraphCapture('storage-placement')
+    capture.capture_torch(function, torch.ones(16))
+    requirements = compiler.requirements_from_graph(capture._torch_execution_graph, consumers=('compute',))
+    constrained = [request for request in requirements if request.placement_hints]
+    assert len(constrained) == 1
+    graph = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    program = graph.compile(requirements)
+    slot = program.bindings[constrained[0].id].slot
+    assert next(item for item in program.memory.addresses.slots if item.id == slot).placement.segments[0].pool == 'cowos_superdie'
+
+def test_arena_budget_converts_pending_capacity_once_and_refunds_unused(runtime):
+    value, view = runtime
+    arena = value.create_arena(view, obj('ArenaOptions', domain='uma',
+        hard_limit=obj('Limit', bytes_or_capacity_fraction=8*Q),
+        initial=obj('Preallocate', bytes_or_limit_fraction=0), grow_by_bytes=0,
+        retain_idle_bytes=0, page_bytes=Q, backing=native.BackingMode.private_memory,
+        allow_growth=True))
+    lease, recipe = compiler.reserve_budget_latest(value, view, 8*Q, ('uma',), arena=arena,
+                                                   native_module=native)
+    def budget():
+        group = next(group for group in value.snapshot(view).groups if group.capacity_group == 'capacity:uma')
+        return group.unbacked_reserved_bytes, group.committed_bytes
+    assert budget() == (8*Q, 0)
+    value.activate_arena_budget(arena, recipe, lease)
+    with pytest.raises(RuntimeError, match='active arena budget'):
+        value.activate_arena_budget(arena, recipe, lease)
+    allocation = arena.allocate(obj('AllocateRequest', bytes=3*Q))
+    assert budget() == (5*Q, 3*Q)
+    assert arena.finish_budget() == 3*Q
+    assert budget() == (0, 3*Q)
+    with pytest.raises(RuntimeError, match='consumed'):
+        value.activate_arena_budget(arena, recipe, lease)
+    del allocation
+    arena.trim(0)
+    assert budget() == (0, 0)
+
+
 @pytest.mark.parametrize('reject_alternative', [False, True])
 @pytest.mark.parametrize('large_graph', [False, True])
 def test_cost_repack_keeps_more_total_savings_in_the_fast_pool(runtime, reject_alternative, large_graph):
@@ -1119,18 +1207,25 @@ def test_layout_cache_small_headroom_reuse_prefers_exact_variant(runtime):
     assert counts == {'layout_cache_hits': 1}
 
 
-def test_layout_cache_reuses_both_stages_and_executes_growth_protocol(runtime, monkeypatch):
+def test_layout_cache_and_growth_reuse_execute_resource_protocol(runtime, monkeypatch):
     value, view = runtime
     cache = _TestLayoutCache()
     programs = {'p': (Buffer('buf', Q, allowed_pools=('uma',)),)}
     calls = (compiler.ProgramCall('run','p'),)
     link = compiler.GraphMemoryCompiler._link_model
     links = []
+    layout_sources = []
+    compile_linked = compiler.GraphMemoryCompiler._compile_linked_model
     def count_links(*args, **kwargs):
         result = link(*args, **kwargs)
         links.append(result)
         return result
     monkeypatch.setattr(compiler.GraphMemoryCompiler, '_link_model', staticmethod(count_links))
+    def track_compile(self, *args, **kwargs):
+        result = compile_linked(self, *args, **kwargs)
+        layout_sources.append(bool(self.query_counts['layout_cache_hits']))
+        return result
+    monkeypatch.setattr(compiler.GraphMemoryCompiler, '_compile_linked_model', track_compile)
     previous = None
     for cached in (False, True):
         engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
@@ -1148,14 +1243,17 @@ def test_layout_cache_reuses_both_stages_and_executes_growth_protocol(runtime, m
             assert len(seen) == 1
             assert prepared.program.dumps() == seen[0]
             assert prepared._lease is not None
-            assert bool(engine.query_counts['layout_cache_hits']) is cached
+            assert engine.query_counts['layout_growth_reuses'] == 1
+            assert layout_sources[-1] is cached
+            assert prepared.program.budget_epoch == engine.budgets.epoch
             if previous is not None:
                 assert prepared.program.dumps() == previous
             previous = prepared.program.dumps()
         finally:
             prepared.close()
-    assert len(cache.entries) == 2
-    assert len(links) == 2  # One link for each preparation, with two proposals apiece.
+    assert len(cache.entries) == 1
+    assert layout_sources == [False, True]
+    assert len(links) == 2
 
 
 def test_layout_cache_rechecks_native_estimate_that_triggered_compact_retry(monkeypatch):
@@ -1364,6 +1462,7 @@ def test_external_resource_finalization_precedes_admission_and_replans(runtime):
         [compiler.ProgramCall('call','region')],serialized=True,finalize_resources=finalize)
     try:
         assert seen==['uma','cowos_superdie']
+        assert engine.query_counts['layout_growth_reuses'] == 0
         assert access_queries[0] > 0 and access_queries[1] == 0
         assert committed(runtime)==0
         assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups)==9*Q

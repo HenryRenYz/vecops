@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/memory/Placement.h"
 #include "MemoryRuntimeBindings.h"
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/LinuxSdma.h"
@@ -209,6 +210,9 @@ void bind_memory_runtime(py::module_& m) {
     .def_readwrite("shared_channel", &LinuxSdmaOptions::shared_channel)
     .def_readwrite("chunk_bytes", &LinuxSdmaOptions::chunk_bytes)
     .def_readwrite("page_bytes", &LinuxSdmaOptions::page_bytes);
+  m.def("_placement_capacity_rejected", [](const std::string& code) {
+    return placement_capacity_rejected({code, {}});
+  });
   m.def("linux_sdma_sdk_compiled", &linux_sdma_sdk_compiled);
   m.def("make_linux_sdma_executor", [](LinuxSdmaOptions o) { return unwrap(make_linux_sdma_executor(std::move(o))); });
   m.def("poll_linux_transfer_quarantine", [] { py::gil_scoped_release release;
@@ -319,6 +323,11 @@ void bind_memory_runtime(py::module_& m) {
     .def_property_readonly("domain", &MemoryArena::domain)
     .def_property_readonly("allowed_pools", &MemoryArena::allowed_pools)
     .def_property_readonly("page_bytes", &MemoryArena::page_bytes)
+    .def_property_readonly("backing_mode", &MemoryArena::backing_mode)
+    .def("finish_budget", [](MemoryArena& arena) {
+      py::gil_scoped_release release;
+      return unwrap(arena.finish_budget());
+    })
     .def("allocation_pools", [](const MemoryArena& a, const AllocateRequest& r) {
       return unwrap(a.allocation_pools(r));
     })
@@ -582,6 +591,11 @@ void bind_memory_runtime(py::module_& m) {
       },
       py::arg("view"), py::arg("recipe"), py::arg("budget_epoch"),
       py::arg("caches") = std::vector<std::shared_ptr<MemoryArena>>{})
+    .def("activate_arena_budget", [](MemoryRuntime& runtime, MemoryArena& arena,
+                                     const MemoryRecipe& recipe, PlanLease& lease) {
+      py::gil_scoped_release release;
+      unwrap(runtime.activate_arena_budget(arena, recipe, lease));
+    })
     .def("acquire_backing",
          [](MemoryRuntime& r, ResourceView v, MemoryRecipe recipe, PlanLease& lease) {
            py::gil_scoped_release release;
@@ -634,6 +648,22 @@ void bind_memory_runtime(py::module_& m) {
          [](MemoryRuntime& r, ResourceView v, ExternalMemoryView external) {
            py::gil_scoped_release release;
            return retain(unwrap(r.import_memory(v, external)));
+         })
+    .def("describe_external_batch",
+         [](MemoryRuntime& r, const ResourceView& v, const std::vector<ExternalMemoryView>& views) {
+           auto descriptions = [&] {
+             py::gil_scoped_release release;
+             return unwrap(r.describe_external_batch(v, views));
+           }();
+           std::vector<std::optional<MemoryDescriptor>> result;
+           result.reserve(descriptions.size());
+           for (auto& description : descriptions) {
+             if (description)
+               result.emplace_back(std::move(description).value());
+             else
+               result.emplace_back(std::nullopt);
+           }
+           return result;
          })
     .def("resolve_operands", [](MemoryRuntime& r, const ResourceView& v, Binding& b,
                                 const InvocationContext& ctx) { return unwrap(r.resolve_operands(v, native(b), ctx)); })

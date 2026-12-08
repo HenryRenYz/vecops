@@ -129,7 +129,7 @@ Provenance provenance(const toml::table& p) {
   return out;
 }
 struct Curve {
-  enum Axis { constant, cores, bytes } axis = constant;
+  enum Axis { cores, bytes } axis = bytes;
   std::vector<U> x;
   std::vector<double> bandwidth;
   Provenance origin;
@@ -156,7 +156,8 @@ Curve curve(const toml::table& t, Provenance origin) {
 }
 struct Sample {
   std::string method, executor, source, target;
-  Curve value;
+  std::optional<U> size_bytes, cpu_cores;
+  double bandwidth;
 };
 struct Profile {
   std::map<std::string, Curve> access;
@@ -172,8 +173,6 @@ struct Selected {
 std::optional<Selected> select(const Curve& c, U bytes, const CalibrationControl* control) {
   if (!c.origin.implementation.empty() && (!control || control->implementation != c.origin.implementation))
     return {};
-  if (c.axis == Curve::constant)
-    return Selected{c.bandwidth.front(), false};
   U x = bytes;
   if (c.axis == Curve::cores) {
     if (!control || !control->cpu_cores)
@@ -293,18 +292,12 @@ Result<std::shared_ptr<const Calibration>> parse_calibration(std::string_view te
           fields(t, {"method", "executor", "source", "target", "operation", "cpu_cores", "size", "bandwidth"});
           if (str(t, "operation") != "copy")
             unsupported("only operation=copy transfer samples are supported");
-          Sample s{str(t, "method"), str(t, "executor"), str(t, "source"), str(t, "target"), {}};
-          s.value.origin = profile.origin;
-          check(!(t.contains("size") && t.contains("cpu_cores")), "two-dimensional samples are unsupported");
-          if (const auto* cores = t.get("cpu_cores")) {
-            s.value.axis = Curve::cores;
-            s.value.x = {integer(*cores)};
-          }
-          if (const auto* bytes = t.get("size")) {
-            s.value.axis = Curve::bytes;
-            s.value.x = {take(parse_memory_size(string(*bytes)))};
-          }
-          s.value.bandwidth = {number(required(t, "bandwidth"))};
+          Sample s{str(t, "method"), str(t, "executor"), str(t, "source"), str(t, "target"),
+                   {}, {}, number(required(t, "bandwidth"))};
+          if (const auto* cores = t.get("cpu_cores"))
+            s.cpu_cores = integer(*cores);
+          if (const auto* bytes = t.get("size"))
+            s.size_bytes = take(parse_memory_size(string(*bytes)));
           profile.samples.push_back(std::move(s));
         }
       const int kinds =
@@ -363,7 +356,7 @@ Result<std::shared_ptr<const Calibration>> parse_calibration(std::string_view te
       }
     }
     check(used.size() == out->profiles.size(), "unbound profile");
-    std::map<std::tuple<std::string, std::string, std::string>, std::vector<std::pair<Curve::Axis, U>>> unique;
+    std::map<std::tuple<std::string, std::string, std::string>, std::vector<const Sample*>> unique;
     for (const auto& [name, p] : out->profiles)
       for (std::size_t i = 0; i < p.samples.size(); ++i) {
         check(bool(selectors.select) && bool(selectors.relation),
@@ -401,12 +394,15 @@ Result<std::shared_ptr<const Calibration>> parse_calibration(std::string_view te
             if (!ss.contains(r.source) || !tt.contains(r.target))
               continue;
             matched = true;
-            const U x = sample.value.x.empty() ? 0 : sample.value.x.front();
             auto& existing = unique[{method->id, r.id, agent}];
-            for (const auto& [axis, point] : existing)
-              check(axis == sample.value.axis && axis != Curve::constant && point != x,
-                    "ambiguous overlapping calibration cases");
-            existing.emplace_back(sample.value.axis, x);
+            for (const auto* other : existing) {
+              const bool different_size = sample.size_bytes && other->size_bytes &&
+                  sample.size_bytes != other->size_bytes;
+              const bool different_cores = sample.cpu_cores && other->cpu_cores &&
+                  sample.cpu_cores != other->cpu_cores;
+              check(different_size || different_cores, "ambiguous overlapping calibration cases");
+            }
+            existing.push_back(&sample);
             out->database.cases.push_back({method->id, r.id, agent, "copy", name, static_cast<U>(i)});
           }
         }
@@ -468,11 +464,15 @@ std::optional<double> transfer_rate(const Calibration& c, const Method& m, const
     for (const auto& entry : c.database.cases) {
       if (entry.method != m.id || entry.route != route->id || entry.executor != selected_executor)
         continue;
-      const auto value = select(c.profiles.at(entry.profile).samples.at(entry.sample).value, bytes, actual);
-      if (value) {
-        check(!out, "multiple eligible transfer samples");
-        out = value->bandwidth;
-      }
+      const auto& profile = c.profiles.at(entry.profile);
+      const auto& sample = profile.samples.at(entry.sample);
+      if ((sample.size_bytes && *sample.size_bytes != bytes) ||
+          (sample.cpu_cores && (!actual || actual->cpu_cores != sample.cpu_cores)) ||
+          (!profile.origin.implementation.empty() &&
+           (!actual || actual->implementation != profile.origin.implementation)))
+        continue;
+      check(!out, "multiple eligible transfer samples");
+      out = sample.bandwidth;
     }
   return out;
 }
@@ -593,6 +593,47 @@ Result<std::vector<TransferCandidate>> CalibratedCostModel::candidates(const Res
                                                                        const TransferEndpoint& t) const {
   return base_.candidates(v, s, t);
 }
+std::vector<std::pair<U, double>> CalibratedCostModel::copy_core_samples(
+    const ResourceView& v, const TransferQuery& q, std::string_view implementation) const {
+  const auto* method = find(v.graph.methods, q.method);
+  const auto is_complete = [&](const TransferEndpoint& endpoint) {
+    if (endpoint.segments.size() != 1) return false;
+    const auto& range = endpoint.segments.front();
+    return range.offset_bytes == 0 && range.size_bytes == q.payload_bytes &&
+        std::ranges::find(v.accessible_pools, range.pool) != v.accessible_pools.end();
+  };
+  if (!method || !method->request_executor || !q.executor || !q.payload_bytes || implementation.empty() ||
+      std::ranges::find(v.executable_agents, *q.executor) == v.executable_agents.end() ||
+      !is_complete(q.source) || !is_complete(q.target))
+    return {};
+  const auto routes = base_.candidates(v, q.source, q.target);
+  if (!routes) return {};
+  const auto& candidates = std::get<std::vector<TransferCandidate>>(routes.state);
+  const auto candidate = std::ranges::find(candidates, q.method, &TransferCandidate::method);
+  if (candidate == candidates.end() || std::ranges::any_of(candidate->prerequisites,[&](const auto& prerequisite) {
+        return std::ranges::find(q.satisfied_prerequisites,prerequisite)==q.satisfied_prerequisites.end();
+      })) return {};
+  const Route* route = nullptr;
+  for (const auto& id : candidate->routes) {
+    const auto* path = find(method->routes, id);
+    if (!path || (path->agent && path->agent != q.executor)) continue;
+    if (route) return {};
+    route = path;
+  }
+  if (!route) return {};
+
+  std::vector<std::pair<U, double>> samples;
+  for (const auto& entry : calibration_->database.cases) {
+    if (entry.method != q.method || entry.route != route->id || entry.executor != q.executor) continue;
+    const auto& profile = calibration_->profiles.at(entry.profile);
+    const auto& point = profile.samples.at(entry.sample);
+    if (profile.origin.quality == CostQuality::calibrated && profile.origin.implementation == implementation &&
+        point.size_bytes == q.payload_bytes && point.cpu_cores)
+      samples.emplace_back(*point.cpu_cores, point.bandwidth);
+  }
+  std::ranges::sort(samples);
+  return samples;
+}
 Result<CostEstimate> CalibratedCostModel::estimate_access(const ResourceView& v, const AccessQuery& q,
                                                           const CostContext& context) const {
   return checked([&] {
@@ -703,9 +744,15 @@ Result<CostEstimate> CalibratedCostModel::estimate(const ResourceView& v, const 
                                                   : q.executor;
         apply_write_cost(*calibration_, r.demands, control(controls_, executor));
         std::optional<double> rate;
-        for (const auto bytes : route_bytes.at(r.id))
-          if (const auto value = transfer_rate(*calibration_, *m, &r, q.executor, bytes, controls_))
-            rate = std::min(rate.value_or(*value), *value);
+        for (const auto bytes : route_bytes.at(r.id)) {
+          const auto value = transfer_rate(*calibration_, *m, &r, q.executor, bytes, controls_);
+          if (!value) {
+            // A route-wide cap would also cover this unsampled segment.
+            rate.reset();
+            break;
+          }
+          rate = std::min(rate.value_or(*value), *value);
+        }
         if (rate) {
           const auto id = synthetic(local.graph, "calibration-cap/");
           local.graph.resources.push_back({id, "", *rate, {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}});

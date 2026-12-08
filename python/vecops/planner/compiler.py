@@ -26,6 +26,8 @@ import threading
 import time
 from typing import Any, Mapping, Sequence
 
+from vecops.memory._placement import placement_key, select_pools
+
 
 class _ColdPhysicalHeadroom:
     """Primitive, prepare-local observations; no native snapshot/error ownership.
@@ -226,6 +228,10 @@ class _PlanningCapacityError(MemoryError):
 class _PlacementExhausted(_PlanningCapacityError):
     """The packing order exhausted a buffer's candidate pools."""
 
+    def __init__(self, requirement):
+        super().__init__(f'no feasible placement for {requirement.id} in the planning budget')
+        self.requirement = requirement
+
 
 
 
@@ -308,7 +314,7 @@ def reserve_recipe_latest(runtime, view, recipe, caches=()):
             raise _ReservePhysicalCapacityError(*rejected)
 
 
-def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_module=None, attempts=64):
+def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_module=None, attempts=64, arena=None):
     """Reserve pending framework capacity across an explicit ordered pool domain.
 
     No backing or virtual address is acquired, and the recipe does not control
@@ -375,7 +381,7 @@ def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_modul
             quanta = [pool.granularity_bytes or 1, *pool.page_sizes_bytes]
             if any(_integer(q, 'page quantum', positive=True) & (q - 1) for q in quanta):
                 raise ValueError('budget page quantum must be a power of two')
-            quantum = max(quanta)
+            quantum = arena.page_bytes if arena is not None else max(quanta)
             if pool.capacity_group not in group_free:
                 # system_available already deducts outstanding pending grants.
                 # Unlike budget_available(), never add managed idle backing.
@@ -395,7 +401,8 @@ def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_modul
             charged = _integer(charged + count, 'rounded budget charge')
             backings.append(_object(m, 'BackingRequest', id='pending-budget:' + str(len(backings)),
                 owner=participant, pool=name, bytes=count, page_bytes=quantum,
-                mode=m.BackingMode.private_memory, export_to=[]))
+                mode=arena.backing_mode if arena is not None else m.BackingMode.private_memory,
+                export_to=[]))
             group_free[pool.capacity_group] -= count
             for key in membership[pool.capacity_group]:
                 constraints[key] -= count
@@ -408,7 +415,8 @@ def reserve_budget_latest(runtime, view, byte_count, pool_order, *, native_modul
         recipe = _object(m, 'MemoryRecipe', participant=participant, layout_generation=1,
             backings=backings, addresses=_object(m, 'AddressLayout', regions=[], slots=[]), mappings=[])
         try:
-            return runtime.reserve(view, recipe, snapshot.epoch, []), recipe
+            caches = [arena] if arena is not None else []
+            return runtime.reserve(view, recipe, snapshot.epoch, caches), recipe
         except RuntimeError as error:
             message = str(error)
             if (message not in rejected and not _physical_free_rejection(message)) or attempt + 1 == attempts:
@@ -589,6 +597,8 @@ class BufferRequirement:
     traffic_assumed: bool = False  # one-pass payload fallback, never a hardware measurement
     shared_stripe_bytes: int | None = None  # minimum stripe for automatic shared placement
     reuse_domain: str = ''  # nonempty when reuse requires a provider-specific synchronization edge
+    placement_hints: tuple = ()  # logical storage annotations, before normalization
+    preferred_pools: tuple[str, ...] = ()
 
     @property
     def allocated(self):
@@ -626,7 +636,7 @@ class BufferRequirement:
             _integer(end, 'lifetime end', positive=True)
             if begin >= end:
                 raise ValueError('lifetimes must be nonempty half-open intervals')
-        for field_name in ('allowed_pools', 'consumers', 'export_to'):
+        for field_name in ('allowed_pools', 'preferred_pools', 'consumers', 'export_to'):
             values = getattr(self, field_name)
             if len(set(values)) != len(values):
                 raise ValueError(f'duplicate {field_name}')
@@ -1097,7 +1107,7 @@ class GraphMemoryCompiler:
         if requirement.placement is None and requirement.shared_stripe_bytes is None:
             # Order, extent and traffic are exact inputs to scoring. Sharing
             # and export affect mode selection only by their presence here.
-            key = (tuple(allowed), requirement.bytes, tuple(requirement.consumers),
+            key = (tuple(allowed), requirement.preferred_pools, requirement.bytes, tuple(requirement.consumers),
                    requirement.read_bytes, requirement.write_bytes, requirement.backing,
                    bool(requirement.export_to), requirement.sharing_contract is not None,
                    bool(requirement.independent_mapping))
@@ -1167,6 +1177,7 @@ class GraphMemoryCompiler:
             if requirement.backing not in (None, m.BackingMode.shareable_remappable):
                 raise ValueError('automatic shared striping requires shareable remappable backing')
         candidates = []
+        preferences = {pool: index for index, pool in enumerate(requirement.preferred_pools)}
         for order, pool_id in enumerate(allowed):
             plan = self._single_pool_plan(pool_id)
             mode = self._backing_mode(requirement, plan)
@@ -1177,7 +1188,8 @@ class GraphMemoryCompiler:
                 if requirement.shared_stripe_bytes is not None and self.shared_read_cost is not None:
                     raise
                 continue
-            candidates.append(((unknown, cost, order), plan, resolved, mode))
+            preference = preferences.get(pool_id, len(preferences))
+            candidates.append((placement_key(unknown, cost, order, preference=preference), plan, resolved, mode))
         if requirement.shared_stripe_bytes is not None:
             singles = sorted(candidates, key=lambda item: item[0])
             for order, plan in enumerate(self._shared_stripe_plans(requirement, singles, demands), len(allowed)):
@@ -1191,10 +1203,11 @@ class GraphMemoryCompiler:
                     if self.shared_read_cost is not None:
                         raise
                     continue
-                candidates.append(((unknown, cost, order), plan, resolved, mode))
+                preference = min(preferences.get(segment.pool, len(preferences)) for segment in resolved.segments)
+                candidates.append((placement_key(unknown, cost, order, preference=preference), plan, resolved, mode))
         candidates.sort(key=lambda candidate: candidate[0])
         return tuple((plan, resolved, unknown, mode)
-                     for (unknown, _cost, _order), plan, resolved, mode in candidates)
+                     for (_, unknown, _, _, _), plan, resolved, mode in candidates)
 
     def _key(self, requirement, resolved, backing):
         contract = requirement.sharing_contract.id if requirement.sharing_contract is not None else None
@@ -1475,7 +1488,7 @@ class GraphMemoryCompiler:
                         self._remember_spill(spill_candidates, requirement, preferred, resolved, key)
                     break
             else:
-                raise _PlacementExhausted(f'no feasible placement for {requirement.id} in the planning budget')
+                raise _PlacementExhausted(requirement)
         return slabs, choices, spilled
 
     def _fixed_placement(self, request):
@@ -1627,6 +1640,14 @@ class GraphMemoryCompiler:
         normalized = []
         for requirement in requirements:
             lifetimes = ((0, finish),) if requirement.retained else _normal_lifetimes(requirement.lifetimes)
+            if requirement.placement_hints:
+                if not requirement.allocated:
+                    raise ValueError('placement hint cannot move borrowed storage')
+                allowed, preferred = select_pools(requirement.allowed_pools or self.pool_order,
+                    requirement.placement_hints, all_pools=self.pools,
+                    agents=requirement.consumers or self._executable_agents)
+                requirement = _replace_requirement(requirement, allowed_pools=allowed,
+                    preferred_pools=preferred)
             normalized.append(requirement if lifetimes == requirement.lifetimes else
                               _replace_requirement(requirement, lifetimes=lifetimes))
         return tuple(normalized), sharing
@@ -1640,23 +1661,37 @@ class GraphMemoryCompiler:
                                           -(r.read_bytes + r.write_bytes), -r.bytes, r.id))
         large_graph = len(allocated) > self._MAX_COST_REPACK_BUFFERS
         spills = [] if large_graph and self._MAX_LOCAL_REPACK_TRIALS and len(self.pool_order) > 1 else None
-        try:
-            slabs, choices, spilled = self._pack(
-                allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
-        except _PlacementExhausted:
-            restricted_first = sorted(allocated, key=lambda r: not self._fixed_placement(r))
-            if all(a is b for a, b in zip(allocated, restricted_first)):
-                raise
-        else:
-            restricted_first = None
-        if restricted_first is not None:
-            # Release the failed packing before using the same snapshot again.
+        constraint_width = lambda request: (0 if request.placement is not None
+            else len(request.allowed_pools or self.pool_order))
+        promoted = []
+        for attempt in range(5):
+            try:
+                slabs, choices, spilled = self._pack(
+                    allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
+                break
+            except _PlacementExhausted as failure:
+                if attempt == 4 or all(self._fixed_placement(request) for request in allocated):
+                    raise
+                # First respect every restricted set, not only singletons. If
+                # sets of equal width compete, try the missed request first in
+                # its width class before declaring the bounded search exhausted.
+                if attempt:
+                    promoted.append(failure.requirement.id)
+                priorities = {identity: i for i, identity in enumerate(reversed(promoted))}
+                order = sorted(allocated, key=lambda request:
+                    (constraint_width(request), priorities.get(request.id, len(priorities))))
+                if all(a is b for a, b in zip(allocated, order)):
+                    if attempt or allocated[0] is failure.requirement:
+                        raise
+                    promoted.append(failure.requirement.id)
+                    order = sorted(allocated, key=lambda request:
+                        (constraint_width(request), request.id != failure.requirement.id))
+                    if all(a is b for a, b in zip(allocated, order)):
+                        raise
+                allocated = order
             self.query_counts['restricted_repack_attempts'] += 1
-            allocated = restricted_first
             if spills is not None:
                 spills.clear()
-            slabs, choices, spilled = self._pack(
-                allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
         if large_graph:
             if spills:
                 result = self._repack_spills(requirements, slabs, choices, sharing, spills,
@@ -2120,6 +2155,8 @@ class GraphMemoryCompiler:
                     alignment=max(old.alignment, item.alignment), retained=old.retained or item.retained,
                     traffic_assumed=old.traffic_assumed or item.traffic_assumed,
                     allowed_pools=allowed, placement=old.placement or item.placement,
+                    placement_hints=tuple(dict.fromkeys(old.placement_hints + item.placement_hints)),
+                    preferred_pools=tuple(dict.fromkeys(old.preferred_pools + item.preferred_pools)),
                     sharing_contract=old.sharing_contract or item.sharing_contract,
                     shared_stripe_bytes=stripe,
                     independent_mapping=old.independent_mapping or item.independent_mapping,
@@ -2157,8 +2194,9 @@ class GraphMemoryCompiler:
         backing. When it reports growth on any participant, withdraw grants
         at a barrier before `finalize_resources` provisions the new backing.
         A finalizer without a probe is treated as potentially allocating.
-        Growth invalidates all proposals. Failure closes local proposals and
-        grants. No graph backing is acquired.
+        Growth invalidates all admissions. An unchanged linked model may keep
+        its offsets if the native estimate accepts them under the new budget.
+        Failure closes local proposals and grants. No graph backing is acquired.
 
         Program requirements and call bindings describe one input model for the
         entire preparation. Resource callbacks can change placement budgets;
@@ -2239,6 +2277,7 @@ class GraphMemoryCompiler:
         held=False
         restored=False
         linked_model = None
+        growth_candidate = None
         request_encoding = {} if layout_cache is not None else None
         reuse_query_facts = self._reuse_query_facts
         self._reuse_query_facts = False
@@ -2258,14 +2297,21 @@ class GraphMemoryCompiler:
                         if type(self) is GraphMemoryCompiler:
                             if linked_model is None:
                                 linked_model = self._link_model(programs, calls, serialized=serialized, **options)
-                            program = self._compile_linked_model(linked_model, layout_cache, attempt,
-                                                                 request_encoding=request_encoding)
+                            previous, growth_candidate = growth_candidate, None
+                            if (previous is not None and previous.resource_signature == self._resource_signature()
+                                    and self.queries.estimate(self.view, previous.memory, list(self.caches)).feasible):
+                                program = replace(previous, budget_epoch=self.budgets.epoch)
+                                self.query_counts = Counter(layout_growth_reuses=1)
+                                restored = True
+                            else:
+                                program = self._compile_linked_model(linked_model, layout_cache, attempt,
+                                                                     request_encoding=request_encoding)
                         else:
                             # Keep custom compile_model implementations in the retry path.
                             args = options if layout_cache is None else dict(
                                 options, _layout_cache=layout_cache, _layout_stage=attempt)
                             program = self.compile_model(programs, calls, serialized=serialized, **args)
-                        restored = layout_cache is not None and bool(self.query_counts['layout_cache_hits'])
+                        restored = restored or (layout_cache is not None and bool(self.query_counts['layout_cache_hits']))
                         prepared=program.prepare(self.queries,self.view,caches=self.caches)
                     except Exception as failure:
                         error=failure
@@ -2348,6 +2394,11 @@ class GraphMemoryCompiler:
                         # proposals' admission budgets must be refreshed.
                         changed=changed or probe_resources is not None
                     if changed:
+                        # Keep only the offset plan while capacity changes. The
+                        # next attempt still configures resources and admits a
+                        # new proposal. Rewrites above always relink and pack.
+                        if linked_model is not None and self._native_queries:
+                            growth_candidate = prepared.program
                         prepared.close();prepared=None
                         if attempt+1==admission_attempts:
                             raise RuntimeError('external resource capacity did not stabilize before admission')
@@ -2450,6 +2501,51 @@ class PreparedProgram:
                 self._lease = reserve_recipe_latest(self.runtime, self.view, self.recipe, self.caches)
         return self
 
+    def _initialize_copies(self):
+        """Validate the materialized copy batch before launching any byte grid."""
+        import torch
+
+        from vecops._byte_transfer import prepare_byte_rows
+        from vecops.memory._physical import (
+            copy_range_conflict, describe_bound_slots, describe_host_ranges, physical_ranges,
+        )
+
+        copies = self.program.initializations
+        slots = describe_bound_slots(self.runtime, self.view, self.binding,
+                                     f'initialize-{next(self._invocations)}')
+        reads, writes, sources = [], [], []
+        access = self.program._native.AccessMode
+        for copy in copies:
+            source = self.external[copy.external]
+            if not isinstance(source, torch.Tensor) or source.device.type != 'cpu' or source.layout != torch.strided:
+                raise TypeError('state initialization requires an owning strided CPU Tensor')
+            storage = source.untyped_storage()
+            if not 0 < copy.bytes <= storage.nbytes():
+                raise ValueError('state initialization exceeds its source storage')
+            sources.append((storage.data_ptr(), copy.bytes, storage))
+            target = self.program.bindings[copy.buffer]
+            if target.slot not in slots or target.external is not None or copy.bytes > target.size_bytes:
+                raise ValueError('state initialization requires an owned destination range')
+            writes.extend(physical_ranges(slots[target.slot], target.view_offset_bytes, copy.bytes,
+                                         required_access=access.write))
+
+        descriptors = describe_host_ranges(self.runtime, self.view, sources)
+        for copy, descriptor in zip(copies, descriptors, strict=True):
+            if descriptor is None:
+                raise ValueError(f'state initialization source {copy.external!r} lacks a complete host mapping')
+            reads.extend(physical_ranges(descriptor, 0, copy.bytes, required_access=access.read))
+        conflict = copy_range_conflict(reads, writes)
+        if conflict == 'targets':
+            raise ValueError('state initialization destinations physically overlap')
+        if conflict == 'source':
+            raise ValueError('state initialization source and destination physically overlap')
+
+        run_copy = prepare_byte_rows(grain=0)
+        for copy, (_, _, storage) in zip(copies, sources, strict=True):
+            shape = (1, copy.bytes)
+            source = torch.empty(0, dtype=torch.uint8, device='cpu').set_(storage, 0, shape, (copy.bytes, 1))
+            run_copy(source, self.tensor(copy.buffer, shape, torch.uint8))
+
     def materialize(self, *, external=None):
         with self._lock:
             if self._closed:
@@ -2474,14 +2570,8 @@ class PreparedProgram:
             for pin in self._pins:
                 pin.binding = binding
             try:
-                for copy in self.program.initializations:
-                    source = inputs[copy.external]
-                    if not hasattr(source, 'untyped_storage'):
-                        raise TypeError('state initialization currently requires an owning Torch tensor')
-                    import torch
-                    source_bytes = torch.empty(0, dtype=torch.uint8, device='cpu').set_(source.untyped_storage(), 0,
-                        (copy.bytes,), (1,))
-                    self.tensor(copy.buffer, (copy.bytes,), torch.uint8).copy_(source_bytes)
+                if self.program.initializations:
+                    self._initialize_copies()
             except BaseException:
                 proof = self.runtime.quiesce(binding, [])
                 self.runtime.unbind(binding, proof)
@@ -2652,7 +2742,9 @@ def _graph_requirement(identity, storage, reads, writes, role, read_only, retain
         storage.lifetime_end + 1),), allowed_pools=pools, consumers=agents,
         read_bytes=reads, write_bytes=writes, boundary='external' if role is not None else 'internal',
         external_role=role, ownership='runtime_owned' if role is None or (owned_outputs and role == 'output')
-        else 'borrowed', read_only=read_only, retained=retained)
+        else 'borrowed', read_only=read_only, retained=retained,
+        placement_hints=tuple((tuple(required), tuple(preferred), locality)
+            for required, preferred, locality in storage.annotations.get('placement_hints', ())))
 
 
 def _restore_graph_requirements(graph, rows, *, owned_outputs=False):

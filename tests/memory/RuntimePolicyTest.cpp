@@ -65,7 +65,7 @@ struct Fixture {
 TEST(RuntimePolicy, DocumentationPoliciesParseWithExplicitZeroAndEnums) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
   for (const auto* name : {"eager", "planned"}) {
-    std::ifstream file(root / "docs/memory-resource-model/policies" / (std::string(name) + ".toml"));
+    std::ifstream file(root / "configs/memory/policies" / (std::string(name) + ".toml"));
     ASSERT_TRUE(file);
     const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
     auto result = parse_runtime_policy(text);

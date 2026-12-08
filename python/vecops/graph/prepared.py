@@ -339,6 +339,29 @@ def _session_rebind_cache(original, replacement):
     bindings.rebind_tensors(*cache_tensor_replacements(original, replacement))
 
 
+class _FrameworkArenaBudget:
+  """Carry a phase peak between admission and invocation, including retries."""
+  def __init__(self, runtime, view, arena, pools, peak, recipe, lease):
+    self.runtime, self.view, self.arena = runtime, view, arena
+    self.pools, self.peak = tuple(pools), peak
+    self.pending = recipe, lease
+
+  def activate(self):
+    if self.pending is None:
+      from vecops.planner.compiler import reserve_budget_latest
+      available = sum(pool.largest_cached_block_bytes for pool in self.arena.snapshot().pools
+                      if pool.pool in self.pools)
+      missing = max(0, self.peak - available)
+      if not missing:
+        return None
+      lease, recipe = reserve_budget_latest(self.runtime, self.view, missing, self.pools, arena=self.arena)
+      self.pending = recipe, lease
+    recipe, lease = self.pending
+    self.runtime.activate_arena_budget(self.arena, recipe, lease)
+    self.pending = None
+    return self.arena
+
+
 @dataclass(frozen=True)
 class SessionPolicy:
   """Application decisions consumed by the VecOps preparation session."""
@@ -399,6 +422,7 @@ class PreparedSession:
     self.memory_program = None
     self.resource_program = None
     self.framework_budget_lease = None
+    self._managed_framework_budget = None
     self._metadata_prototypes = None
     self._framework_budget_bytes = 0
     self._framework_budget_components = {}
@@ -443,6 +467,7 @@ class PreparedSession:
       if self.memory_program is not None:self.memory_program.close()
       self.memory_program=None;self.resource_program=None
       self._metadata_prototypes=None;self.framework_budget_lease=None
+      self._managed_framework_budget=None
       self._prepare_resident_state=None
       self._closed=True
     finally:
@@ -661,8 +686,9 @@ class PreparedSession:
     native=getattr(runtime,'native',runtime)
     view=native.view(native.current_scope())
     pools={pool.id:pool for pool in view.graph.pools if pool.id in view.allocatable_pools}
-    from vecops.memory.torch import cpu_storage_pools
+    from vecops.memory.torch import cpu_storage_arena, cpu_storage_pools
     managed_pools = cpu_storage_pools(runtime)
+    managed_arena = cpu_storage_arena(runtime)
     framework_pool = self.policy.framework_pool()
     if managed_pools:
       if framework_pool is not None and framework_pool != managed_pools[0]:
@@ -1058,10 +1084,11 @@ class PreparedSession:
     # consensus completes every participant's native admission first. Both
     # stages still hold pending capacity only; no graph backing is acquired.
     budget_lease=None;budget_error=None
+    framework_peak = sum(request.bytes for request in budget_recipe.backings)
     try:
       budget_lease,budget_recipe=planner.reserve_budget_latest(native,view,
-          sum(request.bytes for request in budget_recipe.backings),framework_pools,
-          native_module=memory.native)
+          framework_peak,framework_pools,
+          native_module=memory.native,arena=managed_arena)
     except Exception as error:budget_error=error
     if consensus is not None and not consensus(budget_error is None):
       budget_lease=None
@@ -1069,12 +1096,11 @@ class PreparedSession:
     if budget_error is not None:raise budget_error
     self._framework_budget_components['reserved_by_pool']={
         request.pool:request.bytes for request in budget_recipe.backings}
-    if managed_pools:
-      # The joint admission includes the forecast while graph capacity is
-      # pending. Actual eager Storage will subsequently charge this same
-      # authority. Keeping the forecast alive would bill those pages twice.
-      budget_lease = None
-    self.framework_budget_lease=budget_lease
+    if managed_arena is not None:
+      self._managed_framework_budget = _FrameworkArenaBudget(
+          native, view, managed_arena, framework_pools, framework_peak, budget_recipe, budget_lease)
+    else:
+      self.framework_budget_lease = budget_lease
     if prepare_resident_state is not None:
       state_error = None
       try:
@@ -1215,7 +1241,6 @@ class PreparedSession:
         except (TemplateUnsupported,ValueError,KeyError) as error:
           self.template_cache.reason='metadata template bypassed: '+str(error)
     self.resource_program,self.memory_program=resource_program,prepared
-    self.framework_budget_lease=budget_lease
     self._framework_budget_bytes=sum(request.bytes for request in budget_recipe.backings)
     self._metadata_prototypes=prototypes
     self.native_metadata_plans=eager
@@ -1469,7 +1494,10 @@ class PreparedSession:
       try:self._unselect_native()
       finally:self._invocation_lock.release()
       raise
+    arena = None
     try:
+      if not prepare and self._managed_framework_budget is not None:
+        arena = self._managed_framework_budget.activate()
       yield self
     finally:
       _session.reset(token)
@@ -1479,11 +1507,15 @@ class PreparedSession:
       finally:
         try:self._unselect_native()
         finally:
-          for program in self.programs.values():
-            program.values = None
-          self._invariants.clear()
-          self._active_phase=None
-          self._invocation_lock.release()
+          try:
+            for program in self.programs.values():
+              program.values = None
+            self._invariants.clear()
+            self._active_phase=None
+            if arena is not None:
+              self._framework_budget_components['redeemed_bytes'] = arena.finish_budget()
+          finally:
+            self._invocation_lock.release()
 
   def _unselect_native(self):
     error=None

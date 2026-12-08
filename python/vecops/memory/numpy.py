@@ -11,12 +11,13 @@ from .._dtype import framework_dtype
 if TYPE_CHECKING:
   from collections.abc import Sequence
   import numpy as np
-  from . import Pool
+  from . import PlacementHint, Pool
 
 
 def empty(shape: int | Sequence[int], dtype='float32', *, pool: Pool,
           preferred_pool: str | None = None, allow_domain_fallback: bool = True,
-          allow_split: bool = False, allowed_pools: Sequence[str] = ()) -> np.ndarray:
+          allow_split: bool = False, allowed_pools: Sequence[str] = (),
+          placement: PlacementHint | None = None) -> np.ndarray:
   """Allocate a contiguous array from an explicit arena-backed Pool.
 
   Array views keep the native allocation alive. The final base owner returns
@@ -38,7 +39,7 @@ def empty(shape: int | Sequence[int], dtype='float32', *, pool: Pool,
   if bytes >= 1 << 64:
     raise OverflowError('array size exceeds uint64 byte range')
   owner = pool.allocate(bytes, preferred_pool=preferred_pool, allow_domain_fallback=allow_domain_fallback,
-                        allow_split=allow_split, allowed_pools=allowed_pools)
+                        allow_split=allow_split, allowed_pools=allowed_pools, placement=placement)
   return np.ndarray(normalized_shape, dtype=normalized_dtype, buffer=owner)
 
 

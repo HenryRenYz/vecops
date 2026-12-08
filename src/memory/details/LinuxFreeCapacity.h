@@ -3,6 +3,7 @@
 #pragma once
 #include "vecops/memory/LinuxDiscovery.h"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -24,16 +25,32 @@ using Pages = std::uint64_t;
 inline bool whitespace(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
+inline std::string_view first_word(std::string_view s) {
+  return s.substr(0, s.find_first_of(" \t\r\n\f\v"));
+}
 inline std::string_view trim(std::string_view s) {
   while (!s.empty() && whitespace(s.front())) s.remove_prefix(1);
   while (!s.empty() && whitespace(s.back())) s.remove_suffix(1);
   return s;
 }
-inline std::vector<std::string_view> tokens(std::string_view s) {
-  std::vector<std::string_view> result;
+struct LineFields {
+  // Every fixed-format record uses at most four fields. Report one extra
+  // field for overflow so the record checks still reject trailing tokens.
+  std::array<std::string_view, 4> words{};
+  std::size_t count = 0;
+
+  std::size_t size() const noexcept { return count; }
+  std::string_view operator[](std::size_t index) const noexcept { return words[index]; }
+};
+inline LineFields tokens(std::string_view s) {
+  LineFields result;
   while (!(s = trim(s)).empty()) {
+    if (result.count == result.words.size()) {
+      ++result.count;
+      break;
+    }
     const auto end = s.find_first_of(" \t\r\n\f\v");
-    result.push_back(s.substr(0, end));
+    result.words[result.count++] = s.substr(0, end);
     if (end == std::string_view::npos) break;
     s.remove_prefix(end);
   }
@@ -83,11 +100,24 @@ struct Zone {
   bool pagesets = false;
   std::optional<unsigned> cpu;
   bool threshold = false;
-  std::set<unsigned> cpus;
+  std::vector<unsigned> cpus;
   std::size_t missing_thresholds{}, thresholds{};
   void finish_cpu() {
     if (cpu && !threshold) ++missing_thresholds;
     cpu.reset(); threshold = false;
+  }
+  void start_cpu(unsigned id) {
+    finish_cpu();
+    // The kernel emits increasing CPU IDs. Preserve validation for reordered
+    // records without allocating a tree node for each CPU in every zone.
+    if (cpus.empty() || cpus.back() < id) {
+      cpus.push_back(id);
+    } else {
+      const auto position = std::lower_bound(cpus.begin(), cpus.end(), id);
+      if (*position == id) malformed("duplicate CPU section");
+      cpus.insert(position, id);
+    }
+    cpu = id;
   }
   Pages available() const {
     if (!free || !high || !protection) malformed("missing pages free, high or protection");
@@ -141,8 +171,9 @@ inline std::map<unsigned, std::uint64_t> linux_zone_free_pages(std::string_view 
     if (newline == std::string_view::npos) text = {};
     else text.remove_prefix(newline + 1);
     if (line.empty()) continue;
-    const auto words = tokens(line);
-    if (words[0] == "Node") {
+    const auto head = first_word(line);
+    if (head == "Node") {
+      const auto words = tokens(line);
       finish();
       if (words.size() != 4 || words[1].size() < 2 || words[1].back() != ',' || words[2] != "zone")
         malformed("invalid node/zone header");
@@ -152,9 +183,14 @@ inline std::map<unsigned, std::uint64_t> linux_zone_free_pages(std::string_view 
       continue;
     }
     if (!zone) malformed("content before first node/zone");
+    if (head != "pages" && head != "high" && head != "protection:" &&
+        head != "reserved_highatomic" && head != "nr_reserved_highatomic" &&
+        head != "pagesets" && head != "cpu:" && head != "cpu" && head != "vm")
+      continue;
+    const auto words = tokens(line);
     auto scalar = [&](std::size_t count) {
       if (words.size() != count) malformed("invalid scalar field");
-      return number(words.back());
+      return number(words[count - 1]);
     };
     if (words[0] == "pages" && words.size() > 1 && words[1] == "free") {
       if (zone->pagesets) malformed("zone field inside pagesets");
@@ -174,10 +210,7 @@ inline std::map<unsigned, std::uint64_t> linux_zone_free_pages(std::string_view 
       zone->pagesets = true;
     } else if (words[0] == "cpu:" || words[0] == "cpu") {
       if (words[0] != "cpu:" || words.size() != 2 || !zone->pagesets) malformed("invalid CPU section");
-      zone->finish_cpu();
-      const auto cpu = index(words[1]);
-      if (!zone->cpus.insert(cpu).second) malformed("duplicate CPU section");
-      zone->cpu = cpu; zone->threshold = false;
+      zone->start_cpu(index(words[1]));
     } else if (words[0] == "vm" && words.size() > 1 && words[1] == "stats") {
       if (words.size() != 4 || words[2] != "threshold:" || !zone->cpu || zone->threshold)
         malformed("invalid/duplicate per-CPU vm stats threshold");

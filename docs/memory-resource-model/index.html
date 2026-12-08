@@ -23,7 +23,7 @@
 <div class="eyebrow">DESIGN NOTE / 通用资源图，可复用硬件模板</div>
 <h1>统一内存资源模型</h1><p class="subtitle">以 Agent、MemoryPool 和连接关系描述统一资源图</p>
 <p class="intro">以<strong>Agent、MemoryPool及其连接关系</strong>为基础：Agent发起访问或传输，MemoryPool提供可分配容量，连接描述访问能力和性能。规划器通过连接性能、共享资源约束和执行计划，选择内存池、交织比例与搬运方法；具体分配、映射和提交由底层后端完成。</p>
-<div class="note" id="implementation-status"><b>当前实现与阅读入口</b><p>资源基础设施已提供C++实现：<a href="../../include/vecops/memory/Model.h">Model.h</a>、<a href="../../include/vecops/memory/ResourceModel.h">ResourceModel.h</a>与<a href="../../include/vecops/memory/LinuxRuntime.h">LinuxRuntime.h</a>是接口依据；使用方法见<a href="../Memory.md">Memory</a>与<a href="../Python.md">Python</a>。本文的<a href="api/MemoryModel.h">字段摘录</a>服务于设计说明，不是独立规范。Linux CPU分配、映射与可选SDMA执行已实现；A800/H800在这里提供拓扑与成本模板，尚不提供GPU执行后端。</p><p>上层规划器实际由Python实现。第11节C++类型是概念协议，当前接口映射见<a href="#implementation-mapping">实现映射表</a>。三份<a href="calibration/README.md">历史校准文件</a>保留完整设计数据；生产只接受<a href="../MemoryResourceMigration.md#optional-calibration-overlays">已实现的严格子集</a>。</p></div>
+<div class="note" id="implementation-status"><b>当前实现与阅读入口</b><p>资源基础设施已提供C++实现：<a href="../../include/vecops/memory/Model.h">Model.h</a>、<a href="../../include/vecops/memory/ResourceModel.h">ResourceModel.h</a>与<a href="../../include/vecops/memory/LinuxRuntime.h">LinuxRuntime.h</a>是接口依据；使用方法见<a href="../Memory.md">Memory</a>与<a href="../Python.md">Python</a>。本文的<a href="api/MemoryModel.h">字段摘录</a>服务于设计说明，不是独立规范。Linux CPU分配、映射与可选SDMA执行已实现；A800/H800在这里提供拓扑与成本模板，尚不提供GPU执行后端。</p><p>上层规划器实际由Python实现。第11节C++类型是概念协议，当前接口映射见<a href="#implementation-mapping">实现映射表</a>。三份<a href="../../configs/memory/calibration/README.md">历史校准文件</a>保留完整设计数据；生产只接受<a href="../MemoryResourceMigration.md#optional-calibration-overlays">已实现的严格子集</a>。</p></div>
 <div class="principles"><div><b>Agent 与内存池</b><span>统一描述执行者、容量和访问能力。</span></div><div><b>连接与共享资源</b><span>描述访问通路、实测曲线和共享瓶颈。</span></div><div><b>放置与执行计划</b><span>规划比例、传输、依赖和内存生命周期。</span></div></div>
 <div class="meta"><span class="pill">920f-lx / LX2</span><span class="pill">2 × A800 / PCIe</span><span class="pill">8 × H800 / NVLink</span><span class="pill">离线可阅读 · 内含可复用 TOML</span></div>
 </header>
@@ -648,7 +648,7 @@ std::unique_ptr&lt;MemoryBinding&gt; activate_memory(
 <p>匿名根的稳定收费标识与当前映射的字节标识分开：运行时和外部Tensor通过同一进程私有地址域描述重叠，避免把同一指针误判为两块独立内存。映射替换仅在安全点进行，普通失败返回前恢复旧映射；无法安全恢复时终止进程，不覆盖其他映射。Linux后端在成功移动后保留原地址占位，失败恢复使用不可覆盖已有映射的方式。</p>
 <p>Allocation、SharedBacking及MappedRange共同维持引用；只有最后映射和异步使用结束，物理容量才可归还。PlanLease把已兑现额度交给BackingSet，销毁Lease只撤销未兑现部分。显式大页与普通页的物理语义见<a href="https://man7.org/linux/man-pages/man2/memfd_create.2.html">memfd_create</a>；共享映射、页对齐和地址替换规则见<a href="https://man7.org/linux/man-pages/man2/mmap.2.html">mmap</a>。</p>
 <h3 id="budget">7.6 预算查询与预分配策略</h3>
-<p>预分配是应用策略，单独放在<a href="policies/eager.toml">runtime-policy TOML</a>中，也可通过ArenaOptions传入。硬件TOML保持机器资源描述。API显式选项优先于运行时配置，其次是默认值；环境变量只由前端转换成同一组选项。运行时先安装协调域的总上限，单个Arena的选项只能在该域剩余额度内细化，不能绕过总上限。</p>
+<p>预分配是应用策略，单独放在<a href="../../configs/memory/policies/eager.toml">runtime-policy TOML</a>中，也可通过ArenaOptions传入。硬件TOML保持机器资源描述。API显式选项优先于运行时配置，其次是默认值；环境变量只由前端转换成同一组选项。运行时先安装协调域的总上限，单个Arena的选项只能在该域剩余额度内细化，不能绕过总上限。</p>
 <div class="table-wrap"><table><thead><tr><th>选项</th><th>含义</th></tr></thead><tbody>
 <tr><td>hard_limit_bytes / hard_limit_fraction</td><td>二选一，限制总backing占用。比例基于当前内存视图中可管理的唯一物理容量，计入别名去重和域配额。</td></tr>
 <tr><td>preallocate_bytes / preallocate_fraction</td><td>二选一，初始化先取得多少实际backing。比例基于已解析的hard limit；与运行中的增长上限分开。</td></tr>
@@ -684,7 +684,7 @@ page_size = &quot;2 MiB&quot;
 backing = &quot;shareable_remappable&quot;
 allow_growth = true
 </code></pre></div></div>
-<p><a href="policies/eager.toml">下载eager策略</a> · <a href="policies/planned.toml">下载预规划策略</a>。domain_rule匹配AllocationDomain.rule，为视图中每个匹配域创建Arena；本例为LX2每个可见Die的DDR域。每个域的比例分母分别计算。多个rank共用域时，由协调运行时分配额度并共享容量账本，不能让每个rank各占80%。初始预分配完成后才返回初始化成功，并实际触页或调用设备分配接口核验放置；仅保留虚拟地址或ftruncate不算占有物理容量。它可减少运行中争抢，但普通可换出内存的预分配不等于系统级OOM保护。</p>
+<p><a href="../../configs/memory/policies/eager.toml">下载eager策略</a> · <a href="../../configs/memory/policies/planned.toml">下载预规划策略</a>。domain_rule匹配AllocationDomain.rule，为视图中每个匹配域创建Arena；本例为LX2每个可见Die的DDR域。每个域的比例分母分别计算。多个rank共用域时，由协调运行时分配额度并共享容量账本，不能让每个rank各占80%。初始预分配完成后才返回初始化成功，并实际触页或调用设备分配接口核验放置；仅保留虚拟地址或ftruncate不算占有物理容量。它可减少运行中争抢，但普通可换出内存的预分配不等于系统级OOM保护。</p>
 <p>快照同时报告活跃、空闲、已预留、延迟回收及系统可用量。系统可用量要扣除其他额度承诺，按cgroup、设备与页类别等限制取可准入量，不能把Arena自身缓存再次算作系统剩余。跨CapacityGroup汇总时，还要满足BudgetSnapshot.constraints中的共同额度，例如同一cgroup的总剩余额度；不能逐池重复使用这笔额度。</p>
 <div class="formula">C = live + idle_available + idle_reserved + retired<br>headroom = max(0, H − C − unbacked_reserved)<br>available ≈ idle_available + min(headroom, system_available)</div>
 <p>例如H=64 GiB，已持有C=24 GiB（活跃16＋空闲8），另有未兑现预留4 GiB，系统尚可准入60 GiB，则可提供约8＋min(36,60)=44 GiB。缓存中已预留的块仍包含在C中；未兑现预留只扣一次。该值是容量建议，不等于可立即满足的最大连续块；largest_cached_block_bytes、Pool放置限制和页类别仍需检查。外部进程可能改变系统剩余，最终以实际物化结果为准。</p>
@@ -1225,7 +1225,7 @@ access = { agent = &quot;compute&quot;, pool = &quot;memory&quot;, where = &quot
 
 [transfers]
 </code></pre>
-<p><a href="configs/custom-uma.toml">下载自定义结构示例</a>。启用use_fabric时，编译器在所选互联内按最少跳数解析有向路径，将沿途资源写进连接；多路径调度可由后续策略扩展。访问默认支持读写，也可用<code>access = ["write"]</code>声明单向能力。</p>
+<p><a href="../../configs/memory/hardware/custom-uma.toml">下载自定义结构示例</a>。启用use_fabric时，编译器在所选互联内按最少跳数解析有向路径，将沿途资源写进连接；多路径调度可由后续策略扩展。访问默认支持读写，也可用<code>access = ["write"]</code>声明单向能力。</p>
 <h3>9.5 解析与规划边界</h3>
 <ol><li>后端发现硬件，用require核对事实，并给出运行时重复数量。</li><li>通用编译器按per依赖展开对象，解析where、共享服务和有向路径。</li><li>把分组关系、校准条件及选择表达式转成明确的对象ID、Method.routes、CalibrationCase和资源引用；规划器不解析层级名称。</li><li>后端提供物理绑定和可管理容量；按需加载独立校准库，再进行分配与传输规划。</li></ol>
 <p>生产通用模板展开器为<a href="../../include/vecops/memory/HardwareTemplate.h">HardwareTemplate</a>；硬件TOML保留资源与参考参数，独立校准由<a href="../../include/vecops/memory/Calibration.h">Calibration</a>解析。设计期Python参考解析器已退出生产工具链。新增uma、cowos_superdie或infinity_fabric无需修改解析器；若引入新的分配/传输机制，则由对应后端实现bind角色。</p>
@@ -1240,7 +1240,7 @@ access = { agent = &quot;compute&quot;, pool = &quot;memory&quot;, where = &quot
 <tr><td>某核数或消息大小预测偏差大</td><td>增加共用Profile的测点，或只覆盖差异通路</td><td>保持不变</td></tr><tr><td>多条流同时运行才出现偏差</td><td>增加共享Resource或并发服务规则</td><td>保持不变；增加资源记录</td></tr><tr><td>提交、转发、复制或同步存在顺序</td><td>细化命令并生成对应CostPlan</td><td>保持不变；增加阶段</td></tr><tr><td>新增内存技术、直连通路或设备</td><td>增加Pool、Agent、Route及访问能力</td><td>保持统一对象与引用关系</td></tr><tr><td>同型号节点使用不同内存模式</td><td>按模式选择硬件模板，由运行时绑定到节点</td><td>保持不变；按实例描述</td></tr></tbody></table></div>
 <p>初始实现只需Agent、Pool、访问连接、Route/Profile和稀疏Resource约束。PlacementPlan沿用同一池集合，MemoryCommandPlan表达字节操作，CostPlan表达其估价阶段。平台模块负责把CPU/GPU/网络结构转换为这些对象，执行实际分配与传输；规划器只处理统一的容量和耗时接口。</p>
 <div class="note"><b>设计要点</b><p>统一资源图与计算框架；让不同平台用各自的连接关系、实测通路曲线、共享服务参数和执行规则填充它。分配器据此选择“放在哪里、怎样交织、怎样搬运”，并明确完成后何时可用、何时可回收。</p></div>
-<details><summary>数据与复现入口</summary><p>实测目录：<code>build/resource-validation-20261106</code>。CPU使用flat-hbm-fit.json、flat-overlap-followup-fit.json和flat-hbm/manifest.json；GPU使用gpu8-fit.json、h800-fit.json；网络使用mpi-flat-hbm-fit.json与rank0原始日志。</p><p>历史报告：<code>build/resource-validation-20261106/report/memory-resource-model-validation-zh.html</code> · <a href="configs/920f-lx.toml">920f-lx TOML</a> · <a href="configs/a800.toml">A800 TOML</a> · <a href="configs/h800.toml">H800 TOML</a>。下载按钮可在单独复制的HTML中离线导出配置。</p><p>本文结构图的SVG包含可编辑draw.io源数据。模板用对称校准测点的中位数填充；测量表同时保留具体通路的原始统计。</p></details>
+<details><summary>数据与复现入口</summary><p>实测目录：<code>build/resource-validation-20261106</code>。CPU使用flat-hbm-fit.json、flat-overlap-followup-fit.json和flat-hbm/manifest.json；GPU使用gpu8-fit.json、h800-fit.json；网络使用mpi-flat-hbm-fit.json与rank0原始日志。</p><p>历史报告：<code>build/resource-validation-20261106/report/memory-resource-model-validation-zh.html</code> · <a href="../../configs/memory/hardware/920f-lx.toml">920f-lx TOML</a> · <a href="../../configs/memory/hardware/a800.toml">A800 TOML</a> · <a href="../../configs/memory/hardware/h800.toml">H800 TOML</a>。下载按钮可在单独复制的HTML中离线导出配置。</p><p>本文结构图的SVG包含可编辑draw.io源数据。模板用对称校准测点的中位数填充；测量表同时保留具体通路的原始统计。</p></details>
 </section>
 <section id="graph-compiler">
 <h2><span class="num">11</span>上层：资源感知图编译器</h2>

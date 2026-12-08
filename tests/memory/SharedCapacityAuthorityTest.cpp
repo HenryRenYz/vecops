@@ -110,6 +110,69 @@ TEST(SharedCapacityAuthority, GroupCreditChargesRootsWithoutChangingFileEpoch) {
   EXPECT_TRUE(take(b->snapshot()).grants.empty());
 }
 
+TEST(SharedCapacityAuthority, ExactAdmissionRetainsCreditOnFailureAndHonorsHeldBytes) {
+  Fixture f;
+  auto owner = f.open();
+  auto samples = [&]() -> Result<std::map<std::string, U>> { return {f.free}; };
+  auto batch = take(owner->reserve_batch("uma", 20, 60, samples));
+  auto live = take(batch->claim(20));
+  live->materialized();
+  auto held = take(batch->claim(10));
+  const std::array releasable{batch.get()};
+  const auto initial = take(owner->snapshot());
+  ASSERT_EQ(batch->available(), 30u);
+  ASSERT_EQ(group(initial, "uma").pending_bytes, 40u);
+
+  EXPECT_FALSE(owner->reserve_exact_batches({{"uma", 50}}, initial.epoch - 1, samples, releasable));
+  f.free["uma"] = 50;
+  EXPECT_FALSE(owner->reserve_exact_batches({{"uma", 50}}, initial.epoch, samples, releasable));
+  EXPECT_EQ(batch->available(), 30u);
+  EXPECT_EQ(take(owner->snapshot()).epoch, initial.epoch);
+
+  f.free["uma"] = 100;
+  auto plan = take(owner->reserve_exact_batches({{"uma", 50}}, initial.epoch, samples, releasable));
+  const auto accepted = take(owner->snapshot());
+  EXPECT_EQ(batch->available(), 0u);
+  EXPECT_EQ(plan.at("uma")->available(), 50u);
+  EXPECT_EQ(group(accepted, "uma").pending_bytes, 60u);
+  EXPECT_EQ(group(accepted, "uma").committed_bytes, 20u);
+  EXPECT_EQ(group(accepted, "uma").hard_remaining_bytes, 0u);
+  held->materialized();
+  const auto completed = take(owner->snapshot());
+  EXPECT_EQ(group(completed, "uma").pending_bytes, 50u);
+  EXPECT_EQ(group(completed, "uma").committed_bytes, 30u);
+}
+
+TEST(SharedCapacityAuthority, FailedExactPublicationRestoresPriorCredit) {
+  Fixture f;
+  auto owner = f.open();
+  auto sampler = [&]() -> Result<std::map<std::string, U>> { return {f.free}; };
+  auto batch = take(owner->reserve_batch("uma", 20, 60, sampler));
+  const auto initial = take(owner->snapshot());
+  ASSERT_EQ(initial.grants.size(), 1u);
+  const auto& id = initial.grants.front().id;
+  const auto nonce = id.substr(6, id.rfind('/') - 6);
+  const auto collision = f.directory.path /
+    (".capacity-" + nonce + "-" + std::to_string(initial.epoch + 1) + ".tmp");
+  const std::array releasable{batch.get()};
+  auto obstructed_publication = [&]() -> Result<std::map<std::string, U>> {
+    write(collision, "block the metadata temporary file");
+    return sampler();
+  };
+  auto failure = owner->reserve_exact_batches({{"uma", 50}}, initial.epoch, obstructed_publication, releasable);
+  ASSERT_FALSE(failure);
+  EXPECT_EQ(std::get<Error>(failure.state).code, "shared_capacity.io");
+  EXPECT_EQ(batch->available(), 60u);
+  const auto after_failure = take(owner->snapshot());
+  EXPECT_EQ(after_failure.epoch, initial.epoch);
+  EXPECT_EQ(after_failure.grants.size(), 1u);
+  EXPECT_EQ(group(after_failure, "uma").pending_bytes, 60u);
+  EXPECT_EQ(std::ranges::count_if(std::filesystem::directory_iterator(f.directory.path),
+    [](const auto& file) { return file.path().filename().string().starts_with(".credit-"); }), 1);
+  ASSERT_TRUE(std::filesystem::remove(collision));
+  EXPECT_TRUE(owner->reserve_exact_batches({{"uma", 50}}, initial.epoch, sampler, releasable));
+}
+
 TEST(SharedCapacityAuthority, PhysicalPageClassesKeepIndependentPendingCredit) {
   Fixture f;
   auto a = f.open();

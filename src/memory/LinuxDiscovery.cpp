@@ -219,7 +219,8 @@ BackendDescriptor cpu_descriptor(const std::string& id, const LinuxNumaNode& nod
            {"raw_cpu_model", snapshot.raw_cpu_model}}};
 }
 void bind_pool(LinuxDiscovery& output, const std::string& id, const LinuxNumaNode& node,
-               const LinuxTopologySnapshot& snapshot, const Physical& p) {
+               const LinuxTopologySnapshot& snapshot, const Physical& p,
+               const LinuxNumaNode* home_cpu = nullptr) {
   output.pool_bindings.push_back({id, {node.os_numa}, "host"});
   output.pool_available_bytes.emplace(id, node.available_bytes);
   output.scope.accessible_pools.push_back(id);
@@ -231,6 +232,10 @@ void bind_pool(LinuxDiscovery& output, const std::string& id, const LinuxNumaNod
                                 {{"os_numa", std::to_string(node.os_numa)},
                                  {"allocation_granted", grant ? "true" : "false"},
                                  {"available_source", "Linux zone headroom (no reclaim)"}}});
+  // The hardware binding can identify the CPU-side locality of a memory-only
+  // NUMA pool. Generic discovery has no owner for such pools.
+  if (home_cpu || !node.cpus.empty())
+    output.descriptors.back().labels.emplace("cpu_home_numa", std::to_string((home_cpu ? *home_cpu : node).os_numa));
   HardwareBinding binding;
   binding.capacity_bytes = node.capacity_bytes;
   binding.address_space = "host";
@@ -360,7 +365,7 @@ LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physic
       check(hbm_nodes.insert(node->os_numa).second, "multiple HBM pools claim the same capacity partition");
     } else
       throw std::invalid_argument("unsupported Linux CPU pool binding role: " + role);
-    bind_pool(result, pool.id, *node, snapshot, p);
+    bind_pool(result, pool.id, *node, snapshot, p, &cpu);
   }
   check(ddr_nodes.size() == p.cpu.size(), "template DDR roles do not cover all physical CPU groups");
   if (profile == LinuxCpuProfile::lx2_flat)

@@ -70,6 +70,7 @@ class Runtime:
     self._fixed_contract_fingerprint = None
     self._arena_selection = RLock()
     self._automatic_pools = {}
+    self._placement_candidates = {}
 
   @classmethod
   def discover(cls, hardware_file: str | Path | None = None, *, options=None,
@@ -179,7 +180,7 @@ class Runtime:
           matching.append(arena)
       if len(matching) > 1:
         raise ValueError('multiple registered arenas cover the preferred pool')
-      return Pool(matching[0]) if matching else None
+      return Pool(matching[0], self) if matching else None
 
   def pool_for(self, preferred_pool, *, allowed_pools=(), require_configured=False):
     """Find a registered arena, or create one for the unconfigured pool/domain."""
@@ -203,7 +204,7 @@ class Runtime:
         # Eager reductions often cycle several large output Storage objects.
         # Retain the working set until trim or a competing runtime admission.
         self._automatic_pools[domain] = Pool(self.create_arena(
-            domain, view=view, retain_idle_bytes=1 << 30, remappable=False))
+            domain, view=view, retain_idle_bytes=1 << 30, remappable=False), self)
       return self._automatic_pools[domain]
 
   def import_tensor(self, tensor, *, symbol: str, pool: str | None = None, read_only=False, view=None):
@@ -319,15 +320,16 @@ class Pool:
   their ranges independently. ``trim`` discards eligible idle pages while active
   ranges retain their addresses.
   """
-  def __init__(self, arena):
+  def __init__(self, arena, runtime=None):
     if not isinstance(arena, native.MemoryArena):
       raise TypeError('Pool requires a native MemoryArena')
     self.native = arena
+    self.runtime = runtime
 
   @classmethod
   def create(cls, runtime, domain, **options):
     runtime = runtime if isinstance(runtime, Runtime) else Runtime(runtime)
-    return cls(runtime.create_arena(domain, **options))
+    return cls(runtime.create_arena(domain, **options), runtime)
 
   @property
   def page_bytes(self):
@@ -342,38 +344,126 @@ class Pool:
       allow_domain_fallback=allow_domain_fallback, allowed_pools=list(allowed_pools))))
 
   def allocate(self, bytes, *, preferred_pool=None, allow_domain_fallback=True,
-               allow_split=False, allowed_pools=()):
+               allow_split=False, allowed_pools=(), placement=None):
+    if placement is not None:
+      from ._placement import PlacementHint, runtime_pools, select_pools
+      if not isinstance(placement, PlacementHint):
+        raise TypeError('placement must be a PlacementHint')
+      if preferred_pool is not None or allowed_pools or not allow_domain_fallback:
+        raise ValueError('placement replaces explicit arena pool selection options')
+      if self.runtime is None:
+        if placement.locality is not None:
+          raise ValueError('locality requires a runtime-backed Pool')
+        allowed_pools, preferences = select_pools(self.native.allowed_pools, (placement.record(),))
+      else:
+        allowed_pools, preferences = runtime_pools(self.runtime, placement, grant=self.native.allowed_pools)
+      allowed_pools = (*preferences, *(pool for pool in allowed_pools if pool not in preferences))
     return self.native.allocate(value('AllocateRequest', bytes=bytes, preferred_pool=preferred_pool,
       allow_domain_fallback=allow_domain_fallback, allow_split=allow_split, allowed_pools=list(allowed_pools)))
 
   def empty(self, shape, *, dtype=None, preferred_pool=None, allow_domain_fallback=True,
-            allow_split=False, allowed_pools=(), strides=None, requires_grad=False):
-    import math
-    import torch
-    dtype = torch.get_default_dtype() if dtype is None else dtype
-    shape = (shape,) if isinstance(shape, int) else tuple(shape)
-    if any(isinstance(size, bool) or not isinstance(size, int) or size < 0 for size in shape):
-      raise ValueError('tensor dimensions must be nonnegative integers')
-    if strides is not None:
-      strides = tuple(strides)
-      if len(strides) != len(shape) or any(isinstance(stride, bool) or not isinstance(stride,int) or stride < 0 for stride in strides):
-        raise ValueError('strides must be nonnegative integers matching tensor rank')
-      count = 0 if 0 in shape else 1 + sum((size-1)*stride for size,stride in zip(shape,strides))
-    else:
-      count = math.prod(shape)
-    element_bytes = torch.empty(0,dtype=dtype, device='cpu').element_size()
-    if count == 0:
-      result = torch.empty_strided(shape,strides,dtype=dtype, device='cpu') if strides is not None else torch.empty(shape,dtype=dtype, device='cpu')
-    else:
-      if count * element_bytes >= 1 << 64:
-        raise OverflowError('tensor size exceeds uint64 byte range')
-      allocation = self.allocate(count*element_bytes,preferred_pool=preferred_pool,
-        allow_domain_fallback=allow_domain_fallback, allow_split=allow_split, allowed_pools=allowed_pools)
-      result = tensor_view(allocation,shape=shape,dtype=dtype,strides=strides)
-    return result.requires_grad_(requires_grad)
+            allow_split=False, allowed_pools=(), strides=None, requires_grad=False, placement=None):
+    return _empty(shape, dtype, strides, requires_grad,
+      lambda bytes: self.allocate(bytes, preferred_pool=preferred_pool,
+        allow_domain_fallback=allow_domain_fallback, allow_split=allow_split,
+        allowed_pools=allowed_pools, placement=placement))
 
   def trim(self, retain_idle_bytes=0):
     return self.native.trim(retain_idle_bytes)
 
 
 __all__ += ['Pool']
+
+def allocate(bytes, *, placement=None, runtime=None, allow_split=False):
+  """Allocate from the current host runtime with a soft or hard placement hint."""
+  from ._placement import single_pool_candidates
+  if type(bytes) is not int or not 0 < bytes < 1 << 64:
+    raise ValueError('allocation requires positive uint64 bytes')
+  runtime = runtime or current_runtime() or default_runtime()
+  with runtime._arena_selection:
+    size_class = 1 << min(20, bytes.bit_length() - 1)
+    key = placement, size_class
+    if key not in runtime._placement_candidates:
+      runtime._placement_candidates[key] = tuple(name for name, _, _ in
+        single_pool_candidates(runtime, placement, bytes=size_class, mode=native.BackingMode.private_memory))
+    candidates = runtime._placement_candidates[key]
+  failure = None
+  tried = set()
+  for name in candidates:
+    pool = runtime.configured_pool(name) if runtime.policy_configured else runtime.pool_for(name)
+    if pool is None or pool.native.id in tried:
+      continue
+    tried.add(pool.native.id)
+    allowed = tuple(candidate for candidate in candidates if candidate in pool.native.allowed_pools)
+    try:
+      return pool.allocate(bytes, allowed_pools=allowed, allow_split=allow_split)
+    except RuntimeError as error:
+      if not native._placement_capacity_rejected(str(error).partition(': ')[0]):
+        raise
+      failure = error
+  if failure is not None:
+    raise failure
+  raise ValueError('placement has no eligible host pools')
+
+
+def _empty(shape, dtype, strides, requires_grad, allocate_storage):
+  import math
+  import torch
+  dtype = torch.get_default_dtype() if dtype is None else dtype
+  shape = (shape,) if isinstance(shape, int) else tuple(shape)
+  if any(type(size) is not int or size < 0 for size in shape):
+    raise ValueError('tensor dimensions must be nonnegative integers')
+  if strides is None:
+    count = math.prod(shape)
+  else:
+    strides = tuple(strides)
+    if len(strides) != len(shape) or any(type(stride) is not int or stride < 0 for stride in strides):
+      raise ValueError('strides must be nonnegative integers matching tensor rank')
+    count = 0 if 0 in shape else 1 + sum((size - 1) * stride for size, stride in zip(shape, strides))
+  element_bytes = torch.empty(0, dtype=dtype, device='cpu').element_size()
+  if count == 0:
+    result = (torch.empty_strided(shape, strides, dtype=dtype, device='cpu') if strides is not None
+              else torch.empty(shape, dtype=dtype, device='cpu'))
+  else:
+    if count * element_bytes >= 1 << 64:
+      raise OverflowError('tensor size exceeds uint64 byte range')
+    result = tensor_view(allocate_storage(count * element_bytes), shape=shape, dtype=dtype, strides=strides)
+  return result.requires_grad_(requires_grad)
+
+
+def empty(shape, *, dtype=None, strides=None, requires_grad=False, placement=None, runtime=None, allow_split=False):
+  """Create a Torch CPU tensor with its storage placed before the first write."""
+  return _empty(shape, dtype, strides, requires_grad,
+      lambda bytes: allocate(bytes, placement=placement, runtime=runtime, allow_split=allow_split))
+
+
+def relocate(tensor, placement, *, runtime=None, allow_split=False):
+  """Copy a strided CPU tensor into a newly placed contiguous storage."""
+  import torch
+  if tensor.device.type != 'cpu' or tensor.layout != torch.strided or tensor.is_quantized:
+    raise ValueError('relocate requires an ordinary strided CPU tensor')
+  target = empty(tensor.shape, dtype=tensor.dtype, placement=placement, runtime=runtime,
+                 allow_split=allow_split)
+  return target.copy_(tensor)
+
+
+def set_placement_hint(tensor, placement):
+  """Attach placement to an unbound graph storage, shared by all its views."""
+  from ._placement import PlacementHint
+  from ..graph import current_capture
+  if not isinstance(placement, PlacementHint):
+    raise TypeError('placement must be a PlacementHint')
+  capture = current_capture()
+  if capture is None:
+    raise ValueError('placement hints after allocation require graph capture; use relocate for a live tensor')
+  storage = capture.storages[capture.tensors[capture.tensor_id(tensor)].storage_id]
+  if storage.external or storage.persistent:
+    raise ValueError('placement hints require graph-owned storage; relocate borrowed storage explicitly')
+  records = storage.annotations.setdefault('placement_hints', [])
+  if not any(tuple(names) == placement.required and tuple(prefs) == placement.preferred and
+             locality == placement.locality for names, prefs, locality in records):
+    records.append(placement.record())
+  return tensor
+
+
+__all__ += ['allocate', 'empty', 'relocate', 'set_placement_hint']

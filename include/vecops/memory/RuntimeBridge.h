@@ -25,7 +25,7 @@ namespace vecops::memory::bridge {
  */
 inline constexpr char capsule_name[] = "vecops.memory.MemoryRuntimeBridge.v1";
 inline constexpr char backing_capsule_name[] = "vecops.memory.SharedBackingBridge.v1";
-inline constexpr std::uint32_t interface_revision = 4;
+inline constexpr std::uint32_t interface_revision = 6;
 inline constexpr std::uint64_t type_tag = 0x5645434f50534d52ULL;
 inline constexpr std::uint64_t backing_type_tag = 0x5645434f50424143ULL;
 #if defined(_LIBCPP_VERSION)

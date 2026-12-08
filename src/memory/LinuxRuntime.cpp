@@ -17,6 +17,7 @@ struct Lease final : PlanLease {
   std::unique_ptr<RootGrant> grant;
   std::unique_ptr<PoolQuota> quota;
   std::map<std::string, CachedBacking> cached;
+  std::map<std::string, std::string> cache_owners;
 };
 struct Backings final : BackingSet {
   std::shared_ptr<Core> issuer;
@@ -138,11 +139,14 @@ struct Agreement final : LayoutAgreement {
 };
 struct Imported final : ImportedMemory {
   ExternalMemoryView external;
+  std::optional<TransferEndpoint> mapped_endpoint;
   const ExternalMemoryView& view() const override {
     return external;
   }
   Result<TransferEndpoint> endpoint() const override {
     return protect([&] {
+      if (mapped_endpoint)
+        return *mapped_endpoint;
       require(external.known_pool.has_value(), "external placement is unknown");
       return TransferEndpoint{external.address.address_space, {{0, external.bytes, *external.known_pool}}};
     });
@@ -166,6 +170,12 @@ struct RuntimeMapping final : MappedRange {
   U generation() const override {
     std::lock_guard lock(mutex);
     return version;
+  }
+
+private:
+  Result<PinnedMapping> pin_view(std::shared_ptr<MappedRange> owner, const std::string& id) const override {
+    const std::lock_guard lock(mutex);
+    return MappedRange::pin({owner, native.get()}, id);
   }
 };
 struct FenceProof {
@@ -488,6 +498,9 @@ public:
     }
     return b;
   }
+  U capacity_hint(const ResourceView& v, std::span<const std::string> pools) const override {
+    return c_->capacity_hint(v, pools);
+  }
   Result<void> validate_recipe(const ResourceView& v, const MemoryRecipe& r) const override {
     return protect([&] {
       take(c_->model.validate_recipe(authorized(v), r));
@@ -716,6 +729,7 @@ public:
           for (auto* cache : selected)
             if (auto b = cache->claim(req)) {
               lease->cached.emplace(req.id, std::move(*b));
+              lease->cache_owners.emplace(req.id, dynamic_cast<const MemoryArena&>(*cache).id());
               reused = true;
               break;
             }
@@ -729,6 +743,36 @@ public:
       if (!need.empty())
         lease->grant = c_->reserve_capacity(need, shared_epoch);
       return lease;
+    });
+  }
+  Result<void> activate_arena_budget(MemoryArena& arena, const MemoryRecipe& recipe,
+                                      PlanLease& raw) override {
+    return protect([&] {
+      std::lock_guard lock(c_->admission);
+      auto* cache = dynamic_cast<ArenaCache*>(&arena);
+      auto* lease = dynamic_cast<Lease*>(&raw);
+      require(cache && cache->core() == c_.get() && !cache->budget_active(), "foreign arena or active arena budget");
+      require(lease && lease->issuer == c_ && !lease->consumed && lease->canonical == take(recipe_to_toml(recipe)),
+              "foreign/consumed/mismatched plan lease");
+      require(!recipe.layout_id && recipe.addresses.regions.empty() && recipe.addresses.slots.empty() &&
+              recipe.mappings.empty() && recipe.sharing_contracts.empty(), "arena budget requires a backing-only recipe");
+      for (const auto& request : recipe.backings) {
+        require(request.owner == participant() && request.mode == arena.backing_mode() &&
+                request.page_bytes == arena.page_bytes() && has(arena.allowed_pools(), request.pool) &&
+                request.export_to.empty(), "arena budget backing does not match arena");
+      }
+      for (const auto& [id, owner] : lease->cache_owners) {
+        (void)id;
+        require(owner == arena.id(), "cached arena budget was reserved from a different arena");
+      }
+      auto budget = std::make_unique<ArenaBudget>();
+      budget->grant = std::move(lease->grant);
+      budget->quota = std::move(lease->quota);
+      // Already-admitted ranges reserved by this lease are returned to the
+      // same arena for ordinary reuse. Unbacked bytes remain charged.
+      cache->activate_budget(std::move(budget));
+      lease->cached.clear();
+      lease->consumed = true;
     });
   }
   Result<std::shared_ptr<BackingSet>> acquire_backing(const ResourceView& input, const MemoryRecipe& r,
@@ -763,19 +807,54 @@ public:
       return b;
     });
   }
+  static void validate_external_pool(const ResourceView& view, const std::string& id,
+                                     const std::string& address_space) {
+    require(has(view.accessible_pools, id), "external pool not accessible");
+    const auto& pool = find(view.graph.pools, id);
+    require(pool.address_space && *pool.address_space == address_space, "external pool address space mismatch");
+  }
+
+  static void validate_external_pool(const ResourceView& view, const ExternalMemoryView& external) {
+    if (external.known_pool)
+      validate_external_pool(view, *external.known_pool, external.address.address_space);
+  }
+
   Result<std::shared_ptr<ImportedMemory>> import_memory(const ResourceView& input,
-                                                        const ExternalMemoryView& e) override {
+                                                        const ExternalMemoryView& external) override {
     return protect([&]() -> std::shared_ptr<ImportedMemory> {
-      auto v = authorized(input);
-      if (e.known_pool) {
-        require(has(v.accessible_pools, *e.known_pool), "external pool not accessible");
-        const auto& p = find(v.graph.pools, *e.known_pool);
-        require(p.address_space && *p.address_space == e.address.address_space, "external pool address space mismatch");
+      validate_external_pool(authorized(input), external);
+      take(LinuxPageStore::describe_external(external, "import-check", 0));
+      auto result = std::make_shared<Imported>();
+      result->external = external;
+      return result;
+    });
+  }
+
+  Result<std::shared_ptr<ImportedMemory>> import_mapping(const ResourceView& input,
+      std::shared_ptr<MappedRange> mapping, const std::string& id) override {
+    return protect([&]() -> std::shared_ptr<ImportedMemory> {
+      const auto view = authorized(input);
+      auto live = take(MappedRange::pin(std::move(mapping), id));
+      for (const auto& segment : live.endpoint().segments)
+        validate_external_pool(view, segment.pool, live.endpoint().address_space);
+      auto result = std::make_shared<Imported>();
+      result->external = live.view();
+      result->mapped_endpoint = live.endpoint();
+      return result;
+    });
+  }
+
+  Result<std::vector<Result<MemoryDescriptor>>> describe_external_batch(
+      const ResourceView& input, std::span<const ExternalMemoryView> externals) override {
+    return protect([&] {
+      const auto view = authorized(input);
+      auto descriptions = take(LinuxPageStore::describe_external_batch(externals));
+      for (std::size_t i = 0; i < externals.size(); ++i) {
+        const auto check = protect([&] { validate_external_pool(view, externals[i]); });
+        if (!check)
+          descriptions[i].state = *check.error;
       }
-      take(LinuxPageStore::describe_external(e, "import-check", 0));
-      auto p = std::make_shared<Imported>();
-      p->external = e;
-      return p;
+      return descriptions;
     });
   }
   Result<std::shared_ptr<PreparedAddresses>> prepare_addresses(const ResourceView& input,
@@ -1145,6 +1224,8 @@ public:
       }
       auto env = take(c_->model.describe_operands(v, b.recipe));
       env.invocation = context.stamp;
+      std::vector<ExternalMemoryView> external_views;
+      std::vector<ResolvedMemorySpan*> private_spans;
       // Offline recipe identity is replaced by backend-certified inode + file offset.
       for (auto& d : env.memories) {
         d.generation = b.version;
@@ -1164,10 +1245,9 @@ public:
             external.address = {d.address_space, reinterpret_cast<U>(take(LinuxPageStore::address(*storage->prepared->regions.at(slot.region)))) + virtual_offset};
             external.bytes = span.size_bytes;
             external.owner = storage;
-            auto actual = take(LinuxPageStore::describe_external(external, d.symbol, b.version));
-            require(actual.spans.size() == 1, "private_movable span crosses unexpected VMA boundary");
-            span.physical_identity = actual.spans.front().physical_identity;
-            span.physical_offset_bytes = actual.spans.front().physical_offset_bytes;
+            external.id = d.symbol;
+            private_spans.push_back(&span);
+            external_views.push_back(std::move(external));
             continue;
           }
           span.physical_identity = take(LinuxPageStore::physical_identity(*backing));
@@ -1180,8 +1260,21 @@ public:
         require(e.memory && symbols.insert(e.symbol).second, "null/duplicate external binding");
         auto imported = std::dynamic_pointer_cast<Imported>(e.memory);
         require(imported != nullptr, "foreign external memory implementation");
-        auto d = take(LinuxPageStore::describe_external(imported->external, e.symbol, b.version));
-        env.memories.push_back(std::move(d));
+        auto external = imported->external;
+        external.id = e.symbol;
+        external_views.push_back(std::move(external));
+      }
+      auto descriptions = take(LinuxPageStore::describe_external_batch(external_views));
+      for (std::size_t i = 0; i < private_spans.size(); ++i) {
+        const auto actual = take(std::move(descriptions[i]));
+        require(actual.spans.size() == 1, "private_movable span crosses unexpected VMA boundary");
+        private_spans[i]->physical_identity = actual.spans.front().physical_identity;
+        private_spans[i]->physical_offset_bytes = actual.spans.front().physical_offset_bytes;
+      }
+      for (std::size_t i = private_spans.size(); i < descriptions.size(); ++i) {
+        auto description = take(std::move(descriptions[i]));
+        description.generation = b.version;
+        env.memories.push_back(std::move(description));
       }
       return env;
     });

@@ -21,6 +21,13 @@ def cpu_storage_pools(runtime):
   return ()
 
 
+def cpu_storage_arena(runtime):
+  """Return the arena that can redeem this worker's framework budget."""
+  owner = os.getpid(), getattr(runtime, 'native', runtime)
+  installed = _installed
+  return installed[3] if installed is not None and installed[:2] == owner else None
+
+
 def install_cpu_allocator(runtime, *, preferred_pool, allowed_pools=()):
   """Route subsequent Torch CPU Storage allocations into the selected arena."""
   import torch
@@ -41,4 +48,4 @@ def install_cpu_allocator(runtime, *, preferred_pool, allowed_pools=()):
     allowed = tuple(name for name in allowed_pools if name in pool.native.allowed_pools)
     candidates = pool.allocation_pools(preferred_pool=preferred_pool, allowed_pools=allowed)
     _binding.install(pool.native, preferred_pool, candidates)
-    _installed = (os.getpid(), runtime.native, candidates)
+    _installed = (os.getpid(), runtime.native, candidates, pool.native)

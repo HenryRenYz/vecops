@@ -8,6 +8,10 @@ surface uses agents, memory pools, capacity groups, paths and explicit owners.
 from ._resource import (
   Pool,
   Runtime,
+  allocate,
+  empty,
+  relocate,
+  set_placement_hint,
   current_runtime,
   default_runtime,
   native,
@@ -15,6 +19,8 @@ from ._resource import (
   use_runtime,
 )
 
+from ._placement import PlacementHint, prefer, require
+
 __all__ = [
-  'Pool', 'Runtime', 'current_runtime', 'default_runtime', 'native', 'tensor_view', 'use_runtime',
+  'PlacementHint', 'Pool', 'Runtime', 'allocate', 'empty', 'prefer', 'relocate', 'require', 'set_placement_hint', 'current_runtime', 'default_runtime', 'native', 'tensor_view', 'use_runtime',
 ]
