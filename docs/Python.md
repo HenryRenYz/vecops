@@ -329,7 +329,9 @@ feeds their generated translation units and handwritten sources to the same
 native batch planner. When graph preparation exchanges requests across ranks,
 lowering starts after owner selection. A rank that did not own a build loads
 the published artifact from the shared cache. Captured configurations with
-different ABI contracts remain distinct native targets.
+different ABI contracts remain distinct native targets. The distributed planner
+compares granted CPU numbers within each Linux host and permits independent
+host grants to compile in parallel.
 
 Pass `translation_units=(...)` to a C++ source template to compile companion
 source files with the same specialization and link them into one executable.
@@ -473,8 +475,9 @@ compute_dtype=...)` is the rank-2 visible `T.func` algorithm, with a linear-copy
 specialization for dense single-row/column shapes. Conversions fuse into
 load/store boundaries; a sole widening conversion may move after the
 permutation on x86 without changing lane values or rounding.
-`T.reshape` requires a dense memory view; for computation values it performs a
-logical reshape and preserves element count. Dense read/elementwise DAGs fold
+`T.reshape` preserves the strides of unchanged leading memory axes and
+requires a dense suffix for the axes it reindexes. It preserves the element
+count. For computation values it performs a logical reshape. Dense read/elementwise DAGs fold
 back to dense views; general value reshapes have a register-only lane fallback.
 `T.transpose(value, axes=...)` and `value.T` transform computation values too.
 `T.expand_dims(view_or_value, axis=-1)` inserts a singleton axis;
@@ -626,28 +629,27 @@ be atomic or separated by a team barrier.
 
 ### Replayable workspace and composable attention/math
 
-`T.workspace(shape, dtype="float32")` declares an owned, dense scratch site
-before conditional/loop/grid/team/ISA regions. The generated declaration
-describes its storage before running the kernel. Eager invocation binds the
-descriptor to local storage and graph replay uses the graph memory program's
-bindings. Repeated calls reuse the allocation. Scratch contents have no
+`T.alloc(shape, dtype=T.float32)` declares owned, dense scratch. Declare it
+before a Grid to share one buffer across stages, or inside a Grid to obtain
+task-private storage. The compiler may forward the allocation into a value
+and eliminate its storage when the consumers permit it. It binds retained
+storage to the same scratch plan in eager invocation and graph replay.
+Initialize each element before reading it. Scratch contents have no
 cross-call semantics.
-Initialize every element before reading it. Unlike `T.alloc`, workspace is
-not automatically forwarded into a delayed computation value.
 
-Workspace extents may use constants, tensor metadata and
-`T.worker_capacity()` (the effective executor budget captured at invocation
-entry and shared by all workers in that call). Arbitrary
-runtime scalar payloads or tensor data are rejected as explicit workspace
-extents. Declare explicit workspace sites at kernel top level. Metadata-derived
-locals must remain immutable. Updates in preceding branches or loops invalidate
-the extent proof.
+Materialized allocations need a capacity bound derived from constants,
+tensor metadata or `T.worker_capacity()` (the executor budget at invocation
+entry). A runtime value can determine a logical extent if analysis proves a
+metadata-only bound on the capacity and the compiler checks it when needed.
 Immutable shape tuples support compile-time slicing and starred tuple
 expansion (not arbitrary runtime iterable unpacking).
 Shape, stride and effective parallelism changes select a different plan.
 The default eager Python runtime retains a bounded set of scratch bindings per
 calling thread and releases them when it changes the active memory resource
 scope. The runtime places and binds scratch before the first computation.
+Statically serial kernels can share a resident team submission with adjacent
+prepared kernels. Only the leader executes their body. Team synchronization
+orders the step with its predecessor and publishes its writes to successors.
 
 Use `T.alloc(tile_shape, dtype=...)` inside a team or grid for private scratch.
 CPU lowering describes padded worker replicas before launch and each active
@@ -655,6 +657,9 @@ lane accesses its own replica. Disjoint scratch lifetimes may share a binding.
 Capacity may be an upper bound inferred from loop bounds or a clipped extent.
 A payload-dependent extent like `T.min(length, 128)` can reserve capacity 128
 when `length` has the same signed integer type.
+Clipped slices can use the requested width as a capacity bound even when
+the starting index comes from data. The same bound remains valid through
+broadcasting and rounding up to a packed panel size.
 In a team, the entry budget also bounds extents derived from `T.worker_id()`
 and `T.worker_count()`. If a branch is guarded by comparisons of tensor
 metadata and constants, its inactive arm does not evaluate scratch shapes.
@@ -680,10 +685,33 @@ Visible `T.library` helpers now include:
   fusion rather than recomputing them inside microtiles.
 - `scaled_dot_product_attention(Q, K, V, output, block_k=64, ...)`: rank-two
   memory views with K `[keys,head_dim]`, V `[keys,value_dim]`, optional scalar
-  `scale`, matrix `bias`, query/key masks and causal offsets. It streams K/V,
-  updates max/denominator/accumulator as typed loop state, stores output and
-  returns its value for a subsequent epilogue. The caller chooses query tiles,
-  heads/batch grids and scratch layouts.
+  `scale`, matrix `bias`, query/key masks and causal offsets. It stores output
+  and returns the normalized accumulator. The caller chooses query tiles and heads/batch
+  grids. An optional `epilogue(result, epilogue_operands)` DSL helper transforms
+  the value at the output store before conversion to the output dtype. The
+  return value retains the untransformed accumulator.
+  When supplied, `block_indices` is a rank-one signed int32 or int64 view.
+  Indices select K/V blocks of `block_k` rows in the supplied order. Repeated
+  indices contribute repeatedly. A negative index ends the stream. An index
+  before the terminator that exceeds the available blocks raises an error.
+  Native bounded schedules keep the original reduction extent when every
+  slot is used and restrict softmax and PV to the live prefix otherwise.
+  `pack_attention_blocks(K, V, block_k=..., format=...)` returns two temporary
+  pack buffers. Pass them as `packed_blocks` and use the same `block_k` and
+  `packed_format` in each query tile to reuse packing. With `lazy=True` the
+  helper additionally returns block readiness state and fills only visited
+  panels. Create this cache once per task for one immutable K/V pair. Reuse it
+  over the task's query tiles and keep it private to that task.
+  To share completed packing across tasks, pass `packed_kv=(packed_kt, packed_v)`
+  as two read-only B-packed views with logical shapes `[head_dim, keys]`
+  and `[keys, value_dim]`. Keep their backing buffers unchanged until the
+  consumers finish. The reduction schedule can use the whole panels or take
+  block slices. Supply either `packed_kv` or `packed_blocks`.
+  `prepare_attention_key_mask(mask)` returns a read-only key-mask view for
+  repeated query tiles sharing unchanged keys. Call it once outside that tile
+  loop. The CPU target can materialize a Boolean mask in its native predicate
+  load width. The returned view preserves the mask truth values, including
+  when no mask is supplied.
 
 Attention uses finite valid logits and returns zero for fully masked or
 zero-key rows. Optional tensors are selected as `None` in the outer factory,
@@ -693,11 +721,33 @@ or float64. Default scaling requires a positive head dimension.
 `probability_dtype` defaults to V.dtype, allowing BF16/FP16 dot backends but
 rounding probabilities. Explicit float32 avoids that rounding (and can force
 a vector rather than matrix-instruction family). `accuracy` and
-`implementation` are forwarded to visible math/dot operations. One streamed
-QK block is materialized with scale/bias fused into its epilogue, not a full
-Q-by-K matrix. This is a portable composition implementation; it does not
-promise parity with C++ Attention's prepared packing/workspace/strategy
-scheduler, indexed/sparse fast paths or every possible state-fusion schedule.
+`implementation` are forwarded to visible math/dot operations. Each streamed
+QK block is materialized in row-major scratch. SVE targets apply scale, bias
+and the mask while reducing each row maximum, then evaluate the online
+rescale across the query block. Other targets apply scale and bias in the
+same row traversal that computes the maximum and probabilities, and use an
+exact correction of one when the previous and safe maxima have zero difference. The
+denominator uses unrounded probabilities. The PV product reads the converted
+probability block and updates the running accumulator. Eligible native
+matrix recurrences write to the carried accumulator directly when their
+inputs are independent of that state and the initializer reads only the
+corresponding coordinates.
+For indexed BF16 attention with non-strict accuracy, an AMX or SME target
+can normalize a group of selected blocks together and evaluate it with one
+PV product when the group fits the private L2 scratch budget. Selected
+blocks occupy equal-width slots. A shortened block masks its unused score
+columns and zero-fills the corresponding value rows. SME copies each cached
+value panel using its source K pitch and uses the selected prefix to set
+the assembled pitch. The schedule keeps the input order, stops at the
+first negative index and counts repeated blocks independently. It sums
+unrounded probabilities for the normalization denominator and rounds the
+probabilities for PV. Larger groups, strict accuracy and SME blocks with
+unaligned packed K boundaries use online normalization.
+The compiler can fuse a reduction and its independent side store when they
+traverse the same domain. Lexical geometry can establish equal extents even
+when the reduction and store use different expressions for the same width.
+For a fully covered block, these proofs also specialize the matrix dimensions
+and remove clipped addressing from instruction loops with known coordinates.
 
 ### CPU software pipeline and architecture operands
 
@@ -790,10 +840,28 @@ case a reusable workspace plan reserves enough replicas for the call budget.
 A shared team for consecutive grids is sized for the largest phase. Grid
 metadata must be available at region entry. Read/write effects and overlapping
 storage determine phase barriers. Unknown effects end the shared-team region.
+An assertion inside a Grid must succeed before a subsequent Grid can begin.
 Executors that offer logical tasks without resident teams submit each grid
 synchronously. Root alias checks can select a disjoint memory body for
 multi-store grids, including tiled native epilogues that reuse broadcast
 values. The launch and worker count are the same for each body.
+
+A source kernel with an ordered sequence of grids and workspace bindings can
+run inside a prepared graph's resident team. Conditional stages can also
+share that team when every lane makes the same choice from metadata or a
+scalar input proved disjoint from the kernel's writes. Replay bounds worker
+capacity without evaluating the launch geometry of an unselected stage.
+It shares the same program bodies,
+worker workspace bindings and static or dynamic schedules as eager execution.
+The enclosing team supplies the lane IDs. All physical lanes reach required joins,
+including lanes that have no programs in a narrower grid. Each dynamic grid has
+its own cursor reset before the invocation.
+A prefix of whole-tensor `assert T.view_disjoint(...)` checks remains eligible
+for resident execution. The leader validates the current arguments once at
+that operator's position in replay, before its programs start.
+The phase advertises its maximum worker requirement from shape and constant
+limits. An ordinary scalar worker limit is applied at execution so rebinds can
+use any worker count within the advertised budget.
 
 ```python
 with vecops.cpu_thread_limit(8):  # direct CPU/NumPy calls; does not change Torch
@@ -891,13 +959,22 @@ not inserted between blocks.
 or writes a padded physical buffer and returns a packed logical tile. Formats
 are `dense`, `amx`, `sme`, or target-selected `auto`. The compiler selects the
 concrete storage ABI independently of the matrix computation implementation.
+`T.packed_size(logical_shape, dtype=..., side=..., format=...)` returns the
+physical element count in that same ABI, including padding. Use it to size
+an allocation before writing one or more packed blocks.
 `T.packed_view(buffer, logical_shape, side=..., format=..., streaming_bytes=...)`
 borrows external packed storage. Pass the producer's streaming vector length
 in bytes for SME storage retained outside the current compilation context.
 Producers and readers check that physical storage is dense and large enough.
+For an unused tile state initialized from private packed storage, lowering
+can omit decoding the bytes while retaining the original storage check.
 Direct panel reuse requires a
 proof that intervening writes preserve the captured bytes, including writes
 by other team members. Logical decoding can use the preserved read version.
+An aligned native slice can reuse the original panel stride. Runtime origins
+can use this path when the compiler proves spatial panel and reduction group
+alignment at the consuming instruction. The reduction length must cover
+complete native K groups.
 `T.pack` creates zero physical padding, matching public C++ MatmulPack output.
 Native DSL matrix recipes ignore external slots beyond logical K by masking
 or privately repairing the final instruction group; wrapping storage itself
@@ -942,6 +1019,9 @@ After native AMX owners are exposed, online B-packing uses private helper
 calls to bound compute-frame scratch lifetimes; independent packing kernels
 retain their inline register transforms. Hardware regions stay in their
 original caller, and private calls cannot cross an active hardware region.
+For a plain disjoint AMX B source whose captured contents still match the
+current view, packing projects each physical panel before applying the input
+conversion. Historical or computed tile values retain their logical producer.
 When coordinate and captured-read analysis establishes that an epilogue
 reads the current destination, native and buffered writeback can load the
 matching lanes immediately before writing them. A shifted or historical
@@ -1109,12 +1189,16 @@ reduction remains a later phase. Adjacent elementwise stores can share a vector
 traversal with runtime alias guards and a sequential fallback.
 
 `T.layernorm(x, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5,
-variance="centered", unroll=2)` normalizes one axis of a tile of any rank and
+variance="centered", unroll=2, fused_moments=False)` normalizes one axis of a tile of any rank and
 then applies scale and bias in the compute dtype. Rank-one affine parameters
 align to the normalized axis. Scalars and higher-rank affine parameters use
 NumPy-style broadcasting. The default compute dtype is float32, except that
 float64 inputs retain float64. `T.softmax` normalizes the final axis of rank-one
 and rank-two input using maximum-subtracted exponentials.
+`fused_moments=True` selects `T.reduce_sum_squares` for the moments variant.
+That reduction uses a fused multiply-add for each float32 or float64 lane,
+including when it shares a traversal with the sum. It supports the same axis,
+mask and unroll controls as `T.reduce_add`.
 
 A sole row-separable `T.store` consumer of last-axis rank-two normalization can fuse its
 row statistics and elementwise tail into one row loop, keeping mean/rstd
@@ -1445,6 +1529,10 @@ to prove store source and destination extents equal, or the source extent one.
 Captured scalar extents can simplify while historical tile and view descriptors
 retain their original expressions. Compatibility certificates remove a redundant
 broadcast check without rewriting those descriptors or reader identities.
+The scalar geometry interface also recognizes checked shape merges that can
+reuse one operand at every lexical occurrence. Both input expressions must
+be total in that scope. A merge of extents zero and one preserves zero, and
+unknown or incompatible shapes still execute the original check.
 Equality certificates additionally identify equivalent extents within exactly
 one store or elementwise group, so vector coordinates, load broadcasting and
 register-state consumers can reuse matching geometry. A source proved to have
@@ -1701,6 +1789,9 @@ mutable scalar/tile state and general SIMD computation are rejected;
 `T.sme.apply` admits the bounded pure selection/conversion subset described
 below. Region
 assertions are checked before entry and must be loop-invariant.
+Adjacent SME instruction regions can share an owner when the following
+region has no pending geometry checks, layout validation or memory snapshots.
+Each program keeps its own local vector values and starts with fresh ZA.
 `T.sme.load_hor/ver(tile, slice_index, rank_one_view)` and `store_hor/ver`
 transfer storage bits without conversion; the view and index must fit the
 actual streaming word and memory element stride must be one. Tile indices are
@@ -1721,6 +1812,10 @@ large matrices. `T.transpose_copy` retains its existing selection.
 An optional `compute_dtype` enables numeric boundary conversion via
 `T.sme.load(view, dtype=...)`, `read_hor/ver(tile, index, active, dtype=...)`,
 `write_hor/ver(tile, index, vector)` and `T.sme.store(vector, view)`.
+To store two full streaming vectors of the same dtype in order, use
+`T.sme.store((first, second), view)`. The contiguous destination must have
+exactly the combined element count. Narrowing can use a single memory word
+for the pair.
 Region-local vectors carry dtype/active extent independently of memory views;
 their shape and every ZA slice index are checked before ownership. Conversions
 fuse into the memory load/store; there are no temporary tensor allocations.
@@ -1860,7 +1955,16 @@ result = vecops.precompile(
   use_real_tensors=False,
 )
 print(result.collected, result.elapsed_seconds)
+result.verify_artifacts()
+with vecops.cached_artifact_execution():
+  output = model(inputs)
 ```
+
+Verification reports missing artifacts for observed kernel calls with their phase,
+operator and tensor layout. The execution scope also denies native builds for
+eager calls that discovery did not observe. Preparation verifies the stated
+workload and guards. Additional shapes need their own preparation.
+Ordinary calls outside the scope retain the configured compiler policy.
 
 The default trace runs inside `FakeTensorMode` and temporarily forces nested
 `torch.compile` callables to eager mode. Model parameters, inputs, and tensors
@@ -1881,13 +1985,23 @@ adopted by every requesting provider/cache namespace. `PrecompileResult.prepared
 counts prepared requests, not unique compiler targets.
 
 All unique misses sharing a toolchain enter one generated CMake project. Each
-specialization remains a separate target/subdirectory, but one Ninja or Make
-jobserver schedules every translation unit. No Python compilation thread pool
-is used. `parallelism` is the job limit passed to that shared build graph; the
-default honors the process CPU affinity and is capped conservatively. Distinct
-`Compiler` objects with identical SDK, toolchain, work-root, target, and
-compile/link policy share a batch; incompatible configurations are submitted
-as separate build graphs.
+specialization remains a separate target/subdirectory, and Ninja or Make
+schedules its translation units. A concurrent `BuildSession` starts ready
+native batches during lowering when their compile options already require
+separate projects. Lowering workers and native commands share the session's
+CPU budget, and preparation joins both before it returns. Independently
+validated artifacts from a successful project can be reused after another
+project fails. `parallelism` limits build jobs, with a conservative default
+based on CPU affinity. Distinct `Compiler` objects with identical SDK,
+toolchain, work-root, target, and compile/link policy share a batch.
+
+Distributed preparation assigns shared-cache requests across hosts after
+participants verify fresh witnesses in their artifact and lowering directories.
+Each witness is flushed and closed before peers read it so this check also
+works with close-to-open consistency on network filesystems.
+Node-local caches keep host-local ownership even when nodes use the same
+path spelling. Compile requests still require matching source, toolchain,
+specialization, and execution contracts.
 
 Set `use_real_tensors=True` when fake execution is unsupported. Ordinary Torch
 operations then consume the supplied values, but vecops outputs remain
@@ -2094,11 +2208,13 @@ Layer metadata reuse in an active FakeTensor recording binds the tensors used
 by the layer and checks their geometry and storage aliases. Historical
 predecessors referenced only through the alias chain are recorded as metadata
 on the storage bound by a live operand. Their original Tensor objects can expire
-before the layer boundary is recorded. Declared read-only layer state can
-select a different row of packed storage with matching geometry. All bound
-views of that storage must agree on the displacement. Views created by the
-layer must use relative operators such as reshape. The layer contract must
-account for any Python decisions that depend on the physical offset.
+before the layer boundary is recorded. Declared read-only layer state and
+explicit scan input rows can move within packed storage with matching
+geometry. All bound views of that storage must agree on the displacement,
+and the layer may only read relocated storage. Views created by the layer
+must use relative operators such as `select` with an integer index or
+`reshape`. The layer contract must account for Python decisions that depend
+on the physical offset.
 
 The eager adapter runs the body in Python and records loop boundaries in an
 active semantic capture. Use `compile_structured_loop` to stage the body once
@@ -2279,6 +2395,11 @@ it cannot repeat graph rewrites or silently add a second tensor/workspace arena.
 A plan binds once; prepare another plan for another executable. Ordinary
 `capture.compile_torch(...)` runs the same preparation/binding sequence.
 
+Physical alias validation batches external address ranges against their live
+mapping observation. Communication dependencies are indexed by logical
+storage and verified backing ranges. Missing proof remains a conservative
+conflict when either operand can write.
+
 Graph-owned factory and supported pointwise outputs use the common resource
 program. Small tensors share page slabs with aligned byte offsets. Absolute
 storage offsets on relocated graph buffers are rejected; a relative
@@ -2305,8 +2426,10 @@ fixed point is retained with `finalize_communication_contract()` before final
 compilation. `GraphMemoryCompiler.prepare_model` coordinates this ordering with
 `configure_resources`, `probe_resources`, `finalize_resources` and
 `preparation_consensus` callbacks. A no-growth probe closes the transport
-contract while successful graph grants stay held. Only an allocating finalizer
-requires withdrawal at a barrier and a new plan. A finalizer without a probe
+contract while successful graph grants stay held. A growing finalizer requires
+withdrawal at a barrier and admission against a fresh budget. The compiler can
+reuse the previous offsets when the linked model is unchanged and the native
+estimate confirms feasibility under that budget. A finalizer without a probe
 must be treated as potentially allocating. Fatal failure refunds the local grant;
 see `docs/WorkspacePlanning.md` for the complete sequence.
 
@@ -2316,6 +2439,13 @@ mapping declares the cold preparation cohort in addition to keeping native
 operator owners alive. A prepared model verifies the sequence of graphs
 declared world-wide with its existing model cohort. Per-graph votes use the
 declared group. Ranks may have different local-only graphs.
+
+Resident publications within the declared cohort agree their ordered readiness
+decisions as a batch. Providers outside that cohort retain their own rendezvous.
+Physical operand proofs are checked locally before the cohort votes on executable
+binding. An unsuccessful vote prevents the executable from being returned.
+Discovery records the byte-transfer artifact as a build dependency for captured
+publication plans, so a model can prepare it with its other source kernels.
 Cold votes identify the binding phase within the communicator's ordered
 generations. All participants reject when a local lease/effect validation or
 final executable binding fails. The compiler checks concrete alias ranges
@@ -2535,9 +2665,10 @@ reservations from the remaining physical headroom. An arena exposes its
 authorized pools in fallback order through `allowed_pools`; a request can
 prefer one of them and restrict its candidates. `[arena].allow_domain_fallback`
 defaults to true. `Pool.allocation_pools()` exposes the effective candidate
-order, and a request may disable fallback. `Pool.empty(..., allow_split=True)`
-reuses eligible cached ranges and admits additional pages under that same
-policy. It assembles one contiguous virtual range.
+order, and a request may disable fallback. An existing eligible range takes
+precedence over growing backing in any candidate pool.
+`Pool.empty(..., allow_split=True)` can also assemble cached ranges into one
+contiguous virtual range before admitting additional pages.
 `Runtime.pool_for()` resolves the arena for a preferred pool.
 
 `vecops.memory.torch.install_cpu_allocator(runtime, preferred_pool=...)` installs
@@ -2886,6 +3017,14 @@ mutate their arguments. `T.uniform_closed_open(bits, dtype=...)`,
 and `T.box_muller(radial_bits, angular_bits, dtype=...)` keep the input lane
 count while producing the requested floating element type, which defaults to
 FP32. The Gaussian transforms accept `accuracy="strict" | "fast" | "estimate"`.
+
+`T.random.uniform_pair(block, stream, key0, key1, dtype=T.float32)` produces
+the two uniforms from one Threefry2x64 block. `T.random.uniform_at(index,
+stream, key0, key1, dtype=T.float32)` uses `index // 2` as the block and
+selects its output by `index % 2`. Both accept `open_interval=True` for
+strictly interior samples. Encode the logical invocation in the key words
+and the logical position in the counter words. Use global coordinates so a
+change in worker count, vector width or sharding leaves the stream intact.
 
 `T.aes.enc_round`, `enc_last`, `dec_round`, `dec_last`, `mix_columns` and
 `inv_mix_columns` operate on independent 16-byte groups along the last axis
@@ -3250,12 +3389,16 @@ graphs use the existing path.
 Private disjoint storage skips runtime alias checks; unknown overlap retains
 sequential stores. An empty output prefix skips all input computation. Checked
 rank-one reshapes retain element counts, rounding and historical captures.
-Pure integer metadata min/max and vector-tail clamps evaluate each operand once through an inline
-value helper; floating-point min/max semantics are unchanged. On ARM, signed scalar
+Integer metadata min/max and vector-tail clamps evaluate each operand once through an inline
+value helper. On ARM, scalar floating-point min/max also use this form, retaining the ordered
+comparison and first-operand tie rule of the standard function. Scratch pointer getters are
+always inline so a SIMD loop can retain live vectors across accesses. The Grid task body
+keeps its own call boundary. On ARM, signed scalar
 floor division, remainder and ceil division by a positive constant use small
 nonthrowing specializations. They evaluate the numerator once and preserve
 negative-numerator semantics, including `INT64_MIN`; unknown or nonpositive
-divisors retain the checked general helpers. ARM known-rank shape checks pass
+divisors retain the checked general helpers, with cold error branches outside
+the inline SVE path. ARM known-rank shape checks pass
 dimensions by value and preserve ordered negative-size/product-overflow checks,
 including checks after a zero axis. This avoids outlined initializer-list
 iteration in large generated kernels. x86 keeps its measured original emission:
@@ -3263,8 +3406,10 @@ applying both rewrites to large GCC AMX functions regressed small fused dots.
 These choices follow the actual codegen architecture, not a cost-profile
 override. Divisors derived from SVL or other SSA aliases retain their runtime
 form: broader specialization regressed the measured smallest packed dot.
-Recipe views, packing selection, loop/branch interval analysis, runtime shape,
-stride, capacity and alias contracts retain their original behavior.
+Store and matrix preflight planning share the bounded writable-span proof.
+They emit runtime layout checks when the lexical extent, stride, or totality
+facts cannot establish the contract. Shape, capacity and alias checks retain
+their own proof and validation boundaries.
 Same-dtype SME
 loads use public masked `load`, whose inactive lanes are zero, and known unit
 strides use contiguous addressing. Converting, unknown-stride and fringe
@@ -3325,7 +3470,10 @@ earlier in this guide are superseded by this section.
 
 `broadcast_to` also accepts scalar expressions, filling the requested logical
 shape with the scalar's dtype. This covers scalar initial accumulators without
-inventing a synthetic rank-one tensor. Vector hints/prefix geometry are
+inventing a synthetic rank-one tensor. Given a tensor view, it creates a
+read-only view over the same storage. Added axes and expanded singleton axes
+have zero stride. Loads observe the backing storage at the time of the read.
+Vector hints/prefix geometry are
 retained when a staged value helper binds its caller's captured DAG.
 Transposing a captured value preserves that exact read across later writes,
 including transposes expanded inside a `T.func` or staged matrix recipe.
@@ -3430,6 +3578,16 @@ metadata calls and their vector spills in large packing/matmul owners. The
 emitter selects this policy from emitted hardware regions; ordinary SIMD
 recipes and SME kernels retain their existing normalization. Empty, negative,
 full-width and oversized counts preserve the same saturation semantics.
+Within a serial worker loop, the compiler may retain AMX tile ownership and
+reuse an identical configuration when it proves every tile read is preceded
+by initialization in the current region. It still runs the region's memory
+preflight before issuing instructions. For SME ZA loads and stores, the same
+lexical geometry can prove that a clipped slice is a complete streaming
+word, allowing an all-lanes predicate while preserving masked tails.
+An SME data-movement region that produces private scratch may share its
+consumer's owner across independent ordinary stores. Its preflight still
+runs before the intervening work. Shared physical scratch slots, escaping
+control, and visible side effects stop this scheduling.
 
 `T.sve.iota`, `join_k_groups`, `broadcast_segment`, `row_pair`, and `mmla` expose pure
 ordinary-SVE register operations. They require complete scalable `pow=0`
@@ -3651,12 +3809,11 @@ directory; independent or different capacity authorities are rejected.
 snapshots, required relay replicas and PageExchange storage all allocate real
 roots through that runtime. Their imported aliases create no second charge.
 
-`VECOPS_COMM_POOL` optionally selects an opaque allocatable pool ID. Otherwise
-public host-agent access costs choose among pools with shared page mapping
-capabilities; incomplete costs retain deterministic resource order. Runtime
-backend bindings determine physical placement and the page quantum. A separate
-portable communication policy (`VECOPS_COMM_CONFIG`) controls thresholds and
-search; it contains no machine hierarchy or memory-kind definitions.
+Set `Options(payload_placement=vecops.memory.require(pool))` to restrict
+payload placement for a process group. The default uses host-agent access
+costs and requires compatible shared page mapping. The runtime verifies backing
+and page geometry before using an alternative. The portable communication
+policy (`VECOPS_COMM_CONFIG`) still controls thresholds and search.
 
 By default the communicator tries Linux SDMA when the bound hardware model
 declares an executable SDMA engine. The SDK must be present at build and
@@ -3702,6 +3859,14 @@ when the consumer accepts their lifetime. Cross-host edges lower to
 nonblocking MPI point-to-point. Each rank uses the same owner for both MPI
 and SDMA. `backend().route_receipt(handle)` describes a prepared route's rank
 edges, estimated cost, and selected receiver depth without running communication.
+
+The distributed eager bridge can retain one idle bundle of private dense
+scratch per process group for packed inputs and strided outputs. Each
+overlapping request owns its scratch until local and MPI transfers finish and
+the output has been unpacked. Packing reads the current input on each request.
+The bridge reuses slots with the same shape, dtype, and current CPU allocator.
+The idle bundle retains only the slots used by the invocation that returned it
+and is released when the process group closes.
 
 The optional adapter links `libvecops_memory.a`. By default it first checks the
 selected SDK's `lib`, then `_sdk/lib` beside the active `vecops._C` extension.
@@ -3820,26 +3985,21 @@ reference estimates. `runtime.performance()` returns a detached dictionary with
 concrete target bindings, profiles and resolved route cases; editing it cannot
 change the runtime. A measured curve does not promote a mixed estimate involving
 reference physical resources to calibrated quality.
-`tuning.tune_all_gather` measures actual materialization. Borrowed consumers
-require **their own** profile: `tuning.tune_consumer` runs the real native
-consumer, activates its described workspace through a memory Program and
-checks every route against flat numeric results. It accepts an actual output
-placement (pool-to-byte weights); otherwise it requires complete observed pages.
-It restores initial output contents before each timed block, including consumers
-that update existing values. Profiles include exact operator/DSO hash, integer
-specializations, source/output layouts, observed output placement and all-rank
-runtime context. Ordinary copy calibration never selects a borrowed-consumer
-route. Without a matching consumer profile or an explicit hint, fused compute
-and memory overlap remain an auditable missing fact and that consumer stays flat.
+`tuning.tune_all_gather` measures AllGather materialization. A scoped AllGather
+consumer uses the common transfer planner. It can read a stable snapshot
+directly when its backing and execution domain are known. An eligible
+cross-socket view additionally requires a single remote reader and comparable
+costs for the declared read count and a local copy. The planner materializes
+other inputs before invoking the consumer.
 
-Both tuners use the first candidate as baseline, rotate candidate order and
-retain all max-rank round timings. The consumer tuner requires a flat baseline. The initial median-time winner is fixed before confirmation.
+The AllGather tuner uses the first candidate as baseline, rotates candidate order
+and retains all max-rank round timings. The initial median-time winner is fixed
+before confirmation.
 With at least five rounds, unanimous paired gains above `minimum_gain` may select
 it only when both median(paired gain)-2*MAD and the all-sample mean-time gain
 also exceed that minimum. This margin is a heuristic, not a confidence interval.
 An otherwise plausible uncertain winner receives at most one additional batch
-of five baseline/winner rounds, alternating order and preserving per-block
-consumer numeric checks and output restoration. All five new rounds must beat
+of five baseline/winner rounds, alternating order. All five new rounds must beat
 the minimum; at least 90% of all paired rounds must win, and combined robust and
 mean-time margins must pass. No other candidate is retried or substituted after
 confirmation; inconclusive cases retain the baseline. Three-round tuning therefore
@@ -3853,7 +4013,6 @@ JSON evidence atomically and installs the same table on all ranks. Profiles
 use schema 2 and match stable CPU/architecture identity (including available
 microcode and firmware facts), kernel, frequency policy, ordered rank CPU grants,
 worker counts/binding configuration, resource graph, policy and transport binary.
-The consumer key separately retains the exact executed DSO and tensor contract.
 Job-local capacity lock identity and boot UUID are excluded only from this
 performance projection. The complete `backend.tuning_context`, live same-host
 and shared-capacity checks, and captured group/alias authority remain unchanged;
@@ -3874,13 +4033,7 @@ An upper compiler can call `tuning.consumer_requests(captures)` after native
 compilation and before executable binding. It returns deduplicated opaque
 operator/specification and source/output geometry requests in observed order,
 with their existing control groups. The query creates no plans, payloads,
-workspaces or mappings. `tuning.consumer_calibration_options(group)` supplies
-detached policy facts and candidates from the generated resource cuts. The
-consumer owner must explicitly provide valid bounded synthetic inputs;
-arbitrary opaque consumers are never automatically executed by this query.
-`tune_consumer` collectively admits its workspace before starting measurement
-and records every rank's offset-only workspace recipe alongside its results,
-so output placement evidence does not hide a different workspace memory tier.
+workspaces or mappings. It does not execute the opaque consumers.
 
 `configs/communication/default.toml` is the portable default. For example:
 
@@ -3985,7 +4138,10 @@ For a cold, immutable broadcast inside a vecops process group, use
 contiguous CPU values. Recipients pass `None`. Allocation-domain members share
 one physically backed slab, with even stripes across their authorized preferred
 pools. Each returned tensor keeps its own storage extent and a read-only mapping
-of the common slab. A prepared producer can instead write directly into a
+of the common slab. Packing source tensors and materializing replica slabs or
+private outputs use the runtime-compiled byte transfer grid. Tensor sizes and
+strides are supplied at execution, so the same artifact is reused across layouts.
+A prepared producer can instead write directly into a
 shareable runtime allocation and call `publish_readonly_allocation`; peers can
 omit shape and dtype. That operation opens source pages without copying payload.
 It requires every reader to have a grant for the source pools.
@@ -4044,6 +4200,17 @@ owner. Lowering places explicit tensor packing, copying and reduction on compute
 lanes and emits point-to-point byte transfers for cross-host communication.
 MPI may perform internal CPU work while submitting or progressing those
 transfers. This is a transport cost and does not change request admission.
+
+An MPI relay can write to a planned domain ingress when its backing pool
+and the local reader domain are known. The route records its writer, backing
+owner, pool and byte extent separately from the caller's output. The shared
+allocation is charged to that pool. Eager and Graph bind the same route, and
+the submit action acquires the destination lease before posting MPI. If the
+previous generation still owns the slot, MPI receives into the packed output
+and the compute team publishes the bytes through a Vec copy. After a direct
+shared receive, its publication becomes visible to peers and a Vec copy
+materializes the local output. Transfer receipts record these dependencies
+and the conditions under which each grid is needed.
 
 A borrowed consumer joins this team only when it exposes a compatible recorded
 prepared kernel. Its internal grids execute on the existing lanes, with an
@@ -4191,7 +4358,11 @@ For C++-only use, configure `VECOPS_BUILD_COMMUNICATION=ON` and consume
 `find_package(Vecops REQUIRED COMPONENTS comm)` / `vecops::comm`. Pass a cold
 bootstrap exchange callback and optionally an existing `VecopsThreadPoolV1` to
 `Communicator::create`. Its `Options` must also hold a strong `memory_runtime`
-and an opaque `payload_pool`; same-host ranks share the capacity authority.
+and an opaque `payload_pool`. Same-host ranks share the capacity authority.
+Host-local transfer setup can admit backing in ordered
+`local_transfer_fallback_pools` when the preferred pool reaches capacity.
+Peers import from the pool named by the actual backing. The Torch backend
+derives these candidates from shared accessibility and mapping capabilities.
 Prepare `Specification` instances and execute their pointer arrays, then call
 collective `close()` after all readers stop to release shared roots. PyTorch is
 not required for this C++ interface.
@@ -4248,7 +4419,7 @@ probe to the same communication copy dispatcher/ISA objects as the backend.
 The default mode uses private destination slices explicitly allocated on each
 peer's HBM, with no communicator or shared mapping. `--shared-buffer` instead
 requires an isolated `instrument_protocol.py --snapshot-addresses` build and
-an explicit local-HBM `VECOPS_COMM_POOL` and `--pool-map`
+an explicit local-HBM payload placement and `--pool-map`
 JSON mapping from OS NUMA numbers to runtime pool IDs: it borrows the exact prepared
 AllToAll source/destination addresses and runs the same payload without the
 transport protocol. Additional blocks precede each copy with an untimed full
@@ -4358,7 +4529,9 @@ before any graph operation. Dynamic input addresses are rebound on each call;
 this is not an unchecked pointer-only entry or an invariant-content promise.
 
 For a diagnostic replay, pass `profile_native_island=<index>` to select a
-zero-based resident island in execution order. Its kernel count is available
+zero-based resident island in execution order. `replay.native_island_operators()`
+lists the ordered operator names at those same indices so a profiler can select
+an island before running it. Its kernel count is available
 in `allocator_policy['resident_island_sizes'][index]`. This list contains merged
 resident islands of at least two kernels. The existing `native_island_sizes`
 statistic also includes singleton native plans. The call returns the usual
@@ -4579,7 +4752,8 @@ Graph templates persist address-free IR, schemas and symbolic model/input
 bindings. Restoring them reacquires current owners, then runs ordinary guards.
 Compact graph rows can be materialized as a batch by the Python extension.
 The resulting graph uses the same record types and structural validation as
-the portable loader. Legacy templates remain readable.
+the portable loader. The persistent cache requires the current checksummed
+envelope and treats older formats as misses.
 The extension also decodes the compact instruction operand table in batches.
 The decoder restores logical tensor references and constants. Operator schema,
 current registration ownership, aliases and transport resources are checked
@@ -4767,7 +4941,10 @@ contain post-lowering output slot geometry and exclude output payloads.
 Identical complete compiler policies share one frozen snapshot only within a
 single declaration restoration. A build session also shares normalized header
 search paths for equivalent include policies and resolves them again at each
-checkpoint to detect a changed search path. Native owner verification checks each
+checkpoint to detect a changed search path. Overlapping search paths share each
+candidate's existence and resolved target within one checkpoint. File content
+validation and earlier-header shadowing checks still run at each checkpoint.
+Native owner verification checks each
 distinct schema once per verification call. Pointwise tapes can carry address-free
 lowering recipes, guarded by tape/schema/logical geometry, implementation and
 registry identity, execution threads, vector state and borrowing/donation

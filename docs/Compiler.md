@@ -249,6 +249,16 @@ provenance to select one native or vector implementation. That recipe handles
 its own tails. A shape-specialized factory can compile another artifact for
 different ABI metadata.
 
+Lexical geometry reuses facts from earlier statements in each block. A
+dominating assertion or control edge may refine those facts at later sites.
+Native matrix recipes can borrow a packed window at a dynamic origin when
+these facts establish aligned spatial panels and complete reduction groups.
+The window retains the pitch of the original packed operand.
+The compiler can use them to bound a row-major temporary for the final value
+of a pointwise matrix epilogue with a column-contiguous destination. The
+ordinary transpose lowering copies that value in the destination dtype, and
+the existing workspace planner accounts for the temporary.
+
 On ARM, the emitter outlines large resident worker callbacks so serial and
 pool dispatch can call the same body. Nested architectural owners and hot
 loop bodies retain their existing inline and ABI rules.
@@ -259,6 +269,21 @@ root alias facts to decide whether a resident team needs a phase barrier.
 Inside each program, the same facts can eliminate redundant historical-read
 snapshots. The compiler can select a bounded disjoint memory body once per
 worker while retaining the same worker count and program dispatch.
+An entry assertion covering two whole ABI tensors supplies the corresponding
+physical proof to both grid planning and memory lowering. The proof recognizes
+strides derived from a fully static contiguous shape and repeated named ABI
+extents shared by shape and stride fields.
+
+A resident grid sequence may have a prefix of invocation-metadata and
+whole-tensor disjointness checks. The prepared entry runs those checks on the
+leader after the preceding operator has joined and before any program starts.
+The eager entry runs the same checks once before dispatch. Metadata values are
+local to each lane. A deferred tile capture needs a physical disjointness proof
+against external writes so that its eager path cannot require a shared snapshot.
+Conditional regions also borrow the team when their predicates use entry
+metadata or scalar loads proved disjoint from every external write. Lanes
+evaluate the predicate at its original point. Worker capacity bounds both
+arms without evaluating inactive launch geometry.
 
 The generated CPU grid selects the smaller of the logical program count and
 the effective execution budget. A resident region uses the largest phase's
@@ -312,7 +337,10 @@ The CPU planner can select streaming B loads per AMX dot for a sufficiently
 large current native BF16 B panel, as defined by the processor profile. An
 explicit schedule retains precedence. SME FP32 dots with a complete narrow
 axis can pair tiles along the other axis and handle its partial tiles with
-the existing predicated leaves.
+the existing predicated leaves. A dot with a native packed operand and FP32
+accumulators keeps complete 2 × 2 groups in the interior even when either
+output axis ends in a partial group. One SME accumulation region computes
+the interior and fringes.
 
 Guarded scalar fills through addresses loaded in the loop retain their
 original order. Automatic unrolling keeps one copy of this guarded loop
@@ -336,7 +364,9 @@ For FP32 dot operands whose source is proven contiguous along K, the SME
 matrix packer transposes complete spatial and reduction blocks directly
 from the source view. Separate predicated loops handle the spatial and K
 remainders. The private packed layout keeps its whole-chunk pitch, and
-the consumer reads only the logical K groups.
+the consumer reads only the logical K groups. K-contiguous grouped operands
+also pack directly from the source when their last spatial panel is partial.
+Public and private packing share this fringe traversal.
 
 For a single FP32 output word with a borrowed native B panel, bounded
 logical K and a proven disjoint output, the SME planner can place A's
@@ -526,7 +556,10 @@ write a one-element `nint_t` count buffer, and use
 `indirect_grid<P>(name, maximum, count, bindings, body)`. The recorded maximum
 fixes storage and worker capacity; the current count determines executable
 programs on each replay. A count outside `[0, maximum]` cancels execution.
-This does not permit data-dependent allocation or preparation inside a grid.
+When the plan contains only this grid, its count is available at entry and
+synchronous execution dispatches only the workers with nonempty shards.
+Several stages running in one resident team use the recorded worker capacity.
+All workspace allocation and preparation occur before grid execution.
 
 `kernel_bind` accepts symbolic tensors, runtime scalars, prepared state and
 plain owned metadata. Plain metadata is copied into a `KernelConstant`;
@@ -643,6 +676,14 @@ Multiple translation units from one DSL lowering share the kernel's
 specialization. Process-local compiler callbacks use the same lowering
 interface in the parent process.
 
+Built-in lowering publishes a versioned manifest of ordered logical translation
+unit names and their content hashes. The compiler maps those input file paths
+to logical names in path macros and debug locations. Resolved external
+dependencies and toolchain/ABI inputs remain part of the artifact identity.
+Copy the generated source store and artifact store together to move a prepared
+cache. Discovery resolves the source manifest in the current job's cache root.
+Handwritten source files and custom lowering retain their path-sensitive identity.
+
 The build session reports `lowering-cache-lookup`, `dsl-lowering`,
 `dsl-lowering-kernel`, and `native` separately. The lowering frontier includes
 dispatch, subprocess startup when needed, and source publication. Per-kernel
@@ -742,7 +783,9 @@ immutable environment, including their versions and code-generation choices.
 Python DSL lowering snapshots the generated-kernel target before expanding
 matrix recipes. The CMake probe uses the SDK architecture policy, the selected
 C/C++ compiler, the effective flags and the captured vector lengths. It reads
-the same feature macros used by native kernel headers.
+the same feature macros used by native kernel headers. Each probe command
+has a 30-minute limit. If interrupted, it stops its command group before the
+temporary configure directory is removed.
 
 The capability receipt is keyed by build-input identity and stored under
 `cache_dir/target-capabilities`. Cache-only execution reads the receipt
