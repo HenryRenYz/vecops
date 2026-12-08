@@ -11,7 +11,10 @@ Configure vecops with `-DVECOPS_BUILD_BENCHMARKS=ON`, then build
 The first benchmark runs a prepared Native resident team, or a Torch
 resident provider supplied as a fourth argument. It reports both steady
 state throughput and per-round latency after an alignment barrier, using
-the maximum observed time among team members.
+the maximum observed time among team members. Per-round rows also report
+the spread of arrival times and the interval from the last arrival to the
+last departure. This separates arrival imbalance from the time still needed
+to release the team.
 
 ```sh
 cmake --build "$build" --target VecopsResidentBarrierBench VecopsPackedAllToAllBench
@@ -67,9 +70,9 @@ Report separately the latencies from the first and last rank entry to the
 last exit. This replay measures the communication graph with no model kernels.
 Use `--tcp` to use TCPStore and `--profile-prepare` to sample graph preparation.
 
-`--case grid-planned` wraps the same Grid payload in a native producer and
+`--case shared-gather-planned` wraps the shard payload in a native producer and
 consumer and exercises automatic PageExchange lowering. With
-`--case grid-planned-fence`, a rank barrier follows the final reader.
+`--case shared-gather-planned-fence`, a rank barrier follows the final reader.
 These cases select the source-owned route explicitly for comparison,
 verify zero transport copies, and record the lowering decision. They do
 not produce a route calibration database. Use `--profile-shared-rounds 24`
@@ -79,38 +82,11 @@ native team on the same CPU set.
 
 ## Protocol paths
 
-### AF3 transport catalog
+### Communication workloads
 
-`Af3TransportReplay.py` reads the frozen
-`vecops-parallel-test/communication/workloads/af3.json` catalog. Its VecOps
-operations reuse the specified dtype, per-peer size, joined shape and Grid
-output strides. Use `--graph` for AllGather and AllToAll replay.
-For cases with a `gather_dim`, the planner receives the final views along the
-logical axis. Set `--frontend af3` to exercise AF3 graph integration.
-The default native frontend runs the same backend directly.
-Configure each run's private capacity directory and record the exact
-package, workload manifest and affinity. `--compute` and `--comm-workers`
-must match the allocation. Use `--comm-cpu` to preserve a launcher-selected
-communication core and `--thread-pool` to select the compute team provider.
-Multi-node launchers supply `--rank-hosts` with one short hostname per world
-rank so the point-to-point test selects a peer on a different node.
-The MPI startup also requires `VECOPS_COMM_RANK_HOSTS` with one verified
-Linux boot ID per world rank. Set a unique `VECOPS_COMM_JOB_ID` when the
-launcher does not export its own PMI or PMIx namespace.
-
-Use `--graph-p2p` on one node to exercise graph-bound SHM edges for catalog
-cases marked `graph`. It writes an add producer directly into the shared slot
-and exports the received payload into an output tensor, matching the layout
-of the AF3 migration export. The ordinary run measures the prepared eager
-edge. Graph-edge counters are recorded by `--copy-counters`.
-
-The replay records issue, overlap, wait, local materialization, full wall
-time and the whole rank's CPU time. Graph replay records the complete graph
-call in the issue field. `--graph-matmul N` adds an independent FP32 matmul
-between the graph's communication launch and wait. It measures a synthetic
-compute window. `--copy-counters` records SHM and SDMA copy counts around the
-measured rounds. A single rank runs local operations and has no point-to-point
-edge.
+[commbench](commbench/README.md) runs the TOML workload and topology matrix
+with eager and Graph execution, independent reference results, and optional
+phase timing. Use the LX2 launcher there for explicit Donau nodes.
 
 ### Individual SHM protocols
 

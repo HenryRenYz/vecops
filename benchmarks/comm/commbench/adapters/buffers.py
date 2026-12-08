@@ -5,7 +5,8 @@
 from dataclasses import dataclass
 from math import prod
 
-from ..reference import expected_values, input_shards, output_shards
+from ..reference import expected_values, input_shards, output_shards, pattern_offset_term
+from . import ROUND_TRIP_OUTPUTS
 
 
 TORCH_DTYPES = dict(u8="uint8", i32="int32", i64="int64", fp32="float32", fp16="float16", bf16="bfloat16")
@@ -18,8 +19,30 @@ class TensorBundle:
     joined: object = None
     guards: tuple = ()
 
+    def describe(self):
+        def describe_tensor(tensor):
+            return dict(shape=list(tensor.shape), strides=list(tensor.stride()),
+                        offset=tensor.storage_offset(), contiguous=tensor.is_contiguous())
 
-def _joined(allocate, shapes, dtype, axis):
+        return dict(joined=describe_tensor(self.joined) if self.joined is not None else None,
+                    parts=[describe_tensor(tensor) for tensor in self.parts])
+
+
+def external_endpoint_bundles(slots, *, pipeline_output=None):
+    """Expose the actual endpoint views without revealing adapter scratch."""
+    for slot, buffers in enumerate(slots):
+        yield slot, "input", buffers.source
+        if pipeline_output is None:
+            yield slot, "output", buffers.target
+        else:
+            yield slot, "intermediate_output", buffers.target
+            yield slot, "output", pipeline_output
+
+
+def _joined(allocate, shapes, dtype, axis, continuity, view):
+    if len(shapes) == 1:
+        whole, guards = _individual(allocate, shapes[0], dtype, continuity, view)
+        return TensorBundle((whole,), whole, guards)
     if len({len(shape) for shape in shapes}) == 1 and all(
         shape[:axis] + shape[axis + 1:] == shapes[0][:axis] + shapes[0][axis + 1:]
         for shape in shapes
@@ -27,42 +50,47 @@ def _joined(allocate, shapes, dtype, axis):
         lengths = [shape[axis] for shape in shapes]
         shape = list(shapes[0])
         shape[axis] = sum(lengths)
-        whole = allocate(shape, dtype=dtype)
-        return TensorBundle(tuple(whole.split(lengths, dim=axis)), whole)
+        whole, guards = _individual(allocate, tuple(shape), dtype, continuity, view)
+        return TensorBundle(tuple(whole.split(lengths, dim=axis)), whole, guards)
     raise ValueError("logical shards cannot be concatenated along the selected axis")
 
 
-def _individual(allocate, shape, dtype, layout):
-    if layout == "offset":
-        backing = allocate(prod(shape) + 2, dtype=dtype)
-        return backing[1:-1].view(shape), (backing[:1], backing[-1:])
-    if layout == "strided":
-        if not shape:
-            raise ValueError("strided shards require at least one axis")
-        backing = allocate((*shape[:-1], shape[-1] * 2), dtype=dtype)
-        return backing[..., ::2], (backing[..., 1::2],)
-    if layout == "transposed":
+def _individual(allocate, shape, dtype, continuity, view):
+    if view == "transposed":
         if len(shape) < 2:
             raise ValueError("transposed shards require at least two axes")
         backing = allocate((*shape[:-2], shape[-1], shape[-2]), dtype=dtype)
-        return backing.transpose(-1, -2), ()
-    return allocate(shape, dtype=dtype), ()
+        tensor, guards = backing.transpose(-1, -2), ()
+    else:
+        physical_shape = (*shape[:-1], shape[-1] * 2) if continuity == "strided" and shape else shape
+        if view == "offset":
+            backing = allocate(prod(physical_shape) + 2, dtype=dtype)
+            tensor = backing[1:-1].view(physical_shape)
+            guards = (backing[:1], backing[-1:])
+        else:
+            tensor, guards = allocate(physical_shape, dtype=dtype), ()
+        if continuity == "strided" and shape:
+            guards += (tensor[..., 1::2],)
+            tensor = tensor[..., ::2]
+    if tensor.numel() > 1 and tensor.is_contiguous() != (continuity == "contiguous"):
+        raise ValueError(f"requested {continuity} tensor view is ineffective for shape {shape}")
+    return tensor, guards
 
 
-def _bundle(allocate, specs, dtype, layout, *, join_axis=0, join=True):
+def _bundle(allocate, specs, dtype, layout, continuity, view, *, join_axis=0, join=True):
     if not specs:
         return TensorBundle(())
-    if join and layout in ("contiguous", "ragged"):
-        return _joined(allocate, [spec.shape for spec in specs], dtype, join_axis)
-    pairs = [_individual(allocate, spec.shape, dtype, layout) for spec in specs]
+    if join and layout != "list":
+        return _joined(allocate, [spec.shape for spec in specs], dtype, join_axis, continuity, view)
+    pairs = [_individual(allocate, spec.shape, dtype, continuity, view) for spec in specs]
     parts = tuple(part for part, _ in pairs)
     return TensorBundle(parts, parts[0] if len(parts) == 1 and layout != "list" else None,
                         tuple(guard for _, guards in pairs for guard in guards))
 
 
-def _blocks(view, offset=0):
+def _blocks(view, offset=0, *, flatten=True):
     """Bound reference scratch independently of the operand size or strides."""
-    if view.is_contiguous():
+    if flatten and view.is_contiguous():
         flat = view.view(-1)
         for start in range(0, flat.numel(), _CHECK_ELEMENTS):
             yield flat[start:start + _CHECK_ELEMENTS], offset + start
@@ -70,8 +98,13 @@ def _blocks(view, offset=0):
         yield view, offset
     else:
         row_elements = prod(view.shape[1:])
-        for index, row in enumerate(view.unbind(0)):
-            yield from _blocks(row, offset + index * row_elements)
+        rows_per_block = _CHECK_ELEMENTS // row_elements
+        if rows_per_block:
+            for start in range(0, view.shape[0], rows_per_block):
+                yield view[start:start + rows_per_block], offset + start * row_elements
+        else:
+            for index in range(view.shape[0]):
+                yield from _blocks(view[index], offset + index * row_elements, flatten=False)
 
 
 class Buffers:
@@ -83,6 +116,7 @@ class Buffers:
         self.output_specs = tuple(output_shards(case, rank))
         dtype = getattr(torch, TORCH_DTYPES[case.dtype])
         self.source = _bundle(input_allocate or torch.empty, self.input_specs, dtype, case.input_layout,
+                              case.input_contiguity, case.input_view,
                               join=case.operation != "p2p")
         if case.ownership == "inplace" and self.input_specs and self.output_specs:
             if len(self.input_specs) != 1 or len(self.output_specs) != 1:
@@ -91,46 +125,91 @@ class Buffers:
         else:
             self.target = _bundle(
                 output_allocate or torch.empty, self.output_specs, dtype, case.output_layout,
+                case.output_contiguity, case.output_view,
                 join_axis=case.axis if case.operation == "all_gather" else 0,
                 join=case.operation != "p2p",
             )
-        self._guards = self.source.guards + self.target.guards
+        self._guards = self.source.guards
+        if self.target is not self.source:
+            self._guards += self.target.guards
 
-    def _values(self, spec, block, start, generation):
-        torch = self.torch
-        indices = torch.arange(start, start + block.numel(), dtype=torch.int64)
-        return expected_values(self.case, spec, indices, generation).reshape(block.shape)
+    def describe(self):
+        return dict(input=self.source.describe(), output=self.target.describe(),
+                    in_place=self.source is self.target)
+
+    def auxiliary(self, side, allocate, *, packed=False):
+        case = self.case
+        if side == "input":
+            specs, axis = self.input_specs, 0
+        else:
+            specs = self.output_specs
+            axis = case.axis if case.operation == "all_gather" else 0
+        dtype = getattr(self.torch, TORCH_DTYPES[case.dtype])
+        bundle = _bundle(allocate or self.torch.empty, specs, dtype, "joined",
+                         "contiguous" if packed else getattr(case, side + "_contiguity"),
+                         "default" if packed else getattr(case, side + "_view"), join_axis=axis)
+        self._guards += bundle.guards
+        return bundle
+
+    def _value_blocks(self, checks, generation):
+        groups = {}
+        for specs, parts, delta, role in checks:
+            for index, (spec, part) in enumerate(zip(specs, parts, strict=True)):
+                shape = tuple(part.shape)
+                if shape != spec.shape:
+                    raise ValueError(f"{role} shard {index} has incorrect shape {shape}")
+                # Matching block geometry gives the same logical offsets even
+                # when noncontiguous views have different physical strides.
+                groups.setdefault((shape, part.is_contiguous()), []).append((index, spec, part, delta, role))
+
+        for group in groups.values():
+            streams = (_blocks(part) for _, _, part, _, _ in group)
+            for slices in zip(*streams, strict=True):
+                first, start = slices[0]
+                indices = self.torch.arange(start, start + first.numel(), dtype=self.torch.int64)
+                offset_term = pattern_offset_term(indices)
+                for (index, spec, _, delta, role), (block, _) in zip(group, slices, strict=True):
+                    values = expected_values(self.case, spec, indices, generation, offset_term=offset_term)
+                    if delta:
+                        values = values + delta
+                    yield block, values.reshape(block.shape), start, role, index
 
     def reset(self, generation, *, producer_delta=0):
         for guard in self._guards:
-            guard.zero_()
+            guard.fill_(113)
         # Initialize output first since an output can alias the input.
         for part in self.target.parts:
             part.zero_()
-        for spec, part in zip(self.input_specs, self.source.parts, strict=True):
-            for block, start in _blocks(part):
-                values = self._values(spec, block, start, generation)
-                block.copy_(values - producer_delta if producer_delta else values)
+        checks = ((self.input_specs, self.source.parts, -producer_delta, "input"),)
+        for block, values, _, _, _ in self._value_blocks(checks, generation):
+            block.copy_(values)
 
-    def validate(self, generation, *, produced=None, result_delta=0, verify_inputs=True,
-                 producer_delta=0):
-        checks = [(self.output_specs, self.target.parts if produced is None else produced,
-                   result_delta, "output")]
-        if verify_inputs and self.case.ownership != "inplace":
+    def _communication_checks(self, producer_delta):
+        checks = [(self.output_specs, self.target.parts, 0, "output")]
+        if self.case.ownership != "inplace":
             checks.append((self.input_specs, self.source.parts, -producer_delta, "input"))
-        for specs, parts, delta, role in checks:
-            for index, (spec, part) in enumerate(zip(specs, parts, strict=True)):
-                if tuple(part.shape) != tuple(spec.shape):
-                    raise ValueError(f"{role} shard {index} has incorrect shape {tuple(part.shape)}")
-                for block, start in _blocks(part):
-                    values = self._values(spec, block, start, generation)
-                    if delta:
-                        values = values + delta
-                    if not self.torch.equal(block, values.to(block.dtype)):
-                        raise ValueError(f"{role} shard {index} at offset {start} is incorrect")
+        return checks
+
+    def validate(self, generation, *, consumed=None, result_delta=0, producer_delta=0):
+        checks = self._communication_checks(producer_delta)
+        if consumed is not None:
+            checks.append((self.output_specs, consumed, result_delta, "consumer output"))
+        self._validate_checks(generation, checks)
+
+    def validate_round_trip(self, generation, produced):
+        checks = self._communication_checks(0)
+        checks.append((self.input_specs, produced, 0, "round-trip output"))
+        self._validate_checks(generation, checks)
+        return ROUND_TRIP_OUTPUTS
+
+    def _validate_checks(self, generation, checks):
+        for block, values, start, role, index in self._value_blocks(checks, generation):
+            if not self.torch.equal(block, values.to(block.dtype)):
+                raise ValueError(f"{role} shard {index} at offset {start} is incorrect")
         for guard in self._guards:
-            if self.torch.count_nonzero(guard).item():
-                raise ValueError("an operand's padding or offset guard was overwritten")
+            for block, _ in _blocks(guard):
+                if not (block == 113).all().item():
+                    raise ValueError("an operand's padding or offset guard was overwritten")
 
 
 class IndependentCompute:

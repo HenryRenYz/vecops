@@ -1,0 +1,660 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+
+schema = "commbench.workloads/1"
+
+[[workloads]]
+id = "barrier"
+tiers = ["smoke", "matrix"]
+operation = "barrier"
+
+[[workloads]]
+id = "gather-small"
+tiers = ["smoke", "matrix"]
+operation = "all_gather"
+dtype = "i32"
+shape = [21, 33]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-list"
+tiers = ["matrix"]
+operation = "all_gather"
+dtype = "i32"
+shape = [21, 33]
+output_layout = "list"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-axis"
+tiers = ["matrix"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [17, 3, 37]
+axis = 1
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-offset"
+tiers = ["smoke", "matrix"]
+operation = "all_gather"
+dtype = "fp32"
+shape = [7, 9]
+input_view = "offset"
+output_view = "offset"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-transposed"
+tiers = ["matrix"]
+operation = "all_gather"
+dtype = "fp32"
+shape = [7, 9]
+input_view = "transposed"
+output_view = "transposed"
+input_contiguity = "strided"
+output_contiguity = "strided"
+modes = ["eager_sync", "graph"]
+
+[[workloads]]
+id = "gather-shared"
+tiers = ["matrix"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [64, 128]
+ownership = "read_only_shared"
+modes = ["eager_sync", "graph"]
+min_ranks = 2
+
+[[workloads]]
+id = "gatherv-rank-pattern"
+tiers = ["matrix", "workloads"]
+operation = "all_gatherv"
+dtype = "bf16"
+rank_counts_pattern = [19, 0, 1024, 27]
+input_layout = "ragged"
+output_layout = "list"
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "gatherv-directed"
+tiers = ["matrix", "workloads"]
+operation = "directed_gather"
+dtype = "fp32"
+rank_counts_pattern = [4096, 0, 65536, 1024]
+receiver_rule = "ends"
+input_layout = "ragged"
+output_layout = "ragged"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "gather-rooted"
+tiers = ["matrix"]
+operation = "gather"
+shape = [64, 64]
+output_layout = "list"
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "scatter-rooted"
+tiers = ["matrix"]
+operation = "scatter"
+shape = [64, 64]
+input_layout = "list"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "broadcast-small"
+tiers = ["smoke", "matrix"]
+operation = "broadcast"
+dtype = "i64"
+shape = [31]
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "broadcast-slab"
+tiers = ["workloads"]
+operation = "broadcast"
+shape = [14680064]
+modes = ["eager_async", "graph"]
+min_ranks = 2
+
+[[workloads]]
+id = "alltoall-small"
+tiers = ["smoke", "matrix"]
+operation = "all_to_all"
+dtype = "i32"
+shape = [21, 33]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "allreduce-scalar"
+tiers = ["smoke", "matrix"]
+operation = "all_reduce"
+dtype = "fp32"
+shape = []
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "allreduce-small"
+tiers = ["smoke", "matrix"]
+operation = "all_reduce"
+dtype = "fp32"
+shape = [17, 64]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "allreduce-inplace"
+tiers = ["matrix"]
+operation = "all_reduce"
+dtype = "i32"
+shape = [16, 65]
+ownership = "inplace"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "reduce-rooted"
+tiers = ["matrix"]
+operation = "reduce"
+dtype = "i32"
+shape = [1025]
+modes = ["eager_sync"]
+continuity_matrix = true
+
+[[workloads]]
+id = "reduce-scatter-shards"
+tiers = ["matrix", "workloads"]
+operation = "reduce_scatter"
+dtype = "bf16"
+shape = [32, 512]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-4m"
+tiers = ["workloads"]
+operation = "all_gather"
+shape = [4194304]
+input_pool = "hbm"
+output_pool = "hbm"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+world_sizes = [8, 16]
+
+[[workloads]]
+id = "alltoall-4m"
+tiers = ["workloads"]
+operation = "all_to_all"
+shape = [4194304]
+input_pool = "hbm"
+output_pool = "hbm"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+world_sizes = [8, 16]
+
+# Keep buffer form, size and API mode matched while varying the two local
+# pool roles. This volume can exercise offload under an eligible runtime
+# policy. The benchmark records the route the backend actually took.
+
+
+[[workloads]]
+id = "pool-gather-8m-ddr-ddr"
+tiers = ["workloads"]
+operation = "all_gather"
+shape = [8388608]
+input_pool = "ddr"
+output_pool = "ddr"
+modes = ["eager_sync", "graph"]
+world_sizes = [2, 8, 16]
+
+
+[[workloads]]
+id = "pool-gather-8m-ddr-hbm"
+tiers = ["workloads"]
+operation = "all_gather"
+shape = [8388608]
+input_pool = "ddr"
+output_pool = "hbm"
+modes = ["eager_sync", "graph"]
+world_sizes = [2, 8, 16]
+
+
+[[workloads]]
+id = "pool-gather-8m-hbm-ddr"
+tiers = ["workloads"]
+operation = "all_gather"
+shape = [8388608]
+input_pool = "hbm"
+output_pool = "ddr"
+modes = ["eager_sync", "graph"]
+world_sizes = [2, 8, 16]
+
+
+[[workloads]]
+id = "pool-gather-8m-hbm-hbm"
+tiers = ["workloads"]
+operation = "all_gather"
+shape = [8388608]
+input_pool = "hbm"
+output_pool = "hbm"
+modes = ["eager_sync", "graph"]
+world_sizes = [2, 8, 16]
+
+# AF3 740aa, T1044 and DMD projection shard geometries.
+[[workloads]]
+id = "row-gather-768"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [96, 1, 4, 768], "16" = [48, 1, 4, 768] }
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "row-gather-2560"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [320, 1, 4, 2560], "16" = [160, 1, 4, 2560] }
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "row-gather-4096"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [512, 1, 4, 4096], "16" = [256, 1, 4, 4096] }
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "row-produced-gather-768"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [96, 1, 4, 768], "16" = [48, 1, 4, 768] }
+pipeline = "pointwise"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+
+[[workloads]]
+id = "row-produced-gather-2560"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [320, 1, 4, 2560], "16" = [160, 1, 4, 2560] }
+pipeline = "pointwise"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+
+[[workloads]]
+id = "row-produced-gather-4096"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape_by_world = { "8" = [512, 1, 4, 4096], "16" = [256, 1, 4, 4096] }
+pipeline = "pointwise"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+
+# AF3 Triangle front and back exchange. Front T1044/DMD geometry from ARM
+# job 2405632; the back wire drops the two-branch axis (triangle_channel.py).
+[[workloads]]
+id = "channel-pair-exchange-768"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [2, 16, 96, 768], "16" = [2, 8, 48, 768] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-pair-exchange-2560"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [2, 16, 320, 2560], "16" = [2, 8, 160, 2560] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-pair-exchange-4096"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [2, 16, 512, 4096], "16" = [2, 8, 256, 4096] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-exchange-768"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [16, 96, 768], "16" = [8, 48, 768] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-exchange-2560"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [16, 320, 2560], "16" = [8, 160, 2560] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-exchange-4096"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [16, 512, 4096], "16" = [8, 256, 4096] }
+graph_submission = "blocking"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-pack-2560"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [2, 16, 320, 2560], "16" = [2, 8, 160, 2560] }
+pipeline = "pack"
+graph_submission = "blocking"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+
+[[workloads]]
+id = "channel-pack-4096"
+tiers = ["workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape_by_world = { "8" = [2, 16, 512, 4096], "16" = [2, 8, 256, 4096] }
+pipeline = "pack"
+graph_submission = "blocking"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+
+# AF3 740aa and T1044 sequence-parallel packed K/V and tensor-parallel projection.
+[[workloads]]
+id = "packed-kv-gather-small"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [2, 16, 384, 48]
+axis = 2
+world_sizes = [2]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "packed-kv-gather-large"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [2, 16, 1280, 48]
+axis = 2
+world_sizes = [2]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "projection-psum"
+tiers = ["workloads"]
+operation = "all_reduce"
+dtype = "fp32"
+shape = [2560, 768]
+world_sizes = [2]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "projection-psum-overlap"
+tiers = ["workloads"]
+operation = "all_reduce"
+dtype = "fp32"
+shape = [512, 768]
+compute = { kind = "cpu", elements = 16384, repeats = 4 }
+modes = ["eager_compute", "graph_overlap"]
+continuity_matrix = true
+
+# AF3 diffusion position handoff, independent of the topology count.
+[[workloads]]
+id = "state-handoff"
+tiers = ["workloads"]
+operation = "p2p"
+dtype = "fp32"
+edge_recipe = { pattern = "ring", elements = 55296 }
+prepared_p2p = true
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "pipeline-multi-field"
+tiers = ["workloads"]
+operation = "p2p"
+dtype = "bf16"
+edge_recipe = { pattern = "ring", elements = 1966080, fields = [1966080, 7864320, 184328] }
+prepared_p2p = true
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "activation-ring"
+tiers = ["matrix", "workloads"]
+operation = "p2p"
+dtype = "bf16"
+edge_recipe = { pattern = "ring", elements = 16384 }
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "p2p-duplex-inflight"
+tiers = ["matrix"]
+operation = "p2p"
+edge_recipe = { pattern = "duplex", elements = 131072 }
+mode = "eager_async"
+queue_depth = 4
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "p2p-fan-in"
+tiers = ["matrix"]
+operation = "p2p"
+edge_recipe = { pattern = "fan_in", elements = 8192 }
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "p2p-fan-out"
+tiers = ["matrix"]
+operation = "p2p"
+edge_recipe = { pattern = "fan_out", elements = 8192 }
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "decode-tp-psum"
+tiers = ["matrix", "workloads"]
+operation = "all_reduce"
+dtype = "bf16"
+shape = [4, 4096]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "prefill-tp-gather"
+tiers = ["workloads"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [32, 4096]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "prefill-tp-reduce-scatter"
+tiers = ["workloads"]
+operation = "reduce_scatter"
+dtype = "bf16"
+shape = [32, 4096]
+modes = ["eager_sync", "eager_async", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "kv-block-ring"
+tiers = ["workloads"]
+operation = "p2p"
+dtype = "bf16"
+edge_recipe = { pattern = "ring", elements = 262144 }
+modes = ["eager_async", "graph"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "expert-dispatch-uniform"
+tiers = ["matrix", "workloads"]
+operation = "all_to_all"
+dtype = "bf16"
+shape = [16, 512]
+pipeline = "round_trip"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "expert-dispatch-skewed"
+tiers = ["matrix", "workloads"]
+operation = "all_to_allv"
+dtype = "bf16"
+edge_recipe = { pattern = "skewed", elements = 512 }
+input_layout = "ragged"
+output_layout = "ragged"
+pipeline = "round_trip"
+modes = ["eager_sync", "graph_pipeline"]
+continuity_matrix = true
+min_ranks = 2
+
+[[workloads]]
+id = "gather-eager-inflight"
+tiers = ["matrix"]
+operation = "all_gather"
+dtype = "bf16"
+shape = [8192]
+mode = "eager_async"
+queue_depth = 4
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-copy-overlap"
+tiers = ["matrix"]
+operation = "all_gather"
+shape = [131072]
+compute = { kind = "memory", elements = 65536, repeats = 4 }
+modes = ["eager_compute", "graph_overlap"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-small-span"
+tiers = ["sweep"]
+operation = "all_gather"
+shape = [4095]
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-page-span"
+tiers = ["sweep"]
+operation = "all_gather"
+shape = [4097]
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-large-span"
+tiers = ["sweep"]
+operation = "all_gather"
+shape = [262145]
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+
+[[workloads]]
+id = "gather-empty"
+tiers = ["sweep"]
+operation = "all_gather"
+shape = [0]
+modes = ["eager_sync", "graph"]
+
+# AF3 T1044 and 740aa result fields assemble at a designated receiver. Counts
+# are scalar elements; the regular rank pattern makes zero contributors explicit.
+[[workloads]]
+id = "result-field-directed-small"
+tiers = ["workloads"]
+operation = "directed_gather"
+dtype = "fp32"
+rank_counts_pattern = [589824, 589824, 589824, 589824, 589824, 0, 0, 0]
+receiver_rule = "leader"
+input_layout = "ragged"
+output_layout = "ragged"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+world_sizes = [8]
+
+[[workloads]]
+id = "result-field-directed-large"
+tiers = ["workloads"]
+operation = "directed_gather"
+dtype = "fp32"
+rank_counts_pattern = [6553600, 6553600, 6553600, 6553600, 6553600, 0, 0, 0]
+receiver_rule = "leader"
+input_layout = "ragged"
+output_layout = "ragged"
+modes = ["eager_sync", "graph"]
+continuity_matrix = true
+world_sizes = [8]
+
+# AF3 weight initialization includes this 287,309,824-byte published slab.
+[[workloads]]
+id = "broadcast-large-slab"
+tiers = ["workloads"]
+operation = "broadcast"
+shape = [287309824]
+modes = ["eager_async"]
+world_sizes = [8]
+
+# AF3 T1044's pipeline static state illustrates a large two-party handoff.
+[[workloads]]
+id = "static-state-handoff"
+tiers = ["workloads"]
+operation = "p2p"
+edge_recipe = { pattern = "fan_out", elements = 660910080 }
+prepared_p2p = true
+modes = ["eager_async", "graph"]
+world_sizes = [2]

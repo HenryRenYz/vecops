@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""AF3-shaped CPU transport benchmark, including prebound native execution.
+"""CPU transport benchmark, including prebound native execution.
 
 Run with torchrun. Binding is supplied explicitly as JSON CPU lists, and memory
 targets come from the shared MemoryRuntime hardware/policy inputs. All timing excludes allocation,
@@ -23,7 +23,7 @@ def main():
   parser.add_argument('--iterations', type=int, default=50)
   parser.add_argument('--output', required=True)
   parser.add_argument('--tune-profile', help='cold empirical AllGather route profile; vecops only')
-  parser.add_argument('--batch-dim', action='store_true', help='include AF3 singleton batch dimension')
+  parser.add_argument('--batch-dim', action='store_true', help='include a singleton batch dimension')
   args = parser.parse_args()
   rank = int(os.environ['RANK'])
   cpus = json.loads(Path(args.cpus).read_text())[rank]

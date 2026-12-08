@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Measure planned SHM collective workspaces using 740aa payloads."""
+"""Measure planned SHM collective workspaces."""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -80,7 +80,7 @@ def worker(rank, args, directory):
     os.sched_setaffinity(0, cpus)
     os.environ.update(VECOPS_THREAD_POOL='native', VECOPS_NUM_THREADS=str(len(cpus)),
                       VECOPS_THREAD_POOL_CPU_LIST=','.join(map(str, sorted(cpus))))
-    if any(case.startswith('grid-planned') for case in args.case):
+    if any(case.startswith('shared-gather-planned') for case in args.case):
         os.environ['VECOPS_SHARED_PAGE_AUDIT'] = str(Path(directory, 'shared-audit'))
     import torch
     import torch.distributed as dist
@@ -96,9 +96,9 @@ def worker(rank, args, directory):
     samples = {}
     try:
         for case in args.case:
-            planned_pages = case.startswith('grid-planned')
-            pages = case == 'grid-pages' or planned_pages
-            if case == 'grid-gather' or pages:
+            planned_pages = case.startswith('shared-gather-planned')
+            pages = case == 'shared-gather' or planned_pages
+            if case == 'shard-gather' or pages:
                 # 740aa Grid bias projection, BF16 [96, padded-768, 4].
                 source = torch.full((96, 768, 4), rank, dtype=torch.bfloat16)
                 target_shape = (world, 96, 768, 4) if pages else (96, world, 768, 4)
@@ -107,7 +107,7 @@ def worker(rank, args, directory):
                 outputs = list(target.unbind(0 if pages else 1))
             else:
                 # 740aa triangle exchanges of 1.125, 2.25 and 4.5 MiB per peer.
-                count = int(case.removeprefix('triangle-')) * 589824
+                count = int(case.removeprefix('shard-alltoall-')) * 589824
                 source = torch.empty((world, count), dtype=torch.bfloat16)
                 for peer in range(world):
                     source[peer].fill_(rank*world + peer)
@@ -123,10 +123,10 @@ def worker(rank, args, directory):
             if pages:
                 collective = page_exchange_kernel(distributed, source, target, len(cpus),
                     planned_rank=rank if planned_pages else None,
-                    following_barrier=case == 'grid-planned-fence')
+                    following_barrier=case == 'shared-gather-planned-fence')
 
             def capture_graph():
-                captured = GraphCapture('740aa/'+case)
+                captured = GraphCapture('graph-workspace/'+case)
                 captured.capture_torch(collective, source, target)
                 return captured
 
@@ -139,7 +139,7 @@ def worker(rank, args, directory):
                 audit = Path(f'{directory}/shared-audit.{rank}.jsonl')
                 row = json.loads(audit.read_text().splitlines()[-1])
                 if row['case'] is None:
-                    raise RuntimeError(f'740aa Grid did not meet the shared-page contract: {row}')
+                    raise RuntimeError(f'shard gather did not meet the shared-page contract: {row}')
                 # Compare the same forced route on both versions. This is not
                 # a calibration database for choosing production AF3 routes.
                 routes.shared_profile[row['case']] = {'copy':[100,100,100], 'source':[50,50,50]}
@@ -154,7 +154,7 @@ def worker(rank, args, directory):
             replay = captured.compile_torch(borrow_outputs=planned_pages,
                                             native_operators=distributed.native_operators())
             if planned_pages and not replay.allocator_policy['shared_page_collectives']:
-                raise RuntimeError('740aa Grid replay did not select graph-planned PageExchange')
+                raise RuntimeError('shard gather replay did not select graph-planned PageExchange')
             prepare_ns = time.monotonic_ns() - start
             if profile is not None:
                 profile.disable()
@@ -178,7 +178,7 @@ def worker(rank, args, directory):
             stat_after = distributed.statistics()
             if stat_after['capacity_growths'] != stat_before['capacity_growths']:
                 raise RuntimeError(f'{case} grew the transport workspace during replay')
-            if case == 'grid-pages' and (max(replay.allocator_policy['native_island_sizes']) < 5 or
+            if case == 'shared-gather' and (max(replay.allocator_policy['native_island_sizes']) < 5 or
                     stat_after['copy_bytes'] != stat_before['copy_bytes']):
                 raise RuntimeError('PageExchange must compose five resident actions with zero transport copies')
             if planned_pages and stat_after['copy_bytes'] != stat_before['copy_bytes']:
@@ -220,8 +220,8 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--cpus', action='append', required=True, help='CPU set, once for each rank')
     parser.add_argument('--case', action='append',
-                        choices=('grid-gather', 'triangle-1', 'triangle-2', 'triangle-4', 'grid-pages',
-                                 'grid-planned', 'grid-planned-fence'))
+                        choices=('shard-gather', 'shard-alltoall-1', 'shard-alltoall-2', 'shard-alltoall-4', 'shared-gather',
+                                 'shared-gather-planned', 'shared-gather-planned-fence'))
     parser.add_argument('--rounds', type=int, default=200)
     parser.add_argument('--warmup', type=int, default=30)
     parser.add_argument('--profile-prepare', action='store_true', help='record rank-local cold preparation profiles')
@@ -232,7 +232,7 @@ def main():
     parser.add_argument('--active-pool', action='store_true', help='keep native workers awake throughout timing')
     parser.add_argument('--torch-threads', type=int, help='limit ATen worker concurrency independently of the native team')
     args = parser.parse_args()
-    args.case = args.case or ('grid-gather', 'triangle-1', 'triangle-2', 'triangle-4')
+    args.case = args.case or ('shard-gather', 'shard-alltoall-1', 'shard-alltoall-2', 'shard-alltoall-4')
     sets = list(map(cpu_set, args.cpus))
     if len(sets) < 2 or sum(map(len, sets)) != len(set.union(*sets)):
         parser.error('provide at least two disjoint CPU sets')

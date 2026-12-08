@@ -25,7 +25,18 @@ MODES = frozenset({
     "eager_sync", "eager_async", "eager_compute", "eager_progress",
     "graph", "graph_pipeline", "graph_overlap",
 })
-LAYOUTS = frozenset({"contiguous", "strided", "transposed", "offset", "list", "ragged"})
+FORMS = frozenset({"joined", "list", "ragged"})
+CONTIGUITIES = frozenset({"contiguous", "strided"})
+VIEWS = frozenset({"default", "offset", "transposed"})
+PIPELINES = frozenset({"pointwise", "pack", "round_trip"})
+SCALAR_OPERATIONS = frozenset({"all_reduce", "reduce", "broadcast"})
+# Archived resolved cases used one key to describe form and stride.
+ARCHIVED_LAYOUTS = {
+    "contiguous": ("joined", "contiguous", "default"),
+    "strided": ("joined", "strided", "default"),
+    "offset": ("joined", "contiguous", "offset"),
+    "transposed": ("joined", "strided", "transposed"),
+}
 OWNERSHIPS = frozenset({"private", "inplace", "read_only_shared"})
 POOLS = frozenset({"default", "ddr", "hbm"})
 
@@ -49,17 +60,28 @@ def _ints(values, name):
 
 @dataclass(frozen=True)
 class RankPlacement:
-    """Logical coordinates. Die IDs are socket-local and NUMA IDs node-local."""
+    """Rank coordinates, with physical socket/die resolved at allocation time."""
 
     rank: int
     node: int
-    socket: int
-    die: int
+    socket: int | None
+    die: int | None
     numa: int
+    expected_host: str | None = None
 
     def __post_init__(self):
-        for name, value in vars(self).items():
-            _int(value, name)
+        for name in ("rank", "node", "numa"):
+            _int(getattr(self, name), name)
+        for name in ("socket", "die"):
+            value = getattr(self, name)
+            if value is not None:
+                _int(value, name)
+        if self.die is not None and self.socket is None:
+            raise ValueError("a physical die ID requires its socket ID")
+        if self.expected_host is not None and (
+            not isinstance(self.expected_host, str) or not self.expected_host
+        ):
+            raise ValueError("expected_host must be a nonempty string")
 
 
 @dataclass(frozen=True)
@@ -92,8 +114,8 @@ class Case:
     shape: tuple[int, ...] = ()
     dtype: str = "u8"
     mode: str = "eager_sync"
-    input_layout: str = "contiguous"
-    output_layout: str = "contiguous"
+    input_layout: str = "joined"
+    output_layout: str = "joined"
     ownership: str = "private"
     root: int = 0
     axis: int = 0
@@ -105,20 +127,42 @@ class Case:
     seed: int = 0
     input_pool: str = "default"
     output_pool: str = "default"
-    provenance: str | None = None
+    input_contiguity: str = "contiguous"
+    output_contiguity: str = "contiguous"
+    input_view: str = "default"
+    output_view: str = "default"
+    topology: str | None = None
+    pipeline: str | None = None
+    prepared_p2p: bool = False
+    graph_submission: str = "async"
 
     def __post_init__(self):
         if not isinstance(self.id, str) or re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", self.id) is None:
             raise ValueError("id must be a nonempty case identifier")
+        for side in ("input", "output"):
+            form = f"{side}_layout"
+            contiguity = f"{side}_contiguity"
+            view = f"{side}_view"
+            layout = getattr(self, form)
+            if isinstance(layout, str) and layout in ARCHIVED_LAYOUTS:
+                native_form, legacy_contiguity, legacy_view = ARCHIVED_LAYOUTS[layout]
+                object.__setattr__(self, form, native_form)
+                if legacy_contiguity != "contiguous":
+                    object.__setattr__(self, contiguity, legacy_contiguity)
+                if legacy_view != "default":
+                    object.__setattr__(self, view, legacy_view)
         for name, options in (
             ("operation", OPERATIONS), ("dtype", DTYPE_BYTES), ("mode", MODES),
-            ("input_layout", LAYOUTS), ("output_layout", LAYOUTS), ("ownership", OWNERSHIPS),
+            ("input_layout", FORMS), ("output_layout", FORMS), ("ownership", OWNERSHIPS),
+            ("input_contiguity", CONTIGUITIES), ("output_contiguity", CONTIGUITIES),
+            ("input_view", VIEWS), ("output_view", VIEWS),
             ("input_pool", POOLS), ("output_pool", POOLS),
         ):
             _choice(getattr(self, name), name, options)
         if not isinstance(self.ranks, tuple) or not self.ranks:
             raise ValueError("ranks must be a nonempty tuple")
         numa_locations = {}
+        node_hosts = {}
         for rank, placement in enumerate(self.ranks):
             if not isinstance(placement, RankPlacement) or rank != placement.rank:
                 raise ValueError("ranks must be listed in contiguous group-rank order starting at zero")
@@ -126,11 +170,21 @@ class Case:
             die_key = (placement.socket, placement.die)
             if numa_locations.setdefault(numa_key, die_key) != die_key:
                 raise ValueError(f"NUMA placement {numa_key} spans multiple dies")
+            if node_hosts.setdefault(placement.node, placement.expected_host) != placement.expected_host:
+                raise ValueError(f"logical node {placement.node} spans multiple hosts")
+        if self.topology is not None:
+            from .placement import parse_topology
+
+            spec = parse_topology(self.topology)
+            ordered = tuple((node, numa) for node in range(spec.nodes) for numa in spec.numas)
+            if ordered != tuple((rank.node, rank.numa) for rank in self.ranks):
+                raise ValueError(f"rank roster does not match topology {spec}")
+            object.__setattr__(self, "topology", str(spec))
         _ints(self.shape, "shape")
         if self.operation in VARIABLE_GATHERS | EXPLICIT_TRANSFERS | {"barrier"}:
             if self.shape:
                 raise ValueError(f"{self.operation} does not take a uniform shape")
-        elif not self.shape:
+        elif not self.shape and self.operation not in SCALAR_OPERATIONS:
             raise ValueError(f"{self.operation} needs a uniform shape; use [0] for zero-length tensors")
         for name in ("root", "axis", "seed"):
             _int(getattr(self, name), name)
@@ -145,8 +199,11 @@ class Case:
             raise ValueError("compute must be a Compute description")
         if self.queue_depth != 1 and self.mode == "eager_sync":
             raise ValueError("eager_sync cannot have more than one request in flight")
-        if self.provenance is not None and (not isinstance(self.provenance, str) or not self.provenance):
-            raise ValueError("provenance must be a nonempty string")
+        if self.pipeline is not None:
+            _choice(self.pipeline, "pipeline", PIPELINES)
+        _choice(self.graph_submission, "graph_submission", {"async", "blocking"})
+        if type(self.prepared_p2p) is not bool or (self.prepared_p2p and self.operation != "p2p"):
+            raise ValueError("prepared_p2p is a boolean for P2P only")
         self._validate_variable_shapes()
         self._validate_buffer_contract()
 
@@ -175,7 +232,7 @@ class Case:
             src, dst, _ = transfer
             if src >= self.world_size or dst >= self.world_size:
                 raise ValueError("transfer endpoint is outside the rank roster")
-            if (src, dst) in seen:
+            if (src, dst) in seen and self.operation != "p2p":
                 raise ValueError(f"transfer {src} -> {dst} is duplicated")
             if src == dst and self.operation == "p2p":
                 raise ValueError("p2p cannot send to itself")
@@ -187,22 +244,44 @@ class Case:
             raise ValueError("transfers are only meaningful for AllToAllV and P2P")
 
     def _validate_buffer_contract(self):
+        if self.pipeline == "round_trip" and self.operation not in {"all_to_all", "all_to_allv"}:
+            raise ValueError("round_trip needs AllToAll or AllToAllV")
+        if self.pipeline in {"pointwise", "pack"} and self.operation not in {
+            "all_gather", "all_to_all", "all_to_allv"
+        }:
+            raise ValueError(f"{self.pipeline} pipeline needs AllGather or AllToAll")
+
+    @property
+    def not_applicable(self):
+        """A valid matrix row with no meaning for this operation and buffer contract."""
+        contiguity = (self.input_contiguity, self.output_contiguity)
+        view = (self.input_view, self.output_view)
+        forms = (self.input_layout, self.output_layout)
         if self.operation == "barrier" and (
-            self.ownership != "private" or self.input_layout != "contiguous"
-            or self.output_layout != "contiguous" or not self.input_pool == self.output_pool == "default"
+            self.ownership != "private" or forms != ("joined", "joined")
+            or view != ("default", "default") or contiguity != ("contiguous", "contiguous")
+            or self.input_pool != "default" or self.output_pool != "default"
         ):
-            raise ValueError("barrier does not describe data buffers")
-        if "ragged" in (self.input_layout, self.output_layout) and self.operation not in (
-            VARIABLE_GATHERS | EXPLICIT_TRANSFERS
-        ):
-            raise ValueError("ragged layouts require variable-sized operands")
-        if "transposed" in (self.input_layout, self.output_layout) and len(self.shape) < 2:
-            raise ValueError("transposed layout needs at least two uniform shard dimensions")
+            return "barrier has no data buffers"
+        if "ragged" in forms and self.operation not in VARIABLE_GATHERS | EXPLICIT_TRANSFERS:
+            return "ragged form needs variable-sized operands"
+        if "transposed" in view and len(self.shape) < 2:
+            return "transposed view needs at least two uniform shard axes"
+        if any(v == "transposed" and c != "strided" for v, c in zip(view, contiguity)):
+            return "a transposed view requires the strided continuity axis"
+        if "strided" in contiguity and not self.shape and self.operation in SCALAR_OPERATIONS:
+            return "a scalar operand has no strided representation"
         if self.ownership == "inplace":
             if self.operation not in {"broadcast", "all_reduce", "reduce"}:
-                raise ValueError("in-place ownership is supported for broadcast, reduce and all_reduce")
-            if self.input_layout != self.output_layout or self.input_pool != self.output_pool:
-                raise ValueError("an in-place output must inherit its input layout and memory pool")
+                return "this operation has no in-place contract"
+            if (forms[0] != forms[1] or contiguity[0] != contiguity[1]
+                    or view[0] != view[1] or self.input_pool != self.output_pool):
+                return "an in-place output inherits its input form, strides, view and pool"
+        if self.graph_submission == "blocking" and self.mode == "graph_overlap":
+            return "graph overlap requires asynchronous submission"
+        if self.pipeline is not None and self.mode not in {"eager_sync", "graph", "graph_pipeline"}:
+            return "a pipeline requires eager_sync, graph or graph_pipeline"
+        return None
 
     @property
     def world_size(self):
@@ -214,7 +293,7 @@ class Case:
 
     @property
     def elements(self):
-        return prod(self.shape) if self.shape else 0
+        return prod(self.shape) if self.shape or self.operation in SCALAR_OPERATIONS else 0
 
     @property
     def shard_bytes(self):
@@ -229,6 +308,8 @@ class Case:
         if not isinstance(values, dict):
             raise ValueError("a case must be an object")
         values = dict(values)
+        # Source notes in historical receipts do not define a workload contract.
+        values.pop("provenance", None)
         try:
             values["ranks"] = tuple(RankPlacement(**placement) for placement in values["ranks"])
             for key in ("shape", "counts", "receivers"):

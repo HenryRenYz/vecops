@@ -19,6 +19,7 @@ class Shard:
 
     shape: tuple[int, ...]
     contributors: tuple[tuple[int, int], ...]
+    edge_index: int | None = None
 
     @property
     def elements(self):
@@ -41,12 +42,12 @@ def _ragged(case, src):
 def _edge_shards(case, rank, outgoing):
     side = 0 if outgoing else 1
     if case.operation == "p2p":
-        edges = sorted(edge for edge in case.transfers if edge[side] == rank)
-    else:
-        counts = {(src, dst): count for src, dst, count in case.transfers}
-        pairs = ((rank, peer) if outgoing else (peer, rank) for peer in range(case.world_size))
-        edges = [(src, dst, counts.get((src, dst), 0)) for src, dst in pairs]
-    return tuple(Shard((count,), ((src, dst),)) for src, dst, count in edges)
+        return tuple(Shard((count,), ((src, dst),), index)
+                     for index, (src, dst, count) in enumerate(case.transfers)
+                     if (src, dst)[side] == rank)
+    counts = {(src, dst): count for src, dst, count in case.transfers}
+    pairs = ((rank, peer) if outgoing else (peer, rank) for peer in range(case.world_size))
+    return tuple(Shard((counts.get((src, dst), 0),), ((src, dst),)) for src, dst in pairs)
 
 
 def input_shards(case, rank):
@@ -100,7 +101,12 @@ def output_shards(case, rank):
     return (Shard(case.shape, tuple((peer, dst) for peer in peers)),)
 
 
-def pattern(case, src, dst, offset, iteration):
+def pattern_offset_term(offset):
+    """Return the part of the marker shared by every shard at a logical offset."""
+    return (offset // 101) * 53 + (offset // 997) * 7
+
+
+def pattern(case, src, dst, offset, iteration, *, offset_term=None):
     """Generate an exact deterministic integer marker at one or many logical offsets.
 
     The arithmetic also works on integer tensor/array offsets. Varying by
@@ -109,7 +115,9 @@ def pattern(case, src, dst, offset, iteration):
     exact accumulation for the usual BF16/u8 rank counts.
     """
     tag = 13 * src + 19 * (dst + 1) + 31 * iteration + 37 * case.seed
-    value = tag + (29 + src % 11) * offset + (offset // 101) * 53 + (offset // 997) * 7
+    if offset_term is None:
+        offset_term = pattern_offset_term(offset)
+    value = tag + (29 + src % 11) * offset + offset_term
     amplitude = max(1, min(7, 128 // case.world_size)) if case.operation in SUM_OPERATIONS else 101
     return value % amplitude + 1
 
@@ -119,7 +127,14 @@ def normalize_sum(case, value):
     return value % 256 if case.dtype == "u8" else value
 
 
-def expected_values(case, shard, offset, iteration):
+def expected_values(case, shard, offset, iteration, *, offset_term=None):
     """Evaluate a logical result without reading the measured implementation."""
-    value = sum(pattern(case, src, dst, offset, iteration) for src, dst in shard.contributors)
+    if shard.edge_index is not None:
+        iteration += 3 * shard.edge_index
+    if offset_term is None:
+        offset_term = pattern_offset_term(offset)
+    terms = (pattern(case, src, dst, offset, iteration, offset_term=offset_term)
+             for src, dst in shard.contributors)
+    first = next(terms, 0)
+    value = sum(terms, first)
     return normalize_sum(case, value) if case.operation in SUM_OPERATIONS else value

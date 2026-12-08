@@ -28,6 +28,7 @@ from ._schedule import (
     _greedy,
     _ready_order,
     _refine,
+    _seed,
     _tail_lengths,
     _wall,
     verify_schedule,
@@ -85,6 +86,15 @@ def _semantics(case: Case) -> _Semantics:
     else:
         raise ValueError(f"no oracle semantics for operation {operation!r}")
     return _Semantics(tuple(v for v in values if v.size and v.readers))
+
+
+def _return_exchange(case: Case, forward: _Semantics) -> _Semantics | None:
+    if case.pipeline != "round_trip":
+        return None
+    # AllToAll(V) delivers each input shard to exactly one peer. The adapter
+    # swaps that first request's input and output split vectors for the return.
+    return _Semantics(tuple(_Value(dst, (value.source,), value.size)
+                            for value in forward.values for dst in value.readers))
 
 
 def _subset_choices(nodes: tuple[int, ...]) -> tuple[frozenset[int], ...]:
@@ -148,30 +158,76 @@ def _cut(semantic: _Semantics, ranks: tuple[RankPlacement, ...],
                                       and topology.fabric_cap_bps is None))
 
 
+def _local_cut_capacity(left: frozenset[int], right: set[int], topology: Topology) -> float | None:
+    def by_socket(groups):
+        sockets = {}
+        for group in groups:
+            socket, die = divmod(group, topology.dies_per_socket)
+            sockets.setdefault(socket, []).append(die)
+        return sockets
+
+    capacity = 0.0
+    destinations = by_socket(right)
+    for source, source_dies in by_socket(left).items():
+        for target, target_dies in destinations.items():
+            if source != target:
+                rates = topology.socket_link_cap_bps
+                if rates is None:
+                    return None
+                # All pairs on these sides can use the same directed socket
+                # link. Its capacity is counted once, including unused dies.
+                capacity += rates[int(source > target)]
+            else:
+                rates = topology.die_link_cap_bps
+                if rates is None:
+                    return None
+                capacity += sum(rates[int(a > b)] for a in source_dies for b in target_dies)
+    return capacity
+
+
 def _local_cut(semantic: _Semantics, ranks: tuple[RankPlacement, ...], topology: Topology) -> dict:
     if len({rank.node for rank in ranks}) > 1:
         return dict(lower_ns=0.0, scope="single-node bound not applied to network routing")
-    if topology.sockets > 1:
-        rate, count = topology.socket_link_cap_bps, topology.sockets
-        scope = "directed-socket-links"
-        location = {rank.rank: rank.socket for rank in ranks}
-    else:
-        rate, count = topology.die_link_cap_bps, topology.dies_per_socket
-        scope = "directed-die-links"
-        location = {rank.rank: rank.die for rank in ranks}
-    if rate is None:
+    sockets = tuple(range(topology.sockets))
+    # Any nontrivial partition of a multi-socket node has at least one
+    # possible directed socket crossing, even if its ranks share a socket.
+    required_cap = topology.socket_link_cap_bps if len(sockets) > 1 else topology.die_link_cap_bps
+    if required_cap is None:
         return dict(lower_ns=0.0, scope="no certified local link capacity")
-    groups = tuple(range(count))
+    width = topology.dies_per_socket
+    dies = tuple(range(len(sockets) * width))
+    location = {rank.rank: rank.socket * width + rank.die for rank in ranks}
+    # Keep whole-socket cuts even when the bounded die enumeration only
+    # visits singleton partitions. Pure cuts keep their existing receipt.
+    partitions = {}
+    for left in _subset_choices(sockets):
+        members = frozenset(die for die in dies if die // width in left)
+        partitions[members] = dict(scope="directed-socket-links", from_groups=sorted(left),
+                                   to_groups=sorted(set(sockets) - left))
+    if len(sockets) == 1 or width > 1:
+        for left in _subset_choices(dies):
+            if left in partitions:
+                continue
+            right = set(dies) - left
+            if len(sockets) == 1:
+                partitions[left] = dict(scope="directed-die-links", from_groups=sorted(left),
+                                        to_groups=sorted(right))
+            else:
+                partitions[left] = dict(scope="directed-socket-and-die-links",
+                                        from_dies=[list(divmod(die, width)) for die in sorted(left)],
+                                        to_dies=[list(divmod(die, width)) for die in sorted(right)])
+
     candidates = []
-    for left in _subset_choices(groups):
-        right = set(groups) - left
+    for left, receipt in partitions.items():
+        right = set(dies) - left
+        capacity = _local_cut_capacity(left, right, topology)
+        if capacity is None:
+            continue
         amount = _necessary_payload(semantic, location, left, right)
-        capacity = sum(rate[int(source > target)] for source in left for target in right)
         candidates.append(dict(lower_ns=amount * 10**9 / capacity, bytes=amount,
-                               from_groups=sorted(left), to_groups=sorted(right),
-                               capacity_bytes_per_second=capacity))
-    strongest = max(candidates, key=lambda row: row["lower_ns"], default=dict(lower_ns=0.0))
-    return dict(scope=scope, **strongest)
+                               capacity_bytes_per_second=capacity, **receipt))
+    return max(candidates, key=lambda row: row["lower_ns"],
+               default=dict(lower_ns=0.0, scope="directed-die-links"))
 
 
 def _service_time(amount: int, rate: float) -> int:
@@ -225,7 +281,7 @@ class _SearchTimeExpired(RuntimeError):
     """The candidate under construction exceeded the modeled search budget."""
 
 
-def _route_factory(case: Case, topology: Topology, rails: str, owner: str) -> _RouteFactory:
+def _route_factory(case: Case, topology: Topology, rails: str, owner: str, *, seed: bool = False) -> _RouteFactory:
     by_rank = {rank.rank: rank for rank in case.ranks}
 
     def memory_service(rank, pool: str, write: bool) -> tuple[tuple[str, float], ...]:
@@ -247,14 +303,18 @@ def _route_factory(case: Case, topology: Topology, rails: str, owner: str) -> _R
             service = topology.reduction.get(case.dtype)
             if service is None:
                 return ()
-            return (_serial_route("cpu-reduction", service, size, memory_uses, (), compute=target),)
+            # The staged contribution and existing accumulator are both
+            # read; the combine then overwrites the accumulator.
+            limits = memory_uses + memory_service(dst, target_pool, False)
+            return (_serial_route("cpu-reduction", service, size, limits, (), compute=target),)
         if src.node == dst.node:
             limits = memory_uses + topology.local_links(src.node, sdie, ddie)
             copies = topology.cpu_copy.get((source_pool, target_pool))
             options = []
             if copies is not None:
-                options.append(_serial_route("cpu-copy", copies, size, limits, (), compute=source))
-                if src.rank != dst.rank:
+                if not seed:
+                    options.append(_serial_route("cpu-copy", copies, size, limits, (), compute=source))
+                if seed or src.rank != dst.rank:
                     options.append(_serial_route("cpu-copy", copies, size, limits, (), compute=target))
             for index, engine in enumerate(topology.sdma):
                 service = engine.get((source_pool, target_pool))
@@ -262,18 +322,30 @@ def _route_factory(case: Case, topology: Topology, rails: str, owner: str) -> _R
                     dma = (f"node{src.node}:sdma{index}", service.rate)
                     options.append(_serial_route(f"sdma{index}", service, size, limits + (dma,),
                                                  (_control(source, owner),)))
+                    if seed:
+                        break
             return tuple(options)
         if topology.network is None:
             return ()
         options = []
         fabric = () if topology.fabric_cap_bps is None else (("fabric:shared", topology.fabric_cap_bps),)
-        for s_attach in topology.port_dies(src, rails):
+        source_dies = topology.port_dies(src, rails)
+        target_dies = topology.port_dies(dst, rails)
+        ports = range(topology.ports_per_die)
+        if seed:
+            # Keep one legal pair, preferring each endpoint's local die. The
+            # full search still considers every permitted rail attachment.
+            source_dies = (sdie,) if sdie in source_dies else source_dies[:1]
+            target_dies = (ddie,) if ddie in target_dies else target_dies[:1]
+        tx_ports = (target % len(ports),) if seed else ports
+        rx_ports = (source % len(ports),) if seed else ports
+        for s_attach in source_dies:
             source_links = topology.local_links(src.node, sdie, s_attach)
-            for d_attach in topology.port_dies(dst, rails):
+            for d_attach in target_dies:
                 target_links = topology.local_links(dst.node, d_attach, ddie)
-                for tx in range(topology.ports_per_die):
+                for tx in tx_ports:
                     tx_port = f"node{src.node}:socket{s_attach[0]}:die{s_attach[1]}:port{tx}:tx"
-                    for rx in range(topology.ports_per_die):
+                    for rx in rx_ports:
                         rx_port = f"node{dst.node}:socket{d_attach[0]}:die{d_attach[1]}:port{rx}:rx"
                         limits = (
                             memory_uses + source_links + target_links + fabric
@@ -288,7 +360,7 @@ def _route_factory(case: Case, topology: Topology, rails: str, owner: str) -> _R
 
 def _tasks(case: Case, semantic: _Semantics, routes: _RouteFactory, recipe: str,
            splits: int, produce: int, compute: int, consume: int,
-           deadline: float = math.inf) -> list[_Task]:
+           deadline: float = math.inf, *, reverse: _Semantics | None = None) -> list[_Task]:
     ranks = tuple(rank.rank for rank in case.ranks)
     host = {rank.rank: rank.node for rank in case.ranks}
     program: list[_Task] = []
@@ -324,10 +396,11 @@ def _tasks(case: Case, semantic: _Semantics, routes: _RouteFactory, recipe: str,
         return tuple((count * (part + 1) // splits - count * part // splits) * element
                      for part in range(splits) if count * (part + 1) // splits > count * part // splits)
 
-    def deliver(src, dst, amount, name, deps, *, source_pool=input_pool, same_rank_alias=True):
-        if src == dst and same_rank_alias and source_pool == output_pool:
+    def deliver(src, dst, amount, name, deps, *, source_pool=input_pool, target_pool=output_pool,
+                same_rank_alias=True):
+        if src == dst and same_rank_alias and source_pool == target_pool:
             return add("dependency", name, deps, (_Route("source-alias", 0),), src, dst, amount)
-        options = routes(src, dst, amount, "transfer", source_pool, output_pool)
+        options = routes(src, dst, amount, "transfer", source_pool, target_pool)
         return add("transfer", name, deps, options, src, dst, amount)
 
     def replicate(src, readers, amount, label, deps, *, reduction_output=False):
@@ -377,10 +450,39 @@ def _tasks(case: Case, semantic: _Semantics, routes: _RouteFactory, recipe: str,
                                    (published,), source_pool=output_pool, same_rank_alias=False)
                     terminals[target].add(done)
 
-    for value_index, value in enumerate(semantic.values):
-        for part, amount in enumerate(chunks(value.size)):
-            replicate(value.source, value.readers, amount, f"value {value_index}/{part}",
-                      prerequisites(value.source))
+    def exchange(stage, label, requires, source_pool, target_pool):
+        completed: dict[int, set[int]] = {rank: set() for rank in ranks}
+        for index, value in enumerate(stage.values):
+            src = value.source
+            dst, = value.readers
+            dependencies = (*requires(src), *requires(dst))
+            for part, amount in enumerate(chunks(value.size)):
+                done = deliver(src, dst, amount, f"{label} {index}/{part}: rank{src}>rank{dst}",
+                               dependencies, source_pool=source_pool,
+                               target_pool=target_pool, same_rank_alias=False)
+                completed[src].add(done)
+                completed[dst].add(done)
+        return completed
+
+    if reverse is None:
+        for value_index, value in enumerate(semantic.values):
+            for part, amount in enumerate(chunks(value.size)):
+                replicate(value.source, value.readers, amount, f"value {value_index}/{part}",
+                          prerequisites(value.source))
+    else:
+        forward = exchange(semantic, "forward", prerequisites, input_pool, output_pool)
+        # A rank's first request must release its sends and complete its
+        # receives before the next submission. Other ranks may still be in
+        # the first exchange. A modeled transfer needs both posted endpoints.
+        ready = {rank: add("dependency", f"forward complete rank{rank}",
+                           (*prerequisites(rank), *terminals[rank], *forward[rank]),
+                           (_Route("rank-request-complete", 0),), target=rank)
+                 for rank in ranks}
+        returned = exchange(reverse, "reverse", lambda rank: (ready[rank],), output_pool, input_pool)
+        for rank in ranks:
+            terminals[rank].add(ready[rank])
+            terminals[rank].update(returned[rank])
+
     for reduction_index, reduction in enumerate(semantic.reductions):
         anchor = reduction.readers[0]
         for part, amount in enumerate(chunks(reduction.size)):
@@ -489,6 +591,17 @@ def _case_hash(case: Case) -> str:
     return hashlib.sha256(json.dumps(case.to_dict(), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _model_scope(case: Case, produce: int, compute: int, consume: int) -> dict:
+    scope = dict(producer_ns=produce, independent_compute_ns=compute, consumer_ns=consume,
+                 logical_requests=1, case_queue_depth=case.queue_depth,
+                 window=("with_explicit_work" if produce or compute or consume else "transport_only"),
+                 input_pool_model=_pool(case.input_pool), output_pool_model=_pool(case.output_pool))
+    if case.pipeline == "round_trip":
+        scope.update(window="round_trip", logical_requests=2,
+                     intermediate_pool_model=_pool(case.output_pool), output_pool_model=_pool(case.input_pool))
+    return scope
+
+
 def verify_witness(case: Case, topology: Topology, result: dict) -> None:
     """Replay the saved witness against independently reconstructed modeled tasks."""
     if result["case_sha256"] != _case_hash(case):
@@ -503,8 +616,13 @@ def verify_witness(case: Case, topology: Topology, result: dict) -> None:
     verify_schedule(trace)
     route = _route_factory(case, topology, result["rail_policy"], result["progress_owner_model"])
     scope = result["scope"]
-    expected = _tasks(case, _semantics(case), route, result["recipe"], result["chunks"],
-                      scope["producer_ns"], scope["independent_compute_ns"], scope["consumer_ns"])
+    produce, compute, consume = (scope[name] for name in ("producer_ns", "independent_compute_ns", "consumer_ns"))
+    semantic = _semantics(case)
+    reverse = _return_exchange(case, semantic)
+    if reverse is not None and (scope != _model_scope(case, produce, compute, consume) or result["recipe"] != "direct"):
+        raise ValueError("witness does not describe the two-request round-trip scope")
+    expected = _tasks(case, semantic, route, result["recipe"], result["chunks"],
+                      produce, compute, consume, reverse=reverse)
     if len(trace) != len(expected):
         raise ValueError("witness omits required logical tasks")
     for step in trace:
@@ -537,7 +655,6 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
             or not math.isfinite(time_budget) or time_budget < 0)):
         raise ValueError("time_budget must be finite and nonnegative, in seconds")
     begin = monotonic()
-    deadline = begin + time_budget if time_budget is not None else math.inf
     budget = _timing_ns(search_budget, "search_budget")
     produce = _timing_ns(producer_ns, "producer_ns")
     compute = _timing_ns(independent_compute_ns, "independent_compute_ns")
@@ -545,11 +662,30 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
     topology = _adjust_ports(topology, ports_per_die)
     topology.validate_ranks(case.ranks)
     semantic = _semantics(case)
+    reverse = _return_exchange(case, semantic)
     cut = _cut(semantic, case.ranks, topology, rail_policy)
     local_cut = (dict(lower_ns=0.0, scope="shared view may remain remote until consumption")
                  if case.ownership == "read_only_shared" and not consume
                  else _local_cut(semantic, case.ranks, topology))
-    lower = max(produce + max(cut["lower_ns"], local_cut["lower_ns"]) + consume, compute)
+    cut_ns = max(cut["lower_ns"], local_cut["lower_ns"])
+    lower = max(produce + cut_ns + consume, compute)
+    terms = dict(network=cut, local=local_cut, producer_consumer_chain_ns=produce + consume,
+                 independent_compute_ns=compute)
+    if reverse is not None:
+        # The intermediate is checked but the final bytes also exist in the
+        # original input. A return trip through the fabric is a witness
+        # constraint, not a necessity of the final value contract.
+        lower = max(produce + cut_ns, produce + consume, compute)
+        both = _Semantics(semantic.values + reverse.values)
+        two_network = _cut(both, case.ranks, topology, rail_policy)
+        two_local = _local_cut(both, case.ranks, topology)
+        terms["round_trip"] = dict(
+            physical_payload="forward_materialization",
+            conditional_payload="reverse_materialized_from_intermediate",
+            network=two_network, local=two_local,
+            conditional_cut_lower_ns=max(two_network["lower_ns"], two_local["lower_ns"]),
+        )
+    deadline = monotonic() + time_budget if time_budget is not None else math.inf
     routes = _route_factory(case, topology, rail_policy, progress_owner)
     schedules = []
     unavailable = set()
@@ -561,13 +697,51 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
                              for value in semantic.values)
     if not has_multiple_hosts or not (forks_across_hosts or semantic.reductions):
         recipes = ("direct",)
-    if case.ownership == "read_only_shared" and (semantic.values or semantic.reductions):
+    if reverse is None and case.ownership == "read_only_shared" and (semantic.values or semantic.reductions):
         recipes = ("shared-publish",) + recipes
     sizes = {part.size for part in (*semantic.values, *semantic.reductions)}
     can_split = max(sizes, default=0) >= 2 * case.bytes_per_element
     split_counts = (1, 2, 4) if can_split else (1,)
 
+    def missing_routes(tasks):
+        return [(f"{task.name.split(maxsplit=1)[0]} " if reverse is not None else "")
+                + f"{task.kind} {task.source}>{task.target}" for task in tasks if not task.routes]
+
     limited_by = "lower-bound-only" if time_budget == 0 else None
+    if not limited_by and case.dtype not in topology.reduction:
+        # These combines are required by every modeled recipe for this case.
+        # Report the missing service before enumerating unrelated routes.
+        unavailable.update(f"combine {sender}>{reduction.readers[0]}"
+                           for reduction in semantic.reductions for sender in reduction.sources
+                           if sender != reduction.readers[0])
+        if unavailable:
+            limited_by = "missing-reduction-service"
+    if not limited_by:
+        seed_routes = _route_factory(case, topology, rail_policy, progress_owner, seed=True)
+        for recipe in recipes:
+            try:
+                tasks = _tasks(case, semantic, seed_routes, recipe, 1, produce, compute, consume, deadline,
+                               reverse=reverse)
+            except _SearchTimeExpired:
+                limited_by = "time-budget"
+                break
+            missing = missing_routes(tasks)
+            if missing:
+                unavailable.update(missing)
+                continue
+            initial = _seed(tasks, deadline)
+            if initial is None:
+                limited_by = "time-budget"
+            else:
+                priority = tuple(-length for length in _tail_lengths(tasks))
+                compact = _greedy(tasks, _ready_order(tasks, priority), deadline)
+                if compact is None:
+                    limited_by = "time-budget"
+                elif _wall(compact) < _wall(initial):
+                    initial = compact
+                schedules.append((_wall(initial), recipe, 1, tasks, initial))
+            break
+    seed_candidates = len(schedules)
     for splits in split_counts:
         if limited_by:
             break
@@ -576,11 +750,12 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
                 limited_by = "time-budget"
                 break
             try:
-                tasks = _tasks(case, semantic, routes, recipe, splits, produce, compute, consume, deadline)
+                tasks = _tasks(case, semantic, routes, recipe, splits, produce, compute, consume, deadline,
+                               reverse=reverse)
             except _SearchTimeExpired:
                 limited_by = "time-budget"
                 break
-            missing = [f"{task.kind} {task.source}>{task.target}" for task in tasks if not task.routes]
+            missing = missing_routes(tasks)
             if missing:
                 unavailable.update(missing)
                 continue
@@ -622,17 +797,14 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
             "Staged samples assume a full-shard release and a full per-rank consumer dependency.",
             "This model does not assert asynchronous provider progress or engine registration.",
         ],
-        scope=dict(producer_ns=produce, independent_compute_ns=compute, consumer_ns=consume,
-                   logical_requests=1, case_queue_depth=case.queue_depth,
-                   window=("with_explicit_work" if produce or compute or consume else "transport_only"),
-                   input_pool_model=_pool(case.input_pool), output_pool_model=_pool(case.output_pool)),
+        scope=_model_scope(case, produce, compute, consume),
         lower_ns=lower,
-        bound_terms=dict(network=cut, local=local_cut, producer_consumer_chain_ns=produce + consume,
-                         independent_compute_ns=compute),
+        bound_terms=terms,
         schedule_model="fixed routes, exclusive per-service intervals, explicit dependencies",
         search_budget_states=budget,
         search_time_budget_seconds=time_budget,
-        greedy_candidates=len(schedules),
+        greedy_candidates=len(schedules)-seed_candidates,
+        seed_candidates=seed_candidates,
         model_status={"lower-bound-only": "physical_only", "time-budget": "search_timed_out"}.get(
             limited_by, "no_route_model"
         ),
@@ -642,6 +814,12 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
         modeled_gap_ns=None,
         schedule=None,
     )
+    if reverse is not None:
+        result["assumptions"].extend((
+            "Round-trip physical lower bound charges the verified forward intermediate; original inputs can supply the final values.",
+            "The round-trip witness materializes both exchanges in distinct buffers and gates reverse submissions on per-rank forward completion.",
+            "The conditional cut sums payloads across both exchanges on each resource without a global stage barrier.",
+        ))
     if not schedules:
         result["solver_wall_seconds"] = monotonic() - begin
         return result
@@ -652,10 +830,19 @@ def solve(case: Case, topology: Topology, *, rail_policy: str = "all",
     # The bounded DFS changes route assignment and launch order. Larger cases
     # still search the complete recipe/fragmentation/priority seed set above.
     if tasks and budget and len(tasks) <= 32 and not limited_by:
-        placement, searched, limited_by = _refine(tasks, placement, budget, deadline)
+        if seed_candidates and chosen is schedules[0]:
+            try:
+                tasks = _tasks(case, semantic, routes, recipe, splits, produce, compute, consume, deadline,
+                               reverse=reverse)
+            except _SearchTimeExpired:
+                limited_by = "time-budget"
+        if not limited_by:
+            placement, searched, limited_by = _refine(tasks, placement, budget, deadline)
     scheduled = _wall(placement)
     if lower > scheduled + 1e-7:
         raise AssertionError("modeled schedule undercuts a mandatory physical capacity")
+    if reverse is not None and terms["round_trip"]["conditional_cut_lower_ns"] > scheduled + 1e-7:
+        raise AssertionError("round-trip witness undercuts capacity for its required transfers")
     trace = _as_schedule(tasks, placement)
     verify_schedule(trace)
 

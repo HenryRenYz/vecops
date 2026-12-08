@@ -6,7 +6,6 @@ target_link_libraries(VecopsResidentBarrierBench PRIVATE vecops::vecops ${CMAKE_
 if(TARGET vecops::comm AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(VecopsPackedAllToAllBench comm/PackedAllToAll.cpp)
     target_link_libraries(VecopsPackedAllToAllBench PRIVATE vecops::comm vecops::vecops)
-    configure_file(comm/Af3TransportReplay.py Af3TransportReplay.py COPYONLY)
 endif()
 
 option(VECOPS_ENABLE_MATMUL_ORIENTATION_BENCHMARK

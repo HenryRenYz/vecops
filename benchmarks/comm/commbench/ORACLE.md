@@ -10,18 +10,29 @@ selection and benchmark measurements.
 
 ```sh
 export PYTHONPATH=benchmarks/comm
-machine=docs/memory-resource-model/configs/920f-lx.toml
-python -m commbench bound --machine "$machine" --case af3-740-grid --output grid-eight.json
-python -m commbench bound --machine "$machine" --case af3-740-grid --ports-per-die 1 --output grid-four.json
+machine=configs/memory/hardware/920f-lx.toml
+layout='2x{0,1,4,5,8,9,12,13}'
+case='row-gather-768.*.graph.cc'
+python -m commbench bound --machine "$machine" --topology "$layout" \
+  --placements allocation.placements.json --case "$case" --output gather-eight.json
+python -m commbench bound --machine "$machine" --topology "$layout" \
+  --placements allocation.placements.json --case "$case" --ports-per-die 1 --output gather-four.json
 ```
+
+An exact NUMA topology requires a physical placement inventory. The
+ordered nodes in `commbench.placements/1` supply each host and its
+NUMA-to-socket/die coordinates, verified by the launcher or supplied
+offline for a modeled allocation. An explicit resolved `--manifest`
+can also carry those coordinates. Topology shorthand alone supplies
+only node and NUMA IDs.
 
 The receipt includes the Case SHA-256, machine and calibration SHA-256,
 assumptions, active port attachments, scope, and strongest cut. Each active
 port has separate shared TX and RX service. `--rails rank-die` restricts a
 sender and receiver to ports attached to their own dies. Its host cut includes
-the union of participating dies. The Grid catalog visits all four dies, so
-`--ports-per-die 1` explicitly selects port ordinal zero on each die and
-provides a four-port hypothesis. This option places no limits on the actual
+the union of participating dies. In this example `--ports-per-die 1`
+selects port ordinal zero on each die for the four-port hypothesis.
+This option places no limits on the actual
 backend. Use matching hardware constraints when interpreting a measurement.
 
 ## Physical bound and modeled witness
@@ -35,11 +46,27 @@ backend. Use matching hardware constraints when interpreting a measurement.
   fabric also constrains the sum of the two directions across any one cut.
   When present, certified same-node link caps provide an additional bound
   for single-node private materializations.
+  The local cuts partition whole sockets or physical dies, including dies
+  without ranks. Within each split socket, every directed die link across
+  the partition contributes its own capacity. Between distinct sockets,
+  one directed socket link contributes once whenever the source socket has
+  a die on the sending side and the destination socket has a die on the
+  receiving side. This includes possible detours through other sockets. A
+  cut requires a hardware cap for every crossing link class. Whole-socket
+  cuts can therefore remain useful with an unknown die-link cap. The search
+  enumerates all oriented partitions for up to eight groups at each tier,
+  and only singleton partitions and their complements above that size.
+  A split-die cut on a multi-socket node reports `from_dies` and `to_dies`
+  as lists of `[socket, die]` coordinates.
 - `scheduled_ns` is the makespan of one concrete witness in the stated
   scheduling model. The search builds direct and hierarchical replication
   recipes with a shared-publication option for view outputs, fragments at
   one, two, and four chunks, and chooses CPU, SDMA, or network options with
   dependency-aware exclusive resource calendars.
+  A first pass constructs an unsplit feasible schedule using resource tails
+  and one legal NIC port pair per transfer. Later passes use full calendars
+  and every legal pair. The search budget applies to optional scheduling
+  after computing the physical bound.
   A bounded search for small DAGs tries other priority orders and legal
   routes. Larger cases explore the deterministic recipe/priority family.
   Neither restricted family certifies the optimum across all implementations.
@@ -48,7 +75,8 @@ backend. Use matching hardware constraints when interpreting a measurement.
   feasibility. `verify_witness(case, topology, result)` reconstructs the
   logical tasks and modeled route alternatives and checks the saved choices
   without rerunning the search. Time or state budget exhaustion leaves any
-  complete witness available. `scheduled_ns = null` means the model has no
+  complete witness available. A required reduction without a service rate
+  is reported before schedule search. `scheduled_ns = null` means the model has no
   witness within the supplied methods and search budget. Set
   `--time-budget 0` to request only the physical bound.
 
@@ -78,6 +106,46 @@ using different resources. A 1 ms producer on which the offload depends makes
 the minimum at least 5 ms. Use the matching measurement window and matching
 configuration for `lower_ns / measured_ns`. Multi-request batches and
 application stages with unknown compute costs have different scopes.
+
+## AllToAll(V) round trip
+
+The `round_trip` workload checks both the forward intermediate and the final
+result. Each forward `source → peer` shard becomes a return `peer → source`
+shard of the same size. The witness reads the original input pool, writes the
+declared case output pool as the intermediate, and reads from that pool on the
+return. The adapter allocates the separate final result in the original input
+pool. Same-rank shards are materialized too. The model uses the usual CPU,
+SDMA, and network route choices, byte fragmentation and shared resource
+calendars.
+
+Each rank may submit the return when its first request has completed its
+local sends and receives. The modeled transport for a return shard waits until
+both endpoints can post it. Unrelated ranks can still be in the forward
+exchange. The per-rank release depends on the caller's completion contract.
+Providers may use different internal progress orders.
+
+`lower_ns` and the top-level network and local cut terms charge the mandatory
+forward intermediate. The value contract permits using the original input
+to supply the final values locally. The declared producer-to-consumer chain
+can overlap the forward cut. `bound_terms.round_trip.conditional_cut_lower_ns`
+instead charges the combined directional loads when both exchanges must
+move payload from their declared buffers. It takes the maximum of those
+resource constraints and allows interference between the exchanges. The
+two-exchange witness uses that explicit materialization assumption.
+
+The scope is `window="round_trip"` with `logical_requests=2` and separate
+input, intermediate and final pool identities. Those receipts can be replayed
+with `verify_witness`. The benchmark keeps `measurement_scope="with_explicit_work"`
+for this workload. A separate `round_trip_window` receipt attests that the
+prepared two-request path completed and that every rank checked the
+intermediate and final outputs after the first timed round and every steady
+round. The comparison accepts this receipt for a matching one-slot Case and
+two-request model with zero producer, independent compute, and consumer
+assumptions. The existing placement, machine and unrestricted rail checks
+also apply. The efficiency divides unconditional `lower_ns` by the measured
+p50 of the full round trip. The conditional cut and the schedule are
+separate diagnostics. Archived runs without the new receipt and other
+explicit-work pipelines remain outside this comparison.
 
 ## Specifying a separate machine model
 

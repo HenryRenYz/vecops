@@ -113,6 +113,28 @@ def _ready_order(tasks: list[_Task], priority: tuple[int, ...]) -> tuple[int, ..
     return tuple(order)
 
 
+def _seed(tasks: list[_Task], deadline: float) -> tuple[_Placement, ...] | None:
+    """Build a feasible seed with the tails of exclusive resource calendars."""
+    placement = []
+    tails: dict[str, int] = {}
+    for index, task in enumerate(tasks):
+        if monotonic() >= deadline:
+            return None
+        release = max((placement[dep].end for dep in task.dependencies), default=0)
+        winner = None
+        for route in task.routes:
+            earliest = max((tails.get(use.name, 0) - use.offset for use in route.uses), default=0)
+            current = _Placement(index, route, max(release, earliest))
+            if winner is None or (current.end, current.start) < (winner.end, winner.start):
+                winner = current
+        if winner is None:
+            raise AssertionError("a task has no modeled path")
+        placement.append(winner)
+        for use in winner.route.uses:
+            tails[use.name] = max(tails.get(use.name, 0), winner.start + use.offset + use.duration)
+    return tuple(placement)
+
+
 def _greedy(tasks: list[_Task], order: tuple[int, ...],
             deadline: float) -> tuple[_Placement, ...] | None:
     placed: dict[int, _Placement] = {}

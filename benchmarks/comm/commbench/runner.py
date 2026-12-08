@@ -3,19 +3,24 @@
 """Launcher-neutral measurement and reporting for communication benchmarks."""
 
 from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from errno import EDQUOT, ENOMEM, ENOSPC
 from hashlib import sha256
 import json
-from math import ceil
+from math import ceil, inf
 import os
 from pathlib import Path
 import platform
+from secrets import token_hex
 from statistics import median
+import sys
 from time import perf_counter_ns, process_time_ns, thread_time_ns
 import traceback
 
-from .adapters import adapter_context
+from .adapters import ROUND_TRIP_OUTPUTS, adapter_context
+from .observations import phase_metrics, trace_clock_domain, trace_window
+from .openmp import configure_openmp, wait_environment
 
 
 RESULT_SCHEMA = "commbench.result/1"
@@ -27,7 +32,7 @@ class IncorrectResultError(RuntimeError):
 
 def _validate_result(validate, *args):
     try:
-        validate(*args)
+        return validate(*args)
     except (AssertionError, ValueError) as error:
         raise IncorrectResultError(str(error)) from error
 
@@ -64,6 +69,10 @@ class RunConfig:
     comm_workers: int
     torch_threads: int
     timeout: int
+    timing: str = "wall"
+    openmp_affinity: str = "inherit"
+    openmp_wait_policy: str = "inherit"
+    payload_memory: str | None = None
 
 
 def _positive(value):
@@ -81,18 +90,16 @@ def _nonnegative(value):
 
 
 def configure_run(parser):
-    from .matrix import TIERS
+    from .matrix import configure_selection
 
-    parser.add_argument("--case", action="append", default=[], help="case id, may be repeated")
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--tier", choices=TIERS)
-    scope.add_argument("--manifest", type=Path)
-    parser.add_argument("--machine", type=Path, help="record the machine profile used by later bound comparison")
+    configure_selection(parser)
+    parser.add_argument("--machine", type=Path, help="machine profile TOML for VecOps placement and bound comparison")
     parser.add_argument("--locality-map", type=Path, help="boot-bound NUMA-to-die receipt when sysfs omits die IDs")
     parser.add_argument("--adapter", default="vecops", help="vecops, gloo, mpi or module:factory")
     parser.add_argument("--output", type=Path, required=True, help="new shared result directory")
     parser.add_argument("--launcher", choices=("auto", "torch", "mpi"), default="auto")
     parser.add_argument("--compute-cores", type=_positive, help="require this many allocated compute cores per rank")
+    parser.add_argument("--payload-memory", help="strict VecOps payload pool key local to the rank")
     parser.add_argument("--comm-workers", type=int, choices=(0, 1), default=0)
     parser.add_argument("--comm-cpu", type=_nonnegative, help="communication CPU in this rank's grant")
     parser.add_argument("--torch-threads", type=_positive, help="ATen worker team size (defaults to compute cores)")
@@ -101,8 +108,16 @@ def configure_run(parser):
     parser.add_argument("--timeout", type=_positive, default=240)
     parser.add_argument("--verify-placement", action="store_true",
                         help="reject the case unless CPU placement matches its declared hierarchy")
+    parser.add_argument("--observe-endpoint-pages", action="store_true",
+                        help="sample external tensor NUMA pages after the verified steady rounds")
     parser.add_argument("--observe-completion", action="store_true",
                         help="probe eager handle completion before wait, inside the timing window")
+    parser.add_argument("--timing", choices=("wall", "phases", "trace"), default="wall",
+                        help="add available phase aggregates or retain their per-rank intervals")
+    parser.add_argument("--progress", action="store_true",
+                        help="emit flushed per-rank setup and round progress to stderr outside timing windows")
+    parser.add_argument("--slow-ms", type=_nonnegative, default=15,
+                        help="count steady rounds at or above this latency")
     parser.add_argument("--allow-unsupported", action="store_true",
                         help="allow unavailable cases to exit normally after recording their reasons")
 
@@ -186,10 +201,24 @@ def _same_partition(left, right):
 
 
 def placement_error(case, locations):
-    for row in locations:
-        if len(row["compute_locality"]) != 1 or any(value is None for value in row["compute_locality"][0]):
+    exact = getattr(case, "topology", None) is not None
+    if len(case.ranks) != len(locations):
+        return "observed rank count differs from the case"
+    for rank, row in zip(case.ranks, locations, strict=True):
+        if len(row["compute_locality"]) != 1:
             return "each rank must have one verified socket/die/NUMA compute placement"
-        if row["comm_cpu"] is not None and row["comm_locality"] != row["compute_locality"][0]:
+        observed = row["compute_locality"][0]
+        if exact:
+            for name, expected, actual in zip(("socket", "die", "NUMA"),
+                                               (rank.socket, rank.die, rank.numa), observed, strict=True):
+                if expected is not None and expected != actual:
+                    return f"rank {rank.rank} expected {name} {expected}, observed {actual}"
+            expected_host = getattr(rank, "expected_host", None)
+            if expected_host is not None and expected_host != row.get("host"):
+                return f"rank {rank.rank} expected host {expected_host}, observed {row.get('host')}"
+        elif any(value is None for value in observed):
+            return "each rank must have one verified socket/die/NUMA compute placement"
+        if row["comm_cpu"] is not None and row["comm_locality"] != observed:
             return "a dedicated communication CPU is outside its rank's NUMA placement"
     if any(not row["boot_id"] for row in locations):
         return "rank boot identity is unavailable"
@@ -202,6 +231,8 @@ def placement_error(case, locations):
     realized = [[(row["boot_id"], *row["compute_locality"][0][:depth]) for row in locations]
                 for depth in range(len(levels))]
     for level, expected, observed in zip(("node", "socket", "die", "NUMA"), levels, realized, strict=True):
+        if exact and level != "node":
+            continue
         if not _same_partition(expected, observed):
             return f"declared and observed {level} partitions differ"
     claimed = defaultdict(set)
@@ -213,6 +244,37 @@ def placement_error(case, locations):
             return "CPU grants overlap between ranks on a host"
         claimed[row["boot_id"]].update(grant)
     return None
+
+
+def _resolve_live_case(case, locations):
+    if getattr(case, "topology", None) is None or placement_error(case, locations):
+        return case
+    ranks = tuple(replace(rank, socket=row["compute_locality"][0][0], die=row["compute_locality"][0][1])
+                  for rank, row in zip(case.ranks, locations, strict=True))
+    return replace(case, ranks=ranks)
+
+
+def _case_roster_digest(cases):
+    ordered = [case.to_dict() for case in cases]
+    return sha256(json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _verify_rank_headers(rows, local):
+    common_config = ("launcher", "comm_workers", "torch_threads", "timeout",
+                     "openmp_affinity", "openmp_wait_policy")
+    for rank, row in enumerate(rows):
+        if (row.get("schema"), row.get("rank"), row.get("world_size")) != (
+                RESULT_SCHEMA, rank, local["world_size"]):
+            raise ValueError(f"rank {rank} receipt has an unexpected identity")
+        for field in ("case_roster_sha256", "measurement_protocol", "verify_placement"):
+            if row.get(field) != local[field]:
+                raise ValueError(f"rank {rank} disagrees on {field}")
+        for field in common_config:
+            if row["run_config"].get(field) != local["run_config"][field]:
+                raise ValueError(f"rank {rank} disagrees on run_config.{field}")
+        if ((row.get("machine_profile") or {}).get("sha256")
+                != (local["machine_profile"] or {}).get("sha256")):
+            raise ValueError(f"rank {rank} disagrees on the recorded machine profile")
 
 
 def _launcher(configured, adapter):
@@ -273,6 +335,19 @@ def _save(path, value):
     temp.replace(path)
 
 
+@contextmanager
+def _record_contract_failure(path, receipt, stage):
+    try:
+        yield
+    except Exception as error:
+        receipt["contract_failure"] = dict(stage=stage, **_failure_record(error))
+        try:
+            _save(path, receipt)
+        except OSError as receipt_error:
+            error.add_note(f"could not update the rank failure receipt: {receipt_error}")
+        raise
+
+
 def _ratio_groups(values):
     result = dict(count=len(values), min_ns=min(values), p50_ns=median(values), max_ns=max(values))
     ordered = sorted(values)
@@ -283,48 +358,92 @@ def _ratio_groups(values):
     return result
 
 
-def _round(adapter, case, prepared, index, *, observe):
-    prepared.reset(index)
-    adapter.barrier()
-    cpu_start = process_time_ns()
-    caller_start = thread_time_ns()
-    start = perf_counter_ns()
-    record = {}
+def _measure_execution(case, prepared, record, start, observe):
     if case.mode.startswith("graph"):
         prepared.replay()
-        finish = perf_counter_ns()
-    elif case.mode == "eager_sync":
+        return perf_counter_ns()
+    if case.mode == "eager_sync":
         prepared.submit(0, blocking=True)
-        finish = perf_counter_ns()
-    else:
-        requests = [prepared.submit(slot) for slot in range(case.queue_depth)]
-        submitted = perf_counter_ns()
-        compute_duration = None
-        if prepared.compute is not None:
-            prepared.compute.run()
-            compute_duration = perf_counter_ns() - submitted
-        if case.mode == "eager_progress":
-            progress_start = perf_counter_ns()
-            completed = [request.progress() for request in requests]
-            record.update(progress_ns=perf_counter_ns() - progress_start, progress_completion=completed)
-        if observe:
-            record["completion_probe"] = [
-                request.completed() if hasattr(request, "completed") else None for request in requests
-            ]
-        wait_start = perf_counter_ns()
-        for request in requests:
-            request.wait()
-        finish = perf_counter_ns()
-        record.update(submit_api_ns=submitted - start, wait_ns=finish - wait_start,
-                      compute_ns=compute_duration)
-    record.update(round=index, wall_ns=finish - start, caller_cpu_ns=thread_time_ns() - caller_start,
-                  process_cpu_ns=process_time_ns() - cpu_start)
-    # A leader-visible window includes exit alignment and intentionally stays
-    # in a separate series. No monotonic clock stamps cross process domains.
+        return perf_counter_ns()
+
+    requests = [prepared.submit(slot) for slot in range(case.queue_depth)]
+    submitted = perf_counter_ns()
+    compute_duration = None
+    if prepared.compute is not None:
+        prepared.compute.run()
+        compute_duration = perf_counter_ns() - submitted
+    if case.mode == "eager_progress":
+        progress_start = perf_counter_ns()
+        completed = [request.progress() for request in requests]
+        record.update(progress_ns=perf_counter_ns() - progress_start, progress_completion=completed)
+    if observe:
+        record["completion_probe"] = [
+            request.completed() if hasattr(request, "completed") else None for request in requests
+        ]
+    wait_start = perf_counter_ns()
+    for request in requests:
+        request.wait()
+    finish = perf_counter_ns()
+    record.update(submit_api_ns=submitted - start, wait_ns=finish - wait_start,
+                  compute_ns=compute_duration)
+    return finish
+
+
+def _progress(enabled, rank, stage, case=None, index=None):
+    if not enabled:
+        return
+    fields = [f"rank={rank}", f"stage={stage}"]
+    if case is not None:
+        fields.append(f"case={case.id}")
+    if index is not None:
+        fields.append(f"round={index}")
+    print("commbench progress " + " ".join(fields), file=sys.stderr, flush=True)
+
+
+def _round(adapter, case, prepared, index, *, observe, timing="wall", progress=False, trace_clock=None):
+    _progress(progress, adapter.rank, "reset", case, index)
+    prepared.reset(index)
+    record = {}
+    prearm = getattr(prepared, "prearm", None) if case.mode.startswith("graph") else None
+    observer = (getattr(prepared, "observe_round", None) or getattr(adapter, "observe_round", None)
+                if timing != "wall" else None)
+    prearm_start = perf_counter_ns() if prearm else None
+    with prearm() if prearm else nullcontext():
+        if prearm_start is not None:
+            record["prearm_ns"] = perf_counter_ns() - prearm_start
+        with observer(timing) if observer else nullcontext() as observation:
+            # Preparation on any rank must finish before peers start timing.
+            _progress(progress, adapter.rank, "entry_barrier", case, index)
+            adapter.barrier()
+            cpu_start = process_time_ns()
+            caller_start = thread_time_ns()
+            start = perf_counter_ns()
+            finish = _measure_execution(case, prepared, record, start, observe)
+            record.update(round=index, wall_ns=finish - start, caller_cpu_ns=thread_time_ns() - caller_start,
+                          process_cpu_ns=process_time_ns() - cpu_start)
+    # A leader-visible window includes exit alignment and stays in a separate
+    # series. Only trace mode can expose an attested common clock window.
     adapter.barrier()
     if adapter.rank == 0:
         record["leader_aligned_ns"] = perf_counter_ns() - start
-    _validate_result(prepared.validate, index)
+    if timing != "wall":
+        values = observation.record(start, finish) if observation is not None else {
+            "reason": "adapter has no interval observer"
+        }
+        compute_window = None
+        if record.get("compute_ns") is not None:
+            compute_begin = start + record["submit_api_ns"]
+            compute_window = compute_begin, compute_begin + record["compute_ns"]
+        record["phases"] = phase_metrics(values, start, finish, trace=timing == "trace",
+                                         independent_compute_window=compute_window)
+        if timing == "trace":
+            record["phases"]["trace_window"] = trace_window(trace_clock, values, start, finish)
+    _progress(progress, adapter.rank, "validate", case, index)
+    verified_outputs = _validate_result(prepared.validate, index)
+    if (case.pipeline == "round_trip" and verified_outputs == ROUND_TRIP_OUTPUTS
+            and prepared.description.get("workload_pipeline") == "round_trip"):
+        record["round_trip_verified_outputs"] = list(verified_outputs)
+    _progress(progress, adapter.rank, "verified", case, index)
     return record
 
 
@@ -356,29 +475,50 @@ def _communication_control(adapter, case, args):
         prepared.close()
 
 
-def _case_record(adapter, case, args, locations, reasons):
+def _case_record(adapter, case, args, locations, reasons, *, trace_clock=None):
     reason = placement_error(case, locations)
-    if args.verify_placement and reason:
+    if reason and (args.verify_placement or getattr(case, "topology", None) is not None):
         return dict(status="placement_mismatch", reason=reason)
+    semantic = getattr(case, "not_applicable", None)
+    if semantic:
+        return dict(status="not_applicable", reason=semantic)
     if any(reasons):
         return dict(status="unsupported", reasons_by_rank=reasons)
+    progress = getattr(args, "progress", False)
+    _progress(progress, adapter.rank, "setup_barrier", case)
     adapter.barrier()
+    _progress(progress, adapter.rank, "prepare", case)
     setup_start = perf_counter_ns()
     prepared = adapter.prepare(case)
     setup = perf_counter_ns() - setup_start
+    _progress(progress, adapter.rank, "prepared", case)
     try:
-        first = _round(adapter, case, prepared, 0, observe=args.observe_completion)
-        for index in range(1, args.warmup + 1):
-            _round(adapter, case, prepared, index, observe=args.observe_completion)
-        samples = [_round(adapter, case, prepared, index, observe=args.observe_completion)
-                   for index in range(args.warmup + 1, args.warmup + args.rounds + 1)]
+        if case.compute is not None and prepared.compute is None:
+            raise ValueError(f"{case.id} requires independent compute for its paired control")
+        timing = getattr(args, "timing", "wall")
+        first = _round(adapter, case, prepared, 0, observe=args.observe_completion, timing=timing, progress=progress,
+                       trace_clock=trace_clock)
+        _progress(progress, adapter.rank, "warmup", case)
+        warmups = [_round(adapter, case, prepared, index, observe=args.observe_completion)
+                   for index in range(1, args.warmup + 1)]
+        _progress(progress, adapter.rank, "steady", case)
+        first_steady = args.warmup + 1
+        samples = [_round(adapter, case, prepared, index, observe=args.observe_completion, timing=timing,
+                          progress=progress and index == first_steady, trace_clock=trace_clock)
+                   for index in range(first_steady, first_steady + args.rounds)]
+        _progress(progress, adapter.rank, "steady_verified", case)
         adapter.barrier()
         controls = _compute_control(adapter, prepared.compute, args.rounds)
         adapter.barrier()
         row = dict(status="ok", preparation_ns=setup, preparation=prepared.description,
-                   first=first, samples=samples, independent_compute_ns=controls,
+                   first=first, warmup_samples=warmups, samples=samples, independent_compute_ns=controls,
                    verified_samples=1 + args.rounds + args.warmup, placement_matches=reason is None,
                    placement_mismatch=reason)
+        if getattr(args, "observe_endpoint_pages", False):
+            from .endpoint_pages import observe_endpoint_pages
+
+            _progress(progress, adapter.rank, "endpoint_pages", case)
+            row["endpoint_pages"] = observe_endpoint_pages(getattr(prepared, "endpoint_bundles", None))
     finally:
         prepared.close()
     del prepared
@@ -387,33 +527,126 @@ def _case_record(adapter, case, args, locations, reasons):
     return row
 
 
-def _aggregate(case, rows):
-    from .reference import input_shards, output_shards
+def _measurement_scope(case, preparation):
+    window = preparation.get("measurement_scope")
+    if window is not None:
+        if not isinstance(window, str) or not window:
+            raise ValueError(f"{case.id} has an invalid measurement_scope")
+        return window
+    return ("with_explicit_work" if case.pipeline or case.mode in {
+        "eager_compute", "graph_overlap", "graph_pipeline",
+    } else "transport_only")
 
-    statuses = {row["status"] for row in rows}
-    if statuses != {"ok"}:
-        if len(statuses) != 1:
-            raise RuntimeError(f"ranks disagree about result status for {case.id}: {sorted(statuses)}")
-        return dict(status=rows[0]["status"], details=rows)
+
+def _round_trip_window(ranks, rounds):
+    return dict(logical_requests=2, verified_outputs=list(ROUND_TRIP_OUTPUTS),
+                verified_ranks=ranks, verified_first_round=True, verified_steady_rounds_per_rank=rounds)
+
+
+def _critical_samples(rows, field):
+    available = ("submit_api_ns", "wait_ns", "compute_ns", "caller_cpu_ns", "process_cpu_ns", "progress_ns",
+                 "prearm_ns")
     measurements = []
-    available = ("submit_api_ns", "wait_ns", "compute_ns", "caller_cpu_ns", "process_cpu_ns", "progress_ns")
-    for synchronized in zip(*(row["samples"] for row in rows), strict=True):
-        if len({row["round"] for row in synchronized}) != 1:
-            raise RuntimeError("a coordinated measurement round is missing or out of order")
+    for synchronized in zip(*(row[field] for row in rows), strict=True):
         rank = max(range(len(synchronized)), key=lambda index: synchronized[index]["wall_ns"])
         bottleneck = synchronized[rank]
         measurements.append(dict(round=bottleneck["round"], wall_ns=bottleneck["wall_ns"],
                                  critical_rank=rank, leader_aligned_ns=synchronized[0]["leader_aligned_ns"],
                                  **{key: bottleneck[key] for key in available
                                     if bottleneck.get(key) is not None}))
+        if (phases := bottleneck.get("phases")) is not None:
+            measurements[-1]["phases"] = {key: value for key, value in phases.items() if key != "intervals"}
+    return measurements
+
+
+def _warmup_summary(case, rows, count):
+    indices = list(range(1, count + 1))
+    for rank, row in enumerate(rows):
+        warmups = row.get("warmup_samples")
+        if not isinstance(warmups, list) or [sample["round"] for sample in warmups] != indices:
+            raise ValueError(f"{case.id} rank {rank} did not record the requested warmup rounds")
+        if any("phases" in sample for sample in warmups):
+            raise ValueError(f"{case.id} rank {rank} recorded a different warmup timing window")
+    return _critical_samples(rows, "warmup_samples")
+
+
+def _aggregate(case, rows, *, protocol, placement_mismatch):
+    from .reference import input_shards, output_shards
+
+    if len(rows) != case.world_size:
+        raise ValueError(f"{case.id} does not have one result per rank")
+    statuses = {row["status"] for row in rows}
+    if statuses != {"ok"}:
+        if len(statuses) != 1:
+            raise RuntimeError(f"ranks disagree about result status for {case.id}: {sorted(statuses)}")
+        return dict(status=rows[0]["status"], details=rows)
+    rounds = protocol["rounds"]
+    first_steady = protocol["warmup"] + 1
+    steady_indices = list(range(first_steady, first_steady + rounds))
+    verified = first_steady + rounds
+    placement_matches = placement_mismatch is None
+    observed_phases = protocol["timing"] != "wall"
+    scopes = []
+    for rank, row in enumerate(rows):
+        if (row["first"]["round"] != 0 or [sample["round"] for sample in row["samples"]] != steady_indices
+                or row["verified_samples"] != verified):
+            raise ValueError(f"{case.id} rank {rank} did not verify the requested rounds")
+        if any(("phases" in sample) != observed_phases for sample in (row["first"], *row["samples"])):
+            raise ValueError(f"{case.id} rank {rank} recorded a different timing window")
+        if (row["placement_matches"], row["placement_mismatch"]) != (placement_matches, placement_mismatch):
+            raise ValueError(f"{case.id} rank {rank} placement differs from the recorded rank locations")
+        scopes.append(_measurement_scope(case, row["preparation"]))
+    if len(set(scopes)) != 1:
+        raise ValueError(f"{case.id} ranks disagree on measurement_scope: {scopes}")
+
+    def control(field, *, required):
+        samples = [row.get(field, []) for row in rows]
+        lengths = {len(values) for values in samples}
+        if lengths == {0} and not required:
+            return None
+        if lengths != {rounds}:
+            raise ValueError(f"{case.id} ranks did not record matching {field} controls")
+        return _ratio_groups([max(values) for values in zip(*samples, strict=True)])
+
+    compute = control("independent_compute_ns", required=case.compute is not None)
+    communication = control("communication_only_ns", required=case.compute is not None)
+    if communication is not None and compute is None:
+        raise ValueError(f"{case.id} has communication controls without independent compute controls")
+    measurements = _critical_samples(rows, "samples")
     durations = [row["wall_ns"] for row in measurements]
     result = dict(status="ok", timing_window="rank-local-wall:max-across-ranks",
+                  measurement_scope=scopes[0],
                   queue_depth=case.queue_depth, first_max_rank_ns=max(row["first"]["wall_ns"] for row in rows),
                   setup_max_rank_ns=max(row["preparation_ns"] for row in rows),
                   steady=_ratio_groups(durations), critical_samples=measurements,
-                  verified_samples_per_rank=rows[0]["verified_samples"],
-                  placement_matches=rows[0]["placement_matches"],
-                  placement_mismatch=rows[0]["placement_mismatch"])
+                  slow_threshold_ns=protocol["slow_ms"] * 1_000_000,
+                  slow_rounds=sum(value >= protocol["slow_ms"] * 1_000_000 for value in durations),
+                  verified_samples_per_rank=verified,
+                  placement_matches=placement_matches, placement_mismatch=placement_mismatch)
+    if (case.pipeline == "round_trip" and case.queue_depth == 1 and case.compute is None
+            and compute is None and scopes[0] == "with_explicit_work"
+            and all(row["preparation"].get("workload_pipeline") == "round_trip"
+                    and all(sample.get("round_trip_verified_outputs") == list(ROUND_TRIP_OUTPUTS)
+                            for sample in (row["first"], *row["samples"])) for row in rows)):
+        result["round_trip_window"] = _round_trip_window(len(rows), rounds)
+    if protocol.get("observe_endpoint_pages"):
+        from .endpoint_pages import SCHEMA, SNAPSHOT
+
+        result["endpoint_page_status_by_rank"] = []
+        for rank, row in enumerate(rows):
+            receipt = row.get("endpoint_pages", {})
+            if (receipt.get("schema"), receipt.get("snapshot")) != (SCHEMA, SNAPSHOT):
+                raise ValueError(f"{case.id} rank {rank} did not record its endpoint page observation")
+            result["endpoint_page_status_by_rank"].append(receipt["status"])
+    phase_rows = [row["phases"] for row in measurements if "phases" in row]
+    if phase_rows:
+        keys = sorted({key for row in phase_rows for key in row if key.endswith("_ns")
+                       and key != "observed_ns"})
+        result["critical_phase_summary"] = {
+            key: _ratio_groups(values) if (values := [row[key] for row in phase_rows
+                                                     if row.get(key) is not None]) else None
+            for key in keys
+        }
     ranks = range(case.world_size)
     input_bytes = [sum(shard.elements for shard in input_shards(case, rank)) * case.bytes_per_element
                    for rank in ranks]
@@ -428,31 +661,66 @@ def _aggregate(case, rows):
             sum(output_bytes) * case.queue_depth / result["steady"]["p50_ns"])
     if case.queue_depth > 1:
         result["amortized_p50_ns_per_issued_operation"] = result["steady"]["p50_ns"] / case.queue_depth
-    if rows[0]["independent_compute_ns"]:
-        result["independent_compute"] = _ratio_groups(
-            [max(control) for control in zip(*(row["independent_compute_ns"] for row in rows), strict=True)])
-    if rows[0].get("communication_only_ns"):
-        result["communication_only"] = _ratio_groups(
-            [max(control) for control in zip(*(row["communication_only_ns"] for row in rows), strict=True)])
+    if compute is not None:
+        result["independent_compute"] = compute
+    if communication is not None:
+        result["communication_only"] = communication
         result["overlap_estimate_ns_from_control_medians"] = (
-            result["independent_compute"]["p50_ns"] + result["communication_only"]["p50_ns"]
-            - result["steady"]["p50_ns"])
+            compute["p50_ns"] + communication["p50_ns"] - result["steady"]["p50_ns"])
     return result
 
 
+def _publish_summary(path, leader, rank_locations, cases):
+    all_rows = [json.loads((path.parent / f"rank-{rank}.json").read_text())
+                for rank in range(leader["world_size"])]
+    _verify_rank_headers(all_rows, leader)
+    if [row["placement"] for row in all_rows] != rank_locations:
+        raise ValueError("completed rank placements differ from the initial receipts")
+    expected_cases = tuple(case.id for case in cases)
+    for rank, row in enumerate(all_rows):
+        if tuple(row["records"]) != expected_cases:
+            raise ValueError(f"rank {rank} completed a different ordered case roster")
+    protocol = leader["measurement_protocol"]
+    results = {}
+    for case in cases:
+        rows = [row["records"][case.id] for row in all_rows]
+        result = _aggregate(case, rows, protocol=protocol, placement_mismatch=placement_error(case, rank_locations))
+        if result["status"] == "ok":
+            result["critical_warmup_samples"] = _warmup_summary(case, rows, protocol["warmup"])
+        results[case.id] = {"case": case.to_dict(), **result}
+    summary = dict(schema=RESULT_SCHEMA, adapter=leader["adapter"], rank_placements=rank_locations,
+                   results=results, machine_profile=leader["machine_profile"], run_config=leader["run_config"],
+                   rank_openmp_wait_environments=[row["openmp_wait_environment"] for row in all_rows],
+                   measurement_protocol=protocol,
+                   initialization_max_rank_ns=max(row["initialization_ns"] for row in all_rows))
+    if "trace_clock" in leader:
+        summary["rank_trace_clocks"] = [row.get("trace_clock") for row in all_rows]
+    _save(path, summary)
+    return sum(row["status"] == "ok" for row in results.values())
+
+
 def _run(args, config, locations, cases):
+    progress = getattr(args, "progress", False)
+    expected_rank = _rank_environment(config.launcher)
+    timing = getattr(args, "timing", "wall")
+    openmp_wait_environment = wait_environment()
+    _progress(progress, expected_rank, "adapter_start")
     init_start = perf_counter_ns()
     with adapter_context(args.adapter, config) as adapter:
         init_ns = perf_counter_ns() - init_start
-        if adapter.rank != _rank_environment(config.launcher):
+        _progress(progress, adapter.rank, "adapter_ready")
+        if adapter.rank != expected_rank:
             raise ValueError("adapter rank disagrees with launcher rank")
         matching = [case for case in cases if case.world_size == adapter.size]
         if not matching:
             raise ValueError(f"no selected case matches the launched world size {adapter.size}")
-        if args.case and len(matching) != len(cases):
+        if getattr(args, "names", ()) and len(matching) != len(cases):
             raise ValueError("an explicitly selected case does not match the launched world size")
         cases = matching
         args.output.mkdir(parents=True, exist_ok=True)
+        summary = args.output / "summary.json"
+        if summary.exists():
+            raise FileExistsError(f"result summary already exists: {summary}")
         rank_path = args.output / f"rank-{adapter.rank}.json"
         with rank_path.open("x"):
             pass
@@ -463,57 +731,68 @@ def _run(args, config, locations, cases):
                                                process_cpu_ns="all rank threads summed")
         machine = (dict(path=str(args.machine.resolve()), sha256=sha256(args.machine.read_bytes()).hexdigest())
                    if args.machine is not None else None)
+        entry_alignment = ("after_prearm_and_observer_setup" if timing == "wall"
+                           else "after_prearm_and_observer_baseline")
+        protocol = dict(rounds=args.rounds, warmup=args.warmup, observe_completion=args.observe_completion,
+                        timing=timing, slow_ms=getattr(args, "slow_ms", 15), entry_alignment=entry_alignment)
+        if getattr(args, "observe_endpoint_pages", False):
+            protocol["observe_endpoint_pages"] = True
         rank_record = dict(schema=RESULT_SCHEMA, rank=adapter.rank, world_size=adapter.size,
                            adapter=description, placement=locations, records={}, initialization_ns=init_ns,
                            run_config=vars(config), machine_profile=machine,
-                           measurement_protocol=dict(rounds=args.rounds, warmup=args.warmup,
-                                                     observe_completion=args.observe_completion),
-                           capabilities={case.id: adapter.unsupported(case) for case in cases})
+                           case_roster_sha256=_case_roster_digest(cases),
+                           verify_placement=args.verify_placement,
+                           openmp_wait_environment=openmp_wait_environment,
+                           measurement_protocol=protocol,
+                           capabilities={case.id: (None if getattr(case, "not_applicable", None)
+                                                   else adapter.unsupported(case)) for case in cases})
+        trace_clock = None
+        if timing == "trace":
+            trace_clock = rank_record["trace_clock"] = trace_clock_domain(locations)
+            if adapter.rank == 0:
+                trace_clock["run_id"] = token_hex(16)
         _save(rank_path, rank_record)
         adapter.barrier()
-        peer_records = [json.loads((args.output / f"rank-{rank}.json").read_text())
-                        for rank in range(adapter.size)]
+        with _record_contract_failure(rank_path, rank_record, "admission"):
+            peer_records = [json.loads((args.output / f"rank-{rank}.json").read_text())
+                            for rank in range(adapter.size)]
+            _verify_rank_headers(peer_records, rank_record)
         rank_locations = [row["placement"] for row in peer_records]
-        if any((row.get("machine_profile") or {}).get("sha256") != (machine or {}).get("sha256")
-               for row in peer_records):
-            raise ValueError("ranks disagree on the recorded machine profile")
-        for case in cases:
+        if trace_clock is not None:
+            # Use the rank receipts already exchanged before the first case.
+            # The nonce prevents joining traces from separate benchmark runs.
+            leader_clock = peer_records[0].get("trace_clock")
+            trace_clock["run_id"] = leader_clock.get("run_id") if isinstance(leader_clock, dict) else None
+        cases = [_resolve_live_case(case, rank_locations) for case in cases]
+        runtime_images = getattr(adapter, "runtime_images", None)
+        for position, case in enumerate(cases, 1):
             try:
                 reasons = [row["capabilities"][case.id] for row in peer_records]
-                record = _case_record(adapter, case, args, rank_locations, reasons)
+                record = _case_record(adapter, case, args, rank_locations, reasons, trace_clock=trace_clock)
             except Exception as error:
                 rank_record["records"][case.id] = _failure_record(error)
                 _save(rank_path, rank_record)
                 raise
             rank_record["records"][case.id] = record
+            if runtime_images is not None and position == len(cases):
+                with _record_contract_failure(rank_path, rank_record, "runtime_provenance"):
+                    rank_record["adapter"]["runtime_images"] = runtime_images()
             _save(rank_path, rank_record)
+            _progress(progress, adapter.rank, f"case_{record['status']}", case)
         adapter.barrier()
+        try:
+            if adapter.rank == 0:
+                with _record_contract_failure(rank_path, rank_record, "summary"):
+                    measured_cases = _publish_summary(summary, rank_record, rank_locations, cases)
+        finally:
+            # A peer cannot exit successfully while rank zero is publishing
+            # the completion marker, including when that write fails.
+            adapter.barrier()
+        if not summary.is_file():
+            raise RuntimeError("rank 0 did not publish the result summary")
+        _progress(progress, adapter.rank, "run_complete")
         if adapter.rank == 0:
-            all_rows = [json.loads((args.output / f"rank-{rank}.json").read_text())
-                        for rank in range(adapter.size)]
-            results = {}
-            for case in cases:
-                results[case.id] = {"case": case.to_dict(),
-                                    **_aggregate(case, [row["records"][case.id] for row in all_rows])}
-                if results[case.id]["status"] == "ok":
-                    # A plugin may declare its own window. Built-in graph
-                    # pipeline/overlap cases include additional on-path work.
-                    preparation = all_rows[0]["records"][case.id]["preparation"]
-                    window = preparation.get("measurement_scope")
-                    if window is None:
-                        window = ("with_explicit_work" if case.mode in {
-                            "eager_compute", "graph_overlap", "graph_pipeline",
-                        } else "transport_only")
-                    results[case.id]["measurement_scope"] = window
-            summary = args.output / "summary.json"
-            _save(summary, dict(schema=RESULT_SCHEMA, adapter=description,
-                                                     rank_placements=rank_locations, results=results,
-                                                     machine_profile=machine, run_config=vars(config),
-                                                     measurement_protocol=rank_record["measurement_protocol"],
-                                                     initialization_max_rank_ns=max(
-                                                         row["initialization_ns"] for row in all_rows)))
-            print(f"{sum(row['status'] == 'ok' for row in results.values())}/{len(cases)} cases measured: {summary}",
-                  flush=True)
+            print(f"{measured_cases}/{len(cases)} cases measured: {summary}", flush=True)
         failed = any(record["status"] == "placement_mismatch" or
                      (record["status"] == "unsupported" and not args.allow_unsupported)
                      for record in rank_record["records"].values())
@@ -521,13 +800,23 @@ def _run(args, config, locations, cases):
 
 
 def run_from_args(args):
-    from .matrix import select_cases
+    from .matrix import selected_from_args, suite_openmp
 
-    cases = select_cases(names=args.case, tier=args.tier, manifest=args.manifest)
+    cases = selected_from_args(args)
+    profile = args.profile
+    if profile is None and args.manifest is None and not args.topology:
+        profile = "local"
+    openmp_affinity, openmp_wait_policy = suite_openmp(args.suite, profile)
     original, prior_env, compute, comm = _bind_rank(args)
     try:
+        prior_env.update(configure_openmp(openmp_affinity, compute, wait_policy=openmp_wait_policy))
+        if args.adapter == "vecops" and args.machine is not None:
+            key = "VECOPS_MEMORY_HARDWARE"
+            prior_env[key] = os.environ.get(key)
+            os.environ[key] = str(args.machine.resolve(strict=True))
         config = RunConfig(_launcher(args.launcher, args.adapter), len(compute), args.comm_workers,
-                           args.torch_threads or len(compute), args.timeout)
+                           args.torch_threads or len(compute), args.timeout, args.timing,
+                           openmp_affinity, openmp_wait_policy, args.payload_memory)
         if config.comm_workers and args.adapter == "gloo":
             raise ValueError("Gloo has no explicit process-group communication CPU binding")
         if config.launcher == "mpi" and args.adapter == "gloo":
@@ -544,8 +833,33 @@ def _read_bounds(paths):
         for row in rows if isinstance(rows, list) else [rows]:
             if row.get("schema") != "commbench-bound/1":
                 raise ValueError(f"{path} has an unknown bound schema")
+            if row.get("status") in {"not_applicable", "unsupported"}:
+                continue
             index[row["case_sha256"]].append(row)
     return index
+
+
+def _bound_window_mismatch(row, scope):
+    case = row.get("case", {})
+    if case.get("pipeline") == "round_trip" or scope["window"] == "round_trip":
+        if (case.get("pipeline") != "round_trip" or row.get("measurement_scope") != "with_explicit_work"
+                or row.get("timing_window") != "rank-local-wall:max-across-ranks"
+                or scope["window"] != "round_trip"):
+            return "modeled and measured windows do not share a round-trip contract"
+        if (row["queue_depth"] != 1 or case.get("queue_depth") != 1
+                or scope.get("case_queue_depth") != 1 or scope.get("logical_requests") != 2):
+            return "round-trip comparison requires two requests in a single measured slot"
+        if (case.get("compute") is not None or row.get("independent_compute") is not None
+                or any(scope.get(key) != 0 for key in ("producer_ns", "independent_compute_ns", "consumer_ns"))):
+            return "round-trip comparison requires no outside producer, compute or consumer work"
+        ranks, rounds = len(case.get("ranks", ())), row["steady"].get("count", 0)
+        if not ranks or not rounds or row.get("round_trip_window") != _round_trip_window(ranks, rounds):
+            return "round-trip window is missing validated output receipts from all timed rounds and ranks"
+    elif row.get("measurement_scope") != "transport_only" or scope["window"] != "transport_only":
+        return "modeled and measured windows do not both use a transport-only contract"
+    elif row["queue_depth"] != 1 or scope["logical_requests"] != 1:
+        return "per-operation bound and measured batch differ"
+    return None
 
 
 def _bound_comparison(row, payload, bound):
@@ -565,17 +879,18 @@ def _bound_comparison(row, payload, bound):
         or bound.get("rail_port_budget_per_host") is not None
     ):
         reason = "conditional rail restriction has no independent run qualification"
-    elif row.get("measurement_scope") != "transport_only" or bound["scope"]["window"] != "transport_only":
-        reason = "modeled and measured windows do not both use a transport-only contract"
-    elif row["queue_depth"] != 1 or bound["scope"]["logical_requests"] != 1:
-        reason = "per-operation bound and measured batch differ"
-    elif lower <= 0 or p50 <= 0:
-        reason = "model or measurement has no positive elapsed duration"
-    elif lower > p50:
-        reason = "measurement is below the physical bound; audit inputs and scope"
     else:
-        result["conservative_efficiency"] = lower / p50
-        return result
+        reason = _bound_window_mismatch(row, bound["scope"])
+        if reason is None:
+            if not all(type(value) in (int, float) and -inf < value < inf for value in (lower, p50)):
+                reason = "model or measurement elapsed duration must be finite and real"
+            elif lower <= 0 or p50 <= 0:
+                reason = "model or measurement has no positive elapsed duration"
+            elif lower > p50:
+                reason = "measurement is below the physical bound; audit inputs and scope"
+            else:
+                result["conservative_efficiency"] = lower / p50
+                return result
     result["comparison_unavailable"] = reason
     return result
 
@@ -584,7 +899,7 @@ def _comparison_settings(payload):
     run = payload.get("run_config", {})
     protocol = payload.get("measurement_protocol", {})
     machine = payload.get("machine_profile") or {}
-    return {
+    settings = {
         "rank_placements": [
             {key: position.get(key) for key in (
                 "host", "boot_id", "compute_cpus", "comm_cpu", "compute_locality",
@@ -595,9 +910,17 @@ def _comparison_settings(payload):
         "compute_cores": run.get("compute_cores"),
         "comm_workers": run.get("comm_workers"),
         "torch_threads": run.get("torch_threads"),
+        "openmp_affinity": run.get("openmp_affinity", "inherit"),
+        "openmp_wait_policy": run.get("openmp_wait_policy", "inherit"),
+        "rank_openmp_wait_environments": payload.get("rank_openmp_wait_environments"),
         "warmup_rounds": protocol.get("warmup"),
+        "timing": protocol.get("timing", "wall"),
+        "entry_alignment": protocol.get("entry_alignment"),
         "observe_completion": protocol.get("observe_completion", payload.get("observe_completion")),
     }
+    if protocol.get("observe_endpoint_pages"):
+        settings["observe_endpoint_pages"] = True
+    return settings
 
 
 def compare_from_args(args):

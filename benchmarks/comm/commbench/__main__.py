@@ -8,24 +8,18 @@ from pathlib import Path
 import sys
 
 from .cases import CASE_SCHEMA
-from .matrix import TIERS, select_cases
-
-
-def _selection_args(parser):
-    parser.add_argument("--case", dest="names", action="append", metavar="ID",
-                        help="case ID or pattern, repeatable")
-    scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--tier", choices=TIERS)
-    scope.add_argument("--manifest", type=Path, help="custom JSON or TOML case manifest")
+from .matrix import configure_selection, selected_from_args
 
 
 def _list(args):
-    cases = select_cases(names=args.names, tier=args.tier, manifest=args.manifest)
+    cases = selected_from_args(args)
     if args.json:
         print(json.dumps({"schema": CASE_SCHEMA, "cases": [case.to_dict() for case in cases]}, indent=2))
         return
     for case in cases:
-        print(f"{case.id}\t{case.operation}\t{case.world_size}r\t{case.mode}\t{case.dtype}")
+        status = f"\tnot_applicable: {case.not_applicable}" if case.not_applicable else ""
+        print(f"{case.id}\t{case.operation}\t{case.topology or str(case.world_size) + 'r'}"
+              f"\t{case.mode}\t{case.dtype}\t{case.input_contiguity}/{case.output_contiguity}{status}")
 
 
 def _nonnegative(value):
@@ -40,14 +34,19 @@ def _bound(args):
     from .topology import load_topology
 
     topology = load_topology(args.machine, calibration=args.calibration)
-    cases = select_cases(names=args.names, tier=args.tier, manifest=args.manifest)
-    results = [
-        solve(case, topology, rail_policy=args.rails, search_budget=args.search_budget,
-              producer_ns=args.producer_ns, independent_compute_ns=args.compute_ns, consumer_ns=args.consumer_ns,
-              ports_per_die=args.ports_per_die, time_budget=args.time_budget,
-              progress_owner=args.progress_owner)
-        for case in cases
-    ]
+    results = []
+    for case in selected_from_args(args):
+        reason = case.not_applicable
+        if reason:
+            results.append(dict(schema="commbench-bound/1", case=case.to_dict(),
+                                status="not_applicable", reason=reason))
+            continue
+        if any(rank.socket is None or rank.die is None for rank in case.ranks):
+            raise ValueError("bound needs verified physical socket/die coordinates from --placements or --manifest")
+        results.append(solve(case, topology, rail_policy=args.rails, search_budget=args.search_budget,
+                             producer_ns=args.producer_ns, independent_compute_ns=args.compute_ns,
+                             consumer_ns=args.consumer_ns, ports_per_die=args.ports_per_die,
+                             time_budget=args.time_budget, progress_owner=args.progress_owner))
     output = json.dumps(results, indent=2, allow_nan=False) + "\n"
     if args.output is None:
         sys.stdout.write(output)
@@ -61,7 +60,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
 
     listing = commands.add_parser("list", help="list cases without loading a backend")
-    _selection_args(listing)
+    configure_selection(listing)
     listing.add_argument("--json", action="store_true", help="emit a reusable case manifest")
     listing.set_defaults(handler=_list)
 
@@ -76,7 +75,7 @@ def main(argv=None):
         compare.set_defaults(handler=compare_from_args)
 
     bound = commands.add_parser("bound", help="solve from the case and physical topology only")
-    _selection_args(bound)
+    configure_selection(bound)
     bound.add_argument("--machine", required=True, type=Path, help="machine configuration TOML")
     bound.add_argument("--calibration", type=Path, help="optional independent schedule calibration")
     bound.add_argument("--rails", choices=("all", "rank-die"), default="all")
