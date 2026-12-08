@@ -120,6 +120,38 @@ Narrow-store latency is measured only as a closed
 retire before data reaches a lower cache, so the benchmark does not claim a
 standalone L2/L3 store latency.
 
+## Arm vector multiply-accumulate
+
+`ArmFmaCases.py` and `ArmFmaMeasure.c` provide a standalone AArch64 benchmark
+for NEON, SVE/SVE2, and streaming SVE. Cases cover same-width floating-point
+and integer multiply-accumulate, widening forms, complex forms, and dot
+products. The CSV includes the exact instruction, operand type, operating
+mode, and independent-chain count. An instruction that raises `SIGILL`
+in its operating mode is recorded as such.
+
+Run on an allocated compute node with an isolated CPU. From the repository
+root, with a Clang toolchain supporting SME:
+
+```bash
+build=build/arm-fma
+mkdir -p "$build"
+python3 benchmarks/inst/ArmFmaCases.py "$build"
+clang -c -march=armv9-a+sve2+bf16+i8mm+sme+fp16+fp16fml \
+  "$build/arm-fma.S" -o "$build/arm-fma.o"
+clang -O2 -I "$build" benchmarks/inst/ArmFmaMeasure.c \
+  "$build/arm-fma.o" -o "$build/arm-fma"
+taskset -c "$cpu" "$build/arm-fma" 16000 7 > "$build/raw.csv"
+```
+
+The loop contains 128 target instructions and two control instructions.
+One dependent chain measures dependency latency. Sweeping 1, 2, 4, 8,
+and 16 independent chains measures sustained throughput. Use the median
+of cycles per instruction for each chain count and take the reciprocal
+of the lowest median to report peak measured instructions per cycle.
+The `cycles` field comes from the per-thread userspace PMU and is zero
+when unavailable. `elapsed_ns` uses `CLOCK_MONOTONIC_RAW`. The benchmark
+also reports the actual SVE and streaming vector lengths.
+
 ## Adding a case
 
 - Put x86 cases in `InstructionBenchX86.cpp` and SVE cases in
