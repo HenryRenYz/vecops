@@ -13,6 +13,7 @@ class DiscoveryCache:
     self.key = cache.identity if cache is not None else None
     self.reason = reason
     self.hit = False
+    self.read_status = None
     self.planning_summary = planning_summary
     self.defer_planning_graph = defer_planning_graph
     self.planning_graph = self.planning_graph_loader = self.graph_loader = None
@@ -21,6 +22,7 @@ class DiscoveryCache:
     self.regions.resident_state_facts=None
     if self.key is None:return None
     payload=self.cache.load(self.key)
+    self.read_status=self.cache.read_status
     if payload is None:return None
     try:
       from vecops._prepare_cache import restore_requests
@@ -69,6 +71,7 @@ class DiscoveryCache:
       self.hit=True
       return graph
     except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,ImportError) as error:
+      self.read_status='rejected'
       self.reason='discovery template rejected: '+str(error)
       self.discard(collector)
       return None
@@ -76,6 +79,7 @@ class DiscoveryCache:
   def discard(self, collector):
     self.hit=False
     collector._requests.clear()
+    collector.graph_dependencies.clear()
     self.regions.discard_restore()
     self.planning_graph=self.graph_loader=self.planning_graph_loader=None
 
@@ -111,4 +115,4 @@ class DiscoveryCache:
       self.reason='discovery template bypassed: '+str(error)
 
   def stats(self):
-    return dict(hit=self.hit,reason=self.reason,writes=0 if self.cache is None else self.cache.writes)
+    return dict(hit=self.hit,reason=self.reason,read_status=self.read_status,writes=0 if self.cache is None else self.cache.writes)

@@ -12,18 +12,23 @@
 #include "vecops/runtime/Provider.h"
 
 #include <atomic>
+#include <cerrno>
 #include <exception>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace vecops::runtime {
 namespace {
 
 namespace fs = std::filesystem;
 std::atomic<std::uint64_t> temporary_counter{0};
+std::atomic_uint artifact_readers{0};
 
 Status status(StatusCode code, std::string message) {
   return Status(code, std::move(message));
@@ -61,8 +66,77 @@ std::string input_identity(const ArtifactProviderConfig& config, const BoundKern
 
 } // namespace
 
+void begin_artifact_read_only() {
+  artifact_readers.fetch_add(1);
+}
+
+void end_artifact_read_only() {
+  auto readers = artifact_readers.load();
+  do {
+    if (readers == 0)
+      throw std::logic_error("artifact read-only scope is not active");
+  } while (!artifact_readers.compare_exchange_weak(readers, readers - 1));
+}
+
+bool artifact_read_only() {
+  return artifact_readers.load() != 0;
+}
+
+Status missing_prepared_artifact(const BoundKernelRecipe& recipe, std::string_view detail) {
+  auto name = recipe.source && recipe.source->definition ? recipe.source->definition->name() : recipe.recipe_id;
+  std::ostringstream message;
+  message << "cache-only kernel artifact missing for " << name << " (" << detail << ')';
+  if (recipe.source) {
+    message << " tensors";
+    for (const auto& value : recipe.source->binding.arguments.values()) {
+      if (const auto* tensor = std::get_if<TensorView>(&value)) {
+        message << " dtype=" << static_cast<unsigned>(tensor->dtype) << " shape=[";
+        for (std::size_t index = 0; index < tensor->sizes.size(); ++index)
+          message << (index ? "," : "") << tensor->sizes[index];
+        message << ']';
+      }
+    }
+  }
+  const auto source_marker = recipe.recipe_id + ";source=";
+  if (recipe.artifact_key.starts_with(source_marker)) {
+    const auto source = std::string_view(recipe.artifact_key).substr(source_marker.size());
+    message << " source=" << source.substr(0, source.find(';'));
+  }
+  message << " specialization=" << recipe.specialization_key << " recipe=" << recipe.recipe_id;
+  return status(StatusCode::NotFound, std::move(message).str());
+}
+
+ArtifactWriteLease::~ArtifactWriteLease() {
+  ::close(descriptor_);
+}
+
+Result<std::unique_ptr<ArtifactWriteLease>> ArtifactWriteLease::acquire(const fs::path& path) {
+  std::error_code error;
+  fs::create_directories(path.parent_path(), error);
+  if (error)
+    return status(StatusCode::InternalError, "cannot create cache namespace for writer lease: " + error.message());
+  const auto descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (descriptor == -1)
+    return status(StatusCode::InternalError, "cannot open artifact writer lease: " +
+      std::error_code(errno, std::generic_category()).message());
+  auto lease = std::unique_ptr<ArtifactWriteLease>(new ArtifactWriteLease(descriptor));
+  while (::flock(descriptor, LOCK_EX) != 0) {
+    if (errno != EINTR)
+      return status(StatusCode::InternalError, "cannot acquire artifact writer lease: " +
+        std::error_code(errno, std::generic_category()).message());
+  }
+  return lease;
+}
+
 ArtifactExecutableProvider::ArtifactExecutableProvider(ArtifactProviderConfig config)
   : config_(std::move(config)) {
+}
+
+fs::path ArtifactExecutableProvider::write_lease_path(const BoundKernelRecipe& recipe) const {
+  if (config_.mode != ArtifactCacheMode::ReadWrite || config_.cache_directory.empty())
+    return {};
+  return fs::weakly_canonical(config_.cache_directory) / hash_key("namespace", config_.namespace_key) /
+    (key(recipe) + ".lock");
 }
 
 std::string ArtifactExecutableProvider::key(const BoundKernelRecipe& recipe) const {
@@ -245,6 +319,9 @@ Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::resolve(const Bo
 
   auto resolved = [&]() -> Result<std::shared_ptr<Executable>> {
     try {
+      const auto blocked = [&] {
+        return missing_prepared_artifact(recipe, "native binary " + cache_key + " in " + config_.namespace_key);
+      };
       if (config_.mode != ArtifactCacheMode::CompileOnly) {
         auto cached = load_cached(recipe, cache_key);
         if (cached)
@@ -252,10 +329,24 @@ Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::resolve(const Bo
         if (cached.status().code() != StatusCode::NotFound)
           return cached.status();
       }
-      if (config_.mode == ArtifactCacheMode::CacheOnly)
-        return status(StatusCode::NotFound, "kernel artifact is absent in cache-only mode");
+      if (config_.mode == ArtifactCacheMode::CacheOnly || artifact_read_only())
+        return blocked();
       if (!config_.build)
         return status(StatusCode::NotFound, "kernel compilation is not configured");
+
+      std::unique_ptr<ArtifactWriteLease> writer;
+      if (const auto path = write_lease_path(recipe); !path.empty()) {
+        auto acquired = ArtifactWriteLease::acquire(path);
+        if (!acquired)
+          return acquired.status();
+        writer = std::move(acquired).value();
+        // Another process may have published while this rank waited.
+        auto cached = load_cached(recipe, cache_key);
+        if (cached || cached.status().code() != StatusCode::NotFound)
+          return cached;
+      }
+      if (artifact_read_only())
+        return blocked();
 
       auto compiled = config_.build(recipe);
       if (!compiled)

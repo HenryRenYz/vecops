@@ -27,6 +27,7 @@ class _CompiledCore:
   specialization_values: dict[str, Any]
   specialization_order: tuple[str, ...]
   cache_digest: str
+  registration_digest: str
   torch_wrapper: Any = None
 
   def torch(self):
@@ -35,12 +36,13 @@ class _CompiledCore:
 
       self.torch_wrapper = register_torch_operator(
         "vecops_language",
-        f"k_{self.cache_digest[:24]}",
+        f"k_{self.registration_digest[:24]}",
         self.operator,
         self.definition._native(),
         compiler=self.operator.compiler,
         spec_order=self.specialization_order,
         source=str(self.operator.source) if self.operator.source is not None else None,
+        _separate_cache_roots=True,
       )
     return self.torch_wrapper
 

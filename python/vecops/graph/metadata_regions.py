@@ -56,6 +56,10 @@ def memory_phase(name, *, session_provider=None):
       prepared.enter_phase(name)
       entered=True
     yield
+  except (ImportError, RuntimeError) as error:
+    if "cache-only" in str(error):
+      error.add_note(f"while executing prepared phase {name}")
+    raise
   finally:
     try:
       if entered:prepared.leave_phase(name)

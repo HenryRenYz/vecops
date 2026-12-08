@@ -337,6 +337,13 @@ def callable_identity(function, *, include_state=True):
   )
 
 
+def operator_inputs(compiler, source, dependencies, translation_units):
+  """Capture the include closure for every compiler-managed source operator."""
+  return source_inputs(source, include_roots(compiler), (*dependencies, *translation_units),
+                       definition_cwd=compiler.definition_cwd,
+                       inventory_excludes=compiler._source_include_inventory_excludes)
+
+
 def source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=None, inventory_excludes=()):
   """Reuse include-closure structure inside a byte-validated BuildSession.
 
@@ -356,6 +363,11 @@ def source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=No
   return snapshot_value('source-inputs', key, lambda: _source_inputs(
       source, include_dirs, dependencies, definition_cwd=definition_cwd,
       inventory_excludes=inventory_excludes))
+
+
+def _include_candidate(path):
+  exists = path.is_file()
+  return str(path), exists, str(path.resolve()) if exists else None
 
 
 def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=None, inventory_excludes=()):
@@ -412,9 +424,10 @@ def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=N
           candidates = []
           for root in search:
             candidate = root / name
-            exists = candidate.is_file()
-            candidates.append((str(candidate), exists, str(candidate.resolve()) if exists else None))
-            if exists:
+            observation = snapshot_value('include-candidate', candidate,
+                lambda: _include_candidate(candidate), share_during_validation=True)
+            candidates.append(observation)
+            if observation[1]:
               break
           return tuple(candidates)
         candidates = snapshot_value('include-search', (tuple(map(str, search)), name), resolution, leaf=True)
@@ -523,7 +536,7 @@ def _compiler_identity(compiler):
             libraries.append(file_identity(candidate))
   config_key = digest((policy, sdk_identity, libraries))
   attestation = compiler.cache_dir / "identities" / f"{config_key}.json"
-  if compiler.cache_mode == _C.ArtifactCacheMode.cache_only:
+  if compiler.cache_mode == _C.ArtifactCacheMode.cache_only or _C._artifact_read_only():
     if not attestation.is_file():
       raise ImportError("cache-only execution has no matching build-input attestation")
     records = json.loads(attestation.read_text())

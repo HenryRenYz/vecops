@@ -25,7 +25,9 @@ def address():
     if _address is not None:
       return _address
     import torch
-    from . import _torch_openmp as omp
+    from . import _C, _torch_openmp as omp
+    if _C._artifact_read_only():
+      raise ImportError("cache-only execution requires a prepared Torch resident thread pool")
     from ._compiler import _sdk, default_cache_dir
     from ._cache_lock import file_lock
     from ._installed_torch import torch_installation

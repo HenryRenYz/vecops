@@ -14,6 +14,7 @@
 #include "vecops/compiler/Compiler.h"
 #include "vecops/execution/Parallel.h"
 #include "vecops/runtime/Operator.h"
+#include "vecops/runtime/Provider.h"
 
 #include <atomic>
 #include <fstream>
@@ -610,6 +611,8 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
       results.emplace_back(status);
     return results;
   };
+  if (runtime::artifact_read_only())
+    return fail_all(runtime::missing_prepared_artifact(recipes.front(), "compiler entry is disabled"));
   if (!kernel_config_)
     return fail_all(invalid("compile_kernels requires Compiler(KernelCompilerConfig)"));
   if (kernel_config_->work_directory.empty())
@@ -695,6 +698,13 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
     if (!source.translation_units.empty())
       request.compile_definitions.emplace_back("VECOPS_SOURCE_HAS_TRANSLATION_UNITS=1");
     request.compile_options = kernel_config_->compile_options;
+    if (!source.generated_source_root.empty()) {
+      // The adapter includes the generated entry by its physical path. Make
+      // path macros and any debug location agree with the logical source set
+      // for both the entry and all separately compiled translation units.
+      request.compile_options.push_back(
+        "-ffile-prefix-map=" + source.generated_source_root.string() + "/=/vecops/generated/");
+    }
     request.link_directories = kernel_config_->link_directories;
     request.link_libraries = kernel_config_->link_libraries;
     request.link_options = kernel_config_->link_options;

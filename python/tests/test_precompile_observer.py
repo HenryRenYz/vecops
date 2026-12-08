@@ -88,13 +88,15 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
   assert observed==[True]and result.graph is not None
 
 
-@pytest.mark.parametrize('local_missing, remote_missing', [(False, False), (True, True), (False, True)])
-def test_distributed_preparation_exchanges_and_builds_only_misses(monkeypatch, local_missing, remote_missing):
+@pytest.mark.parametrize('local_missing, remote_missing, cross_host', [
+    (False, False, False), (True, True, False), (False, True, False), (True, True, True)])
+def test_distributed_preparation_exchanges_and_builds_only_misses(
+    monkeypatch, local_missing, remote_missing, cross_host):
   from vecops import _prepare_exchange
 
   hit, miss = object(), object()
   requests = (hit, miss)
-  probes, exchanges, builds = [], [], []
+  probes, exchanges, builds, witnesses = [], [], [], []
 
   def load(batch, parallelism):
     assert parallelism == 36
@@ -105,14 +107,24 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(monkeypatch, l
     peer = value.copy()
     if 'native_misses' in peer:
       peer['native_misses'] = int(remote_missing)
+      if cross_host:
+        peer['cache_host'] = 'other-compile-host'
     return [value, peer]
+
+  def share_cache(batch, rank, exchange):
+    witnesses.append(batch)
+    return {'/shared-cache': ('domain',)}
 
   def exchange_misses(batch, rank, exchange, execution_parallelism, **kwargs):
     exchanges.append(batch)
+    assert kwargs['build_grant'] is None
+    assert bool(kwargs['cache_domains']) == cross_host
     return (batch, (0,), False) if local_missing else ((), (1,), False)
 
   monkeypatch.setattr(_precompile, '_load_cached_requests', load)
   monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', lambda **kwargs: ())
+  monkeypatch.setattr(_prepare_exchange, 'compiler_grant', lambda session: None)
+  monkeypatch.setattr(_prepare_exchange, 'shared_cache_domains', share_cache)
   monkeypatch.setattr(_prepare_exchange, 'exchange_requests', exchange_misses)
   monkeypatch.setattr(_precompile, 'compile_batch', lambda batch, **kwargs: builds.append(batch))
 
@@ -121,6 +133,7 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(monkeypatch, l
   assert probes == [requests] + ([(miss,) if local_missing else ()] if remote_missing else [])
   assert exchanges == ([(miss,) if local_missing else ()] if remote_missing else [])
   assert builds == ([(miss,)] if local_missing else [])
+  assert witnesses == ([(miss,)] if cross_host else [])
 
 def test_distributed_cache_hit_resolves_deferred_operator_before_bridge_probe(monkeypatch):
   from vecops import _build_session

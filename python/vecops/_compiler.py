@@ -13,12 +13,13 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from contextlib import contextmanager
 from collections.abc import Mapping
 from pathlib import Path
 
 from . import _C
 
-_BUILD_API_VERSION = 12
+_BUILD_API_VERSION = 13
 
 
 def require_native_build_api() -> None:
@@ -36,6 +37,9 @@ def require_native_build_api() -> None:
     "memory_event_callback_address",
     "content_watch_epoch",
     "prepare_operator_plan",
+    "_begin_artifact_read_only",
+    "_end_artifact_read_only",
+    "_artifact_read_only",
   )
   missing = [name for name in required_symbols if not hasattr(_C, name)]
   if not hasattr(getattr(_C, "KernelDef", None), "runtime_parallelism"):
@@ -70,6 +74,17 @@ def default_cache_dir() -> Path:
   if os.name == "nt":
     return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "vecops" / "Cache"
   return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "vecops"
+
+
+@contextmanager
+def cached_artifact_execution():
+  """Allow only existing native artifacts across all threads in this process."""
+  require_native_build_api()
+  _C._begin_artifact_read_only()
+  try:
+    yield
+  finally:
+    _C._end_artifact_read_only()
 
 
 def _tool(explicit: str | os.PathLike[str] | None, environment: str, candidates: tuple[str, ...]) -> Path:
@@ -240,7 +255,7 @@ class Compiler:
     self.environment = _normalize_include_environment(supplied_environment, os.environ, self.definition_cwd)
     # Retain the legacy namespace as a user-visible population label. Artifact
     # compatibility is now governed by full content/build identities, not bumps.
-    self.cache_namespace = cache_namespace or f"python-sdk-v12;target={self.target}"
+    self.cache_namespace = cache_namespace or f"python-sdk-v13;target={self.target}"
     self.include_dirs = tuple(
       Path(path).expanduser()
       if Path(path).expanduser().is_absolute()
@@ -289,13 +304,22 @@ class Compiler:
     selected scalable-sinking compatibility flag in source/DSL cache identity.
     Build event storage remains shared for inspection.
     """
+    mode = _C.ArtifactCacheMode.cache_only if _C._artifact_read_only() else self.cache_mode
     if self._is_snapshot:
-      return self
+      if mode == self.cache_mode:
+        return self
+      import copy
+
+      result = copy.copy(self)
+      result.cache_mode = mode
+      result._native_compiler = None
+      return result
     state = self.vector_state
     import copy
 
     result = copy.copy(self)
     result.environment = dict(self.environment)
+    result.cache_mode = mode
     result._vector_state = state
     result._native_compiler = None
     result._is_snapshot = True
@@ -392,20 +416,23 @@ class Compiler:
         from ._build_cost import observe_batch
         session.costs.update(observe_batch(event.log_path))
 
-    self.build_events.append(
-      {
+    record = {
         "phase": event.phase,
         "state": event.state,
         "log_path": str(event.log_path),
         "elapsed_seconds": event.elapsed_seconds,
         "exit_code": event.exit_code,
         "timestamp_ns": time.time_ns(),
-      }
-    )
+    }
+    self.build_events.append(record)
+    if session is not None and event.state == "finished":
+      session.events.append(dict(kind="native-build-command", **record))
 
   @property
   def build_backend(self) -> _C.Compiler:
     """Return the native batch builder even for cache-only kernel providers."""
+    if _C._artifact_read_only():
+      raise ImportError("cache-only execution cannot initialize a build backend")
     state = self.vector_state
     if not self._is_snapshot and (state.sve_bytes is not None or state.sme_bytes is not None):
       return self.snapshot().build_backend

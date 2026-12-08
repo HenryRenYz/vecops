@@ -4,8 +4,11 @@
 from dataclasses import replace
 import json
 import os
+from pathlib import Path
 import platform
 import sys
+import tempfile
+from contextlib import ExitStack, suppress
 
 from . import _C
 from ._identity import digest
@@ -45,7 +48,7 @@ def _definition_key(definition):
           definition.runtime_parallelism)
 
 
-def operator_key(operator):
+def operator_key(operator, *, cache_domain=None):
   declaration = declaration_for(operator)
   if declaration is None:
     return None
@@ -54,8 +57,73 @@ def operator_key(operator):
   except ValueError:
     return None
   compiler = declaration.compiler
-  return digest(('prepare-operator-v1', platform.node(), *identity,
+  return digest(('prepare-operator-v1', cache_domain or platform.node(), *identity,
       str(compiler.cache_dir), str(compiler.cache_mode)))
+
+
+def _cache_roots(declaration):
+  artifact_root = str(declaration.compiler.cache_dir)
+  if isinstance(declaration, DeferredOperator):
+    return artifact_root, str(declaration.lowering.source_root)
+  return (artifact_root,)
+
+
+def _remove_witness(path):
+  with suppress(OSError):
+    path.unlink(missing_ok=True)
+
+
+def shared_cache_domains(requests, rank, exchange):
+  """Prove shared artifact-directory visibility before moving work off host.
+
+  A path string can name separate node-local storage. Every participant
+  publishes a fresh file inside each cache root it can build into. Ranks may
+  share ownership only when they see the same set of witnesses, including
+  their own. The files exist only for these two collectives.
+  """
+  roots = set()
+  for request in requests:
+    declaration = declaration_for(request.operator)
+    if declaration is not None and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write:
+      roots.update(_cache_roots(declaration))
+  with ExitStack() as witnesses:
+    published = {}
+    for root in sorted(roots):
+      try:
+        Path(root).mkdir(parents=True, exist_ok=True)
+        token = os.urandom(16).hex()
+        with tempfile.NamedTemporaryFile(mode='wb', dir=root, prefix='.prepare-owner-', delete=False) as file:
+          path = Path(file.name)
+          witnesses.callback(_remove_witness, path)
+          file.write(token.encode())
+          file.flush()
+          os.fsync(file.fileno())
+        # Announce a closed file so a remote client can observe the bytes
+        # under close-to-open consistency on network filesystems.
+        published[root] = [path.name, token]
+      except OSError:
+        continue
+    all_witnesses = exchange(published)
+    observations = {}
+    for root in published:
+      visible = []
+      for peer, entries in enumerate(all_witnesses):
+        if root not in entries:
+          continue
+        name, token = entries[root]
+        if not name.startswith('.prepare-owner-') or name != Path(name).name:
+          continue
+        with suppress(OSError):
+          with (Path(root) / name).open('rb') as witness:
+            if witness.read(33) == token.encode():
+              visible.append(peer)
+      if rank in visible:
+        observations[root] = visible
+    agreed = exchange(observations)
+
+  return {root: ('shared-cache-v1', root, tuple(visible))
+          for root, visible in observations.items()
+          if any(peer != rank and agreed[peer].get(root) == visible for peer in visible)}
 
 
 def _artifact_declaration(declaration):
@@ -65,7 +133,8 @@ def _artifact_declaration(declaration):
       raise ValueError("custom DSL lowering stays in its declaring process")
     declaration.lowering.identify()
     return ("dsl", declaration.lowering.declaration_key, json.dumps(definition))
-  return (str(declaration.source), json.dumps(definition),
+  physical_source = None if getattr(declaration, "_generated_sources", None) else str(declaration.source)
+  return (physical_source, json.dumps(definition),
           declaration._build_identity, declaration._source_identity, declaration._recipe_id)
 
 
@@ -100,6 +169,10 @@ def _decode_argument(value, signature):
           _C.Scalar.floating(payload, dtype))
 
 
+def _cpu_namespace():
+  return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
 def compiler_grant(session):
   """Advertise only a rank-local compiler pool validated by the launcher."""
   if session is None or not session.concurrent or not sys.platform.startswith('linux'):
@@ -111,19 +184,23 @@ def compiler_grant(session):
     # launch grant here and against every peer's grant during the exchange.
     cpus = compiler_cpus(os.sched_getaffinity(0),
                          configured=os.environ.get('VECOPS_PRECOMPILE_CPU_LIST') or None)
+    host = _cpu_namespace()
   except (OSError, ValueError):
     return None
-  return dict(cpus=cpus, jobs=min(session.parallelism, len(cpus))) if cpus else None
+  return dict(host=host, cpus=cpus, jobs=min(session.parallelism, len(cpus))) if cpus and host else None
 
 
 def _parallel_build_sizes(gathered):
-  used = set()
+  used_by_host = {}
   sizes = []
   for payload in gathered:
     grant = payload.get('build_grant')
     if not isinstance(grant, dict):
       return ()
-    cpus, jobs = grant.get('cpus'), grant.get('jobs')
+    host, cpus, jobs = (grant.get(key) for key in ('host', 'cpus', 'jobs'))
+    if not isinstance(host, str) or not host:
+      return ()
+    used = used_by_host.setdefault(host, set())
     if (not isinstance(cpus, list) or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
         or type(jobs) is not int or not 0 < jobs <= len(cpus)
         or len(set(cpus)) != len(cpus) or not used.isdisjoint(cpus)):
@@ -161,7 +238,8 @@ def _assign_owners(gathered, build_sizes):
   return owners
 
 
-def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_grant=None):
+def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_grant=None,
+                      cache_domains=None):
   """Assign one builder per shared missing specialization.
 
   ``exchange`` must return one JSON-compatible record per rank in rank order.
@@ -173,12 +251,15 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
   local = {}
   records = []
   private = []
+  cache_domains = cache_domains or {}
   for request in requests:
     handle = request.operator._handle
     if handle not in local:
       declaration = declaration_for(request.operator)
-      key = (operator_key(request.operator) if declaration is not None
-             and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write else None)
+      key = None
+      if declaration is not None and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write:
+        domains = tuple(cache_domains.get(root) for root in _cache_roots(declaration))
+        key = operator_key(request.operator, cache_domain=domains if all(domains) else None)
       local[handle] = (key, request)
     key, _ = local[handle]
     if key is None:

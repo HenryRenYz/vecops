@@ -83,13 +83,18 @@ class Operator:
     dependencies=(),
     translation_units=(),
     build_identity: str | None = None,
+    _generated_sources=None,
   ) -> None:
     self.source = Path(source).expanduser().resolve()
     self._translation_units = tuple((self.source.parent / Path(path).expanduser()).resolve() for path in translation_units)
     if self.source in self._translation_units or len(set(self._translation_units)) != len(self._translation_units):
       raise ValueError("translation units must be distinct from the entry source and each other")
     self._dependencies = tuple(dependencies)
-    input_dependencies = (*self._dependencies, *self._translation_units)
+    self._generated_sources = _generated_sources
+    if _generated_sources is not None and tuple(path.resolve() for path in _generated_sources.paths) != (
+      self.source, *self._translation_units
+    ):
+      raise ValueError("operator sources must match the generated manifest")
     self.kernel_def = kernel_def
     self.compiler = (compiler or Compiler()).snapshot()
     from ._identity import (
@@ -97,19 +102,12 @@ class Operator:
       _write_build_input_trace,
       compiler_identity,
       digest,
-      include_roots,
-      source_inputs,
+      operator_inputs,
     )
 
-    include_dirs = include_roots(self.compiler)
-    inputs = source_inputs(
-      self.source,
-      include_dirs,
-      input_dependencies,
-      definition_cwd=self.compiler.definition_cwd,
-      inventory_excludes=self.compiler._source_include_inventory_excludes,
-    )
-    source_identity = digest((inputs, self._translation_units) if self._translation_units else inputs)
+    inputs = operator_inputs(self.compiler, self.source, self._dependencies, self._translation_units)
+    source_identity = (_generated_sources.identity(inputs) if _generated_sources is not None else
+                       digest((inputs, self._translation_units) if self._translation_units else inputs))
     if build_identity is None:
       try:
         build_identity = compiler_identity(self.compiler)
@@ -123,6 +121,7 @@ class Operator:
     # Consulted only by the native compiler on a cache miss, never by a
     # prepared invocation's execution path.
     source_path, selected = self.source, self.compiler
+    dependencies, translation_units = self._dependencies, self._translation_units
 
     def validate_inputs():
       from ._build_session import current_build_session
@@ -133,13 +132,7 @@ class Operator:
       # A batch may contain several such snapshots, and can build on a thread
       # with another current length. Validate content/policy, not that worker's
       # mutable ISA state. The generated entry adapter checks invocation state.
-      current_inputs = source_inputs(
-        source_path,
-        include_roots(selected),
-        input_dependencies,
-        definition_cwd=selected.definition_cwd,
-        inventory_excludes=selected._source_include_inventory_excludes,
-      )
+      current_inputs = operator_inputs(selected, source_path, dependencies, translation_units)
       source_equal = current_inputs == inputs
       current_identity = None
       compiler_equal = None
@@ -164,6 +157,8 @@ class Operator:
       return bool(source_equal and compiler_equal)
 
     source_options = {"translation_units": self._translation_units} if self._translation_units else {}
+    if _generated_sources is not None:
+      source_options["generated_source_root"] = _generated_sources.directory.resolve()
     self._native = _C.Operator(
       self.source,
       kernel_def._native(),

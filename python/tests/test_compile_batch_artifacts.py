@@ -112,32 +112,39 @@ def test_dynamic_observations_have_one_bound_artifact_identity():
   assert first["specialization_key"] != other["specialization_key"]
 
 
-def test_raw_lane_builds_once_in_shared_cache_across_interpreters(tmp_path):
+@pytest.mark.parametrize("lane", ("copy", "ordered-sum"))
+def test_raw_lane_builds_once_in_shared_cache_across_interpreters(tmp_path, lane):
   worker = """
 import sys
 import time
 from pathlib import Path
-from vecops.graph._output_transfer import prepare_byte_copy_lane
 
 start = Path(sys.argv[1])
 start.with_suffix('.' + sys.argv[2]).touch()
 while not start.exists():
     time.sleep(0.01)
-_, (artifact, _) = prepare_byte_copy_lane(int(sys.argv[3]))
+if sys.argv[3] == 'copy':
+    from vecops._byte_transfer import prepare_byte_copy_lane
+    address, (artifact, library) = prepare_byte_copy_lane()
+else:
+    from vecops._arm_vector_state import get_vector_state
+    from vecops.graph._ordered_sum import prepare_ordered_sum_lane
+    address, (artifact, library) = prepare_ordered_sum_lane(1, get_vector_state().env_token)
+    assert library.vecops_graph_fold_float32_partials_lane_v1
+assert address
 print('ARTIFACT', artifact.artifact_path)
 """
   start = tmp_path / "start"
   cache = tmp_path / "cache"
   environment = dict(os.environ, VECOPS_CACHE_DIR=str(cache), OMP_NUM_THREADS="1")
-  widths = (2, 2, 3)
-  children = [subprocess.Popen([sys.executable, "-c", worker, str(start), str(rank), str(width)],
+  children = [subprocess.Popen([sys.executable, "-c", worker, str(start), str(rank), lane],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               env=environment) for rank, width in enumerate(widths)]
+                               env=environment) for rank in range(3)]
   try:
     deadline = time.monotonic() + 60
     while not all(start.with_suffix(f".{rank}").exists() for rank in range(len(children))):
       if time.monotonic() >= deadline or any(child.poll() is not None for child in children):
-        pytest.fail("raw byte lane contenders did not reach their shared start")
+        pytest.fail(f"raw {lane} lane contenders did not reach their shared start")
       time.sleep(0.01)
     start.touch()
     output = []
@@ -153,9 +160,9 @@ print('ARTIFACT', artifact.artifact_path)
   paths = [next(row.split(" ", 1)[1] for row in text.splitlines() if row.startswith("ARTIFACT "))
            for text in output]
   builds = [text.count("kernels: build 1 module(s)...") for text in output]
-  assert paths[0] == paths[1] != paths[2]
-  assert builds[0] + builds[1] == 1 and builds[2] == 1, output
-  assert len(list((cache / "artifacts" / ".compile-locks").glob("*.lock"))) == 2
+  assert len(set(paths)) == 1
+  assert sum(builds) == 1, output
+  assert len(list((cache / "artifacts" / ".compile-locks").glob("*.lock"))) == 1
 
 
 def test_native_batch_compiles_dynamic_aliases_only_once(tmp_path):

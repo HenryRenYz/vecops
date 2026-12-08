@@ -421,7 +421,7 @@ def _public_wrapper(
     if not collected:
       if not ready[0]:
         native_operator(operator)
-        if compiler.cache_mode == native.ArtifactCacheMode.cache_only:
+        if compiler.cache_mode == native.ArtifactCacheMode.cache_only or native._artifact_read_only():
           _materialize((registration,), build=False)
         else:
           compile_pending_torch_bridges()
@@ -531,7 +531,8 @@ def _materialize(registrations, *, build):
 
       from ._torch_bridge_build import bridge_artifact
 
-      cache_only = any(item.compiler.cache_mode == native.ArtifactCacheMode.cache_only for item in pending)
+      cache_only = native._artifact_read_only() or any(
+          item.compiler.cache_mode == native.ArtifactCacheMode.cache_only for item in pending)
       with build_frontier('torch-bridge-artifact', validate=False):
         result = bridge_artifact(torch, build=build and not cache_only)
       if result is None:
@@ -571,6 +572,7 @@ def register_torch_operator(
   return_outputs: bool = False,
   spec_order: Sequence[str] | None = None,
   source: str | None = None,
+  _separate_cache_roots: bool = False,
 ):
   """Declare one mutable Torch bridge and return its public wrapper.
 
@@ -584,6 +586,15 @@ def register_torch_operator(
     operator = operator.native
   key = (library, name)
   with _registration_lock:
+    if _separate_cache_roots and (previous := _registrations.get(key)) is not None:
+      root = compiler.cache_dir.resolve()
+      if previous.compiler.cache_dir.resolve() != root:
+        from ._identity import digest
+
+        # Persist the logical unsuffixed name for the usual single-root job.
+        # An expert can also use independent artifact stores in one process.
+        name += "_" + digest(("torch-dispatch-owner", str(root)))[:24]
+        key = (library, name)
     if key in _registrations:
       return _registrations[key].wrapper
     registration = _BridgeRegistration(

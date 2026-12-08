@@ -4,12 +4,16 @@
 
 This module does not decide whether model tracing can be skipped. Its caller
 must attest model code, state structure, inputs and execution configuration.
-Restoration independently validates the original operator/compiler byte inputs.
+Restoration validates the operator/compiler byte inputs at the job's cache root.
 """
+import json
+from pathlib import Path
+import re
 from types import SimpleNamespace
 
 from . import _C
 from ._compiler import Compiler, _CACHE_MODES
+from ._generated_sources import GeneratedSources
 from ._identity import compiler_identity
 from ._operator import DeferredOperator, Operator, declaration_for
 from ._prepare_exchange import _definition_key, _encode_argument, _decode_argument
@@ -21,8 +25,7 @@ _COMPILER_FIELDS = ('target','cc','cxx','cmake','generator','jobs','output','env
 
 def _compiler_record(compiler):
   result = {key:getattr(compiler,key) for key in _COMPILER_FIELDS}
-  result.update(cache_dir=str(compiler.cache_dir),build_dir=str(compiler.build_dir),
-                cache_mode=next(key for key,value in _CACHE_MODES.items() if value==compiler.cache_mode))
+  result.update(cache_mode=next(key for key,value in _CACHE_MODES.items() if value==compiler.cache_mode))
   for key in ('cc','cxx','cmake'):
     if result[key] is not None:result[key]=str(result[key])
   for key in ('include_dirs','library_dirs'):
@@ -45,11 +48,14 @@ def export_requests(collector):
         if declaration._resolved is None:
           raise ValueError('cannot publish a discovery recipe before lowering')
         declaration=declaration._resolved
-      record=dict(source=str(declaration.source),definition=_definition_key(declaration.kernel_def),
+      record=dict(definition=_definition_key(declaration.kernel_def),
           compiler=_compiler_record(declaration.compiler),recipe_id=declaration._recipe_id,
           dependencies=list(map(str,declaration._dependencies)),source_identity=declaration._source_identity,
           bridges=[])
-      if declaration._translation_units:
+      if bundle := declaration._generated_sources:
+        record['generated'] = dict(location=bundle.location, files=bundle.files)
+      else:
+        record['source'] = str(declaration.source)
         record['translation_units'] = list(map(str, declaration._translation_units))
       for registration in bridge._registrations.values():
         if (registration.operator._handle != handle
@@ -58,15 +64,15 @@ def export_requests(collector):
         # reconstructible source Operator above. Namespace spelling is not an
         # ownership proof (AF3 peer kernels have their own namespace).
         record['bridges'].append(dict(library=registration.library,name=registration.name,
-            source=registration.source,return_outputs=registration.return_outputs,
+            return_outputs=registration.return_outputs,
             spec_order=registration.spec_order))
       handles[handle]=len(operators);operators.append(record)
     values=[(name,('dtype',int(value)) if isinstance(value,_C.DType) else ('int',value))
             for name,value in request.call.values.items()]
-    requests.append(dict(operator=handles[handle],name=request.name,source=request.source,
+    requests.append(dict(operator=handles[handle],name=request.name,phase=request.phase,
         signature=request.key[1],values=values,
         arguments=[_encode_argument(x) for x in request.call.arguments.values]))
-  return dict(version=2,operators=operators,requests=requests)
+  return dict(version=4,operators=operators,requests=requests)
 
 
 def _restore_definition(record):
@@ -108,42 +114,54 @@ def _restore_definition(record):
   return definition
 
 
-def restore_requests(collector,payload):
+def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
   """Recreate operators under the current byte attestation, without execution."""
-  from pathlib import Path
   from ._precompile import CompileRequest
   from ._schema_bridge import register_torch_operator
-  if payload['version']!=2:raise ValueError('unsupported discovery recipe version')
-  import json
+  if payload['version']!=4:raise ValueError('unsupported discovery recipe version')
   declarations=[]
   compilers={}
   cwd=Path.cwd().resolve()
   for record in payload['operators']:
     policy=record['compiler']
-    if cwd!=Path(policy['cwd']):
+    generated=record.get('generated')
+    if generated is None and cwd!=Path(policy['cwd']):
       raise ValueError('discovery compiler definition directory changed')
     # A restored declaration owns an immutable snapshot. Only byte-identical
     # complete policies share it, within this restoration (never process-wide).
-    policy_key=json.dumps(policy,sort_keys=True,separators=(',',':'),allow_nan=False)
+    policy_key=json.dumps((policy, generated is not None),sort_keys=True,separators=(',',':'),allow_nan=False)
     compiler=compilers.get(policy_key)
     if compiler is None:
-      compiler=Compiler(**policy['kwargs']).snapshot()
-      compiler._source_include_inventory_excludes=tuple(Path(x)for x in policy['inventory_excludes'])
+      compiler=Compiler(**policy['kwargs'],cache_dir=cache_dir,build_dir=build_dir).snapshot()
+      compiler._source_include_inventory_excludes=tuple(
+          cwd if generated is not None and Path(x)==Path(policy['cwd']) else Path(x)
+          for x in policy['inventory_excludes'])
       if compiler.vector_state.env_token!=policy['vector_state'] or compiler_identity(compiler)!=policy['identity']:
         raise ValueError('discovery compiler input identity changed')
       compilers[policy_key]=compiler
     native=_restore_definition(record['definition'])
     definition=SimpleNamespace(name=native.name,parameters=native.inputs,
         _native=lambda native=native:native,_discovery_key=record['definition'])
-    declaration=Operator(record['source'],definition,compiler,recipe_id=record['recipe_id'],
-                         dependencies=record['dependencies'],translation_units=record.get('translation_units', ()),
-                         build_identity=policy['identity'])
+    bundle=None
+    if generated is not None:
+      location=generated['location']
+      if not re.fullmatch(r'[0-9a-f]{64}', location):
+        raise ValueError('invalid generated source location in the discovery recipe')
+      bundle=GeneratedSources.load(compiler.cache_dir.parent/'dsl-sources'/location)
+      if bundle.files!=tuple(map(tuple,generated['files'])):
+        raise ValueError('discovery generated source manifest changed')
+      source,*units=bundle.paths
+    else:
+      source,units=record['source'],record['translation_units']
+    declaration=Operator(source,definition,compiler,recipe_id=record['recipe_id'],
+                         dependencies=record['dependencies'],translation_units=units,
+                         build_identity=policy['identity'],_generated_sources=bundle)
     if declaration._source_identity!=record['source_identity']:
       raise ValueError('discovery operator source inputs changed')
     declarations.append(declaration)
     for registration in record['bridges']:
       register_torch_operator(operator=declaration.native,kernel_def=native,compiler=declaration.compiler,
-                              **registration)
+                              source=str(declaration.source),**registration)
   pending=[]
   for record in payload['requests']:
     declaration=declarations[record['operator']]
@@ -154,6 +172,6 @@ def restore_requests(collector,payload):
     # collection; tensor argument geometry remains part of the request key.
     key=(declaration.native._handle,signature,tuple((key,str(value))for key,value in values.items()))
     call=_C.KernelCall([_decode_argument(x,s)for x,s in zip(record['arguments'],signature)],values)
-    pending.append(CompileRequest(declaration.native,call,key,record['name'],record['source']))
+    pending.append(CompileRequest(declaration.native,call,key,record['name'],str(declaration.source),record['phase']))
   collector._restored_declarations=declarations
   for request in pending:collector.add(request)

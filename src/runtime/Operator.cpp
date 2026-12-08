@@ -173,14 +173,16 @@ SourceKernelRecipe::SourceKernelRecipe(std::string id, std::filesystem::path ker
 SourceKernelRecipe::SourceKernelRecipe(std::string id, std::filesystem::path kernel_file,
                                        std::shared_ptr<const KernelDef> definition, std::string source_fingerprint,
                                        SpecializationValues default_values, std::function<bool()> validate_inputs,
-                                       std::vector<std::filesystem::path> translation_units)
+                                       std::vector<std::filesystem::path> translation_units,
+                                       std::filesystem::path generated_source_root)
   : id_(std::move(id))
   , kernel_file_(std::move(kernel_file))
   , definition_(std::move(definition))
   , source_fingerprint_(source_fingerprint.empty() ? fingerprint_file(kernel_file_) : source_fingerprint)
   , default_values_(std::move(default_values))
   , validate_inputs_(std::move(validate_inputs))
-  , translation_units_(std::move(translation_units)) {
+  , translation_units_(std::move(translation_units))
+  , generated_source_root_(std::move(generated_source_root)) {
   for (auto& unit : translation_units_)
     unit = std::filesystem::weakly_canonical(kernel_file_.parent_path() / unit);
   if (source_fingerprint.empty() && !translation_units_.empty()) {
@@ -246,6 +248,7 @@ BoundKernelRecipe SourceKernelRecipe::make_recipe(BoundKernel binding) const {
     BoundKernelRecipe::SourceInstantiation{kernel_file_, definition_, std::move(binding)});
   source->validate_inputs = validate_inputs_;
   source->translation_units = translation_units_;
+  source->generated_source_root = generated_source_root_;
   source->binding.specialization_key += ";$Parallelism=i:1";
   return BoundKernelRecipe{id_, source->binding.specialization_key,
                            id_ + ";source=" + source_fingerprint_ + ";" + definition_->canonical() + ";" +

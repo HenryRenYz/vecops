@@ -52,7 +52,7 @@ def test_request_restore_preserves_metadata_and_rejects_header_edit(tmp_path,mon
     constructors.append(kwargs)
     return original(**kwargs)
   monkeypatch.setattr(cache,'Compiler',construct)
-  restored=CompileRequestCollector();cache.restore_requests(restored,payload)
+  restored=CompileRequestCollector();cache.restore_requests(restored,payload,cache_dir=compiler.cache_dir)
   assert len(constructors)==1
   assert restored._restored_declarations[0].compiler is restored._restored_declarations[1].compiler
   request=restored.requests[0]
@@ -61,8 +61,8 @@ def test_request_restore_preserves_metadata_and_rejects_header_edit(tmp_path,mon
   assert operator_key(request.operator)==operator_key(operator.native)
   payload['operators'][1]['compiler']['kwargs']['cflags']=['-O1']
   constructors.clear()
-  cache.restore_requests(CompileRequestCollector(),payload)
+  cache.restore_requests(CompileRequestCollector(),payload,cache_dir=compiler.cache_dir)
   assert len(constructors)==2
   header.write_text('changed same dependency')
   with pytest.raises(ValueError,match='source inputs changed'):
-    cache.restore_requests(CompileRequestCollector(),payload)
+    cache.restore_requests(CompileRequestCollector(),payload,cache_dir=compiler.cache_dir)

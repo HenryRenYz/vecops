@@ -516,6 +516,39 @@ def test_cached_include_resolution_rejects_retargeted_header_symlink(tmp_path):
     session.checkpoint()
 
 
+def test_include_searches_share_fresh_path_observations_per_checkpoint(tmp_path, monkeypatch):
+  from vecops import _identity
+
+  includes = tmp_path / 'includes'
+  includes.mkdir()
+  header = includes / 'shared.h'
+  header.write_text('original header')
+  sources = []
+  for name in ('left', 'right'):
+    directory = tmp_path / name
+    directory.mkdir()
+    source = directory / 'kernel.cpp'
+    source.write_text('#include "shared.h"\n')
+    sources.append(source)
+
+  checked = []
+  observe = _identity._include_candidate
+
+  def record(path):
+    checked.append(path)
+    return observe(path)
+
+  monkeypatch.setattr(_identity, '_include_candidate', record)
+  with pytest.raises(RuntimeError, match='build inputs changed'), BuildSession(reuse_sdk=False) as session:
+    for source in sources:
+      _identity.source_inputs(source, (includes,))
+    assert checked.count(header) == 1
+    session.checkpoint()
+    assert checked.count(header) == 2
+    (sources[1].parent / header.name).write_text('new earlier header')
+    session.checkpoint()
+
+
 def test_cached_include_structure_rechecks_mmap_bytes_at_next_checkpoint(tmp_path):
   from vecops._identity import source_inputs
 

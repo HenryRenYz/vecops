@@ -108,12 +108,22 @@ def build_parallelism(explicit=None):
   return jobs
 
 
-def snapshot_value(kind, key, compute, *, leaf=False):
+def snapshot_value(kind, key, compute, *, leaf=False, share_during_validation=False):
+  """Snapshot a value, optionally sharing a fresh observation per checkpoint.
+
+  A shared observation is a dependency of a validated leaf. It resamples on
+  every checkpoint, so overlapping leaves can reuse the same filesystem fact.
+  """
   session = current_build_session()
   if session is None:
     return compute()
   with session._snapshot_lock:
     if session._validating:
+      if share_during_validation:
+        token = (kind, key)
+        if token not in session._validation_observations:
+          session._validation_observations[token] = compute()
+        return session._validation_observations[token]
       return compute()
     return session._value(kind, key, compute, leaf)
 
@@ -192,6 +202,7 @@ class BuildSession:
     self._values = {}
     self._leaves = {}
     self._validating = False
+    self._validation_observations = {}
     self.hits = self.misses = 0
     self.validation_seconds = 0.0
     self._publication_check_required = False
@@ -247,6 +258,7 @@ class BuildSession:
           if current != self._values[token]:
             raise RuntimeError(f"build inputs changed during preparation: {token!r}; start a new BuildSession")
       finally:
+        self._validation_observations.clear()
         self._validating = False
         seconds = time.perf_counter() - started
         self.validation_seconds += seconds

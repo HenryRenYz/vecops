@@ -220,10 +220,11 @@ incompatible target, compiler, or SDK populations. Resolution is coordinated
 per persistent key: identical concurrent misses share one in-flight result,
 while different specializations may load or compile concurrently through the
 same provider. ReadWrite publication atomically claims a randomized staging
-name and retries existing names, including abandoned staging entries; independent
-processes/providers can publish the same key without sharing a counter or
-removing another publisher's staging directory. Other filesystem errors fail
-immediately, and the final rename still selects the complete winning artifact.
+name and retries existing names, including abandoned staging entries. Eager
+and batch writes hold the same filesystem lease per cache key and recheck the
+cache after acquisition. The lease stays valid across job-local aliases of
+the same shared filesystem entry, and the operating system releases it when
+a writer exits. Publication makes the validated output visible by atomic rename.
 When the exact input manifest is present and the kernel library was removed,
 publication hard-links the staged library into that entry without replacing
 another writer's file.
@@ -348,6 +349,9 @@ does not keep workers actively spinning across intervening ATen/communication.
 Select the process-local provider with `VECOPS_THREAD_POOL`. `native` uses
 the private pool, `torch-resident` uses Torch's resident OpenMP provider,
 and `torch` uses ordinary Torch intra-op tasks for source operators.
+With one requested worker, `torch-resident` enters the callback on the caller
+with the Torch parallel guards and an immediate barrier. It skips OpenMP team
+creation and placement lookup for that invocation.
 
 For a bounded model region containing many short native submissions,
 `vecops_native_thread_pool_begin_active(threads)` and
@@ -411,6 +415,15 @@ Batch precompile distinguishes build concurrency from execution parallelism:
 `execution_parallelism` chooses `P` (defaulting to `torch.get_num_threads()`
 when Torch is loaded). They are not interchangeable tuning knobs.
 
+Graph byte transfers carry lane and grain choices at binding and replay.
+Layouts and those plan choices share one copy artifact per effective team,
+backend and vector-state contract. Raw copy callbacks resolve that same ABI.
+
+`MemoryRuntime::describe_external_batch` describes live owned address ranges
+against one observation of the current Linux mappings. Each range is
+validated independently. The observations belong to the current binding and
+may not be used as authority after remapping.
+
 `SourceKernelRecipe` owns a cold-build input validator shared by its bound
 specializations. A compiler batch checks each independent validator owner once
 before building and freshly again before publication; separate recipes retain
@@ -470,9 +483,11 @@ parallelism. A resource scope that enables retention must clear the cache before
 changing allocation authority. External ABI callers may supply their own slot
 with the lifetime contract in `CallAbi.h`.
 
-DSL `T.workspace` sites are unconditional serial declarations. Extents depend
-on tensor metadata, compile-time values or effective worker capacity. Replay
-retains scratch capacity. The kernel initializes scratch values on each call.
+Materialized DSL `T.alloc` sites contribute to scratch planning. Allocations
+declared outside a Grid can be shared across stages. Allocations retained
+inside a Grid may be replicated per worker. Scratch capacity is derived
+from tensor metadata, compile-time values or effective worker capacity.
+Replay retains capacity, and each invocation initializes the live values.
 The public `WorkspaceContext::thread_pool()` accessor borrows the executor for
 grid/team scheduling; it does not grant workers concurrent allocation authority.
 Dense manually replicated worker buffers need explicit cache-line padding when
@@ -688,13 +703,16 @@ slots only adapt native buffer metadata to the provider ABI, and do not identify
 HBM/DDR hardware classes. Explicit `KernelBufferBinding` instances already own
 their storage and never open a second default runtime.
 
-Linux admission samples free ordinary pages for the configured NUMA bindings
-when reporting capacity and reserving a new physical root. With a shared
-authority, the same live sample feeds the shared reservation and local
-accounting. Committed pages are already reflected in the kernel sample and
-pending grants are deducted when computing capacity. Arena cache hits reuse
-existing roots. The memory policy can reserve free-page headroom for activity
-outside the application.
+Native workspace placement uses a local capacity hint. It may be stale when
+another rank allocates or physical memory changes. The subsequent allocation
+enforces the current hard limits. Full budget snapshots and new physical
+reservations sample the configured NUMA bindings. Snapshots retain unused
+automatic credit. An exact plan can return its own unused credit if needed
+for a requested capacity group or an overlapping shared limit. The decision
+and reservation take place under the same shared transaction. Committed
+pages are reflected in the kernel sample, and pending grants are deducted.
+Arena cache hits reuse existing roots. Memory policy can reserve free-page
+headroom for activity outside the application.
 
 Recorded grid actions use declared buffers and borrowed workspace views. Owning
 `Workspace`/`ParallelWorkspace` or a dynamic scratch spill inside an action is

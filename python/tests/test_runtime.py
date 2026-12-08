@@ -58,7 +58,7 @@ def test_native_compiler_target_allows_process_override(
   explicit = vecops.Compiler(cache_mode="cache-only", target="Scalar")
   assert defaulted.target == "NativeFixedSVE"
   assert explicit.target == "Scalar"
-  assert defaulted.cache_namespace == "python-sdk-v12;target=NativeFixedSVE"
+  assert defaulted.cache_namespace == "python-sdk-v13;target=NativeFixedSVE"
 
 
 def test_schema_dimension_constraints_and_symbol_inference() -> None:

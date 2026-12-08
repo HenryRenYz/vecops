@@ -16,6 +16,7 @@ from threading import BoundedSemaphore
 from ... import _C
 from ..._cache_lock import file_lock
 from ..._compiler import Compiler
+from ..._generated_sources import GeneratedSources
 from ..._identity import compiler_identity, digest, implementation_identity, include_roots, source_inputs
 from ..._operator import DeferredOperator, Operator
 from .._debug.options import DebugOptions
@@ -61,15 +62,19 @@ class Lowering:
     self.directory = None
     self.result = None
 
+  @property
+  def source_root(self):
+    return self.compiler.cache_dir.parent / "dsl-sources"
+
   def identify(self):
     if self.directory is None:
       from .backends.cpu.target import compiler_target
 
       self.build_identity = compiler_identity(self.compiler)
       self.target = compiler_target(self.compiler, self.build_identity)
-      key = digest(("dsl-lowering-v1", self.semantic_key, self.target))
-      self.declaration_key = digest((key, self.build_identity, str(self.compiler.cache_dir)))
-      self.directory = self.compiler.cache_dir.parent / "dsl-sources" / key
+      key = digest(("dsl-lowering-v2", self.semantic_key, self.target))
+      self.declaration_key = digest((key, self.build_identity))
+      self.directory = self.source_root / key
 
   def inputs(self):
     self.identify()
@@ -81,13 +86,8 @@ class Lowering:
     if not self.shareable:
       return None
     try:
-      record = json.loads((self.directory / "sources.json").read_text())
-      files = tuple(self.directory / name for name, _ in record)
-      if any(path.parent != self.directory or hashlib.sha256(path.read_bytes()).hexdigest() != sha
-             for path, (_, sha) in zip(files, record)):
-        return None
-      return files if files and files[0].name == "kernel.cpp" else None
-    except (OSError, ValueError, TypeError):
+      return GeneratedSources.load(self.directory)
+    except (OSError, ValueError, TypeError, KeyError):
       return None
 
   def _publish(self, artifact):
@@ -104,7 +104,7 @@ class Lowering:
     with file_lock(directory / ".lock"):
       cached = self._cached()
       if cached is not None:
-        if tuple((path.name, path.read_text()) for path in cached) != files:
+        if tuple((path.name, path.read_text()) for path in cached.paths) != files:
           raise RuntimeError("equivalent DSL requests generated different C++ sources")
         return cached
       record = []
@@ -114,30 +114,33 @@ class Lowering:
           data = content.encode()
           (staging / name).write_bytes(data)
           record.append((name, hashlib.sha256(data).hexdigest()))
-        (staging / "sources.json").write_text(json.dumps(record))
+        (staging / "sources.json").write_text(json.dumps({"version": 1, "files": record}))
         for name in (*names, "sources.json"):
           os.replace(staging / name, directory / name)
-    return tuple(directory / name for name in names)
+    return GeneratedSources(directory, tuple(record))
 
   def bind(self, operator, *, cached=None, output=None):
     if not cached:
       artifact, session, _ = output
-      cached_files = self._publish(artifact)
+      bundle = self._publish(artifact)
     else:
-      cached_files = cached
+      bundle = cached
       session = DebugSession(self.debug or DebugOptions())
       session.sources.update(self.template.debug._session.sources)
-      session.sources["kernel"] = cached[0].read_text()
+      session.sources["kernel"] = bundle.paths[0].read_text()
+    cached_files = bundle.paths
     ir = replace(self.template.ir, source=cached_files[0], translation_units=cached_files[1:])
-    identity = _source_identity(ir)
+    recipe = (f"language-generated-v1:{ir.recipe_id or ir.name}" if self.shareable
+              else _recipe_id(ir, _source_identity(ir)))
     native_operator = Operator(
-      ir.source, operator.kernel_def, self.compiler, recipe_id=_recipe_id(ir, identity),
+      ir.source, operator.kernel_def, self.compiler, recipe_id=recipe,
       dependencies=ir.dependencies, translation_units=ir.translation_units, build_identity=self.build_identity,
+      _generated_sources=bundle if self.shareable else None,
     )
     previous = self.result.debug
     debug = DebugInfo(session, name=ir.name, compiler=self.compiler,
                       cache={**previous._cache, "lowering_hit": cached is not None,
-                             "source_path": str(ir.source), "source_identity": identity,
+                             "source_path": str(ir.source), "source_identity": native_operator._source_identity,
                              "build_identity": self.build_identity})
     debug.owner = self.result
     debug._validate_cache = previous._validate_cache
@@ -189,8 +192,10 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
         hit = op.lowering._cached()
         if hit is not None:
           op.lowering.bind(op, cached=hit)
-        elif op.compiler.cache_mode == _C.ArtifactCacheMode.cache_only:
-          raise ImportError(f"cache-only DSL lowering artifact not found for {op.kernel_def.name}")
+        elif not cache_only and (op.compiler.cache_mode == _C.ArtifactCacheMode.cache_only
+                                 or _C._artifact_read_only()):
+          raise ImportError(f"cache-only DSL lowering artifact not found for {op.kernel_def.name} "
+                            f"(source bundle {op.lowering.directory.name})")
         else:
           waiting.append(op)
   if cache_only or not waiting:
@@ -222,7 +227,8 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
         completed.append((op, output))
         if session is not None:
           session.events.append({"kind": "dsl-lowering-kernel", "name": op.kernel_def.name,
-                                 "seconds": output[-1], "worker": op in futures})
+                                 "seconds": output[-1], "cpu_seconds": output[1].lowering_cpu_seconds,
+                                 "worker": op in futures})
       if failure is not None:
         raise failure
       if session is not None:
@@ -281,7 +287,8 @@ def compile(
         operation = Operator(ir.source, definition, selected, recipe_id=_recipe_id(ir, identity),
                              dependencies=ir.dependencies, translation_units=ir.translation_units,
                              build_identity=build_identity)
-      core = _CompiledCore(operation, definition, indices, values, order, digest(key))
+      registration_key = (lowering.semantic_key, _compiler_key(selected, placement=False)) if is_dsl else key
+      core = _CompiledCore(operation, definition, indices, values, order, digest(key), digest(registration_key))
       if cacheable:
         _compile_cache[key] = core
     if hit and is_dsl:

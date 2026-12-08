@@ -9,7 +9,7 @@ from . import _C, graph, planner
 if hasattr(_C, "memory"):
   from . import memory as memory
 from ._build_session import BuildSession
-from ._compiler import Compiler, default_cache_dir
+from ._compiler import Compiler, cached_artifact_execution, default_cache_dir
 from ._dtype import (
   Const,
   DType,
@@ -79,6 +79,7 @@ __all__ = [  # noqa: RUF022 - retain the established public API grouping
   "TensorDef",
   "TensorMeta",
   "ValueDef",
+  "cached_artifact_execution",
   "bfloat16",
   "bool_",
   "collect_compile_requests",

@@ -44,6 +44,30 @@ enum class ArtifactCacheMode {
  */
 using KernelBuildCallback = std::function<Result<std::shared_ptr<Executable>>(const BoundKernelRecipe&)>;
 
+/** @brief Process-wide, nestable barrier against compilation during prepared inference. */
+void begin_artifact_read_only();
+/** @brief Leave a matching artifact read-only scope. */
+void end_artifact_read_only();
+/** @brief Whether process-wide read-only execution is active. */
+[[nodiscard]] bool artifact_read_only();
+
+/** @brief Request available from cache only; report the same native key used to resolve it. */
+[[nodiscard]] Status missing_prepared_artifact(const BoundKernelRecipe& recipe, std::string_view detail);
+
+/** @brief Exclusive writer lease tied to the actual persistent filesystem entry. */
+class ArtifactWriteLease {
+public:
+  ~ArtifactWriteLease();
+  ArtifactWriteLease(const ArtifactWriteLease&) = delete;
+  ArtifactWriteLease& operator=(const ArtifactWriteLease&) = delete;
+  /** @brief Acquire an exclusive lease that is reclaimed when its process exits. */
+  [[nodiscard]] static Result<std::unique_ptr<ArtifactWriteLease>> acquire(const std::filesystem::path& path);
+
+private:
+  explicit ArtifactWriteLease(int descriptor) : descriptor_(descriptor) {}
+  int descriptor_;
+};
+
 /**
  * @brief Configuration owned by `ArtifactExecutableProvider`.
  *
@@ -97,6 +121,8 @@ public:
   [[nodiscard]] ArtifactCacheMode mode() const {
     return config_.mode;
   }
+  /** @brief Shared writer key, or an empty path for non-publishing providers. */
+  [[nodiscard]] std::filesystem::path write_lease_path(const BoundKernelRecipe& recipe) const;
 
 private:
   struct InFlight {

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import platform
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ class CompileRequest:
   key: tuple[Any, ...]
   name: str
   source: str | None = None
+  phase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,31 @@ class PrecompileResult:
   planning_graph: Any | None = None
   _graph_loader: Any | None = field(default=None,repr=False,compare=False)
   _planning_graph_loader: Any | None = field(default=None,repr=False,compare=False)
+  _artifact_requests: tuple[CompileRequest, ...] = field(default=(), repr=False, compare=False)
+
+  def verify_artifacts(self):
+    """Check declared native calls against their runtime provider keys.
+
+    Preparation covers calls observed by the declared workload. A subsequent
+    cache-only execution scope also rejects genuinely unseen eager calls.
+    """
+    import torch
+
+    missing = _load_cached_requests(self._artifact_requests, int(torch.get_num_threads()))
+    if missing:
+      from ._operator import declaration_for
+
+      failures = []
+      for request in missing:
+        geometry = [(signature[1], signature[2], signature[3])
+                    for signature in request.key[1] if signature[0] == "tensor"]
+        pending = isinstance(request.operator, DeferredOperator) and request.operator._resolved is None
+        layer = "generated source" if pending else "native binary"
+        declaration = declaration_for(request.operator)
+        name = declaration.kernel_def.name if declaration is not None else request.name
+        failures.append(f"{request.phase or 'unscoped'} / {name}: {layer}; "
+                        f"tensor dtype/shape/strides={geometry}; specializations={request.call.values}")
+      raise ImportError("prepared workload artifacts missing before inference:\n" + "\n".join(failures))
 
   def __getattribute__(self,name):
     value=object.__getattribute__(self,name)
@@ -66,6 +93,7 @@ class CompileRequestCollector:
     self._requests: dict[tuple[Any, ...], CompileRequest] = {}
     self.discover_graph_artifacts = False
     self.graph_kernels = {}
+    self.graph_dependencies = set()
     self.torch_call_observer = None
 
   @property
@@ -195,6 +223,7 @@ def maybe_collect_call(
     *,
     name: str | None = None,
     source: str | None = None,
+    record_graph: bool = True,
 ) -> bool:
   """Record one call when collection is active; return whether it was caught."""
   collector = _active_collector
@@ -243,6 +272,7 @@ def maybe_collect_call(
   handle = getattr(operator, "_handle", id(operator))
   request_name = name or getattr(definition, "name", "vecops operator")
   key = (handle, tuple(signature), tuple(value_signature))
+  regions = sys.modules.get(f"{__package__}.graph.metadata_regions")
   collector.add(
       CompileRequest(
           operator=operator,
@@ -250,12 +280,15 @@ def maybe_collect_call(
           key=key,
           name=request_name,
           source=source,
+          phase=regions.current_phase() if regions is not None else None,
       )
   )
   # Collection short-circuits the generated Torch dispatcher call, so a
   # TorchDispatchMode cannot observe this operator.  Emit the semantic vecops
   # call directly into an active execution-graph capture while retaining the
   # caller-allocated output tensors and their explicit access contracts.
+  if not record_graph:
+    return True
   from .graph import AccessKind, current_capture
 
   graph_capture = current_capture()
@@ -320,6 +353,28 @@ def _materialize_requests(requests, parallelism, *, cache_only=False):
   return ready, unlowered
 
 
+def _independent_native_requests(requests):
+  """Find ready native batches that cannot share a build with pending DSL."""
+  from ._operator import declaration_for
+
+  def options(declaration):
+    return tuple(declaration.compiler._kernel_target_options()[1])
+
+  deferred = {options(request.operator) for request in requests
+              if isinstance(request.operator, DeferredOperator) and request.operator._resolved is None}
+  if not deferred:
+    return (), requests
+  independent, pending = [], []
+  for request in requests:
+    declaration = declaration_for(request.operator)
+    if (declaration is not None and not isinstance(request.operator, DeferredOperator)
+        and options(declaration) not in deferred):
+      independent.append(request)
+    else:
+      pending.append(request)
+  return independent, pending
+
+
 def compile_batch(
     requests: Iterable[CompileRequest],
     *,
@@ -333,7 +388,7 @@ def compile_batch(
   unique = {request.key: request for request in requests}
   from ._build_cost import order_requests
   pending = tuple(unique.values())
-  from ._build_session import build_frontier, build_parallelism
+  from ._build_session import build_frontier, build_parallelism, current_build_session
   parallelism = build_parallelism(parallelism)
   if isinstance(parallelism, bool) or parallelism < 1:
     raise ValueError("parallelism must be a positive integer")
@@ -348,22 +403,37 @@ def compile_batch(
     raise ValueError("execution_parallelism must be a positive integer")
   workers = parallelism if pending else 0
   start = time.perf_counter()
+  count = len(pending)
   if pending:
-    try:
-      pending, _ = _materialize_requests(pending, parallelism)
-      pending = order_requests(pending)
-      # Providers invoke the input validator only for real cache misses. Avoid
-      # scanning the whole toolchain for a frontier that merely binds hits.
-      from ._build_session import current_build_session
-      session = current_build_session()
+    session = current_build_session()
+
+    def build(requests, frontier):
+      requests = order_requests(requests)
+      # Providers invoke the input validator only for real cache misses.
       if session is not None:
         session._native_validation_required = True
-      with build_frontier('native', validate=False, requests=len(pending), parallelism=parallelism):
+      with build_frontier(frontier, validate=False, requests=len(requests), parallelism=parallelism):
         _C.prepare_batch(
-            [(request.operator, request.call) for request in pending],
-            parallel_jobs=parallelism,
-            execution_parallelism=execution_parallelism,
-        )
+            [(request.operator, request.call) for request in requests],
+            parallel_jobs=parallelism, execution_parallelism=execution_parallelism)
+
+    try:
+      independent, waiting = (_independent_native_requests(pending)
+                              if session is not None and session.concurrent else ((), pending))
+      if independent:
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+
+        # Even a failed lowering drains the sibling build. Its independently
+        # validated artifacts may be reused by the next attempt.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vecops-native") as executor:
+          future = executor.submit(copy_context().run, build, independent, 'native-independent')
+          materialized, _ = _materialize_requests(waiting, parallelism)
+          build(materialized, 'native')
+          future.result()
+      else:
+        materialized, _ = _materialize_requests(waiting, parallelism)
+        build(materialized, 'native')
     except Exception as error:
       if hasattr(error, "add_note"):
         names = ", ".join(repr(request.name) for request in pending)
@@ -371,8 +441,8 @@ def compile_batch(
       raise
 
   return PrecompileResult(
-      collected=len(pending),
-      prepared=len(pending),
+      collected=count,
+      prepared=count,
       parallelism=workers,
       elapsed_seconds=time.perf_counter() - start,
   )
@@ -401,7 +471,7 @@ def _load_cached_requests(requests, execution_parallelism):
 def _prepare_distributed(requests, rank, exchange, parallelism, execution_parallelism):
   """Probe local caches collectively, then coordinate only the misses."""
   from ._build_session import build_parallelism, current_build_session
-  from ._prepare_exchange import compiler_grant, exchange_requests
+  from ._prepare_exchange import compiler_grant, exchange_requests, shared_cache_domains
   from ._schema_bridge import _build_missing_torch_bridges, _load_pending_torch_bridges
 
   parallelism = build_parallelism(parallelism)
@@ -435,16 +505,23 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
     ])
   except Exception as caught:
     error = caught
-  readiness = agree(error, native_misses=len(native_misses), bridge_misses=len(bridge_misses))
+  readiness = agree(error, native_misses=len(native_misses), bridge_misses=len(bridge_misses),
+                    cache_host=platform.node() if native_misses else None)
 
   selected, owners, parallel_owners = (), (), False
+  domains = {}
   if any(peer['native_misses'] for peer in readiness):
+    hosts = {peer['cache_host'] for peer in readiness if peer['cache_host']}
+    if len(hosts) > 1:
+      domains = shared_cache_domains(native_misses, rank, exchange)
     selected, owners, parallel_owners = exchange_requests(
-        native_misses, rank, exchange, execution_parallelism, build_grant=compiler_grant(session))
+        native_misses, rank, exchange, execution_parallelism,
+        build_grant=compiler_grant(session), cache_domains=domains)
   if session is not None:
     session.events.append(dict(kind='distributed-prepare', rank=rank, requests=len(requests),
         native_misses=len(native_misses), bridge_misses=len(bridge_misses),
-        assigned_requests=len(selected), owners=list(owners), parallel_owners=parallel_owners))
+        assigned_requests=len(selected), owners=list(owners), parallel_owners=parallel_owners,
+        shared_cache_roots=len(domains)))
 
   if owners or any(peer['bridge_misses'] for peer in readiness):
     phases = (owners,) if parallel_owners or not owners else tuple((owner,) for owner in owners)
@@ -652,7 +729,7 @@ def precompile(
       _planning_graph_loader=getattr(_discovery_cache,'planning_graph_loader',None))
   for kernel in collector.graph_kernels.values():
     kernel._graph_artifact_prepared = True
-  return replace(result, **graph_result)
+  return replace(result, _artifact_requests=collector.requests, **graph_result)
 
 
 __all__ = [

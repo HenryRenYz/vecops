@@ -101,6 +101,8 @@ struct BoundKernelRecipe {
     BuildInputValidator validate_inputs;
     /** @brief Sources compiled alongside the generated adapter for this specialization. */
     std::vector<std::filesystem::path> translation_units;
+    /** @brief Moveable compiler-managed source root normalized in path macros. */
+    std::filesystem::path generated_source_root;
   };
   /** @brief Present only when a provider can compile this recipe from source. */
   std::shared_ptr<const SourceInstantiation> source;
@@ -167,10 +169,13 @@ public:
    *
    * Relative translation-unit paths are relative to kernel_file. A supplied
    * fingerprint and validator must attest the complete ordered source set.
+   * A nonempty generated root identifies compiler-owned sources whose absolute
+   * paths must be mapped to logical file names while generating machine code.
    */
   SourceKernelRecipe(std::string id, std::filesystem::path kernel_file, std::shared_ptr<const KernelDef> definition,
                      std::string source_fingerprint, SpecializationValues default_values,
-                     std::function<bool()> validate_inputs, std::vector<std::filesystem::path> translation_units);
+                     std::function<bool()> validate_inputs, std::vector<std::filesystem::path> translation_units,
+                     std::filesystem::path generated_source_root = {});
 
   /** @copydoc KernelRecipe::id */
   [[nodiscard]] std::string_view id() const override {
@@ -202,6 +207,7 @@ private:
   SpecializationValues default_values_;
   BuildInputValidator validate_inputs_;
   std::vector<std::filesystem::path> translation_units_;
+  std::filesystem::path generated_source_root_;
 };
 
 /**

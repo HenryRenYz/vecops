@@ -25,6 +25,7 @@ class TemplateStore:
     self.reason = None
     self.hits = self.misses = self.writes = 0
     self.loaded_entry = None
+    self.read_status = None
 
   def _path(self, key):
     if not isinstance(key, str) or not key or '/' in key or '\\' in key or key in {'.', '..'}:
@@ -40,31 +41,33 @@ class TemplateStore:
 
   def load(self, key):
     self.loaded_entry = None
+    self.read_status = None
     if key is None:
       return None
     try:
       data, digest = self._read(key)
       self.loaded_entry = (key, digest)
+      self.read_status = 'hit'
       return data
-    except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error):
-      self.misses += 1
-      return None
+    except FileNotFoundError:
+      self.read_status = 'missing'
+    except (EOFError, ValueError, KeyError, TypeError, zlib.error, gzip.BadGzipFile):
+      self.read_status = 'invalid'
+    except OSError:
+      self.read_status = 'unreadable'
+    self.misses += 1
+    return None
 
   def _read(self, key):
     raw = gzip.decompress(self._path(key).read_bytes())
-    if raw.startswith(self.format_magic):
-      _, header, body = raw.split(b'\n', 2)
-      envelope = json.loads(header)
-      digest = hashlib.sha256(body).hexdigest()
-      if envelope['key'] != key or envelope['digest'] != digest:
-        raise ValueError('capture cache checksum mismatch')
-      return json.loads(body), digest
-    envelope = json.loads(raw)
-    data = envelope['payload']
-    digest = _digest(data)
-    if envelope['digest'] != digest or envelope['key'] != key:
+    if not raw.startswith(self.format_magic):
+      raise ValueError('unsupported capture cache format')
+    _, header, body = raw.split(b'\n', 2)
+    envelope = json.loads(header)
+    digest = hashlib.sha256(body).hexdigest()
+    if envelope['key'] != key or envelope['digest'] != digest:
       raise ValueError('capture cache checksum mismatch')
-    return data, digest
+    return json.loads(body), digest
 
   def load_pointwise(self, entry):
     return self._load_recipes(entry, 'pointwise')

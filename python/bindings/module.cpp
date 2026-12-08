@@ -710,11 +710,13 @@ public:
              std::shared_ptr<compiler::Compiler> compiler_instance, vecops::runtime::ArtifactCacheMode cache_mode,
              std::filesystem::path cache_directory, std::string namespace_key, std::string recipe_id,
              std::string source_fingerprint, std::function<bool()> validate_inputs = {},
-             std::vector<std::filesystem::path> translation_units = {})
+             std::vector<std::filesystem::path> translation_units = {},
+             std::filesystem::path generated_source_root = {})
     : definition_(std::make_shared<KernelDef>(std::move(definition))) {
     add_operator(std::move(kernel_file), definition_, std::move(compiler_instance), cache_mode,
                  std::move(cache_directory), std::move(namespace_key), std::move(recipe_id),
-                 std::move(source_fingerprint), {}, std::move(validate_inputs), std::move(translation_units));
+                 std::move(source_fingerprint), {}, std::move(validate_inputs), std::move(translation_units),
+                 std::move(generated_source_root));
     register_handle();
   }
 
@@ -748,13 +750,19 @@ public:
     return last;
   }
 
-  [[nodiscard]] vecops::runtime::Result<std::shared_ptr<Executable>> resolve(const PyKernelCall& call) const {
+  [[nodiscard]] vecops::runtime::Result<std::shared_ptr<Executable>> resolve(
+      const PyKernelCall& call, std::uint32_t execution_parallelism = 0) const {
+    VecopsExecutionContext context{};
+    context.struct_size = sizeof(context);
+    context.thread_pool = vecops_cpu_thread_pool_v1();
+    context.requested_threads = execution_parallelism;
     Status last(StatusCode::NotApplicable, "no registered recipe accepted the specialization");
     for (std::size_t index = 0; index < state_->operator_instances.size(); ++index) {
       auto values = state_->default_values[index];
       for (const auto& [name, value] : call.call().values())
         values.insert_or_assign(name, value);
-      auto result = state_->operator_instances[index]->resolve(KernelCall(call.call().arguments(), std::move(values)));
+      auto result = state_->operator_instances[index]->resolve(
+        KernelCall(call.call().arguments(), std::move(values)), execution_parallelism ? &context : nullptr);
       if (result)
         return std::move(result).value();
       if (result.status().code() != StatusCode::InvalidArgument &&
@@ -803,7 +811,8 @@ public:
         for (const auto& [name, value] : specialization) values.insert_or_assign(name, value);
         auto resolved = state->operator_instances[i]->resolve(KernelCall(arguments, std::move(values)), &context);
         if (!resolved) {
-          if (resolved.status().code() == StatusCode::NotApplicable || resolved.status().code() == StatusCode::NotFound)
+          if (resolved.status().code() == StatusCode::NotApplicable ||
+              (resolved.status().code() == StatusCode::NotFound && !vecops::runtime::artifact_read_only()))
             continue;
           throw_status(resolved.status());
         }
@@ -886,13 +895,15 @@ private:
                     vecops::runtime::ArtifactCacheMode cache_mode, std::filesystem::path cache_directory,
                     std::string namespace_key, std::string recipe_id, std::string source_fingerprint,
                     vecops::runtime::SpecializationValues default_values, std::function<bool()> validate_inputs = {},
-                    std::vector<std::filesystem::path> translation_units = {}) {
+                    std::vector<std::filesystem::path> translation_units = {},
+                    std::filesystem::path generated_source_root = {}) {
     if (state_ == nullptr)
       state_ = std::make_shared<State>();
     auto recipe = std::make_shared<vecops::runtime::SourceKernelRecipe>(std::move(recipe_id), std::move(kernel_file),
                                                                         definition, std::move(source_fingerprint),
                                                                         default_values, std::move(validate_inputs),
-                                                                        std::move(translation_units));
+                                                                        std::move(translation_units),
+                                                                        std::move(generated_source_root));
     vecops::runtime::ArtifactProviderConfig provider_config;
     provider_config.mode = cache_mode;
     provider_config.cache_directory = std::move(cache_directory);
@@ -985,17 +996,19 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
       }
       if (cached.status().code() != StatusCode::NotFound)
         return cached.status();
-      if (operation.state_->providers[index]->mode() == vecops::runtime::ArtifactCacheMode::CacheOnly) {
-        last = cached.status();
-        continue;
-      }
       // Use the same binding, manifest checks and provider memoization as a
-      // build. The probe reports only buildable misses and never starts a compiler.
+      // build. The probe reports misses and never starts a compiler.
       if (missing != nullptr) {
         missing->push_back(item_index);
         satisfied = true;
         break;
       }
+      if (operation.state_->providers[index]->mode() == vecops::runtime::ArtifactCacheMode::CacheOnly) {
+        last = vecops::runtime::missing_prepared_artifact(bound.value(), cached.status().message());
+        continue;
+      }
+      if (vecops::runtime::artifact_read_only())
+        return vecops::runtime::missing_prepared_artifact(bound.value(), cached.status().message());
       if (operation.state_->compilers[index] == nullptr)
         return Status(StatusCode::InternalError, "batch kernel request has no compiler");
       planned.push_back(
@@ -1009,6 +1022,22 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
   if (missing != nullptr)
     return Status::success();
 
+  // Use the same filesystem lease as eager resolution, in a stable order
+  // across batches so overlapping sets of artifact misses cannot deadlock.
+  std::set<std::filesystem::path> lease_paths;
+  for (const auto& plan : planned) {
+    auto path = plan.provider->write_lease_path(plan.recipe);
+    if (!path.empty())
+      lease_paths.insert(std::move(path));
+  }
+  std::vector<std::unique_ptr<vecops::runtime::ArtifactWriteLease>> writers;
+  writers.reserve(lease_paths.size());
+  for (const auto& path : lease_paths) {
+    auto acquired = vecops::runtime::ArtifactWriteLease::acquire(path);
+    if (!acquired)
+      return acquired.status();
+    writers.push_back(std::move(acquired).value());
+  }
   std::map<std::string, std::vector<std::size_t>, std::less<>> groups;
   for (std::size_t index = 0; index < planned.size(); ++index) {
     const auto key = planned[index].compiler_instance->batch_key();
@@ -1016,8 +1045,27 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
       return Status(StatusCode::InternalError, "kernel batch compiler has no source-kernel configuration");
     groups[key].push_back(index);
   }
-  for (const auto& [compiler_key, indices] : groups) {
+  for (const auto& [compiler_key, scheduled] : groups) {
     (void)compiler_key;
+    std::vector<std::size_t> indices;
+    indices.reserve(scheduled.size());
+    // This lease may have been contended by another process, or an earlier
+    // compiler group may have published the same key through another provider.
+    for (const auto index : scheduled) {
+      const auto& plan = planned[index];
+      auto cached = plan.provider->lookup(plan.recipe);
+      if (cached) {
+        if (plan.recipe.source && plan.recipe.source->definition &&
+            cached.value()->operator_name() != plan.recipe.source->definition->name())
+          return Status(StatusCode::AbiMismatch, "cached batch artifact belongs to a different operator");
+      } else if (cached.status().code() != StatusCode::NotFound) {
+        return cached.status();
+      } else {
+        indices.push_back(index);
+      }
+    }
+    if (indices.empty())
+      continue;
     std::vector<vecops::runtime::BoundKernelRecipe> recipes;
     recipes.reserve(indices.size());
     for (const auto index : indices)
@@ -1584,7 +1632,10 @@ Most applications should use :mod:`vecops`, whose Python wrappers normalize
 dtypes, derive schemas, and own framework integration. This module mirrors C++
 value types for diagnostics, explicit build control, and wrapper implementation;
 its constructor-level interfaces intentionally expose native concepts.)doc";
-  module.attr("build_api_version") = 12;
+  module.attr("build_api_version") = 13;
+  module.def("_begin_artifact_read_only", &vecops::runtime::begin_artifact_read_only);
+  module.def("_end_artifact_read_only", &vecops::runtime::end_artifact_read_only);
+  module.def("_artifact_read_only", &vecops::runtime::artifact_read_only);
   py::class_<vecops::runtime::PreparedKernelLease, std::shared_ptr<vecops::runtime::PreparedKernelLease>>(
       module, "PreparedKernelLease")
     .def_property_readonly("abi_address", [](const vecops::runtime::PreparedKernelLease& self) {
@@ -2251,25 +2302,26 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
                          "Raw native source operator; public vecops.Operator adds dtype and call conveniences.")
     .def(py::init<std::filesystem::path, KernelDef, std::shared_ptr<compiler::Compiler>,
                   vecops::runtime::ArtifactCacheMode, std::filesystem::path, std::string, std::string, std::string,
-                  std::function<bool()>, std::vector<std::filesystem::path>>(),
+                  std::function<bool()>, std::vector<std::filesystem::path>, std::filesystem::path>(),
          py::arg("kernel_file"), py::arg("kernel_def"), py::arg("compiler") = nullptr,
          py::arg("cache_mode") = vecops::runtime::ArtifactCacheMode::CacheOnly,
          py::arg("cache_directory") = std::filesystem::path{}, py::arg("namespace_key") = std::string{},
          py::arg("recipe_id") = std::string("source-kernel-v1"), py::arg("source_fingerprint") = std::string{},
          py::arg("validate_inputs") = std::function<bool()>{},
-         py::arg("translation_units") = std::vector<std::filesystem::path>{})
+         py::arg("translation_units") = std::vector<std::filesystem::path>{},
+         py::arg("generated_source_root") = std::filesystem::path{})
     .def_property_readonly("_handle", &PyOperator::handle)
     .def(
       "_resolve_artifact",
-      [](const PyOperator& self, const PyKernelCall& call) {
+      [](const PyOperator& self, const PyKernelCall& call, std::uint32_t execution_parallelism) {
         auto result = [&] {
           py::gil_scoped_release release;
-          return self.resolve(call);
+          return self.resolve(call, execution_parallelism);
         }();
         if (!result) throw_status(result.status());
         return std::move(result).value();
       },
-      py::arg("call"))
+      py::arg("call"), py::arg("execution_parallelism") = 0)
     .def(
       "invoke",
       [](const PyOperator& self, const PyKernelCall& call) {

@@ -21,13 +21,11 @@ def _source_identity(ir: TemplateIR) -> str:
   return digest((inputs, ir.translation_units) if ir.translation_units else inputs)
 
 
-def _compiler_policy_key(compiler: Compiler):
+def _compiler_policy_key(compiler: Compiler, *, placement=True):
   """Return mutable compiler policy, excluding thread-scoped vector state."""
   return (
     compiler.target,
-    str(compiler.cache_dir),
-    str(compiler.build_dir),
-    compiler.cache_mode,
+    *((str(compiler.cache_dir), str(compiler.build_dir), compiler.cache_mode) if placement else ()),
     compiler.cache_namespace,
     tuple(map(str, compiler.include_dirs)),
     compiler.cflags,
@@ -42,9 +40,9 @@ def _compiler_policy_key(compiler: Compiler):
   )
 
 
-def _compiler_key(compiler: Compiler):
+def _compiler_key(compiler: Compiler, *, placement=True):
   """Return the immutable artifact key, including the snapshot's VL/SVL."""
-  policy = _compiler_policy_key(compiler)
+  policy = _compiler_policy_key(compiler, placement=placement)
   return (policy[0], compiler.vector_state.env_token, *policy[1:])
 
 

@@ -42,18 +42,19 @@ def encode(value):
   return stream.getvalue()
 
 
-def lower(inputs):
+def lower(inputs, *, capture_stages=True):
   from .backends.cpu.backend import CPUBackend
   from .environment import registry_fingerprint
 
   ir, out_idx, target, pipeline, options, debug, python_source, registry = inputs
   if registry_fingerprint() != registry:
     raise RuntimeError("lowering worker has a different compiler registry")
-  session = DebugSession(debug)
+  session = DebugSession(debug, capture_stages=capture_stages or debug.trace != "off")
   if python_source is not None:
     session.sources["python"] = python_source
   token = current_session.set(session)
   start = time.perf_counter()
+  cpu_start = time.process_time()
   try:
     artifact = CPUBackend().lower(
       ir, out_idx, target=target, pipeline=pipeline,
@@ -61,6 +62,7 @@ def lower(inputs):
                "max_print_elements": debug.max_print_elements, "debug_timeline": debug.timeline},
     )
     session.sources["kernel"] = artifact.source
+    session.lowering_cpu_seconds = time.process_time() - cpu_start
     return artifact, session, time.perf_counter() - start
   finally:
     current_session.reset(token)
@@ -86,7 +88,9 @@ def main():
           os.sched_setaffinity(0, {cpus[slot % len(cpus)]})
       if hasattr(signal, "alarm"):
         signal.alarm(2400)
-      artifact, session, seconds = lower(inputs)
+      # Native batch compilation consumes source and timing only. Inspecting a
+      # completed kernel runs local lowering against the exact saved inputs.
+      artifact, session, seconds = lower(inputs, capture_stages=False)
       result = encode((True, (replace(artifact, kernel=None, lowered=None, backend_ir=None), session, seconds)))
     except Exception:
       result = encode((False, traceback.format_exc()))
