@@ -8,7 +8,6 @@
  * @brief SVE backend implementations for load and store operations.
  */
 
-#include <limits>
 #include <type_traits>
 
 #include "vecops/execution/details/ResourceSet.h"
@@ -36,40 +35,6 @@ using SVEAliasU16 = uint16_t __attribute__((__may_alias__));
 /* **************************************************************************** */
 //                    Load and store word implementations                     //
 /* **************************************************************************** */
-
-template <>
-struct NativeWordImpl<SVEBackend, StridedIndicesOp> {
-  template <nint_t Index, VectorTag IndexTag>
-    requires std::same_as<ElementOf<IndexTag>, int32_t>
-  static VECOPS_ALWAYS_INLINE NativeWordVec<IndexTag> call(
-      StridedIndicesOp, IndexTag, nint_t stride) {
-    const nint_t lanes = svcntw();
-    VECOPS_ASSERT(
-        stride >= std::numeric_limits<int32_t>::min() &&
-            stride <= std::numeric_limits<int32_t>::max() &&
-            (Index == 0 ||
-             (stride >= std::numeric_limits<int32_t>::min() /
-                               (Index * lanes) &&
-              stride <= std::numeric_limits<int32_t>::max() /
-                               (Index * lanes))),
-        "strided index sequence overflows i32");
-    return sve_basic_wrap_word<IndexTag>(svindex_s32(
-        static_cast<int32_t>(Index * lanes * stride),
-        static_cast<int32_t>(stride)));
-  }
-};
-
-template <VectorTag IndexTag>
-  requires std::same_as<ElementOf<IndexTag>, int32_t>
-struct NativeImpl<SVEBackend, StridedIndicesOp, IndexTag> {
-  static VECOPS_ALWAYS_INLINE Vec<IndexTag> call(
-      StridedIndicesOp op, IndexTag tag, nint_t stride) {
-    return construct_words<SVEBackend>(
-        tag, [&]<nint_t Index>(IndexTag) VECOPS_INLINE_LAMBDA {
-      return execute_word<Index, SVEBackend>(op, tag, stride);
-    });
-  }
-};
 
 template <VectorTag Tag>
 VECOPS_ALWAYS_INLINE Vec<Tag> sve_compact_indexed_memory_bits(
@@ -602,6 +567,19 @@ VECOPS_ALWAYS_INLINE void sve_store_memory_word(
 
 template <>
 struct NativeWordImpl<SVEBackend, LoadOp> {
+ private:
+  template <nint_t Index, VectorTag Tag>
+  static VECOPS_ALWAYS_INLINE NativeWordMask<Tag> active_lanes(
+      Tag tag, NativeWordMask<Tag> mask) {
+    if constexpr (sve_word_is_always_full<Tag>()) {
+      return mask;
+    } else {
+      const auto valid = sve_valid_word_predicate<Index>(tag);
+      return svand_b_z(valid, valid, mask);
+    }
+  }
+
+ public:
   template <nint_t Index, VectorTag Tag,
             typename Alignment, typename Temporality>
     requires ((IsAlignedOption<Alignment>::value ||
@@ -626,18 +604,26 @@ struct NativeWordImpl<SVEBackend, LoadOp> {
       LoadOp, Tag tag, const ElementOf<Tag>* pointer,
       NativeWordMask<Tag> mask, NativeWordVec<Tag> inactive,
       Alignment, Temporality temporality) {
-    const auto active = [&]() VECOPS_INLINE_LAMBDA {
-      if constexpr (sve_word_is_always_full<Tag>()) {
-        return mask;
-      } else {
-        const auto valid = sve_valid_word_predicate<Index>(tag);
-        return svand_b_z(valid, valid, mask);
-      }
-    }();
+    const auto active = active_lanes<Index>(tag, mask);
     const auto loaded = sve_basic_wrap_word<Tag>(
         sve_load_memory_word(active, pointer, temporality));
     return execute_word<Index, SVEBackend>(
         BlendOp{}, tag, inactive, active, loaded);
+  }
+
+  template <nint_t Index, VectorTag Tag,
+            typename Alignment, typename Temporality>
+    requires ((IsAlignedOption<Alignment>::value ||
+               IsUnalignedOption<Alignment>::value) &&
+              (IsTemporalOption<Temporality>::value ||
+               IsNonTemporalOption<Temporality>::value))
+  static VECOPS_ALWAYS_INLINE NativeWordVec<Tag> call(
+      LoadOp, Tag tag, const ElementOf<Tag>* pointer,
+      NativeWordMask<Tag> mask, opt::Zero,
+      Alignment, Temporality temporality) {
+    // The SVE load already zeroes every inactive lane, including padding.
+    return sve_basic_wrap_word<Tag>(
+        sve_load_memory_word(active_lanes<Index>(tag, mask), pointer, temporality));
   }
 };
 

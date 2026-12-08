@@ -510,8 +510,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> execute_load_convert_options(
   constexpr std::size_t population_count =
       option_count_v<IsMemoryPopulationOption, Options...>;
   constexpr bool unordered = option_count_v<IsUnorderedOption, Options...> == 1;
-  constexpr std::size_t addressing_count =
-      option_count_v<IsMemoryAddressingOption, Options...>;
+  static_assert(option_count_v<IsMemoryAddressingOption, Options...> == 0);
   using FromTag = Rebind<From, ToTag>;
 
   auto invoke = [&](auto layout, auto value_policy, auto alignment,
@@ -563,33 +562,15 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> execute_load_convert_options(
     }
   };
 
-  auto invoke_with_access = [&](auto access) VECOPS_INLINE_LAMBDA
-      -> Vec<ToTag> {
-    return invoke(
-        memory_conversion_option_or<IsConversionMemoryLayoutOption>(
-            cvt::ordered, std::forward<Options>(options)...),
-        memory_conversion_option_or<IsConversionMemoryValueOption>(
-            cvt::saturate, std::forward<Options>(options)...),
-        access,
-        memory_conversion_option_or<IsMemoryTemporalityOption>(
-            mem::temporal, std::forward<Options>(options)...));
-  };
-  if constexpr (addressing_count == 1) {
-    const auto addressing = find_option<IsMemoryAddressingOption>(
-        std::forward<Options>(options)...);
-    if constexpr (IsStridedOption<
-                      std::remove_cvref_t<decltype(addressing)>>::value) {
-      auto indices = make_strided_indices<CurrentBackend>(
-          to, static_cast<nint_t>(addressing.stride));
-      return invoke_with_access(opt::indexed(indices));
-    } else {
-      return invoke_with_access(addressing);
-    }
-  } else {
-    return invoke_with_access(
-        memory_conversion_option_or<IsMemoryAlignmentOption>(
-            mem::unaligned, std::forward<Options>(options)...));
-  }
+  return invoke(
+      memory_conversion_option_or<IsConversionMemoryLayoutOption>(
+          cvt::ordered, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsConversionMemoryValueOption>(
+          cvt::saturate, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsMemoryAlignmentOption>(
+          mem::unaligned, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsMemoryTemporalityOption>(
+          mem::temporal, std::forward<Options>(options)...));
 }
 
 template <VectorTag FromTag, Element To, typename... Options>
@@ -599,8 +580,7 @@ VECOPS_ALWAYS_INLINE void execute_store_convert_options(
   constexpr std::size_t active_count =
       option_count_v<IsMemoryActiveOption, Options...>;
   constexpr bool unordered = option_count_v<IsUnorderedOption, Options...> == 1;
-  constexpr std::size_t addressing_count =
-      option_count_v<IsMemoryAddressingOption, Options...>;
+  static_assert(option_count_v<IsMemoryAddressingOption, Options...> == 0);
   using ToTag = Rebind<To, FromTag>;
 
   auto invoke = [&](auto layout, auto value_policy, auto alignment,
@@ -640,33 +620,17 @@ VECOPS_ALWAYS_INLINE void execute_store_convert_options(
     }
   };
 
-  auto invoke_with_access = [&](auto access) VECOPS_INLINE_LAMBDA {
-    invoke(
-        memory_conversion_option_or<IsConversionMemoryLayoutOption>(
-            cvt::ordered, std::forward<Options>(options)...),
-        memory_conversion_option_or<IsConversionMemoryValueOption>(
-            cvt::saturate, std::forward<Options>(options)...),
-        access,
-        memory_conversion_option_or<IsMemoryTemporalityOption>(
-            mem::temporal, std::forward<Options>(options)...),
-        memory_conversion_option_or<IsConversionMemoryPackingOption>(
-            mem::packed, std::forward<Options>(options)...));
-  };
-  if constexpr (addressing_count == 1) {
-    const auto addressing = find_option<IsMemoryAddressingOption>(
-        std::forward<Options>(options)...);
-    if constexpr (IsStridedOption<
-                      std::remove_cvref_t<decltype(addressing)>>::value) {
-      auto indices = make_strided_indices<CurrentBackend>(
-          from, static_cast<nint_t>(addressing.stride));
-      invoke_with_access(opt::indexed(indices));
-    } else {
-      invoke_with_access(addressing);
-    }
-  } else {
-    invoke_with_access(memory_conversion_option_or<IsMemoryAlignmentOption>(
-        mem::unaligned, std::forward<Options>(options)...));
-  }
+  invoke(
+      memory_conversion_option_or<IsConversionMemoryLayoutOption>(
+          cvt::ordered, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsConversionMemoryValueOption>(
+          cvt::saturate, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsMemoryAlignmentOption>(
+          mem::unaligned, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsMemoryTemporalityOption>(
+          mem::temporal, std::forward<Options>(options)...),
+      memory_conversion_option_or<IsConversionMemoryPackingOption>(
+          mem::packed, std::forward<Options>(options)...));
 }
 
 /* **************************************************************************** */
@@ -746,7 +710,7 @@ execute_wide_stride_load_convert_request(
     const auto loaded = [&]() VECOPS_INLINE_LAMBDA -> Vec<FromTag> {
       if constexpr (std::same_as<CurrentBackend, SVEBackend> &&
                     strided_indices_supported<ToTag, int64_t>()) {
-        const auto indices = make_wide_strided_indices(to, request.stride);
+        const auto indices = strided_index_sequence<int64_t>(to, request.stride);
         using MemoryRequest = LoadRequest<FromTag, Request::active_kind,
             Addressing::Indexed, Populate::Zero,
             typename Request::AlignmentOption,
@@ -808,7 +772,7 @@ VECOPS_ALWAYS_INLINE void execute_wide_stride_store_convert_request(
     const auto converted = convert(ToTag{}, from, value, Layout{}, ValuePolicy{});
     if constexpr (std::same_as<CurrentBackend, SVEBackend> &&
                   strided_indices_supported<FromTag, int64_t>()) {
-      const auto indices = make_wide_strided_indices(from, request.stride);
+      const auto indices = strided_index_sequence<int64_t>(from, request.stride);
       using MemoryRequest = StoreRequest<ToTag, Request::active_kind,
           Addressing::Indexed, typename Request::AlignmentOption,
           typename Request::TemporalityOption, Request::index_scale,
@@ -858,7 +822,7 @@ execute_load_convert_request(
       if (!strided_indices_fit<From>(to, request)) [[unlikely]] {
         if constexpr (!Unordered && std::same_as<CurrentBackend, SVEBackend> &&
                       strided_indices_supported<ToTag, int64_t>()) {
-          const auto indices = make_wide_strided_indices(to, request.stride);
+          const auto indices = strided_index_sequence<int64_t>(to, request.stride);
           return load_convert(to, pointer, reindex_request(request, indices));
         } else {
           return execute_wide_stride_load_convert_request(to, pointer, request);
@@ -920,7 +884,7 @@ execute_load_convert_request(
       opt::Indexed<typename Request::IndexVectorType, Request::index_scale> addressing{*request.indices};
       return dispatch(addressing);
     } else if constexpr (Addr == Addressing::Strided) {
-      const auto indices = make_strided_indices<CurrentBackend>(to, request.stride);
+      const auto indices = strided_index_sequence<int32_t>(to, request.stride);
       opt::Indexed<Vec<Rebind<int32_t, ToTag>>, Request::index_scale> addressing{indices};
       return dispatch(addressing);
     } else {
@@ -955,7 +919,7 @@ VECOPS_ALWAYS_INLINE void execute_store_convert_request(StoreConvertOp op, typen
       if (!strided_indices_fit<To>(from, request)) [[unlikely]] {
         if constexpr (!Unordered && std::same_as<CurrentBackend, SVEBackend> &&
                       strided_indices_supported<FromTag, int64_t>()) {
-          const auto indices = make_wide_strided_indices(from, request.stride);
+          const auto indices = strided_index_sequence<int64_t>(from, request.stride);
           store_convert(from, pointer, value, reindex_request(request, indices));
         } else {
           execute_wide_stride_store_convert_request(from, pointer, value, request);
@@ -986,7 +950,7 @@ VECOPS_ALWAYS_INLINE void execute_store_convert_request(StoreConvertOp op, typen
       opt::Indexed<typename Request::IndexVectorType, Request::index_scale> addressing{*request.indices};
       dispatch(addressing);
     } else if constexpr (Addr == Addressing::Strided) {
-      const auto indices = make_strided_indices<CurrentBackend>(from, request.stride);
+      const auto indices = strided_index_sequence<int32_t>(from, request.stride);
       opt::Indexed<Vec<Rebind<int32_t, FromTag>>, Request::index_scale> addressing{indices};
       dispatch(addressing);
     } else {

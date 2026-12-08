@@ -7,8 +7,7 @@
  * @file Memory.h
  * @brief Memory operation infrastructure: option validation
  * (valid_memory_options, is_memory_option_for_v), GenericImpl for LoadOp
- * and StoreOp (contiguous, indexed, and strided access), and
- * StridedIndicesOp for building linear index sequences.
+ * and StoreOp (contiguous, indexed, and strided access).
  */
 
 #include <algorithm>
@@ -146,13 +145,15 @@ VECOPS_ALWAYS_INLINE auto reindex_request(
   }
 }
 
-template <VectorTag Tag>
-VECOPS_ALWAYS_INLINE Vec<Rebind<int64_t, Tag>> make_wide_strided_indices(
+template <Element IndexElement, VectorTag Tag>
+VECOPS_ALWAYS_INLINE Vec<Rebind<IndexElement, Tag>> strided_index_sequence(
     Tag, nint_t stride) {
   // Public integer iota is modular, including each physical-word start.
   // Inactive huge offsets cannot trigger C++ signed overflow while forming
   // the sequence. Valid active byte offsets remain the caller's contract.
-  return iota(Rebind<int64_t, Tag>{}, int64_t{0}, int64_t{stride});
+  // An i32 caller must first establish strided_indices_fit.
+  return iota(Rebind<IndexElement, Tag>{}, IndexElement{0},
+              static_cast<IndexElement>(stride));
 }
 
 template <typename Request, VectorTag Tag>
@@ -416,6 +417,29 @@ struct GenericImpl<Backend, LoadOp, Tag> {
     });
   }
 
+  template <typename Alignment, typename Temporality>
+  static VECOPS_ALWAYS_INLINE Vec<Tag> call(
+      LoadOp op, Tag tag, const ElementOf<Tag>* pointer,
+      Mask<Tag> mask, opt::Zero zero,
+      Alignment alignment, Temporality temporality) {
+    return construct_words<Backend>(
+        tag, [&]<nint_t Index>(Tag) VECOPS_INLINE_LAMBDA {
+      const auto* word_pointer = pointer + Index * native_word_size(tag);
+      const auto word_mask = ::vecops::vec::get_word<Index>(tag, mask);
+      if constexpr (requires {
+        NativeWordImpl<Backend, LoadOp>::template call<Index>(
+            op, tag, word_pointer, word_mask, zero, alignment, temporality);
+      }) {
+        return execute_word<Index, Backend>(
+            op, tag, word_pointer, word_mask, zero, alignment, temporality);
+      } else {
+        return execute_word<Index, Backend>(
+            op, tag, word_pointer, word_mask, fill_word(tag, ElementOf<Tag>{}),
+            alignment, temporality);
+      }
+    });
+  }
+
   template <VectorValue Indices, int Scale, typename Temporality>
   static VECOPS_ALWAYS_INLINE Vec<Tag> call(
       LoadOp, Tag tag, const ElementOf<Tag>* pointer,
@@ -433,48 +457,6 @@ struct GenericImpl<Backend, LoadOp, Tag> {
     return load_indexed(tag, pointer, addressing, mask, inactive);
   }
 };
-
-/* **************************************************************************** */
-//    StridedIndicesOp: build linear index sequence from scalar stride          //
-/* **************************************************************************** */
-
-/** Builds a linear index sequence from a scalar stride: indices[i] = i * stride. */
-template <typename Backend, VectorTag IndexTag>
-struct GenericImpl<Backend, StridedIndicesOp, IndexTag> {
-  static VECOPS_ALWAYS_INLINE Vec<IndexTag> call(
-      StridedIndicesOp, IndexTag tag, nint_t stride) {
-    static_assert(std::same_as<ElementOf<IndexTag>, int32_t>);
-    VECOPS_ASSERT(
-        size(tag) <= 1 ||
-            (stride >= std::numeric_limits<int32_t>::min() /
-                           (size(tag) - 1) &&
-             stride <= std::numeric_limits<int32_t>::max() /
-                           (size(tag) - 1)),
-        "strided index sequence overflows i32");
-    return construct_words<Backend>(
-        IndexTag{}, [&]<nint_t Index>(IndexTag) VECOPS_INLINE_LAMBDA {
-      auto word = execute_word<Index, Backend>(
-          FillOp{}, IndexTag{}, int32_t{});
-      constexpr nint_t word_lanes =
-          RepresentationTraits<Backend, IndexTag>::word_lanes;
-      const nint_t begin = Index * word_lanes;
-      const nint_t end = std::min(begin + word_lanes, size(IndexTag{}));
-      for (nint_t lane = begin; lane < end; ++lane) {
-        word = execute_word<Index, Backend>(
-            SetVecLaneOp{}, IndexTag{}, word, lane - begin,
-            static_cast<int32_t>(lane * stride));
-      }
-      return word;
-    });
-  }
-};
-
-template <typename Backend, VectorTag Tag>
-VECOPS_ALWAYS_INLINE Vec<Rebind<int32_t, Tag>> make_strided_indices(
-    Tag, nint_t stride) {
-  using IndexTag = Rebind<int32_t, Tag>;
-  return execute(StridedIndicesOp{}, IndexTag{}, stride);
-}
 
 /* **************************************************************************** */
 //    GenericImpl for StoreOp: contiguous, indexed, and strided store           //
@@ -620,7 +602,7 @@ execute_load_request(LoadOp op, typename Request::TagType tag, const ElementOf<t
       if (!strided_indices_fit<ElementOf<Tag>>(tag, request)) [[unlikely]] {
         if constexpr (std::same_as<CurrentBackend, SVEBackend> &&
                       strided_indices_supported<Tag, int64_t>()) {
-          const auto indices = make_wide_strided_indices(tag, request.stride);
+          const auto indices = strided_index_sequence<int64_t>(tag, request.stride);
           return execute_load_request(op, tag, pointer, reindex_request(request, indices));
         } else {
           return execute_scalar_load_request(tag, pointer, request);
@@ -635,7 +617,7 @@ execute_load_request(LoadOp op, typename Request::TagType tag, const ElementOf<t
       if constexpr (Addr == Addressing::Contiguous) {
         return execute(op, tag, pointer, Alignment{}, Temporality{});
       } else if constexpr (Addr == Addressing::Strided) {
-        const auto indices = make_strided_indices<CurrentBackend>(tag, request.stride);
+        const auto indices = strided_index_sequence<int32_t>(tag, request.stride);
         if constexpr (Request::index_scale == 0) {
           return execute(op, tag, pointer, opt::indexed(indices), Temporality{});
         } else {
@@ -653,29 +635,33 @@ execute_load_request(LoadOp op, typename Request::TagType tag, const ElementOf<t
           return *request.mask;
         }
       }();
-      const Vec<Tag> inactive = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
-        if constexpr (P == Populate::MergeVector) {
-          return *request.merge_vector;
-        } else if constexpr (P == Populate::MergeScalar) {
-          return fill(tag, request.merge_scalar);
-        } else {
-          return zeros(tag);
-        }
-      }();
-      if constexpr (Addr == Addressing::Contiguous) {
-        const auto loaded = execute(op, tag, pointer, mask, inactive, Alignment{}, Temporality{});
-        return loaded;
-      } else if constexpr (Addr == Addressing::Strided) {
-        const auto indices = make_strided_indices<CurrentBackend>(tag, request.stride);
-        if constexpr (Request::index_scale == 0) {
-          return execute(op, tag, pointer, opt::indexed(indices), mask, inactive, Temporality{});
-        } else {
-          return execute(op, tag, pointer, opt::indexed(indices, opt::scale<Request::index_scale>), mask, inactive,
-                         Temporality{});
-        }
+      if constexpr (Addr == Addressing::Contiguous && P == Populate::Zero) {
+        // Keep zero as a policy until the native load chooses its instruction.
+        return execute(op, tag, pointer, mask, opt::zero, Alignment{}, Temporality{});
       } else {
-        opt::Indexed<typename Request::IndexVectorType, Request::index_scale> addressing{*request.indices};
-        return execute(op, tag, pointer, addressing, mask, inactive, Temporality{});
+        const Vec<Tag> inactive = [&]() VECOPS_INLINE_LAMBDA -> Vec<Tag> {
+          if constexpr (P == Populate::MergeVector) {
+            return *request.merge_vector;
+          } else if constexpr (P == Populate::MergeScalar) {
+            return fill(tag, request.merge_scalar);
+          } else {
+            return zeros(tag);
+          }
+        }();
+        if constexpr (Addr == Addressing::Contiguous) {
+          return execute(op, tag, pointer, mask, inactive, Alignment{}, Temporality{});
+        } else if constexpr (Addr == Addressing::Strided) {
+          const auto indices = strided_index_sequence<int32_t>(tag, request.stride);
+          if constexpr (Request::index_scale == 0) {
+            return execute(op, tag, pointer, opt::indexed(indices), mask, inactive, Temporality{});
+          } else {
+            return execute(op, tag, pointer, opt::indexed(indices, opt::scale<Request::index_scale>), mask, inactive,
+                           Temporality{});
+          }
+        } else {
+          opt::Indexed<typename Request::IndexVectorType, Request::index_scale> addressing{*request.indices};
+          return execute(op, tag, pointer, addressing, mask, inactive, Temporality{});
+        }
       }
     }
   }
@@ -701,7 +687,7 @@ VECOPS_ALWAYS_INLINE void execute_store_request(StoreOp op, typename Request::Ta
       if (!strided_indices_fit<ElementOf<Tag>>(tag, request)) [[unlikely]] {
         if constexpr (std::same_as<CurrentBackend, SVEBackend> &&
                       strided_indices_supported<Tag, int64_t>()) {
-          const auto indices = make_wide_strided_indices(tag, request.stride);
+          const auto indices = strided_index_sequence<int64_t>(tag, request.stride);
           execute_store_request(op, tag, pointer, value, reindex_request(request, indices));
         } else {
           execute_scalar_store_request(tag, pointer, value, request);
@@ -717,7 +703,7 @@ VECOPS_ALWAYS_INLINE void execute_store_request(StoreOp op, typename Request::Ta
       if constexpr (Addr == Addressing::Contiguous) {
         execute(op, tag, pointer, value, Alignment{}, Temporality{});
       } else if constexpr (Addr == Addressing::Strided) {
-        const auto indices = make_strided_indices<CurrentBackend>(tag, request.stride);
+        const auto indices = strided_index_sequence<int32_t>(tag, request.stride);
         if constexpr (Request::index_scale == 0) {
           execute(op, tag, pointer, value, opt::indexed(indices), Temporality{});
         } else {
@@ -738,7 +724,7 @@ VECOPS_ALWAYS_INLINE void execute_store_request(StoreOp op, typename Request::Ta
       if constexpr (Addr == Addressing::Contiguous) {
         execute(op, tag, pointer, value, mask, Alignment{}, Temporality{});
       } else if constexpr (Addr == Addressing::Strided) {
-        const auto indices = make_strided_indices<CurrentBackend>(tag, request.stride);
+        const auto indices = strided_index_sequence<int32_t>(tag, request.stride);
         if constexpr (Request::index_scale == 0) {
           execute(op, tag, pointer, value, opt::indexed(indices), mask, Temporality{});
         } else {

@@ -226,7 +226,8 @@ unmasked. They compose normally with `opt::masked` and inactive-lane options.
   `meta::Dynamic` — the static forms let backends pick address-generation
   idioms without runtime multiplies.
 
-Strided memory dispatch proves that both the last logical lane index and
+Strided memory dispatch uses the vector integer iota to form both i32 and i64
+index sequences. It proves that both the last logical lane index and
 the backend's byte scaling fit its signed i32 sequence. A representable
 `nint_t` stride is not sufficient by itself. If this proof fails, SVE promotes
 the access to i64 indices when that widened logical Tag is representable;
@@ -1134,6 +1135,10 @@ does not compile: once you pass options you must include exactly one of
 preserve `a[i]` in inactive lanes; comparisons yield false; loads yield
 zero (see the table above). If you assumed one uniform rule, audit your
 masked call sites.
+
+SVE contiguous masked loads use the native zeroing load for the default
+population and `opt::zero`. An explicit `opt::merge` selects the supplied
+values for inactive lanes.
 
 **`rcp`/`rsqrt` live in `vec/Math.h` with accuracy tiers** (default
 `Strict` is within 1 ULP — see [Math](#math-vecmathh)); `div` remains the

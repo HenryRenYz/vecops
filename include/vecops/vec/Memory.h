@@ -17,10 +17,6 @@
 namespace vecops::vec {
 
 namespace details {
-struct StridedIndicesOp {};
-}
-
-namespace details {
 template <VectorTag Tag, bool IsStore, typename... Options>
 consteval bool valid_memory_options();
 }
@@ -108,7 +104,7 @@ namespace vecops::vec {
  * form is unavailable, the backend uses the closest safe ordinary load.
  *
  * `opt::indexed(indices)` performs gather loads using i32 or i64 index
- * vectors. `opt::strided(stride)` emits a linear index sequence internally.
+ * vectors. `opt::strided(stride)` uses the backend's integer iota for indices.
  * If the native sequence or its backend byte scaling would overflow i32,
  * SVE promotes that access to i64 indices when its widened Tag is legal;
  * otherwise it uses scalar nint_t addresses. Both paths preserve masks and

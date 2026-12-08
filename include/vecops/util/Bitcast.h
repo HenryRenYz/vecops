@@ -16,11 +16,12 @@ template <typename TOut, typename TIn>
   requires (sizeof(TOut) == sizeof(TIn) && std::is_trivially_copyable_v<TOut>
             && std::is_trivially_copyable_v<TIn>)
 VECOPS_INLINE constexpr TOut bitcast(TIn v) {
-#if defined(__cpp_lib_bit_cast)
-  return std::bit_cast<TOut>(v);
-#elif __has_builtin(__builtin_bit_cast)
-  // Some toolchains provide the builtin with an older standard library.
+#if __has_builtin(__builtin_bit_cast)
+  // Keep this a register operation even with toolchains that leave the
+  // standard-library template as an out-of-line call in a large kernel.
   return __builtin_bit_cast(TOut, v);
+#elif defined(__cpp_lib_bit_cast)
+  return std::bit_cast<TOut>(v);
 #else
 #error "VecOps requires std::bit_cast or __builtin_bit_cast for constant evaluation"
 #endif

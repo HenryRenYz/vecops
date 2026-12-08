@@ -271,7 +271,7 @@ struct Assume {};
 
 template <typename... Facts>
   requires (sizeof...(Facts) != 0)
-constexpr auto assume(Facts...) { return Assume<Facts...>{}; }
+VECOPS_ALWAYS_INLINE constexpr auto assume(Facts...) { return Assume<Facts...>{}; }
 
 namespace fp {
 struct PreserveSubnormals {};
