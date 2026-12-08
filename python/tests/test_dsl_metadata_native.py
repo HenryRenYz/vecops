@@ -72,6 +72,24 @@ def test_rank_zero_shape_has_one_element(shape_checker):
   assert shape_checker.check_scalar_shape() == 1
 
 
+def test_generated_nonfinite_literals_and_reduction_identities_are_constants():
+  positive_infinity, nan = float("inf"), float("nan")
+
+  @T.template
+  def kernel(A: T.Tensor((32,), dtype=T.float32), C: T.Tensor((4,), dtype=T.float32, access="output")):
+    C[0] = positive_infinity
+    C[1] = T.reduce_max(T.load(A))
+    C[2] = T.reduce_min(T.load(A))
+    C[3] = nan
+
+  source = CPUBackend().lower(kernel.ir, (1,), target="AVX512").source
+  body = source.split("void __kernel__", 1)[1]
+  assert "std::numeric_limits" not in body
+  assert "-vecops_dsl::infinity<float>" in body
+  assert "vecops_dsl::infinity<float>" in body.replace("-vecops_dsl::infinity<float>", "")
+  assert "vecops_dsl::quiet_nan<double>" in body
+
+
 @pytest.mark.parametrize("slot, divisor", list(enumerate([1, 2, 3, 32, (1 << 63) - 1])))
 def test_constant_divisor_helpers_signed_boundaries(shape_checker, slot, divisor):
   for value in [-(1 << 63), -(1 << 63) + 1, -33, -32, -31, -1, 0, 1, 31, 32, 33, (1 << 63) - 1]:
@@ -90,7 +108,7 @@ def test_metadata_codegen_uses_actual_architecture_not_cost_profile(target, cost
   source = CPUBackend().lower(kernel.ir, (), target=target, options={"cpu_cost_target": cost_target}).source
   body = source.split("void __kernel__", 1)[1]
   assert ("floordiv_positive<32>" in body) == specialized
-  assert ("checked_shape({" not in body) == specialized
+  assert "checked_shape(" not in body
 
 
 @pytest.mark.parametrize("svl", [None, 16, 32, 64, 256])

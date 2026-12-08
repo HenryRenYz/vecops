@@ -65,7 +65,7 @@ def test_resident_amx_streaming_uses_dot_geometry(reduction, streamed):
 
 def template(dtype):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
-  ad, bd, cd = ("bfloat16", "bfloat16", "float32") if dtype == "bf16" else ("uint8", "int8", "int32")
+  ad, bd, cd = (T.bfloat16, T.bfloat16, T.float32) if dtype == "bf16" else (T.uint8, T.int8, T.int32)
 
   @T.template
   def kernel(

@@ -6,6 +6,19 @@ from .... import _dtype as DT
 from ... import ir as I
 
 
+def source_schedule_policies(target):
+  """Static schedules available to source-parsed library helpers."""
+  amx_bf16 = "HAS_AMX_BF16" in target.matrix_features
+  sme_fa64 = "HAS_SME_FA64" in target.matrix_features
+  return {
+    "attention_blocked_rescale": target.isa in {"sve", "sme"},
+    "attention_materialize_dense": amx_bf16 or sme_fa64,
+    "attention_assemble_sparse": amx_bf16,
+    "attention_assemble_packed": sme_fa64,
+    "attention_widen_reused_key_mask": sme_fa64,
+  }
+
+
 def prefer_amx_stream_b(product, environment):
   """Select the load hint for a resident, reused native weight panel."""
   minimum = environment.costs.policy("amx_stream_b_min_bytes", 0)
@@ -25,13 +38,19 @@ def prefer_amx_stream_b(product, environment):
 
 
 def prefer_sme_paired_fringe(product, environment):
-  """Retain paired FP32 tiles on a shape with a single complete short axis."""
+  """Keep complete FP32 accumulator tile pairs when another tile is partial."""
   a, b = product.args[:2]
-  if product.data.tiled or a.type.dtype != DT.float32 or not environment.vector_state.sme_bytes:
+  streaming_bytes = environment.vector_state.sme_bytes
+  if product.data.tiled or not streaming_bytes:
     return False
-  width = environment.vector_state.sme_bytes // DT.float32.itemsize
+  width = streaming_bytes // DT.float32.itemsize
   m, n = I.constant(a.type.shape[0]), I.constant(b.type.shape[1])
-  return n == width or m == width and type(n) is int and n >= 2 * width
+  paired = 2 * width
+  if (product.type.dtype == DT.float32 and (a.op == "packed_load" or b.op == "packed_load")
+      and type(m) is int and type(n) is int and m >= paired and n >= paired
+      and (m % paired or n % paired)):
+    return True
+  return a.type.dtype == DT.float32 and (n == width or (m == width and type(n) is int and n >= paired))
 
 
 def sme_narrow_fp32(product, destination, streaming_bytes, current, disjoint, *, packed_side):

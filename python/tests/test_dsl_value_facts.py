@@ -29,10 +29,13 @@ def test_validated_static_abi_metadata_is_shared_with_integer_facts():
   parameters = {
     "A": T.Tensor((16, 7), (7, -1), T.float32),
     "B": T.Tensor((0,), (0,), T.float32),
+    "C": T.Tensor((12, 5, 7), dtype=T.float32),
   }
   kernel = I.KernelIR(I.Block([]), parameters, {})
   expected = {"A.size(0)": 16, "A.size(1)": 7, "A.stride(0)": 7,
-              "A.stride(1)": -1, "B.size(0)": 0, "B.stride(0)": 0}
+              "A.stride(1)": -1, "B.size(0)": 0, "B.stride(0)": 0,
+              "C.size(0)": 12, "C.size(1)": 5, "C.size(2)": 7,
+              "C.stride(0)": 35, "C.stride(1)": 7, "C.stride(2)": 1}
   assert abi_metadata_constants(kernel) == expected
   facts = ValueFacts.from_kernel(kernel)
   for name, value in expected.items():

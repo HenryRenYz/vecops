@@ -12,15 +12,22 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import affine_contains, expand_definitions, interval, positive_extent
+from ...analysis.affine import affine_contains, branch_bounds, expand_definitions, interval, positive_extent
 from ...analysis.effects import ARCH_MEMORY_WRITES, ValueEffects
 from ...analysis.facts import IntegerFacts, ValueFacts, abi_metadata_constants
 from ...analysis.loops import trivial_true
-from ...analysis.scoped_geometry import ScopedGeometry
+from ...analysis.scoped_geometry import ScopedGeometry, prove_writable_layout
 from ...ir.traversal import children, nodes
 from ...operations import current
 from ...passes.manager import register_pass
 from .geometry import GeometryDAG
+
+
+@dataclass(frozen=True)
+class HardwareDeferral:
+  consumer: I.HardwareRegion
+  producer_storage: frozenset[str]
+  intervening_storage: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -29,6 +36,90 @@ class HardwarePreflight:
   layouts: tuple
   writes: tuple
   bindings: tuple
+  continuations: tuple = ()
+  instruction_views: tuple = ()
+  initializes_tiles: bool = False
+  deferral: HardwareDeferral | None = None
+
+
+_SME_DATA_MOVES = frozenset({
+  "sme.load_hor", "sme.load_ver", "sme.store_hor", "sme.store_ver",
+  "sme.load_bits", "sme.store_bits", "sme.read_hor", "sme.read_ver",
+  "sme.write_hor", "sme.write_ver", "sme.zero_za", "sme.mask",
+})
+
+
+def _storage_references(values):
+  return frozenset(
+    value.storage if isinstance(value, I.View) else value.name
+    for value in nodes(values) if isinstance(value, (I.View, I.TileState))
+  )
+
+
+def _defer_sme_producer(producer, intervening, consumer, plans, catalog):
+  """Keep a preflight at its original site and move only private instructions.
+
+  The intervening statements may trap, so the producer must write only
+  private scratch. Disjoint logical roots alone do not certify scratch-slot
+  reuse: the emitter also checks the final physical slots before deferring.
+  """
+  first, second = plans[id(producer)], plans[id(consumer)]
+  if (not first.writes or any(not view.owned for view in first.writes)
+      or first.continuations or second.checks or second.layouts):
+    return None
+  # Numeric conversions or matrix arithmetic could change floating-point
+  # status even if the bytes they write are private.
+  if any(isinstance(node, I.ArchitectureCall) and node.operation not in _SME_DATA_MOVES
+         for node in nodes(producer.body)):
+    return None
+  written = frozenset(view.storage for view in first.writes)
+  if (not written & _storage_references(consumer)
+      or any(view.storage in written for view in second.writes)):
+    return None
+  for statement in intervening:
+    if type(statement) is I.Store:
+      if not statement.destination.owned:
+        return None
+    elif type(statement) not in {I.Assert, I.BindTile}:
+      # A definition, workspace rebinding, call or control edge can change
+      # the producer's operands or escape the consumer site.
+      return None
+    if any(isinstance(value, I.Expr) and catalog.get(value).effects not in {"none", "read"}
+           for value in nodes(statement)):
+      return None
+  touched = _storage_references(producer)
+  between = _storage_references(intervening)
+  if touched.isdisjoint(between):
+    return HardwareDeferral(consumer, touched, between)
+  return None
+
+
+def amx_initializes_tiles(block, initialized=frozenset()):
+  """Prove that no instruction reads an incoming AMX tile value."""
+  initialized = set(initialized)
+  for statement in block.statements:
+    if isinstance(statement, I.For):
+      if amx_initializes_tiles(statement.body, initialized) is None:
+        return None
+      # Zero iterations are possible. No newly defined tile is live out.
+    elif isinstance(statement, I.If):
+      taken = amx_initializes_tiles(statement.body, initialized)
+      otherwise = amx_initializes_tiles(statement.otherwise, initialized)
+      if taken is None or otherwise is None:
+        return None
+      initialized = taken & otherwise
+    elif isinstance(statement, I.ArchitectureCall):
+      operation = statement.operation
+      if operation in {"amx.zero", "amx.load", "amx.stream_load"}:
+        initialized.add(statement.tile)
+      elif operation == "amx.tdp":
+        if any(tile.index not in initialized for tile in statement.operands):
+          return None
+      elif operation != "amx.store" or statement.tile not in initialized:
+        return None
+    elif not isinstance(statement, (I.Assign, I.Assert, I.Prefetch)):
+      return None
+  return initialized
 
 
 def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None, facts=None):
@@ -203,11 +294,13 @@ def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None,
           active,
           "SME operand must have unit column stride",
         )
+      paired_store = statement.operation == "sme.store" and bool(statement.operands)
+      capacity = I.binary("mul", lanes, I.literal(2)) if paired_store else lanes
       for lower, upper in shape_bounds:
         require(
-          I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("le", upper, lanes)),
+          I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("le", upper, capacity)),
           active,
-          "SME operand must fit one streaming word/tile",
+          "SME store destination exceeds two streaming words" if paired_store else "SME operand must fit one streaming word/tile",
         )
       if statement.slice_index is not None:
         lower, upper = bound(statement.slice_index, bounds)
@@ -251,7 +344,10 @@ def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None,
         shape=tuple(expand_definitions(v, definitions) for v in view.shape),
         strides=tuple(expand_definitions(v, definitions) for v in view.strides),
       )
-      layouts.append((checked_view, active))
+      shape = tuple(metadata(v) for v in checked_view.shape)
+      strides = tuple(metadata(v) for v in checked_view.strides)
+      if not prove_writable_layout(shape, strides, facts, total=effects.discardable):
+        layouts.append((checked_view, active))
 
   def visit(block, bounds, active):
     for statement in block.statements:
@@ -265,20 +361,29 @@ def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None,
           raise TypeError("hardware instruction loops require a nonzero constant step")
         ascending = native_step or step > 0
         start, stop = (expand_definitions(v, definitions) for v in (statement.start, statement.stop))
-        if native_step:
+        # These endpoints describe executions of the body. On an empty
+        # inner-loop domain the preflight has no obligation to validate an
+        # address. Clamping its distance to zero invents an iteration and
+        # loses the dependence of the tail on its enclosing index.
+        if native_step or step == 1:
           last_iteration = I.binary("sub", stop, I.literal(1))
+        elif step == -1:
+          last_iteration = I.binary("add", stop, I.literal(1))
         else:
           distance = I.binary("sub", stop, start) if ascending else I.binary("sub", start, stop)
-          steps = I.binary(
-            "floordiv", I.binary("max", I.literal(0), I.binary("sub", distance, I.literal(1))), I.literal(abs(step))
-          )
+          steps = I.binary("floordiv", I.binary("sub", distance, I.literal(1)), I.literal(abs(step)))
           last_iteration = I.binary("add", start, I.binary("mul", steps, I.literal(step)))
         first, last = (start, last_iteration) if ascending else (last_iteration, start)
-        nested = {**bounds, statement.target: (first, last)}
         start_range, stop_range = bound(start, bounds), bound(stop, bounds)
+        direction = "lt" if ascending else "gt"
         executes = (
           I.binary("lt", start_range[0], stop_range[1]) if ascending else I.binary("gt", start_range[1], stop_range[0])
         )
+        # Preserve the lexical correlation separately from the loop-invariant
+        # test used to decide whether to emit/execute a guard.
+        refined = branch_bounds(I.binary(direction, start, stop), bounds) if bounds else bounds
+        nested = {name: refined[name] for name in bounds}
+        nested[statement.target] = (first, last)
         visit(statement.body, nested, I.binary("and", active, executes))
       elif isinstance(statement, I.If):
         if affine_contains(statement.condition, bounds, definitions):
@@ -312,12 +417,25 @@ def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None,
               active,
               "SME ZA slice index is outside its streaming tile",
             )
-          if statement.operation == "sme.store" and not I.same_expr(statement.view.shape[0], vector.extent):
-            require(
-              I.binary("ge", bound(I.binary("sub", statement.view.shape[0], vector.extent), bounds)[0], I.literal(0)),
-              active,
-              "SME store destination is shorter than its streaming vector",
-            )
+          if statement.operation == "sme.store":
+            extent = vector.extent
+            if statement.operands:
+              second, = statement.operands
+              for word in (vector, second):
+                first, last = bound(word.extent, bounds)
+                require(
+                  I.binary("and", I.binary("eq", first, lanes), I.binary("eq", last, lanes)),
+                  active,
+                  "SME store pair requires two full streaming words",
+                )
+              extent = I.binary("mul", lanes, I.literal(2))
+            if not I.same_expr(statement.view.shape[0], extent):
+              difference = I.binary("sub", statement.view.shape[0], extent)
+              require(
+                I.binary("ge", bound(difference, bounds)[0], I.literal(0)),
+                active,
+                "SME store destination is shorter than its streaming vector",
+              )
       elif isinstance(statement, I.Prefetch):
         memory(I.ArchitectureCall("prefetch", view=statement.view), bounds, active, hint=True)
       elif isinstance(statement, I.Assert):
@@ -347,14 +465,87 @@ def plan_hardware(prepared, context):
 
   scope = ScopedGeometry(kernel, abi_facts)
 
+  def instructions_only(region):
+    # Ordinary stores still run the transpose and alias validation in the
+    # emitter. Only an instruction program has a complete preflight here.
+    return not any(isinstance(value, (I.Store, I.ElementwiseGroup)) for value in nodes(region.body))
+
+  def instruction_views(block):
+    for index, statement in enumerate(block.statements):
+      if (isinstance(statement, I.ArchitectureCall)
+          and statement.operation in {"sme.load_hor", "sme.load_ver", "sme.store_hor", "sme.store_ver"}):
+        # The checked view is retained for preflight and overlap analysis.
+        # Reuse the lexical domain to discard only redundant instruction-local
+        # clipping. Normalize the offset as well as the mask's logical extent.
+        view = statement.view
+        site = scope.at(block, index)
+        effects = ValueEffects(environment.operations, site.value_facts(abi_facts))
+
+        def exact(value):
+          if not site.immutable(value) or not effects.discardable(value):
+            return value
+          if (known := effects.facts.infer(value)) is not None and known.constant is not None:
+            return I.literal(known.constant)
+          result = site.normalized(value)
+          return result if effects.speculatable(result) else value
+
+        shape = tuple(exact(value) for value in view.shape)
+        offset = exact(view.offset)
+        if shape != view.shape or offset is not view.offset:
+          yield id(statement), replace(view, shape=shape, offset=offset)
+      else:
+        for child in children(statement):
+          yield from instruction_views(child)
+
   def visit(block):
+    sme_programs = set()
     for index, statement in enumerate(block.statements):
       if isinstance(statement, I.HardwareRegion):
-        plans[id(statement)] = preflight(statement, environment.operations, abi_constants=constants,
-                                        streaming_bytes=streaming_bytes, facts=scope.at(block, index).value_facts(abi_facts))
+        plan = preflight(statement, environment.operations, abi_constants=constants,
+                         streaming_bytes=streaming_bytes, facts=scope.at(block, index).value_facts(abi_facts))
+        if statement.kind == "sme":
+          plan = replace(plan, instruction_views=tuple(instruction_views(statement.body)))
+          if instructions_only(statement):
+            sme_programs.add(id(statement))
+        elif statement.kind == "amx":
+          plan = replace(plan, initializes_tiles=amx_initializes_tiles(statement.body) is not None)
+        plans[id(statement)] = plan
       else:
         for child in children(statement):
           visit(child)
+
+    leader, runs = None, {}
+    for statement in block.statements:
+      if id(statement) not in sme_programs:
+        leader = None
+        continue
+      plan = plans[id(statement)]
+      if leader is not None and not plan.checks and not plan.layouts:
+        runs.setdefault(leader, []).append(statement)
+      else:
+        leader = id(statement)
+    for identity, following in runs.items():
+      plans[identity] = replace(plans[identity], continuations=tuple(following))
+
+    # The earlier program may cross private ordinary stores and scalar
+    # checks, but never an intervening hardware owner or control boundary.
+    previous = None
+    for index, statement in enumerate(block.statements):
+      if not isinstance(statement, I.HardwareRegion):
+        continue
+      if id(statement) not in sme_programs:
+        previous = None
+        continue
+      if previous is not None:
+        prior_index, producer = previous
+        gap = block.statements[prior_index + 1:index]
+        if gap:
+          deferral = _defer_sme_producer(producer, gap, statement, plans, environment.operations)
+          if deferral is not None:
+            plans[id(producer)] = replace(plans[id(producer)], deferral=deferral)
+            previous = None
+            continue
+      previous = index, statement
 
   visit(kernel.body)
   return replace(prepared, hardware=MappingProxyType(plans))

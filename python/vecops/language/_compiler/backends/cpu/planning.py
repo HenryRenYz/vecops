@@ -49,6 +49,7 @@ class PreparedKernel:
   transposes: object
   grids: object = field(default_factory=dict)
   grid_regions: object = field(default_factory=dict)
+  resident_grid: object = None
   states: object = field(default_factory=dict)
   state_regions: object = field(default_factory=dict)
   primitives: object = field(default_factory=dict)
@@ -61,12 +62,14 @@ class PreparedKernel:
   immutable_geometry: object = field(default_factory=dict)
   entry_geometry: object = None
   reshape_suffixes: object = field(default_factory=dict)
+  memory_proof_witness: object = field(default=None, repr=False, compare=False)
   partition_proofs: object = field(default_factory=dict)
   broadcast_proofs: object = field(default_factory=dict)
   scalar_geometry: object = field(default_factory=dict)
   store_alignment_proofs: object = field(default_factory=dict)
   aligned_stores: object = field(default_factory=dict)
   loop_versions: object = field(default_factory=dict)
+  writable_stores: object = field(default_factory=dict)
   pass_trace: list = field(default_factory=list)
 
   def store(self, statement):

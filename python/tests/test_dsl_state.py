@@ -340,6 +340,38 @@ def test_dot_carried_state(compiler):
   np.testing.assert_allclose(factory()(a, b), (a @ b) * 3)
 
 
+@pytest.mark.parametrize("transpose_seed", [False, True])
+def test_native_dot_carried_state_with_coordinate_dependency(compiler, transpose_seed):
+  from dsl_test_utils import amx_available_for_test
+
+  if not amx_available_for_test():
+    pytest.skip("native BF16 AMX required")
+  bf16 = pytest.importorskip("ml_dtypes").bfloat16
+
+  @T.template
+  def kernel(A: T.Tensor((16, 32), dtype=T.bfloat16), B: T.Tensor((32, 16), dtype=T.bfloat16),
+             C: T.Tensor((16, 16), dtype=T.float32, access="output")):
+    value = T.zeros(C.shape, dtype=T.float32)
+    for _ in T.serial(3):
+      if transpose_seed:
+        value = T.dot(A, B, acc=T.transpose(value), implementation="amx")
+      else:
+        value = T.dot(A, B, acc=value * 0.5, implementation="amx")
+    T.store(C, value)
+
+  a = (np.arange(16 * 32).reshape(16, 32) % 7 / 8).astype(bf16)
+  b = (np.arange(32 * 16).reshape(32, 16) % 11 / 8).astype(bf16)
+  c = np.empty((16, 16), np.float32)
+  result = np.zeros_like(c)
+  product = a.astype(np.float32) @ b.astype(np.float32)
+  for _ in range(3):
+    result = product + (result.T if transpose_seed else result * 0.5)
+  compiled = T.compile(kernel, compiler=compiler)
+  compiled(a, b, c)
+  np.testing.assert_array_equal(c, result)
+  assert ("dsl_matrix_value_" in compiled.generated_source) == transpose_seed
+
+
 def test_void_helper_returns_only_from_helper(compiler):
   @T.func
   def helper(a, output, limit):

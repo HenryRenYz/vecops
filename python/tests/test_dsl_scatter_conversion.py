@@ -119,6 +119,28 @@ def test_scatter_alias_snapshot(compiler):
   np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.parametrize("unique", [False, True])
+def test_boolean_scatter_with_mask_and_tail(compiler, unique):
+  @T.template
+  def kernel(A: T.Tensor((37,), dtype=T.bool_), Idx: T.Tensor((37,), dtype=T.int32),
+             C: T.Tensor((41,), dtype=T.bool_, access="inout")):
+    indices = T.load(Idx)
+    T.scatter(C, indices, T.load(A), mask=indices >= 0, unique=unique)
+
+  values = np.arange(37) % 3 == 0
+  indices = np.arange(37, dtype=np.int32)
+  indices[13] = -1000
+  if not unique:
+    indices[1] = indices[-1] = 0
+  result = np.ones(41, dtype=np.bool_)
+  expected = result.copy()
+  for index, value in zip(indices, values):
+    if index >= 0:
+      expected[index] = value
+  T.compile(kernel, compiler=compiler)(values, indices, result)
+  np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.parametrize("fast_math", [False, True])
 def test_public_float_integer_conversion_scalar_oracle(tmp_path, fast_math):
   import subprocess

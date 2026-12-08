@@ -271,10 +271,24 @@ void KernelInstance::replay() {
   release();
 }
 void KernelInstance::run_synchronous() {
+  const auto& actions = plan_.data_->actions;
+  if (actions.size() == 1) {
+    const auto& action = *actions.front();
+    const auto lanes = action.synchronous_lanes(frame_);
+    // A standalone grid can dispatch its nonempty shards directly. Multi-stage
+    // plans may produce the dynamic count in an earlier grid on a resident team.
+    if (lanes < plan_.workers()) {
+      parallel_tasks(pool_, lanes, [&](ParallelContext task) {
+        const PlannedWorkspaceScope workspace_scope;
+        action.run(action, frame_, task.thread_id);
+      });
+      return;
+    }
+  }
   if (plan_.workers() == 1 || supports_grid_team(pool_)) {
     grid_team(pool_, plan_.workers(), [&](GridTeam team) { run_lane(team.worker_id(), team); });
   } else {
-    for (const auto& action : plan_.data_->actions) {
+    for (const auto& action : actions) {
       parallel_tasks(pool_, action->active,
                      [&](ParallelContext task) {
                        const PlannedWorkspaceScope workspace_scope;

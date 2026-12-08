@@ -6,12 +6,14 @@ from dataclasses import replace
 
 from .... import _dtype as DT
 from ... import ir as I
+from ...analysis.effects import ValueEffects
+from ...analysis.physical_reads import physical_reads
+from ...analysis.scoped_geometry import ScopedGeometry
 from ...analysis.view_footprints import reindex_bounded_view
 from ...frontend.helpers import expand_helper
+from ...ir.matmul import packed_contract
 from ...ir.traversal import children, nodes, rewrite_expressions, walk_unique
 from ...passes.manager import PassResult, register_pass
-from ...analysis.physical_reads import physical_reads
-
 
 AMX_STORAGE = frozenset({DT.int8, DT.uint8, DT.float16, DT.bfloat16, DT.int16, DT.uint16})
 
@@ -61,24 +63,16 @@ def packed_operands(*values):
         yield node.data
 
 
-def packed_contract(packed, *, output=False):
-  """Describe the same physical bounds for producers and all readers."""
-  spatial, reduction = packed.shape if packed.side == "A" else packed.shape[::-1]
-  typ = I.ScalarType(DT.int64)
-  count = I.Expr(typ, "packing_size", (spatial, reduction), (packed.view.dtype, packed.format))
-  args = (count,) if packed.streaming_bytes is None else (count, packed.streaming_bytes)
-  check = I.Expr(I.ScalarType(DT.bool_), "packed_storage_valid", args, packed.view)
-  direction = "output" if output else "input"
-  return count, I.Assert(check, f"packed {direction} buffer too small or invalid storage layout")
-
-
 @register_pass("cpu-expand-packing-recipes", after="cpu-expand-dot-recipes", before="fuse-elementwise")
 def expand_packing_recipes(ir, context):
   from ...._library.packing import pack_amx, pack_generic, pack_sme
 
   environment, serial = context.environment, 0
   statements = tuple(nodes(ir.body))
+  if not any(isinstance(statement, I.Pack) for statement in statements):
+    return PassResult(ir, changed=False)
   current_read, disjoint = physical_reads(ir, environment.operations)
+  geometry = ScopedGeometry(ir)
   # Dot recipes have already exposed native owners. Keep online B-packing
   # scratch out of their large compute frame, while standalone pack kernels
   # retain inline register transforms and their original call overhead.
@@ -104,28 +98,49 @@ def expand_packing_recipes(ir, context):
       serial += 1
       source, packed = statement.source, statement.destination
       view = packed.view
-      count, contract = packed_contract(packed, output=True)
-      output.append(contract)
-      # Bind only the required prefix. Excess caller capacity is untouched.
-      flat = reindex_bounded_view(view, (count,), (I.literal(1),))
       target = environment.codegen_target
       format_ = packed.format
       native = (format_ == "sme" and "HAS_SME" in target.matrix_features
                 or format_ == "amx" and "HAS_AMX_TILE" in target.matrix_features)
+      original = source
+      if native and any(I.constant(v) is None for v in packed.shape):
+        scope = geometry.at(block, index)
+        effects = ValueEffects(environment.operations, scope.value_facts(geometry.bindings))
+        shape = tuple(scope.exact_extent(v, effects) if I.constant(v) is None else v for v in packed.shape)
+        if any(a is not b for a, b in zip(shape, packed.shape)) and scope.same_extents(packed.shape, source.type.shape):
+          packed = replace(packed, shape=shape)
+          source = I.Expr(replace(source.type, shape=shape), "identity", (source,))
+      count, contract = packed_contract(packed, output=True)
+      output.append(contract)
+      # Bind only the required prefix. Excess caller capacity is untouched.
+      flat = reindex_bounded_view(view, (count,), (I.literal(1),))
       helper = pack_sme if native and format_ == "sme" else pack_amx if native else pack_generic
       keywords = {"side": packed.side} if native else {"side": packed.side, "format": packed.format}
       if native:
-        keywords["raw"] = (
-          source.data
-          if source.op == "load" and not source.args and source.type.dtype == source.data.dtype
-          else None
-        )
-        if format_ == "sme":
+        producer = original
+        # AMX consumes the logical producer and uses this view only to choose
+        # traversal. A cast changes lane values, not which axis is contiguous.
+        if format_ == "amx" and original.op == "cast":
+          producer = original.args[0]
+        raw = producer.data if producer.op == "load" and not producer.args else None
+        if format_ == "sme" and raw is not None and raw.dtype != source.type.dtype:
+          raw = None
+        keywords["raw"] = raw
+        if format_ == "amx":
+          if raw is not None and disjoint(raw, view):
+            keywords["proven_disjoint"] = True
+            # Slice before converting a current physical read. Same-type
+            # packs already have a normal register-layout path.
+            keywords["direct_read"] = (
+              packed.side == "B" and raw.dtype != source.type.dtype and not producer.type.mask
+              and (original is producer or original.data is None and producer.type.dtype == raw.dtype)
+              and current_read(original, block, index)
+            )
+        else:
           # Currentness protects historical contents. The pack still
           # needs a separate non-overlap proof for its own destination.
-          raw = keywords["raw"]
           safe = I.literal(False)
-          if raw is not None and current_read(source, block, index):
+          if raw is not None and current_read(original, block, index):
             safe = (I.literal(True) if disjoint(raw, view)
                     else I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(raw, flat)))
           keywords["raw_safe"] = safe

@@ -51,6 +51,15 @@ def _integer(value):
   return value if type(value) is int else None
 
 
+def _abi_tensor_dimensions(kernel):
+  for name, parameter in getattr(kernel, "parameters", {}).items():
+    if type(parameter) is not TensorType or parameter.optional:
+      continue
+    for operation, dimensions in (("size", parameter.shape), ("stride", parameter.concrete_strides)):
+      for axis, dimension in enumerate(dimensions):
+        yield f"{name}.{operation}({axis})", dimension
+
+
 def abi_metadata_constants(kernel):
   """Exact immutable int64 metadata guaranteed by validated tensor arguments.
 
@@ -59,14 +68,24 @@ def abi_metadata_constants(kernel):
   their metadata still requires the original presence check.
   """
   constants = {}
-  for name, parameter in getattr(kernel, "parameters", {}).items():
-    if type(parameter) is not TensorType or parameter.optional:
-      continue
-    for operation, dimensions in (("size", parameter.shape), ("stride", parameter.concrete_strides)):
-      for axis, dimension in enumerate(dimensions):
-        if type(dimension) is Const and type(dimension.value) is int and -(1 << 63) <= dimension.value < 1 << 63:
-          constants[f"{name}.{operation}({axis})"] = dimension.value
+  for spelling, dimension in _abi_tensor_dimensions(kernel):
+    value = dimension.compile_value if type(dimension) is IntExpr else _integer(dimension)
+    if type(value) is int and -(1 << 63) <= value < 1 << 63:
+      constants[spelling] = value
   return constants
+
+
+def abi_metadata_aliases(kernel):
+  """Canonical ABI reads for repeated named dimensions and strides."""
+  aliases = {}
+  bindings = getattr(kernel, "bindings", {})
+  for spelling, dimension in _abi_tensor_dimensions(kernel):
+    if not isinstance(dimension, Dynamic) or not dimension.name:
+      continue
+    binding = bindings.get(dimension.name)
+    if binding is not None and binding.op == "raw" and not binding.args:
+      aliases[spelling] = binding
+  return aliases
 
 
 class ValueFacts:

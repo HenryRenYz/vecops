@@ -70,10 +70,6 @@ class WorkspaceEmitter:
     replica = self.scratch_replica if worker else "0"
     return f"auto {name} = vecops_dsl::scratch<{CPP_TYPES[dtype]}>(dsl_scratch_slots[{index}], {replica});"
 
-  def workspace_tensor(self, view, slot):
-    self.line(self.scratch_binding(view.storage, view.dtype, view.shape, slot=slot))
-    self.check_scratch(view.storage, view.shape)
-
   def check_scratch(self, name, shape):
     dimensions = ", ".join(self.scalar(extent) for extent in shape)
     self.line(f"{name}.require({self.checked_shape(dimensions)});")
@@ -107,9 +103,9 @@ class WorkspaceEmitter:
       term = condition if taken else I.Expr(I.ScalarType(DT.bool_), "not", (condition,))
       active = I.binary("and", active, term)
     # Keep checked capacity arithmetic in the taken branch.
-    check = I.Expr(I.ScalarType(DT.int64), "checked_shape", shape)
-    value = I.Expr(I.ScalarType(DT.int64), "where", (active, check, I.literal(0)))
-    return GeometryEmission(self, (value,)).emit(value)
+    check = I.Expr(I.ScalarType(DT.uint64), "checked_shape", shape)
+    value = I.Expr(check.type, "where", (active, check, I.literal(0, dtype=DT.uint64)))
+    return f"static_cast<std::size_t>({GeometryEmission(self, (value,)).emit(value)})"
 
   def scratch_descriptor(self, parameters):
     """Print the metadata-only entry with the exact same requests as execution."""

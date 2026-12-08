@@ -68,6 +68,45 @@ def test_shared_branch_has_only_dominating_geometry():
   assert tuple(map(I.constant, geometry.at(shared, 0).bounds["i"])) == (0, 15)
 
 
+def test_geometry_prefixes_keep_dominating_facts_for_out_of_order_queries():
+  i = local("i")
+  inner = I.Block([])
+  payload = I.Block([
+    I.Assert(I.binary("lt", i, I.literal(8)), "first bound"),
+    I.If(I.binary("ge", i, I.literal(4)), inner, I.Block([])),
+    I.Assert(I.binary("lt", i, I.literal(6)), "second bound"),
+  ])
+  loop = I.For("i", I.literal(0), I.literal(16), I.literal(1), payload)
+  geometry = ScopedGeometry(I.KernelIR(I.Block([loop]), {}, {}))
+  assert tuple(map(I.constant, geometry.at(payload, 3).bounds["i"])) == (0, 5)
+  assert tuple(map(I.constant, geometry.at(inner, 0).bounds["i"])) == (4, 7)
+  assert tuple(map(I.constant, geometry.at(payload, 0).bounds["i"])) == (0, 15)
+
+
+def test_dominating_bounds_refine_a_capture_without_re_evaluating_its_source():
+  from vecops.language._compiler.analysis.effects import ValueEffects
+  from vecops.language._compiler.operations import current
+
+  mutable, captured = local("mutable"), local("captured")
+  full, fringe = I.Block([]), I.Block([])
+  program = I.Block([
+    I.Assign("mutable", I.literal(7)),
+    I.Assign("captured", mutable),
+    I.Assign("mutable", I.literal(19), declare=False),
+    I.If(I.binary("eq", captured, I.literal(16)), full, fringe),
+  ])
+  geometry = ScopedGeometry(I.KernelIR(program, {}, {}))
+  effects = ValueEffects(current())
+  assert not geometry.at(program, 1).immutable(captured)
+  before = geometry.at(program, 3)
+  assert before.normalized(captured) is captured
+  assert before.exact_extent(captured, effects) is captured
+  full_scope = geometry.at(full, 0)
+  assert full_scope.value_facts({}).infer(captured).constant == 16
+  assert full_scope.normalized(captured) is captured
+  assert geometry.at(fringe, 0).value_facts({}).infer(captured).constant is None
+
+
 def test_disjunction_and_floating_comparison_do_not_invent_integer_facts():
   index = local("i")
   bounds = {"i": (I.literal(0), I.literal(20))}

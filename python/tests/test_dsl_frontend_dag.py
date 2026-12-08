@@ -29,6 +29,7 @@ def frontend():
   result.operations = CountingCatalog()
   result.block = I.Block()
   result.counter = 0
+  result.positive_scalars = set()
   return result
 
 
@@ -57,6 +58,20 @@ def test_freeze_preserves_shared_edges_and_captures_once_per_assignment():
   assert len(captures) == 2
   assert captures[0].target != captures[1].target
   assert first is not second
+
+
+def test_tuple_capture_keeps_only_proved_positive_steps():
+  parser = frontend()
+  current = I.Expr(I.ScalarType(T.int64), "local", data="step")
+  parser.positive_scalars.add("step")
+  # The proof and capture both walk the shared product by expression identity.
+  product = shared_dag(current)
+  (positive,) = parser.capture_assignment((product,))
+  parser.positive_scalars.remove("step")
+  (unknown,) = parser.capture_assignment((current,))
+  assert positive.op == unknown.op == "frozen"
+  assert parser.positive_extent(positive)
+  assert not parser.positive_extent(unknown)
 
 
 def test_state_membership_without_state_does_not_expand_the_shared_dag():

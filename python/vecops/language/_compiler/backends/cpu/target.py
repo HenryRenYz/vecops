@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -22,6 +23,27 @@ FEATURES = (
   "HAS_SME", "HAS_SME_FA64", "HAS_SME_F64F64", "HAS_SME_I16I64", "HAS_SME2",
 )
 
+_TARGET_PROBE_TIMEOUT = 1800
+
+
+def _run_probe_command(command, environment, cwd):
+  # CMake can launch a compiler and Ninja in its try-compile directory.
+  # Stop the whole probe before TemporaryDirectory removes that directory.
+  with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        env=environment, cwd=cwd, start_new_session=True) as process:
+    try:
+      stdout, stderr = process.communicate(timeout=_TARGET_PROBE_TIMEOUT)
+    except BaseException:
+      try:
+        os.killpg(process.pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+      process.wait()
+      raise
+    if process.returncode:
+      raise RuntimeError(f"DSL target capability probe failed:\n{stdout}{stderr}")
+    return stdout
+
 
 def compiler_target(compiler, build_identity):
   """Read the same target macros as a generated kernel, once per build policy."""
@@ -30,7 +52,7 @@ def compiler_target(compiler, build_identity):
     return target
   key = digest(("dsl-matrix-capabilities-v1", build_identity))
   path = compiler.cache_dir / "target-capabilities" / f"{key}.json"
-  if compiler.cache_mode == _C.ArtifactCacheMode.cache_only:
+  if compiler.cache_mode == _C.ArtifactCacheMode.cache_only or _C._artifact_read_only():
     if not path.is_file():
       raise ImportError("cache-only DSL execution has no matching target capability attestation")
     return replace(target, matrix_features=tuple(json.loads(path.read_text())))
@@ -92,18 +114,12 @@ def _probe(compiler, directory):
   if generator := compiler._cmake_generator():
     configure.extend(("-G", generator))
 
-  def run(command, cwd):
-    result = subprocess.run(command, capture_output=True, text=True, env=environment, cwd=cwd, timeout=120)
-    if result.returncode:
-      raise RuntimeError(f"DSL target capability probe failed:\n{result.stdout}{result.stderr}")
-    return result.stdout
-
-  run(configure, compiler.definition_cwd)
+  _run_probe_command(configure, environment, compiler.definition_cwd)
   entry, = json.loads((directory / "build/compile_commands.json").read_text())
   command = shlex.split(entry["command"])
   index = command.index("-o")
   del command[index:index + 2]
   command.remove("-c")
-  macros = run([*command, "-dM", "-E"], entry["directory"])
+  macros = _run_probe_command([*command, "-dM", "-E"], environment, entry["directory"])
   defined = {line.split()[1] for line in macros.splitlines() if line.startswith("#define ")}
   return sorted(defined.intersection(FEATURES))

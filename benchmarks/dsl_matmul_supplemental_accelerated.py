@@ -42,7 +42,7 @@ def make_plan(rows, suite, scenario_for, identity=None):
       key=repr((scenario.compilation_key,row.get('calls_per_pack',1),row['suite'],scenario.reference_compensated_pack))
     groups.setdefault(digest(key.encode()),{'key':key,'rows':[]})['rows'].append(row)
   return {'selection':identity,'groups':list(groups.values()),'registrations':len(rows),'timed':False,
-    'dsl_pass_options':{},'suite':suite,'dsl_workspace':'explicit result T.workspace outside repeat/call loops' if suite=='lifecycle' else None}
+    'dsl_pass_options':{},'suite':suite,'dsl_workspace':'explicit result T.alloc outside repeat/call loops' if suite=='lifecycle' else None}
 
 
 def verify_plan_resume(previous, current):

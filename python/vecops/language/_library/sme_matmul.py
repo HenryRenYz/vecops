@@ -13,7 +13,7 @@ one terminal group per spatial panel; neither padding nor the caller is modified
 from .. import dsl as T
 from .. import sme
 from .matrix_recipe import finish_matrix, grouped_operand, seed_accumulator
-from .sme_packing import pack_fringe
+from .sme_packing import pack_fringe, pack_grouped_view
 
 
 @T.func
@@ -60,6 +60,9 @@ def _packed_operand(value, side, dtype, raw):
       _pack_fp32_view(source, packed)
     elif source.strides[1] == 1 and spatial % (2 * width) == 0:
       _pack_view(source, packed, dtype, group)
+    elif source.strides[1] == 1 and source.dtype == packed.dtype:
+      word = T.uint64 if dtype.itemsize == 8 else T.uint32
+      pack_grouped_view(source, packed, word, group)
     else:
       _pack_dense(value, side, packed, dtype, group)
   else:
@@ -460,7 +463,10 @@ def _grouped_tiles_2x2(
     for mblock in T.serial(output.shape[0] // (2 * width), unroll=1):
       for nblock in T.serial(output.shape[1] // (2 * width), unroll=1):
         mi, ni = mblock * 2 * width, nblock * 2 * width
-        sme.zero_za()
+        # A complete seed overwrites every lane of all four accumulator tiles.
+        # The fringe schedules still clear the inactive lanes.
+        if not initial and initial_broadcast is None:
+          sme.zero_za()
         if initial_broadcast is not None:
           for c in T.unroll(2):
             prior = sme.load(initial_broadcast[0, ni + c * width : ni + (c + 1) * width])
@@ -490,7 +496,20 @@ def _grouped_tiles_2x2(
           sme.mopa(1, a0, b1, acc_dtype=acc_dtype)
           sme.mopa(2, a1, b0, acc_dtype=acc_dtype)
           sme.mopa(3, a1, b1, acc_dtype=acc_dtype)
-        if column_output:
+        coalesce = epilogue is None and output.dtype.itemsize * 2 == acc_dtype.itemsize
+        if coalesce and column_output:
+          for c in T.unroll(2):
+            for column in T.serial(width, unroll=2):
+              first = sme.read_ver(c, column, width, dtype=acc_dtype)
+              second = sme.read_ver(2 + c, column, width, dtype=acc_dtype)
+              sme.store((first, second), output[mi:mi + 2 * width, ni + c * width + column])
+        elif coalesce:
+          for r in T.unroll(2):
+            for row in T.serial(width, unroll=2):
+              first = sme.read_hor(r * 2, row, width, dtype=acc_dtype)
+              second = sme.read_hor(r * 2 + 1, row, width, dtype=acc_dtype)
+              sme.store((first, second), output[mi + r * width + row, ni:ni + 2 * width])
+        elif column_output:
           for r in T.unroll(2):
             for c in T.unroll(2):
               for column in T.serial(width, unroll=2):
@@ -617,7 +636,8 @@ def _grouped_tiles_2x4(
     for mblock in T.serial(output.shape[0] // (2 * width), unroll=1):
       for nblock in T.serial(output.shape[1] // (4 * width), unroll=1):
         mi, ni = mblock * 2 * width, nblock * 4 * width
-        sme.zero_za()
+        if not initial and initial_broadcast is None:
+          sme.zero_za()
         if initial_broadcast is not None:
           for c in T.unroll(4):
             prior = sme.load(initial_broadcast[0, ni + c * width : ni + (c + 1) * width])
@@ -1327,6 +1347,7 @@ def _output(
   tail_b=None,
   paired_fringe=False,
 ):
+  narrow = acc_dtype == T.float32 and (output.dtype == T.bfloat16 or output.dtype == T.float16)
   if epilogue is None:
     if output.dtype == acc_dtype and output.strides[1] == 1:
       if acc is not None and broadcast_acc:
@@ -1359,19 +1380,24 @@ def _output(
           tail_b=tail_b,
           paired_fringe=paired_fringe,
         )
-    elif (output.strides[1] == 1 and acc is None and acc_dtype == T.float32 and output.dtype == T.bfloat16
-          and output.shape[1] >= 32 * sme.streaming_lanes(acc_dtype)):
-      # Narrow stores amortize vector extraction on wide row tiles. Small
-      # projections can still be faster with a ZA store and batched conversion.
+    elif (
+      output.strides[1] == 1 and acc is None and narrow
+      and T.min(output.shape[0], output.shape[1]) >= 2 * sme.streaming_lanes(acc_dtype)
+      and (
+        paired_fringe or (
+          output.shape[0] % (2 * sme.streaming_lanes(acc_dtype)) == 0
+          and output.shape[1] % (2 * sme.streaming_lanes(acc_dtype)) == 0
+        )
+      )
+    ):
+      # Two neighboring ZA words convert to one narrow memory word.
       _fused_output(
         left, right, output, acc, acc_dtype, None, group,
         groups=groups, broadcast_acc=broadcast_acc, full_packed_views=full_packed_views,
         tail_a=tail_a, tail_b=tail_b,
         paired_fringe=paired_fringe,
       )
-    elif output.strides[0] == 1 and (
-      output.dtype == acc_dtype or acc_dtype == T.float32 and output.dtype == T.bfloat16
-    ):
+    elif output.strides[0] == 1 and (output.dtype == acc_dtype or narrow):
       _fused_output(
         left,
         right,

@@ -66,6 +66,34 @@ def test_grid_borrows_only_unchanged_packed_captures(proof, historical):
   assert ("dsl_recipe_dot_1_packed_b_capacity" in source) == (proof and not historical)
 
 
+@pytest.mark.parametrize("family", ["amx", "sme"])
+@pytest.mark.parametrize("side", ["A", "B"])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_serial_tile_state_preserves_packed_operand_capture(family, side, overwrite):
+  @T.template
+  def kernel(X: T.Tensor((32, 32), dtype=T.bfloat16),
+             W: T.Tensor((1024,), dtype=T.bfloat16, access="inout"),
+             C: T.Tensor((2, 32, 32), dtype=T.float32, access="output"),
+             S: T.Tensor((32,), dtype=T.float32, access="output")):
+    assert T.view_disjoint(W, C), "packed operand overlaps output"
+    packed = T.packed_view(W, (32, 32), side=side, format=family)
+    state = T.zeros((32,), dtype=T.float32)
+    for task in T.serial(2):
+      state = state + T.load(X[task, :], dtype=T.float32)
+      product = T.dot(packed, X) if side == "A" else T.dot(X, packed)
+      T.store(C[task, :, :], product)
+      if overwrite:
+        T.store(W, 0)
+    T.store(S, state)
+
+  lowered = CPUBackend().lower(
+    kernel.ir, (), target=matrix_test_target("AVX512" if family == "amx" else "SME"),
+    options={"_vector_state": VectorState(64, 64)},
+  )
+  assert "tile state" in " ".join(lowered.kernel.diagnostics)
+  assert (f"dsl_recipe_dot_1_packed_{side.lower()}_capacity" in lowered.source) is not overwrite
+
+
 @pytest.mark.parametrize("historical", [False, True])
 @pytest.mark.parametrize("tiled", [False, True])
 def test_native_online_packed_values_survive_later_writes(historical, tiled, tmp_path):

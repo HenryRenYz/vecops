@@ -166,9 +166,17 @@ def orient_matmul(ir, context):
           products and all(e.data.tiled for e in products) and should_swap(statement, products)
           and not any(e.op == "packed_load" for e in walk_unique(statement.value))
         )
-        if mirror_sme or orient_tiled:
+        # Ordinary stores include the pointwise consumer of staged matrix
+        # values and the scalar fill for inactive tiles. Give both paths
+        # the same physical unit-stride writeback.
+        orient_store = (
+          not products and statement.implementation == "auto"
+          and I.constant(statement.destination.strides[0]) == 1
+          and I.constant(statement.destination.strides[1]) not in (None, 1)
+        )
+        if mirror_sme or orient_tiled or orient_store:
           value = _transpose_matrix(statement.value, catalog, relayout=current, swap_sme_packed=mirror_sme)
-          if value is not None and matrix_epilogue_products(value, catalog) is not None:
+          if value is not None and (orient_store or matrix_epilogue_products(value, catalog) is not None):
             destination = permute_view(statement.destination, (1, 0))
             statement = replace(statement, destination=destination, value=value)
       result.append(statement)

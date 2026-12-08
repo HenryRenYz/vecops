@@ -121,8 +121,10 @@ class HardwareFrontend:
         self.error(node, "sme.apply supports only memory-free conversion, selection and comparison expressions")
       if not I.same_expr(result.type.shape[0], handles[0].extent):
         self.error(node, "sme.apply cannot change the vector prefix")
-      handle = I.SMEVector(self.unique("streaming_result"), result.type.dtype, handles[0].extent, region)
-      self.block.statements.append(I.ArchitectureCall(operation, vector=handle, operands=(result, handles[0])))
+      source = handles[0]
+      power = source.word_power + result.type.dtype.itemsize.bit_length() - source.dtype.itemsize.bit_length()
+      handle = I.SMEVector(self.unique("streaming_result"), result.type.dtype, source.extent, region, power)
+      self.block.statements.append(I.ArchitectureCall(operation, vector=handle, operands=(result, source)))
       return handle
     if operation == "sme.mask":
       if len(args) != 1:
@@ -179,6 +181,19 @@ class HardwareFrontend:
         I.ArchitectureCall(operation, tile, slice_index=index, vector=vector, operands=() if mask is None else (mask,))
       )
       return vector if operation.startswith("sme.read") else None
+    if operation == "sme.store" and len(args) == 2 and isinstance(args[0], tuple):
+      vectors, view = args
+      if (
+        len(vectors) != 2
+        or not all(isinstance(value, I.SMEVector) and value.region == region and value.word_power == 0
+                   for value in vectors)
+        or vectors[0].dtype != vectors[1].dtype
+        or not isinstance(view, I.View) or len(view.shape) != 1 or not view.writable or view.dtype.is_bool
+      ):
+        self.error(node, "sme.store pair requires two compatible streaming words and a writable rank-one view")
+      first, second = vectors
+      self.block.statements.append(I.ArchitectureCall(operation, view=view, vector=first, operands=(second,)))
+      return None
     if operation in {"sme.store", "sme.store_bits"}:
       if (
         len(args) != 2

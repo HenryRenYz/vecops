@@ -4,42 +4,47 @@
 
 import pytest
 import vecops.language as T
+from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.frontend.parser import lower
 
 
 @pytest.mark.parametrize("conditional", [False, True])
-def test_workspace_mutated_metadata_local_is_not_a_replay_key(conditional):
+def test_allocation_mutated_metadata_local_is_not_a_replay_key(conditional):
   @T.template
-  def kernel(A: T.Tensor((7,), dtype=T.float32), extra: int):
+  def kernel(A: T.Tensor((7,), dtype=T.float32), extra: int,
+             Out: T.Tensor((1,), dtype=T.float32, access="output")):
     extent = A.shape[0]
     if conditional:
       if extra > 0:
         extent = extent + extra
     else:
       extent = extent + extra
-    T.workspace((extent,))
+    scratch = T.alloc((extent,))
+    for i in T.grid(extent):
+      T.store(scratch[i], T.load(A[i % 7]))
+    T.store(Out[0], T.reduce_add(T.load(scratch)))
 
-  with pytest.raises(TypeError, match="tensor metadata"):
-    lower(kernel.ir)
+  with pytest.raises(TypeError, match="metadata-only capacity bound"):
+    CPUBackend().lower(kernel.ir, (2,))
 
 
-def test_workspace_immutable_metadata_expression_remains_legal():
+def test_allocation_immutable_metadata_expression_remains_legal():
   rows = T.dynamic(lower=0)
 
   @T.template
   def kernel(A: T.Tensor((rows, 7), dtype=T.float32)):
     extent = A.shape[0] + 2
-    T.workspace((T.worker_capacity(), extent, *A.shape[1:]))
+    T.alloc((T.worker_capacity(), extent, *A.shape[1:]))
 
   lower(kernel.ir)
 
 
-def test_workspace_site_can_follow_payload_dependent_early_return():
+def test_allocation_site_can_follow_payload_dependent_early_return():
   @T.template
   def kernel(skip: T.int32):
     if skip:
       return
-    T.workspace((4,))
+    T.alloc((4,))
 
   lower(kernel.ir)
 

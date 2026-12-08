@@ -56,24 +56,28 @@ def _inverse_std(variance, x, axis, eps):
 
 
 @T.func
-def layernorm_row(x, *, eps=1e-5, variance="centered", unroll=2):
+def layernorm_row(x, *, eps=1e-5, variance="centered", unroll=2, fused_moments=False):
   """One visible statistics/elementwise algorithm for every row schedule."""
-  return layernorm_axis(x, axis=0, eps=eps, variance=variance, unroll=unroll)
+  return layernorm_axis(x, axis=0, eps=eps, variance=variance, unroll=unroll, fused_moments=fused_moments)
 
 
 @T.func
-def layernorm_axis(x, *, axis, eps, variance, unroll):
+def layernorm_axis(x, *, axis, eps, variance, unroll, fused_moments=False):
   count = x.shape[axis]
   inv_count = T.cast(1, x.dtype) / count
   mean = T.reduce_add(x, axis=axis, unroll=unroll) * inv_count
   if variance == "moments":
-    total_squared = T.reduce_add(x * x, axis=axis, unroll=unroll)
+    if fused_moments:
+      total_squared = T.reduce_sum_squares(x, axis=axis, unroll=unroll)
+    else:
+      total_squared = T.reduce_add(x * x, axis=axis, unroll=unroll)
     var = T.max(total_squared * inv_count - mean * mean, T.cast(0, x.dtype))
     if len(x.shape) > 1:
       mean = T.expand_dims(mean, axis)
     centered = x - mean
   else:
     T.static_assert(variance == "centered")
+    T.static_assert(not fused_moments)
     if len(x.shape) > 1:
       mean = T.expand_dims(mean, axis)
     centered = x - mean

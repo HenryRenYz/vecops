@@ -10,6 +10,7 @@ import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
+from vecops.language._compiler.analysis.scoped_geometry import ScopedGeometry
 from vecops.language._compiler.backends.cpu.broadcasts import ScalarGeometry, collect_broadcast_analysis
 from vecops.language._compiler.backends.cpu.cpp.expressions import ExpressionsEmitter
 from vecops.language._compiler.backends.cpu.cpp.memory import MemoryEmitter
@@ -18,6 +19,18 @@ from vecops.language._compiler.environment import freeze
 
 def local(name):
   return I.Expr(I.ScalarType(T.int64), "local", data=name)
+
+
+def test_checked_extent_facts_are_available_only_after_the_assertion():
+  extent = I.Expr(I.ScalarType(T.int64), "raw", data="A.size(0)")
+  bound = I.literal(16)
+  clipped = I.binary("min", extent, bound)
+  assertion = I.Assert(I.binary("le", extent, bound), "extent must fit the tile")
+  body = I.Block([assertion])
+  kernel = I.KernelIR(body, {"A": T.Tensor((T.dynamic(lower=0),), dtype=T.float32)}, {})
+  geometry = ScopedGeometry(kernel)
+  assert not geometry.at(body, 0).same(clipped, extent)
+  assert geometry.at(body, 1).same(clipped, extent)
 
 
 def example(*, offset=None, stride=None, repeated=False):

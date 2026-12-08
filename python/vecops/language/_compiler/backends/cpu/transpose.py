@@ -30,6 +30,9 @@ class TransposePlan:
   dtype: DT.DType
   source_axis: int
   variants: tuple[tuple[str, RegisterProgram], ...]
+  # Swapping both logical coordinates also covers row-major input with a
+  # column-major destination. The source recipe keeps the original value DAG.
+  destination_axes: tuple[int, ...] = ()
   sme: bool = False
   sme_preferred: bool = True
   sme_pairs: bool = False
@@ -162,7 +165,7 @@ def small_vla_conversion(plan, options):
   return state.sve_bytes // plan.lane_bytes > prefix_lanes
 
 
-def plan_layout_stores(kernel, options):
+def plan_layout_stores(kernel, options, *, register_recipes=False):
   """Intersect eligible transpose plans over all lexical occurrences."""
   plans, rejected = {}, set()
 
@@ -180,17 +183,24 @@ def plan_layout_stores(kernel, options):
       lhs, rhs = scope.normalize(lhs), scope.normalize(rhs)
       return lhs is not None and rhs is not None and scope.range(I.binary("sub", lhs, rhs)) == (0, 0)
 
-    plan = plan_transpose(statement, options, equal=equal)
+    plan = plan_transpose(statement, options, equal=equal, register_recipes=register_recipes)
     if plan is None:
       plans.pop(id(statement), None)
       rejected.add(id(statement))
     else:
+      extents = statement.destination.shape
+      if plan.destination_axes:
+        extents = tuple(extents[axis] for axis in plan.destination_axes)
       shape = tuple(
         bounds[0] if (bounds := scope.range(extent)) is not None and bounds[0] == bounds[1] else None
-        for extent in statement.destination.shape
+        for extent in extents
       )
       previous = plans.get(id(statement))
       if previous is not None:
+        if previous.destination_axes != plan.destination_axes:
+          plans.pop(id(statement))
+          rejected.add(id(statement))
+          return
         shape = tuple(a if a == b else None for a, b in zip(previous.constant_shape, shape))
       plans[id(statement)] = replace(plan, constant_shape=shape)
 
@@ -200,7 +210,7 @@ def plan_layout_stores(kernel, options):
 
   if any(
     isinstance(node, I.Store) and len(node.destination.shape) >= 2 and node.implementation != "gather"
-    and (node.implementation == "sme" or any(
+    and (node.implementation == "sme" or register_recipes and I.constant(node.destination.strides[-1]) != 1 or any(
       load.data.strides and I.constant(load.data.strides[-1]) != 1 for load in I.loads_unique(node.value)
     ))
     for node in nodes(kernel.body, skip=(I.Expr, I.View))
@@ -209,7 +219,7 @@ def plan_layout_stores(kernel, options):
   return plans
 
 
-def plan_transpose(statement, options=None, *, equal=I.same_expr):
+def plan_transpose(statement, options=None, *, equal=I.same_expr, register_recipes=False):
   options = options or {}
   environment = options.get("_compiler_environment")
   default = 0 if environment is None else environment.costs.policy("sme_const_half_transpose", 0)
@@ -253,10 +263,18 @@ def plan_transpose(statement, options=None, *, equal=I.same_expr):
     return None
   # Initially transpose the last two axes; preceding axes are batch planes.
   axis = rank - 2
-  if I.constant(destination.strides[-1]) not in (None, 1):
+  unit = I.literal(1)
+  reverse = (
+    register_recipes and rank == 2 and statement.implementation != "sme" and destination.memory_hints is None
+    and equal(destination.strides[-2], unit) and not equal(destination.strides[-1], unit)
+    and all(len(load.data.shape) == rank and equal(load.data.strides[-1], unit) for load in loads)
+  )
+  if not reverse and I.constant(destination.strides[-1]) not in (None, 1):
     return None
-  if statement.implementation != "sme" and all(I.constant(v.data.strides[-1]) == 1 for v in loads):
+  if not reverse and statement.implementation != "sme" and all(I.constant(v.data.strides[-1]) == 1 for v in loads):
     return None
+  if reverse:
+    axis = rank - 1
   for load in loads:
     view = load.data
     if (
@@ -324,7 +342,7 @@ def plan_transpose(statement, options=None, *, equal=I.same_expr):
     variants.append(
       (guard, replace(register_transpose(rows, columns, network_width, dtype=network_dtype), dtype=network_dtype))
     )
-  simple = compute.op == "load" and not compute.args and len(loads) == 1
+  simple = not reverse and compute.op == "load" and not compute.args and len(loads) == 1
   preferred = True
   pairs = False
   extents = tuple(I.constant(v) for v in destination.shape[-2:])
@@ -358,6 +376,7 @@ def plan_transpose(statement, options=None, *, equal=I.same_expr):
     dtype,
     axis,
     tuple(variants),
+    destination_axes=(1, 0) if reverse else (),
     sme=simple,
     sme_preferred=preferred,
     sme_pairs=pairs,

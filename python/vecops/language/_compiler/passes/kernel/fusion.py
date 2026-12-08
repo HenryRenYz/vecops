@@ -5,9 +5,11 @@
 from dataclasses import replace
 
 from ... import ir as I
+from ...analysis.effects import ValueEffects
 from ...analysis.loops import fusion_guard
+from ...analysis.scoped_geometry import ScopedGeometry
 from ...ir.iteration import FoldLoop
-from ...ir.traversal import children, walk
+from ...ir.traversal import children, nodes, walk
 from ...operations import Trait
 from ..manager import register_pass
 
@@ -16,11 +18,19 @@ def matching_shape(a, b):
   return len(a) == len(b) and all(I.same_expr(x, y) for x, y in zip(a, b))
 
 
+def references(value, targets, catalog):
+  return any(
+    isinstance(expression, I.Expr) and catalog.has(expression, Trait.REFERENCE) and expression.data in targets
+    for expression in nodes(value)
+  )
+
+
 @register_pass("fuse-reductions", after=("plan-computation-reuse",))
 def fuse_reductions(ir, context):
   limit = context.options.get("max_fused_reductions", 2)
   if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
     raise ValueError("max_fused_reductions must be a positive integer")
+  catalog = context.environment.operations
 
   def fuse(block):
     result, group, epilogues = [], [], []
@@ -63,11 +73,8 @@ def fuse_reductions(ir, context):
             if epilogues:
               captured = {id(e) for a in group for e in I.loads(a.value.args[0])}
               compatible &= all(id(e) in captured for e in I.loads(source))
-            dependent = any(
-              context.environment.operations.has(e, Trait.REFERENCE)
-              and e.data in {a.target for a in (*group, *epilogues) if isinstance(a, I.Assign)}
-              for e in walk(source)
-            )
+            targets = {a.target for a in (*group, *epilogues) if isinstance(a, I.Assign)}
+            dependent = references(source, targets, catalog)
             if not compatible or dependent or len(group) >= limit:
               flush()
           group.append(assignment)
@@ -105,31 +112,69 @@ def fuse_reductions(ir, context):
 
 @register_pass("fuse-reduction-elementwise", after=("fuse-reductions",))
 def fuse_reduction_elementwise(ir, context):
+  catalog = context.environment.operations
+  geometry = None
+
+  def common_domain(first, second, block, index):
+    nonlocal geometry
+    if matching_shape(first, second):
+      return first
+    if len(first) != len(second):
+      return None
+    if geometry is None:
+      geometry = ScopedGeometry(ir)
+    scope = geometry.at(block, index)
+    effects = ValueEffects(catalog, scope.value_facts(geometry.bindings))
+    if all(scope.total(extent, effects) for extent in (*first, *second)) and scope.same_extents(first, second):
+      return tuple(scope.exact_extent(extent, effects) for extent in first)
+    return None
+
+  def canonical_sinks(assignments, store, shape):
+    if any(I.constant(extent) is None for extent in shape):
+      return assignments, store
+    # Share the exact traversal metadata, without cloning loads or changing
+    # their historical read identity. The producer and side sink keep the
+    # same root when both originally consumed it.
+    remapped = {}
+
+    def exact(value):
+      if (isinstance(value.type, I.TileType) and catalog.has(value, Trait.ELEMENTWISE)
+          and not catalog.has(value, Trait.MEMORY_READ | Trait.STATE_REFERENCE)
+          and not matching_shape(value.type.shape, shape)):
+        if value not in remapped:
+          remapped[value] = replace(value, type=replace(value.type, shape=shape))
+        return remapped[value]
+      return value
+
+    assignments = tuple(
+      replace(a, value=replace(a.value, args=(exact(a.value.args[0]), *a.value.args[1:]))) for a in assignments
+    )
+    return assignments, replace(store, destination=replace(store.destination, shape=shape),
+                                value=remapped.get(store.value, store.value))
+
   def fuse(block):
     result = []
-    for statement in block.statements:
+    for index, statement in enumerate(block.statements):
       for child in children(statement):
         fuse(child)
       previous = result[-1] if result else None
       assignments = (
         (previous,)
-        if isinstance(previous, I.Assign) and context.environment.operations.has(previous.value, Trait.SCALAR_REDUCTION)
+        if isinstance(previous, I.Assign) and catalog.has(previous.value, Trait.SCALAR_REDUCTION)
         else previous.assignments
         if isinstance(previous, I.ReductionGroup)
         else ()
       )
       if assignments and isinstance(statement, I.Store):
         targets = {a.target for a in assignments}
-        operands = (statement.value,) + ((statement.mask,) if statement.mask is not None else ())
-        dependent = any(
-          context.environment.operations.has(e, Trait.REFERENCE) and e.data in targets
-          for v in operands
-          for e in walk(v)
-        )
-        if not dependent and matching_shape(assignments[0].value.args[0].type.shape, statement.destination.shape):
+        if not references(statement, targets, catalog):
           stores = previous.stores if isinstance(previous, I.ReductionGroup) else ()
-          if not stores:
-            result[-1] = FoldLoop(assignments, (statement,))
+          shape = common_domain(
+            assignments[0].value.args[0].type.shape, statement.destination.shape, block, index,
+          ) if not stores else None
+          if shape is not None:
+            reductions, store = canonical_sinks(assignments, statement, shape)
+            result[-1] = FoldLoop(reductions, (store,))
             continue
       result.append(statement)
     block.statements = result

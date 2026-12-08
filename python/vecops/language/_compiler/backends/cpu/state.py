@@ -124,6 +124,15 @@ def state_view(state):
   return I.View(state.name, dtype, shape, tuple(strides), I.literal(0), owned=True)
 
 
+def matrix_state_view(state):
+  """Expose the dense backing of a rank-two state to a matrix recipe."""
+  view = state_view(state)
+  zero = I.literal(0)
+  region = I.ViewRegion(view.shape, view.strides, (zero, zero), view.shape,
+                        (1, 1), (0, 1), (False, False), root_offset=zero)
+  return replace(view, region=region)
+
+
 def stored_value(state, value):
   if not state.type.mask:
     return value
@@ -139,7 +148,10 @@ def plan_state(prepared, context):
   plans = {}
   from ...ir.traversal import children, nodes, values, walk_unique
 
-  matrix_states = set()
+  # A matrix recipe can explicitly address the backing of a carried state.
+  # Such a state needs storage even after the original dot has been expanded.
+  exposed_storage = {node.storage for node in nodes(prepared.vectors.kernel.body) if isinstance(node, I.View)}
+  matrix_states = set(exposed_storage)
   word_states = set()
   sve_word_states = set()
   state_links = {}
@@ -365,7 +377,7 @@ def plan_state(prepared, context):
         # Values crossing a private call use scalar storage. In particular,
         # sizeless SVE registers cannot be members of a C++ closure object.
         # States local to the outlined body retain ordinary register planning.
-        if len(pieces) > budget or state.name in call_states:
+        if len(pieces) > budget or state.name in call_states or state.name in exposed_storage:
           pieces = []
           closed_fixed = False
         plans[state.name] = StatePlan(state, state_view(state), tuple(pieces), closed_fixed)

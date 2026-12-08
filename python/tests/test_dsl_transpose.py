@@ -118,6 +118,33 @@ def test_transposed_store_versions_unproven_extents(compiler):
   np.testing.assert_array_equal(c, np.full_like(c, -1))
 
 
+@pytest.mark.parametrize("historical", [False, True])
+def test_register_transpose_accepts_column_major_destination(compiler, historical):
+  n = 19
+
+  @T.template
+  def copy(A: T.Tensor((n, n), (n, 1), T.float32, access="inout"),
+           C: T.Tensor((n, n), (1, n), T.float32, access="output")):
+    value = T.load(A)
+    if historical:
+      T.store(A, 0)
+    T.store(C, value * 2 + 1)
+
+  op = T.compile(copy, compiler=compiler)
+  if not historical:
+    assert "dsl_layout_" in op.generated_source
+  original = np.arange(n * n, dtype=np.float32).reshape(n, n)
+  source = original.copy()
+  destination = np.empty_like(original.T, order="F")
+  op(source, destination)
+  np.testing.assert_array_equal(destination, original * 2 + 1)
+  if historical:
+    np.testing.assert_array_equal(source, np.zeros_like(source))
+  source = original.copy()
+  op(source, source.T)
+  np.testing.assert_array_equal(source.T, original * 2 + 1)
+
+
 def test_gather_override_and_hardware_validation(compiler):
   @T.template
   def gathered(A: T.Tensor((17, 19), dtype=T.float32), C: T.Tensor((19, 17), dtype=T.float32, access="output")):

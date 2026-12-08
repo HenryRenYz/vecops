@@ -21,9 +21,12 @@ class DebugSession:
   messages: list = field(default_factory=list)
   sources: dict = field(default_factory=dict)
   origins: dict = field(default_factory=dict)
+  lowering_cpu_seconds: float | None = None
+  capture_stages: bool = True
 
   def stage(self, name, ir):
-    self.stages[name] = format_ir(ir)
+    if self.capture_stages:
+      self.stages[name] = format_ir(ir)
 
   def begin_pass(self, name, ir):
     enabled = self.options.trace != "off" and (not self.options.passes or name in self.options.passes)

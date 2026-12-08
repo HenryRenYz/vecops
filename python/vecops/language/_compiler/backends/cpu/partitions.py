@@ -14,9 +14,10 @@ from types import MappingProxyType
 from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
-from ...analysis.affine import canonical_integer, interval, simplify_ordered
+from ...analysis.affine import branch_bounds, canonical_integer, interval, simplify_ordered
 from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
 from ...analysis.facts import IntegerFacts, ScalarAliases, ValueFacts, induction_facts
+from ...analysis.scoped_geometry import GeometryRelations, block_has_no_fallthrough
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import current
 
@@ -33,18 +34,29 @@ def partition_key(group, first, second):
   return id(group), *sorted((id(first), id(second)))
 
 
-class _Scope:
-  def __init__(self, base, bindings=None, aliases=None, roots=None, abi=None, effects=None):
+class _Scope(GeometryRelations):
+  def __init__(self, base, bindings=None, aliases=None, roots=None, abi=None, effects=None, references=None):
     self.base = base
     self.facts = ValueFacts(base if bindings is None else bindings)
     self.aliases = aliases or ScalarAliases()
     self.roots = dict(roots or {})
     self.abi = dict(abi or {})
     self.effects = effects or ValueEffects(current())
+    self.references = {} if references is None else references
     self.normalized = {}
+    self.total = {}
 
   def copy(self):
-    return _Scope(self.base, self.facts.bindings, self.aliases.copy(), self.roots, self.abi, self.effects)
+    return _Scope(self.base, self.facts.bindings, self.aliases.copy(), self.roots, self.abi, self.effects,
+                  self.references)
+
+  def referenced_scalars(self, value):
+    # Syntax can be reused between scopes. Range and alias facts remain local
+    # because they depend on the occurrence, not just this expression.
+    key = id(value)
+    if key not in self.references:
+      self.references[key] = value, frozenset(scalar_references(value))
+    return self.references[key][1]
 
   def forget(self, names):
     self.aliases.write(names)
@@ -53,10 +65,11 @@ class _Scope:
     # Allocate evaluates metadata once. A later write to any of that view's
     # symbolic dependencies cannot reinterpret the existing allocation as a
     # newly sized root, even when current scalar facts are exact again.
-    self.roots = {storage: root for storage, root in self.roots.items() if not scalar_references(root) & names}
+    self.roots = {storage: root for storage, root in self.roots.items() if not self.referenced_scalars(root) & names}
     bindings = {key: value for key, value in self.facts.bindings.items() if key[1] not in names}
     self.facts = ValueFacts(bindings)
     self.normalized.clear()
+    self.total.clear()
     return self
 
   def bind(self, name, fact):
@@ -71,6 +84,8 @@ class _Scope:
     triangle bound also protects cancellation/reassociation intermediates;
     merely proving the final subtraction small would not establish that.
     """
+    if value in self.total:
+      return self.total[value]
     magnitudes, active = {}, set()
     ordered = list(walk_unique(value))
     if len(ordered) > ScalarAliases.max_nodes:
@@ -126,7 +141,8 @@ class _Scope:
       active.remove(id(node))
       return True
 
-    return visit(value)
+    self.total[value] = visit(value)
+    return self.total[value]
 
   def bounds(self, value):
     references = {(node.op, node.data) for node in walk_unique(value) if node.op in {"local", "raw", "symbol"}}
@@ -173,6 +189,12 @@ class _Scope:
     limits = tuple(I.constant(endpoint) for endpoint in endpoints)
     return limits if all(type(limit) is int for limit in limits) else None
 
+  def prove_equal(self, first, second):
+    a, b = self.normalize(first), self.normalize(second)
+    return a is not None and b is not None and (
+      I.same_extent(a, b) or self.range(I.binary("sub", a, b)) == (0, 0)
+    )
+
   def assign(self, statement):
     value = self.normalize(statement.value)
     fact = None if value is None else self.facts.infer(value)
@@ -180,6 +202,36 @@ class _Scope:
     self.bind(statement.target, fact)
     if dependencies is not None and all(key[1] != statement.target for key, _version in dependencies):
       self.aliases.define(statement.target, value, dependencies)
+
+  def refine(self, condition, *, taken=True):
+    """Retain checked integer bounds without treating a fact as a scalar write."""
+    if condition.op == "not":
+      self.refine(condition.args[0], taken=not taken)
+      return
+    if condition.op == ("and" if taken else "or"):
+      for term in condition.args:
+        self.refine(term, taken=taken)
+      return
+    if condition.op not in {"lt", "le", "gt", "ge", "eq", "ne"}:
+      return
+    for index, value in enumerate(condition.args):
+      if value.op != "local" or value.args or value.type.dtype != DT.int64:
+        continue
+      other = self.normalize(condition.args[1 - index])
+      if other is None or type(I.constant(other)) is not int:
+        continue
+      arguments = (value, other) if index == 0 else (other, value)
+      predicate = replace(condition, args=arguments)
+      known = self.facts.infer(value)
+      bounds = (DT.int64.integer_min, DT.int64.integer_max) if known is None else (known.lower, known.upper)
+      first, last = map(I.constant, branch_bounds(
+        predicate, {value.data: tuple(map(I.literal, bounds))}, taken=taken,
+      )[value.data])
+      if type(first) is int and type(last) is int and first <= last and (first, last) != bounds:
+        bindings = {**self.facts.bindings, ("local", value.data): IntegerFacts(first, last)}
+        self.facts = ValueFacts(bindings)
+        self.normalized.clear()
+        self.total.clear()
 
 
 def _address_span(scope, view):
@@ -278,11 +330,11 @@ def _separated(scope, first, second):
     offset = root.offset
     for start, stride in zip(starts, root.strides):
       offset = I.binary("add", offset, I.binary("mul", start, stride))
-    if scope.range(I.binary("sub", offset, view.offset)) != (0, 0):
+    if not scope.prove_equal(offset, view.offset):
       return False
     widths = [I.literal(1) for _axis in root.shape]
     for axis, extent, stride in zip(region.axes, view.shape, view.strides):
-      if scope.range(I.binary("sub", stride, root.strides[axis])) != (0, 0):
+      if not scope.prove_equal(stride, root.strides[axis]):
         return False
       widths[axis] = extent
     axes = []
@@ -333,6 +385,11 @@ def walk_lexical_scopes(kernel, callback):
   active = set()
   catalog = current()
   effects = ValueEffects(catalog)
+  references = {}
+  assigned = {}
+
+  def new_scope(**kwargs):
+    return _Scope(base, effects=effects, references=references, **kwargs)
   # The frontend rejects optional/default-None DSL operands; explicitly filter
   # optional annotations too for manually constructed or transformed IR.
   # This records only pointer identity/dtype, never a capacity or nonalias
@@ -353,13 +410,16 @@ def walk_lexical_scopes(kernel, callback):
     return {node.view.storage for node in nodes(statement, skip=(I.Expr, I.View)) if isinstance(node, I.Allocate)}
 
   def writes(statement):
-    result = assigned_scalars(statement)
-    for node in nodes(statement, skip=(I.Expr, I.View)):
-      if isinstance(node, I.Grid):
-        result.update(node.targets)
-      elif isinstance(node, I.TeamReduce):
-        result.add(node.target)
-    return result
+    key = id(statement)
+    if key not in assigned:
+      result = assigned_scalars(statement)
+      for node in nodes(statement, skip=(I.Expr, I.View)):
+        if isinstance(node, I.Grid):
+          result.update(node.targets)
+        elif isinstance(node, I.TeamReduce):
+          result.add(node.target)
+      assigned[key] = statement, frozenset(result)
+    return assigned[key][1]
 
   def block(body, scope):
     if id(body) in active:
@@ -369,7 +429,7 @@ def walk_lexical_scopes(kernel, callback):
     try:
       for statement in body.statements:
         if opaque(statement):
-          scope = _Scope(base)
+          scope = new_scope()
           uncertain = True
         callback(statement, scope)
         if isinstance(statement, I.Assign):
@@ -392,7 +452,7 @@ def walk_lexical_scopes(kernel, callback):
             if name not in written and size is not None and size[1] > 0:
               incoming.bind(name, IntegerFacts(0, size[1] - 1))
           if block(statement.body, incoming):
-            scope = _Scope(base)
+            scope = new_scope()
             uncertain = True
           else:
             scope.forget(written | coordinates)
@@ -401,14 +461,16 @@ def walk_lexical_scopes(kernel, callback):
         elif isinstance(statement, I.For):
           written = writes(statement.body)
           incoming = scope.copy().forget(written | {statement.target})
-          references = set().union(*(scalar_references(v) for v in (statement.start, statement.stop, statement.step)))
+          header_references = set().union(
+            *(scope.referenced_scalars(v) for v in (statement.start, statement.stop, statement.step))
+          )
           header = [incoming.normalize(v) for v in (statement.start, statement.stop, statement.step)]
           fact = None
-          if statement.target not in written and not references & written and all(v is not None for v in header):
+          if statement.target not in written and not header_references & written and all(v is not None for v in header):
             fact = induction_facts(replace(statement, start=header[0], stop=header[1], step=header[2]), incoming.facts)
           incoming.bind(statement.target, fact)
           if block(statement.body, incoming):
-            scope = _Scope(base)
+            scope = new_scope()
             uncertain = True
           else:
             scope.forget(written | {statement.target})
@@ -418,18 +480,28 @@ def walk_lexical_scopes(kernel, callback):
           written = writes(statement)
           child_unknown = False
           for child in children(statement):
-            child_unknown |= block(child, scope.copy().forget(written))
+            incoming = scope.copy()
+            if isinstance(statement, I.If) and statement.body is not statement.otherwise:
+              incoming.refine(statement.condition, taken=child is statement.body)
+            child_unknown |= block(child, incoming.forget(written))
           if child_unknown:
-            scope = _Scope(base)
+            scope = new_scope()
             uncertain = True
           else:
             scope.forget(written)
+            if isinstance(statement, I.If) and not scope.referenced_scalars(statement.condition) & written:
+              exits_body = block_has_no_fallthrough(statement.body)
+              exits_otherwise = block_has_no_fallthrough(statement.otherwise)
+              if exits_body != exits_otherwise:
+                scope.refine(statement.condition, taken=exits_otherwise)
           for storage in allocations(statement):
             scope.roots.pop(storage, None)
         elif isinstance(statement, (I.Control, I.Exit, I.TeamReduce)):
-          scope = _Scope(base)
+          scope = new_scope()
         elif isinstance(statement, I.ReductionGroup):
           scope.forget(writes(statement))
+        elif isinstance(statement, I.Assert):
+          scope.refine(statement.condition)
         elif not isinstance(
           statement,
           (
@@ -445,13 +517,13 @@ def walk_lexical_scopes(kernel, callback):
             I.SMEMask,
           ),
         ):
-          scope = _Scope(base)
+          scope = new_scope()
           uncertain = True
     finally:
       active.remove(id(body))
     return uncertain
 
-  block(kernel.body, _Scope(base, abi=abi, effects=effects))
+  block(kernel.body, new_scope(abi=abi))
 
 
 def make_partition_collector():

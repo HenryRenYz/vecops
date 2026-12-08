@@ -10,7 +10,8 @@ from functools import wraps
 
 from ..... import _dtype as DT
 from .... import ir as I
-from ....analysis.facts import abi_metadata_constants
+from ....analysis.facts import abi_metadata_aliases, abi_metadata_constants
+from ....analysis.view_footprints import covered_by_root
 from ....ir.traversal import walk_unique
 from ....operations import Trait
 from ..broadcasts import BroadcastProof, ScalarGeometry, broadcast_key
@@ -419,22 +420,24 @@ class MemoryEmitter:
 
   def check_store(self, statement):
     destination, value = statement.destination, statement.value
-    shape = ", ".join(self.scalar(v) for v in destination.shape)
-    strides = ", ".join(self.scalar(v) for v in destination.strides)
-    transpose = self.prepared.transposes.get(id(statement))
-    expected, dense = I.literal(1), True
-    for extent, stride in zip(reversed(destination.shape), reversed(destination.strides)):
-      dense = dense and I.same_expr(stride, expected)
-      expected = I.binary("mul", expected, extent)
-    if dense and statement.vector_extent is not None and len(destination.shape) == 1:
-      # A clipped SIMD induction is nonnegative and bounded by one virtual
-      # vector. Rechecking its rank-one element product in the hot loop can
-      # outline checked_shape and force every live Vec to spill across calls.
-      self.line("/* clipped SIMD extent: dense writable size already proven */")
-    elif dense or transpose is not None and transpose.dense_destination:
-      self.line(f"{self.checked_shape(shape)}; /* proven dense writable layout */")
+    if getattr(self.prepared, "writable_stores", {}).get(id(statement)) is statement:
+      self.line("/* proved writable layout */")
     else:
-      self.line(f"vecops_dsl::check_writable<{len(destination.shape)}>({{{shape}}}, {{{strides}}});")
+      transpose = self.prepared.transposes.get(id(statement))
+      expected, dense = I.literal(1), True
+      for extent, stride in zip(reversed(destination.shape), reversed(destination.strides)):
+        dense = dense and I.same_expr(stride, expected)
+        expected = I.binary("mul", expected, extent)
+      if dense and statement.vector_extent is not None and len(destination.shape) == 1:
+        # A clipped SIMD induction is nonnegative and bounded by one virtual vector.
+        self.line("/* clipped SIMD extent: dense writable size already proven */")
+      else:
+        shape = ", ".join(self.scalar(v) for v in destination.shape)
+        if dense or transpose is not None and transpose.dense_destination:
+          self.line(f"{self.checked_shape(shape)}; /* proven dense writable layout */")
+        else:
+          strides = ", ".join(self.scalar(v) for v in destination.strides)
+          self.line(f"vecops_dsl::check_writable<{len(destination.shape)}>({{{shape}}}, {{{strides}}});")
     for operand in (value, statement.mask):
       if operand is None or not isinstance(operand.type, I.TileType):
         continue
@@ -646,6 +649,9 @@ class MemoryEmitter:
     constants = getattr(self, "abi_metadata_constants", None)
     if constants is None:
       constants = abi_metadata_constants(kernel)
+    aliases = getattr(self, "abi_metadata_aliases", None)
+    if aliases is None:
+      aliases = abi_metadata_aliases(kernel)
     bindings = getattr(kernel, "bindings", {})
     raw = {v.data for v in bindings.values() if v.op == "raw"}
     for name, parameter in getattr(kernel, "parameters", {}).items():
@@ -667,7 +673,7 @@ class MemoryEmitter:
           I.literal(constants[value.data])
           if not value.args and type(value.type) is I.ScalarType
           and value.type.dtype == DT.int64 and value.data in constants
-          else value
+          else aliases.get(value.data, value)
         )
       elif value.op == "symbol" and value.data in bindings:
         result = stable(bindings[value.data])
@@ -691,36 +697,11 @@ class MemoryEmitter:
       a, b = stable(a), stable(b)
       return a is not None and b is not None and I.same_expr(a, b)
 
-    def same_layout(shape, strides, root):
-      return len(shape) == len(root.shape) and all(
-        same(x, y) for x, y in zip((*shape, *strides), (*root.shape, *root.strides))
-      )
-
-    def covered(own, root):
-      width = own.dtype.itemsize
-      if own.storage != root.storage or width != root.dtype.itemsize:
-        return False
-      if same_layout(own.shape, own.strides, root) and same(own.offset, root.offset):
-        return True
-      region = own.region
-      if region is None:
-        return False
-      source = region.span_source
-      if (
-        source is not None
-        and source.storage == own.storage
-        and source.dtype == own.dtype
-        and covered(source, root)
-      ):
-        return True
-      if not same_layout(region.root_shape, region.root_strides, root):
-        return False
-      # A load may capture its offset while logical coordinates remain lazy.
-      # Reconstructing the origin by subtracting those coordinates is unsound.
-      return region.root_offset is not None and same(region.root_offset, root.offset)
-
     # Both roles matter even when two guarded windows share one storage name.
-    return (covered(a, proof[0]) and covered(b, proof[1])) or (covered(a, proof[1]) and covered(b, proof[0]))
+    return (
+      covered_by_root(a, proof[0], same) and covered_by_root(b, proof[1], same)
+      or covered_by_root(a, proof[1], same) and covered_by_root(b, proof[0], same)
+    )
 
   def same_mapping(self, a, b):
     if len(a.shape) != len(b.shape) or a.dtype != b.dtype:
@@ -739,7 +720,7 @@ class MemoryEmitter:
       return True
     return not (
       len(view.shape) == len(destination.shape)
-      and all(I.same_expr(a, b) for a, b in zip(
+      and all(self.same_geometry(a, b) for a, b in zip(
         (*view.shape, *view.strides, view.offset), (*destination.shape, *destination.strides, destination.offset)
       ))
     )
@@ -829,24 +810,27 @@ class MemoryEmitter:
       self.snapshot_contents(load, condition)
 
   @scoped_scalar_geometry
-  def protect_store(self, statement, future):
-    current = {id(load): load for load in I.loads_unique(statement.value)}
+  def protect_store(self, statement, future, *, dependencies=()):
+    roots = (statement.value, *dependencies)
     if statement.mask is not None:
-      current.update({id(load): load for load in I.loads_unique(statement.mask)})
+      roots = (*roots, statement.mask)
+    current = {id(load): load for root in roots for load in I.loads_unique(root)}
     preserved = self.live_loads(future)
     preserved_ids = set(preserved)
     # Matrix inputs are re-read across output tiles. Even identical mappings
     # are not an elementwise-safe in-place update (C=A/B needs a snapshot).
     matrix_inputs = {
       id(load)
-      for value in walk_unique(statement.value)
+      for root in roots
+      for value in walk_unique(root)
       if value.op == "dot"
       for operand in value.args[:2]
       for load in I.loads_unique(operand)
     }
     transformed_inputs = {
       id(load)
-      for value in walk_unique(statement.value)
+      for root in roots
+      for value in walk_unique(root)
       if value.op == "value_transform" or self.environment.operations.has(value, Trait.REGISTER_TRANSFORM)
       for load in I.loads_unique(value)
     }

@@ -27,5 +27,36 @@ namespace vecops::execution::amx {
 using Tiles = details::x86::Tiles;
 using TileConfiguration = details::x86::TileConfiguration;
 struct Region { using ResourceRequirements = details::ResourceSet<Tiles>; };
+
+#if defined(HAS_AMX_TILE)
+/** Own tile state across serial work. Regions that initialize every tile
+ * they read may reuse an unchanged configuration. Permission is requested
+ * before the first load, and tile state is released on normal or exceptional
+ * exit. Configuration IDs must be nonzero and unique per distinct layout. */
+class SerialTiles {
+public:
+  SerialTiles() = default;
+  SerialTiles(const SerialTiles&) = delete;
+  SerialTiles& operator=(const SerialTiles&) = delete;
+
+  VECOPS_ALWAYS_INLINE void configure(const TileConfiguration& configuration, unsigned id,
+                                      bool initializes_tiles) {
+    if (configuration_id_ == 0)
+      details::x86::ensure_tile_permission();
+    if (configuration_id_ != id || !initializes_tiles) {
+      configuration.load();
+      configuration_id_ = id;
+    }
+  }
+
+  VECOPS_ALWAYS_INLINE ~SerialTiles() {
+    if (configuration_id_ != 0)
+      vec::amx::release();
+  }
+
+private:
+  unsigned configuration_id_ = 0;
+};
+#endif
 }
 #endif

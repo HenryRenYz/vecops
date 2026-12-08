@@ -12,17 +12,19 @@ from dataclasses import replace
 from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.affine import simplify_loop_metadata
+from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts
 from ...analysis.projection import pointwise_matrix_projection, pointwise_scalar_projection
 from ...cost import estimate
 from ...frontend.helpers import ValueFunction, expand_helper
+from ...ir.matmul import packed_contract
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
 from ...passes.manager import PassResult, register_pass
 from .matrix_values import matrix_epilogue_products
 from .matrix_selection import native_matrix_family, prefer_native_matrix
 from .packed_views import aligned_packed_view
-from .packing import packed_contract, packed_operands
+from .packing import packed_operands
 from ...analysis.physical_reads import physical_reads
 from ...analysis.scoped_geometry import ScopedGeometry
 from .policies import prefer_amx_stream_b, prefer_sme_paired_fringe, recompute_limit, sme_narrow_fp32
@@ -143,7 +145,9 @@ def expand_dot_recipes(ir, context):
         and current_physical_read(value, block, index)
         for value in product.args[:2]
       )
-      if hint != "auto" or prefer_native_matrix(product, family, scope, shape_facts, packed):
+      if hint != "auto" or prefer_native_matrix(
+        product, family, scope, shape_facts, packed, vector_state=environment.vector_state
+      ):
         return family
       if not product.data.tiled:
         return "streaming"
@@ -176,7 +180,7 @@ def expand_dot_recipes(ir, context):
     output = []
     for packed in packed_operands(*product.args):
       output.append(packed_contract(packed)[1])
-      if not packed.view.owned:
+      if not packed.view.owned and not disjoint_read(packed.view, destination):
         output.append(I.Assert(
           I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(packed.view, destination)),
           "packed input and matrix output may not overlap",
@@ -204,7 +208,20 @@ def expand_dot_recipes(ir, context):
   def native_epilogue(statement, product, reference, row, column, extent, current, family, scope):
     parameters = (reference, row, column)
     catalog = environment.operations
-    result = pointwise_matrix_projection(statement.value, product, reference, row, column, extent, catalog)
+    exact_extent = None
+    same_extent = I.same_extent
+    if scope is not None:
+      effects = ValueEffects(catalog, scope.value_facts(geometry.bindings))
+      exact_extent = lambda value: scope.exact_extent(value, effects)
+      same_extent = scope.same
+
+    def project(operands=None):
+      return pointwise_matrix_projection(
+        statement.value, product, reference, row, column, extent, catalog,
+        operands=operands, exact_extent=exact_extent, same_extent=same_extent,
+      )
+
+    result = project()
     if family not in {"sme", "amx"} or reference.type.dtype != DT.float32:
       return ValueFunction(parameters, result)
 
@@ -230,10 +247,7 @@ def expand_dot_recipes(ir, context):
     formals = (*parameters, prior) if reads_destination else parameters
     row_destination = None
     if reads_destination:
-      row_projection = pointwise_matrix_projection(
-        statement.value, product, reference, row, column, extent, catalog, operands=operands,
-      )
-      row_destination = ValueFunction(formals, row_projection)
+      row_destination = ValueFunction(formals, project(operands))
       ir.diagnostics.append(f"{family.upper()} matrix writeback reads its current destination lanes")
     if family == "amx":
       return ValueFunction(parameters, result, row_destination=row_destination, reads_destination=reads_destination)
@@ -259,10 +273,7 @@ def expand_dot_recipes(ir, context):
       return ValueFunction(parameters, result)
     streaming = row_destination
     if loads:
-      projected = pointwise_matrix_projection(
-        statement.value, product, reference, row, column, extent, catalog, operands=operands,
-      )
-      streaming = ValueFunction(formals, projected)
+      streaming = ValueFunction(formals, project(operands))
     return ValueFunction(parameters, result, streaming=streaming, row_destination=row_destination,
                          streaming_rows=tuple(loads), reads_destination=reads_destination)
 
@@ -462,6 +473,9 @@ def expand_dot_recipes(ir, context):
                 )
             recipe = vector_tile_dot if family == "tile" else blocked_dot_into if family == "blocked" else vector_dot_into
             native_bindings = []
+            static_dimensions = all(
+              type(I.constant(v)) is int for v in (*product.type.shape, product.args[0].type.shape[1])
+            )
             if family in {"amx", "sme"}:
               from ...._library.amx_matmul import dot_into as amx_dot
               from ...._library.sme_matmul import dot_into as sme_dot
@@ -477,10 +491,17 @@ def expand_dot_recipes(ir, context):
               # metadata before entering an architectural state owner; its
               # bounded logical domain remains identical for projection.
               dimensions = (product.args[0].type.shape[0], product.args[1].type.shape[1], product.args[0].type.shape[1])
-              if any(not environment.operations.has(v, Trait.HARDWARE_SCALAR)
-                     and v.op not in {"floordiv", "mod"} for dim in dimensions for v in walk_unique(dim)):
+              scope = geometry.at(block, statement_index)
+              effects = ValueEffects(environment.operations, scope.value_facts(geometry.bindings))
+              exact = tuple(scope.exact_extent(dim, effects) if I.constant(dim) is None else dim for dim in dimensions)
+              needs_binding = any(not environment.operations.has(v, Trait.HARDWARE_SCALAR)
+                                  and v.op not in {"floordiv", "mod"} for dim in exact for v in walk_unique(dim))
+              if needs_binding or any(left is not right for left, right in zip(dimensions, exact)):
                 bound = []
-                for index, dim in enumerate(dimensions):
+                for index, dim in enumerate(exact):
+                  if not needs_binding or I.constant(dim) is not None:
+                    bound.append(dim)
+                    continue
                   name = f"dsl_recipe_dot_{serial}_dimension_{index}"
                   native_bindings.append(I.Assign(name, dim))
                   bound.append(I.Expr(I.ScalarType(DT.int64), "local", data=name))
@@ -495,6 +516,7 @@ def expand_dot_recipes(ir, context):
                   for v, shape in zip(arguments[0], ((m, k), (k, n)))
                 )
                 arguments = (inputs, replace(arguments[1], shape=(m, n)))
+              static_dimensions = all(type(I.constant(dim)) is int for dim in exact)
               if product.data.tiled:
                 from ...._library.amx_matmul import prepare_b as amx_prepare_b
                 from ...._library.matrix_recipe import blocked_matrix
@@ -601,9 +623,12 @@ def expand_dot_recipes(ir, context):
               # Native aligned windows borrow physical panels with the
               # original K pitch. Nonaligned/converted windows keep their
               # logical decoder; never reinterpret them using child K.
-              prepared = {side: aligned_packed_view(operand, family, product.type.dtype,
-                                                    vector_state.sme_bytes) if current(operand) else None
-                          for side, operand in (("a", a), ("b", b))}
+              prepared = {
+                side: aligned_packed_view(operand, family, product.type.dtype, vector_state.sme_bytes,
+                                          facts=effects.facts, bound_shape=bound_operand.type.shape)
+                if current(operand) else None
+                for side, operand, bound_operand in zip(("a", "b"), (a, b), arguments[0], strict=True)
+              }
               direct_windows = any(v is not None for v in prepared.values()) and (
                 not product.data.tiled or product.data.packing == "auto" and
                 all(prepared[side] is not None or operand.op == "packed_load" and
@@ -671,9 +696,6 @@ def expand_dot_recipes(ir, context):
               keyword_arguments=kwargs,
               catalog=environment.operations,
               prefix=f"dsl_recipe_dot_{serial}",
-            )
-            static_dimensions = all(
-              type(I.constant(v)) is int for v in (*product.type.shape, product.args[0].type.shape[1])
             )
             if family != "blocked" and static_dimensions:
               # Specialize architectural addresses while the recipe's

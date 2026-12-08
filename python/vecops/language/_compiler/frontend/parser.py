@@ -18,6 +18,7 @@ from ..ir.promotion import cast_operands, floating_dtype
 from ..operations import Trait, use_catalog
 from ..operations import current as operation_snapshot
 from .capture import DSL_MODULES, Body, SelfCall, capture, symbol
+from .allocation import AllocationFrontend
 from .collectives import CollectiveFrontend
 from .conversion import access_hints, apply_conversion, lane_conversion, numeric_conversion, widening_dot
 from .diagnostics import DSLError
@@ -33,7 +34,6 @@ from .register_intrinsics import RegisterIntrinsicsFrontend
 from .reducers import ReducersFrontend
 from .shapes import ShapesFrontend
 from .state import StateFrontend
-from .workspace import WorkspaceFrontend
 
 
 class Frontend(
@@ -48,11 +48,12 @@ class Frontend(
   PipelineFrontend,
   HardwareFrontend,
   ShapesFrontend,
-  WorkspaceFrontend,
+  AllocationFrontend,
   PrintFrontend,
 ):
-  def __init__(self, ir, *, catalog=None):
+  def __init__(self, ir, *, catalog=None, schedule_policies=None):
     self.operations = catalog or operation_snapshot()
+    self.schedule_policies = schedule_policies or {}
     self.body = ir.body
     self.name = ir.name
     self.parameters = {}
@@ -419,6 +420,7 @@ class Frontend(
       "dot": {"acc", "acc_dtype", "implementation"},
       "matmul": {"acc", "acc_dtype", "implementation", "packing", "BM", "BN", "BK"},
       "pack": {"side", "format", "dtype"},
+      "packed_size": {"side", "format", "dtype"},
       "packed_view": {"side", "format", "streaming_bytes"},
     }.get(operation, set(self.operations.get(operation).keywords))
     if set(kwargs) - allowed:
@@ -499,9 +501,10 @@ class Frontend(
           dtype = DT.DType(kwargs.get("dtype", DT.float32)) if view is None else view.dtype
           return I.AMXTile(tile, dtype, id(self.hardware_regions[-1]))
       return None
-    workspace = self.workspace_operation(operation, args, kwargs, node)
-    if workspace is not NotImplemented:
-      return workspace
+    if operation == "worker_capacity":
+      if args or kwargs:
+        self.error(node, "worker_capacity takes no arguments")
+      return I.Expr(I.ScalarType(DT.int64), "worker_capacity")
     shaped = self.shape_operation(operation, args, kwargs, node)
     if shaped is not NotImplemented:
       return shaped
@@ -589,11 +592,21 @@ class Frontend(
           I.DotOptions(tiled=operation == "matmul", packing=packing, implementation=implementation, **options),
         )
       )
-    if operation in {"pack", "packed_view"}:
+    if operation in {"pack", "packed_size", "packed_view"}:
       side, format_ = kwargs.get("side", "A"), kwargs.get("format", "auto")
       streaming_bytes = None
       if side not in {"A", "B"} or format_ not in {"auto", "amx", "sme", "dense"}:
         self.error(node, "packing requires side A/B and format auto/amx/sme/dense")
+      if operation == "packed_size":
+        if len(args) != 1 or "dtype" not in kwargs:
+          self.error(node, "packed_size expects a logical shape and dtype")
+        shape = self.shape(args[0], node)
+        if len(shape) != 2:
+          self.error(node, "packed_size logical shape must have rank two")
+        physical_order = shape if side == "A" else shape[::-1]
+        return I.Expr(
+          I.ScalarType(DT.int64), "packing_size", physical_order, (DT.DType(kwargs["dtype"]), format_),
+        )
       if operation == "packed_view":
         if len(args) != 2 or not isinstance(args[0], I.View):
           self.error(node, "packed_view expects (physical_buffer, logical_shape)")
@@ -684,18 +697,29 @@ class Frontend(
       if not isinstance(view, I.View):
         self.error(node, "reshape expects a memory view")
       shape = self.shape(args[1], node)
+      # Each unchanged outer coordinate keeps its original stride. Only the
+      # suffix being reindexed must form a contiguous run of elements.
+      prefix = 0
+      for before, after in zip(view.shape, shape):
+        if not I.same_expr(before, after):
+          break
+        prefix += 1
       previous_size, new_size, stride = I.literal(1), I.literal(1), I.literal(1)
-      for extent, actual in reversed(list(zip(view.shape, view.strides))):
+      for extent, actual in reversed(list(zip(view.shape[prefix:], view.strides[prefix:]))):
         self.block.statements.append(I.Assert(I.binary("eq", actual, stride), "reshape requires a dense view"))
         stride = I.binary("mul", stride, extent)
         previous_size = I.binary("mul", previous_size, extent)
-      strides = [I.literal(1)] * len(shape)
+      strides = list(view.strides[:prefix]) + [I.literal(1)] * (len(shape) - prefix)
       for axis in reversed(range(len(shape))):
         self.block.statements.append(I.Assert(I.binary("ge", shape[axis], I.literal(0)), "negative reshape extent"))
-        new_size = I.binary("mul", new_size, shape[axis])
-        if axis + 1 < len(shape):
-          strides[axis] = I.binary("mul", strides[axis + 1], shape[axis + 1])
-      self.block.statements.append(I.Assert(I.binary("eq", previous_size, new_size), "reshape changes element count"))
+        if axis >= prefix:
+          new_size = I.binary("mul", new_size, shape[axis])
+          if axis + 1 < len(shape):
+            strides[axis] = I.binary("mul", strides[axis + 1], shape[axis + 1])
+      same_size = I.binary("eq", previous_size, new_size)
+      for outer in shape[:prefix]:
+        same_size = I.binary("or", same_size, I.binary("eq", outer, I.literal(0)))
+      self.block.statements.append(I.Assert(same_size, "reshape changes element count"))
       return reindex_bounded_view(view, shape, tuple(strides))
     if operation == "load":
       view = args[0]
@@ -799,7 +823,10 @@ class Frontend(
       if not isinstance(destination, I.View):
         self.error(node, "store/copy destination must be a view")
       if not destination.writable:
-        self.error(node, f"tensor {destination.storage!r} is input-only; annotate access='output' or 'inout'")
+        source = self.parameters.get(destination.storage)
+        if isinstance(source, TensorType) and source.access == "input":
+          self.error(node, f"tensor {destination.storage!r} is input-only; annotate access='output' or 'inout'")
+        self.error(node, f"view of {destination.storage!r} is read-only")
       value = self.freeze_tile(self.value(value, node))
       hints = access_hints(self, value.type.dtype, destination.dtype, kwargs, node)
       policy = (
@@ -852,10 +879,13 @@ class Frontend(
       if len(args) != 1:
         self.error(node, f"T.{operation} expects one computation value")
       value = self.value(args[0], node)
-      value = self.masked_reduction_input(value, kwargs.get("mask"), self.operations.get(operation).reduction, node)
+      reduction = self.operations.get(operation).reduction
+      if reduction == "sum_squares" and value.type.dtype not in {DT.float32, DT.float64}:
+        self.error(node, "sum of squares requires float32 or float64 computation")
+      value = self.masked_reduction_input(value, kwargs.get("mask"), reduction, node)
       unroll = self.unroll_count(kwargs.get("unroll", I.literal(2)), node)
       if not isinstance(value.type, I.TileType):
-        return value
+        return I.binary("mul", value, value) if reduction == "sum_squares" else value
       axis = kwargs.get("axis")
       if axis is not None:
         axis = I.constant(self.value(axis, node))
@@ -868,7 +898,7 @@ class Frontend(
             I.TileType(value.type.dtype, shape),
             "axis_reduce",
             (value,),
-            (axis, self.operations.get(operation).reduction, unroll),
+            (axis, reduction, unroll),
           )
       return I.Expr(I.ScalarType(value.type.dtype), operation, (value,), unroll)
     if operation in {"min", "max", "ceildiv"}:
@@ -1066,6 +1096,10 @@ class Frontend(
       if isinstance(expr.type, I.ScalarType) and expr.op != "frozen" and needs_freeze(expr):
         name = self.unique("captured")
         self.block.statements.append(I.Assign(name, expr))
+        # The snapshot keeps the facts at capture time even if the source
+        # scalar changes before a later use.
+        if self.positive_extent(expr):
+          self.positive_scalars.add(name)
         memo[identity] = I.Expr(expr.type, "frozen", data=name)
         return memo[identity]
       arguments = tuple(freeze(a) for a in expr.args)
@@ -1350,5 +1384,5 @@ class Frontend(
       self.error(node, f"unsupported statement {type(node).__name__}")
 
 
-def lower(ir, *, catalog=None):
-  return Frontend(ir, catalog=catalog).compile()
+def lower(ir, *, catalog=None, schedule_policies=None):
+  return Frontend(ir, catalog=catalog, schedule_policies=schedule_policies).compile()

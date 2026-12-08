@@ -25,12 +25,20 @@ class ScalarType(Node):
   # validation compares dtype, while mutable scalar slots drop the weak hint.
   weak: bool = False
 
+  @property
+  def is_predicate(self):
+    return self.dtype == DT.bool_
+
 
 @dataclass(frozen=True)
 class TileType(Node):
   dtype: DT.DType
   shape: tuple[Expr, ...]
   mask: bool = False
+
+  @property
+  def is_predicate(self):
+    return self.mask or self.dtype == DT.bool_
 
 
 @dataclass(frozen=True)

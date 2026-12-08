@@ -141,9 +141,9 @@ class ExpressionsEmitter:
         return "true" if value.data else "false"
       if isinstance(value.data, float):
         if math.isinf(value.data):
-          return ("-" if value.data < 0 else "") + f"std::numeric_limits<{CPP_TYPES[value.type.dtype]}>::infinity()"
+          return ("-" if value.data < 0 else "") + f"vecops_dsl::infinity<{CPP_TYPES[value.type.dtype]}>"
         if math.isnan(value.data):
-          return f"std::numeric_limits<{CPP_TYPES[value.type.dtype]}>::quiet_NaN()"
+          return f"vecops_dsl::quiet_nan<{CPP_TYPES[value.type.dtype]}>"
         text = repr(value.data)
         # C++ unsuffixed literals are double even when the IR literal is
         # explicitly F32. Make strong scalar computation execute in the
@@ -152,7 +152,7 @@ class ExpressionsEmitter:
           return f"static_cast<{CPP_TYPES[value.type.dtype]}>({text})"
         return text
       if value.data == -(1 << 63):
-        return "std::numeric_limits<std::int64_t>::min()"
+        return "vecops_dsl::lowest<std::int64_t>"
       if (1 << 63) <= value.data < (1 << 64):
         return f"std::uint64_t{{{value.data}ULL}}"
       return f"std::int64_t{{{value.data}}}"
@@ -241,12 +241,12 @@ class ExpressionsEmitter:
         expr = f"(static_cast<{CPP_TYPES[value.type.dtype]}>({arguments[0]}) / {arguments[1]})"
       return expr
     if implementation.scalar_kind == "std_binary":
-      if value.op in {"min", "max"} and value.type.dtype.is_integer:
+      if value.op in {"min", "max"} and (
+        value.type.dtype.is_integer or self.environment.codegen_target.architecture == "arm"
+      ):
         return f"vecops_dsl::{value.op}_value<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
       return f"std::{value.op}<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
     if value.op == "broadcast_dim":
-      if getattr(self, "matrix_validated", False):
-        return f"vecops_dsl::max_value<std::int64_t>({', '.join(arguments)})"
       return f"vecops_dsl::broadcast_dim({', '.join(arguments)})"
     if implementation.lane_fallback:
       cpp = CPP_TYPES[value.type.dtype]

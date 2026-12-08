@@ -3,10 +3,16 @@
 /** @file SourceWorkspacePlan.h
  * @brief Metadata-only preparation for source kernels that own their submission.
  * The declaration and execution entry points request identical workspace sites.
+ * Serial source kernels can replay on the team leader. A source program
+ * with independent grid programs can also borrow the resident team directly.
  */
 #ifndef VECOPS_EXECUTION_SOURCE_WORKSPACE_PLAN_H
 #define VECOPS_EXECUTION_SOURCE_WORKSPACE_PLAN_H
 
+#include <array>
+#include <atomic>
+
+#include "vecops/execution/Grid.h"
 #include "vecops/execution/SourceKernelPlan.h"
 #include "vecops/execution/WorkspaceContext.h"
 
@@ -32,12 +38,16 @@ T rebind_source_argument(const T& pattern, const VecopsValue& item) {
   }
 }
 
-template <typename Execute, typename Arguments>
+template <typename Execute, typename Arguments, bool LeaderOnly, typename ExecuteLane = std::nullptr_t,
+          typename Preflight = std::nullptr_t, std::size_t CursorCount = 0, bool JoinedPhases = false>
 class PreparedWorkspace {
+  static constexpr bool parallel_grid = !std::is_same_v<ExecuteLane, std::nullptr_t>;
+
 public:
-  PreparedWorkspace(const VecopsCall& call, std::string_view recipe, LogicalBufferPlan logical, Arguments arguments)
+  PreparedWorkspace(const VecopsCall& call, std::string_view recipe, LogicalBufferPlan logical, Arguments arguments,
+                    nint_t resident_workers)
     : guard_(call), recipe_(recipe), logical_(std::move(logical)), arguments_(std::move(arguments)),
-      vector_lengths_(current_thread_vector_lengths()) {
+      vector_lengths_(current_thread_vector_lengths()), resident_workers_(resident_workers) {
     if (call.context)
       std::memcpy(&context_, call.context, std::min<std::size_t>(sizeof(context_), call.context->struct_size));
     context_.struct_size = sizeof(context_);
@@ -73,7 +83,7 @@ public:
   }
 
   VecopsPreparedKernelV1 abi() {
-    return {
+    VecopsPreparedKernelV1 result{
       .struct_size = sizeof(VecopsPreparedKernelV1), .abi_major = 1, .context = this,
       .workers = static_cast<uint32_t>(workers_),
       .bind = [](void* p, const VecopsCall* call, VecopsError* e) {
@@ -103,12 +113,64 @@ public:
         return guarded(e, [&] { static_cast<PreparedWorkspace*>(p)->suspend(); });
       },
     };
+    if constexpr (LeaderOnly || parallel_grid) {
+      if (const auto* pool = resident_pool(); supports_grid_team(pool)) {
+        result.workers = static_cast<uint32_t>(resident_workers_);
+        result.thread_pool = pool;
+        result.enter = [](void* p, VecopsError* e) {
+          return guarded(e, [&] { static_cast<PreparedWorkspace*>(p)->enter(); });
+        };
+        result.run_lane = resident_lane<false>;
+        result.leave = [](void* p, uint32_t) { static_cast<PreparedWorkspace*>(p)->running_ = false; };
+        result.ends_with_team_join = 1;
+        result.run_lane_after_team_join = resident_lane<true>;
+      }
+    }
+    return result;
   }
 
 private:
+  template <bool PredecessorJoined>
+  static int32_t resident_lane(void* p, const VecopsTeamContextV1* team, VecopsError* e) noexcept {
+    return guarded(e, [&] {
+      if (!team || team->struct_size < sizeof(VecopsTeamContextV1) ||
+          team->worker_count == 0 || team->worker_id >= team->worker_count)
+        throw std::invalid_argument("invalid resident team for a source workspace plan");
+      const GridTeam grid{*team};
+      auto& self = *static_cast<PreparedWorkspace*>(p);
+      if constexpr (!PredecessorJoined)
+        grid.barrier();
+      if constexpr (parallel_grid) {
+        // An island enters all plans before it submits any work. Validate
+        // here in the original operator order, before allowing a lane to
+        // execute any of this operator's programs.
+        if constexpr (!std::is_same_v<Preflight, std::nullptr_t>) {
+          if (grid.worker_id() == 0)
+            std::apply(Preflight{}, self.arguments_);
+          grid.barrier();
+        }
+        if (JoinedPhases || grid.worker_id() < self.resident_workers_) {
+          apply_process_flush_subnormals();
+          const GridInvocation invocation(grid, self.grid_cursors_);
+          self.execute_frame(*self.lane_workspaces_.at(grid.worker_id()), [&](auto& workspace, const auto&... args) {
+            ExecuteLane{}(workspace, invocation, args...);
+          });
+        }
+      } else if (grid.worker_id() == 0) {
+        apply_process_flush_subnormals();
+        self.execute_frame(*self.replay_, Execute{});
+      }
+      grid.barrier();
+    });
+  }
+
   [[nodiscard]] static const VecopsThreadPoolV1* execution_pool(const VecopsExecutionContext* context) noexcept {
     return context && context->struct_size >= offsetof(VecopsExecutionContext, thread_pool) + sizeof(context->thread_pool)
       ? context->thread_pool : nullptr;
+  }
+
+  [[nodiscard]] const VecopsThreadPoolV1* resident_pool() const noexcept {
+    return CallGuard::pool(VecopsCall{.struct_size = sizeof(VecopsCall), .context = &context_});
   }
 
   [[nodiscard]] nint_t effective_workers() const {
@@ -130,6 +192,8 @@ private:
         ? context->allocation_observer : nullptr;
       if (replay_)
         replay_->bind_execution_context(&context_, workers_);
+      for (auto& workspace : lane_workspaces_)
+        workspace->bind_execution_context(&context_, workers_);
     }
   }
 
@@ -151,43 +215,72 @@ private:
       retained = std::shared_ptr<void>(owner->context, owner->release);
     }
     bound_.emplace(logical_, mappings);
-    replay_ = std::make_unique<WorkspaceContext>(recipe_, *bound_, &context_, workers_);
+    activate_replay(*bound_);
     owner_ = std::move(retained);
   }
 
   void activate_owned() {
     auto provider = default_workspace_arena_provider();
     owned_.emplace(logical_, *provider);
-    replay_ = std::make_unique<WorkspaceContext>(recipe_, owned_->bound(), &context_, workers_);
+    activate_replay(owned_->bound());
+  }
+
+  void activate_replay(const BoundBufferPlan& plan) {
+    auto workspace = std::make_unique<WorkspaceContext>(recipe_, plan, &context_, workers_);
+    if constexpr (parallel_grid) {
+      if (supports_grid_team(resident_pool())) {
+        std::vector<std::unique_ptr<WorkspaceContext>> lanes;
+        // Even a lane outside this plan's task budget must reach each
+        // inter-phase barrier when a neighboring plan uses the wider team.
+        const auto capacity = JoinedPhases ? execution::max_parallelism(resident_pool()) : resident_workers_;
+        lanes.reserve(capacity);
+        for (nint_t worker = 0; worker < capacity; ++worker)
+          lanes.push_back(std::make_unique<WorkspaceContext>(recipe_, plan, &context_, workers_));
+        lane_workspaces_ = std::move(lanes);
+      }
+    }
+    replay_ = std::move(workspace);
   }
 
   void suspend() {
     if (running_)
       throw std::logic_error("prepared workspace is running");
+    lane_workspaces_.clear();
     replay_.reset();
     bound_.reset();
     owner_.reset();
     owned_.reset();
   }
 
-  void replay() {
+  void enter() {
     if (running_ || !replay_ || effective_workers() != workers_)
       throw std::logic_error("prepared workspace is inactive or the execution budget changed");
-    const ScopedArmVectorLengths lengths(vector_lengths_);
-    const PlannedWorkspaceScope forbid_unplanned;
+    for (auto& cursor : grid_cursors_)
+      cursor.store(0, std::memory_order_relaxed);
+    running_ = true;
+  }
+
+  void replay() {
+    enter();
     struct RunningCall {
       bool& flag;
       ~RunningCall() { flag = false; }
     } call{running_};
-    running_ = true;
-    replay_->restart_replay();
+    execute_frame(*replay_, Execute{});
+  }
+
+  template <typename Invoke>
+  void execute_frame(WorkspaceContext& workspace, Invoke&& invoke) {
+    const ScopedArmVectorLengths lengths(vector_lengths_);
+    const PlannedWorkspaceScope forbid_unplanned;
+    workspace.restart_replay();
     try {
       for (const auto& axis : logical_.axes)
-        replay_->observe_axis(axis);
-      std::apply([&](const auto&... args) { Execute{}(*replay_, args...); }, arguments_);
-      replay_->finish_replay();
+        workspace.observe_axis(axis);
+      std::apply([&](const auto&... args) { invoke(workspace, args...); }, arguments_);
+      workspace.finish_replay();
     } catch (...) {
-      replay_->finish_replay();
+      workspace.finish_replay();
       throw;
     }
   }
@@ -205,6 +298,9 @@ private:
   std::optional<OwnedWorkspaceBinding> owned_;
   std::optional<BoundBufferPlan> bound_;
   std::unique_ptr<WorkspaceContext> replay_;
+  std::vector<std::unique_ptr<WorkspaceContext>> lane_workspaces_;
+  std::array<std::atomic<nint_t>, CursorCount> grid_cursors_{};
+  nint_t resident_workers_;
   bool running_ = false;
 };
 
@@ -217,8 +313,34 @@ void launch_workspace(const VecopsCall* call, VecopsPreparedKernelV1* output, st
     WorkspaceContext workspace{describe_workspace, std::string(recipe), {}, call->context};
     setup(workspace);
     layout(workspace);
-    auto instance = std::make_unique<PreparedWorkspace<Execute, std::tuple<Args...>>>(
-      *call, recipe, workspace.finish_trace(), std::tuple{args...});
+#if defined(VECOPS_DSL_LEADER_PLAN)
+    constexpr bool leader_only = true;
+#else
+    constexpr bool leader_only = false;
+#endif
+#if defined(VECOPS_DSL_RESIDENT_GRID_PLAN)
+    auto lane = [](auto& workspace, const GridInvocation& invocation, const auto&... inputs) {
+      __vecops_dsl_resident_lane__(workspace, invocation, inputs...);
+    };
+    using Lane = decltype(lane);
+    const auto resident_workers = __vecops_dsl_resident_capacity__(workspace, args...);
+    constexpr std::size_t cursor_count = VECOPS_DSL_RESIDENT_GRID_CURSORS;
+    constexpr bool joined_phases = VECOPS_DSL_RESIDENT_GRID_JOINED;
+#else
+    using Lane = std::nullptr_t;
+    constexpr nint_t resident_workers = 1;
+    constexpr std::size_t cursor_count = 0;
+    constexpr bool joined_phases = false;
+#endif
+#if defined(VECOPS_DSL_RESIDENT_GRID_PREFLIGHT)
+    auto preflight = [](const auto&... inputs) { __vecops_dsl_resident_preflight__(inputs...); };
+    using Preflight = decltype(preflight);
+#else
+    using Preflight = std::nullptr_t;
+#endif
+    auto instance = std::make_unique<PreparedWorkspace<Execute, std::tuple<Args...>, leader_only, Lane, Preflight,
+                                                       cursor_count, joined_phases>>(
+      *call, recipe, workspace.finish_trace(), std::tuple{args...}, resident_workers);
     auto abi = instance->abi();
     abi.struct_size = std::min<uint32_t>(output->struct_size, sizeof(abi));
     std::memcpy(output, &abi, abi.struct_size);

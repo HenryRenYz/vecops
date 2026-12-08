@@ -149,6 +149,32 @@ def test_column_major_matrix_promotes_trailing_bias(compiler):
   np.testing.assert_array_equal(c, a @ b + bias[1])
 
 
+def test_two_product_epilogue_transposes_the_final_values(compiler):
+  rows, columns, reduction = 19, 13, 7
+
+  @T.template
+  def kernel(a: T.Tensor((rows, reduction), dtype=T.float32),
+             b: T.Tensor((reduction, columns), dtype=T.float32),
+             g: T.Tensor((reduction, columns), dtype=T.float32),
+             keep: T.Tensor((rows,), dtype=T.bool_),
+             output: T.Tensor((rows, columns), (1, rows), dtype=T.float32, access="output")):
+    value = T.dot(a, b)
+    gate = T.dot(a, g)
+    T.store(output, T.where(T.expand_dims(T.load(keep), 1), value * gate, 0))
+
+  compiled = T.compile(kernel, compiler=compiler)
+  assert any("matrix epilogue(s) for contiguous transpose writeback" in message
+             for message in compiled.kernel_ir.diagnostics)
+  random = np.random.default_rng(432)
+  a = random.integers(-2, 3, (rows, reduction)).astype(np.float32)
+  b = random.integers(-2, 3, (reduction, columns)).astype(np.float32)
+  g = random.integers(-2, 3, (reduction, columns)).astype(np.float32)
+  keep = np.arange(rows) % 3 != 0
+  output = np.empty((rows, columns), dtype=np.float32, order="F")
+  compiled(a, b, g, keep, output)
+  np.testing.assert_array_equal(output, np.where(keep[:, None], (a @ b) * (a @ g), 0))
+
+
 @pytest.mark.parametrize("packing,expected", [("A", "B"), ("B", "A"), ("AB", "AB")])
 def test_matrix_orientation_transposes_packing_roles_and_block_sizes(packing, expected):
   left = T.Tensor((3, 4), dtype=T.float32)

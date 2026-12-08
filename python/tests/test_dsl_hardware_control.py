@@ -18,6 +18,7 @@ from vecops.language._compiler.analysis.affine import (
   simplify_loop_metadata,
 )
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
+from vecops.language._compiler.backends.cpu.hardware import amx_initializes_tiles
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._debug.interpreter import Interpreter
 
@@ -61,6 +62,157 @@ def test_hardware_loop_preflight_source():
   assert "vecops::vec::amx::store<0>" in owner
   assert source.index("hardware view index is outside") < source.index(".with_resources(")
   assert "VECOPS_INLINE_LAMBDA_NOEXCEPT" in owner
+
+
+def test_amx_configuration_reuse_requires_tile_initialization_on_all_paths():
+  zero = I.ArchitectureCall("amx.zero", 0)
+  store = I.ArchitectureCall("amx.store", 0)
+  condition = I.Expr(I.ScalarType(T.bool_), "local", data="condition")
+  branch = I.If(condition, I.Block([zero]), I.Block([zero]))
+  assert amx_initializes_tiles(I.Block([branch, store])) == {0}
+  branch = I.If(condition, I.Block([zero]), I.Block([]))
+  assert amx_initializes_tiles(I.Block([branch, store])) is None
+  loop = I.For("i", I.literal(0), I.literal(4), I.literal(1), I.Block([zero]))
+  assert amx_initializes_tiles(I.Block([loop, store])) is None
+
+
+def test_native_amx_serial_owner_reloads_changed_configuration(tmp_path):
+  if not amx_tile_available_for_test():
+    pytest.skip("native AMX tile support required")
+
+  @T.template
+  def kernel(A: T.Tensor((2, 2), dtype=T.int32),
+             C: T.Tensor((3, 2, 2), dtype=T.int32, access="output"),
+             D: T.Tensor((3, 2), dtype=T.int32, access="output")):
+    for i in T.serial(3, unroll=1):
+      with T.amx.region(((2, 8),)):
+        T.amx.load(0, A)
+        T.amx.store(0, C[i, :, :])
+      with T.amx.region(((1, 8),)):
+        T.amx.load(0, A[0:1, :])
+        T.amx.store(0, D[i:i + 1, :])
+      with T.amx.region(((1, 8),)):
+        T.amx.load(0, A[1:2, :])
+        T.amx.store(0, D[i:i + 1, :])
+
+  compiler = make_compiler(cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  a = np.arange(4, dtype=np.int32).reshape(2, 2)
+  c, d = np.empty((3, 2, 2), np.int32), np.empty((3, 2), np.int32)
+  compiled(a, c, d)
+  np.testing.assert_array_equal(c, np.broadcast_to(a, c.shape))
+  np.testing.assert_array_equal(d, np.broadcast_to(a[1], d.shape))
+  assert re.findall(r"\.configure\(dsl_c_tilecfg_\d+, (\d+), true\)", compiled.generated_source) == ["1", "2", "2"]
+
+
+def test_sme_full_za_rows_drop_runtime_clamps_but_tail_keeps_its_mask():
+  from vecops._arm_vector_state import VectorState
+
+  @T.template
+  def kernel(A: T.Tensor((37,), dtype=T.float32),
+             C: T.Tensor((37,), dtype=T.float32, access="output")):
+    with T.sme.region():
+      for tile in T.serial(A.shape[0] // 16):
+        start = tile * 16
+        T.sme.load_hor(0, 0, A[start:start + 16])
+        T.sme.store_hor(0, 0, C[start:start + 16])
+      T.sme.load_hor(0, 0, A[32:48])
+      T.sme.store_hor(0, 0, C[32:48])
+
+  source = CPUBackend().lower(kernel.ir, (1,), target="SME",
+                              options={"_vector_state": VectorState(64, 64)}).source
+  masks = [line for line in source.splitlines() if "auto dsl_c_za_slice_mask" in line]
+  assert ["mtrue" in line for line in masks] == [True, True, False, False]
+  stores = [line for line in source.splitlines() if "vecops::vec::sme::store_hor" in line]
+  assert "?" not in stores[0]
+  assert "48" not in stores[1]
+
+
+@pytest.mark.parametrize("runtime_guard", [False, True])
+def test_adjacent_sme_regions_share_an_owner_only_after_static_preflight(runtime_guard):
+  from vecops._arm_vector_state import VectorState
+
+  @T.template
+  def kernel(A: T.Tensor((2, 16), dtype=T.float32),
+             C: T.Tensor((16,), dtype=T.float32, access="output"), index: int):
+    with T.sme.region():
+      T.sme.load_hor(0, 0, A[0, :])
+    with T.sme.region():
+      if runtime_guard:
+        T.sme.load_hor(0, 0, A[index, :])
+      T.sme.store_hor(0, 0, C)
+
+  source = CPUBackend().lower(kernel.ir, (1,), target="SME",
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert source.count(".with_resources(") == (2 if runtime_guard else 1)
+  if not runtime_guard:
+    assert source.index("coalesced SME instruction region") < source.index("vecops::vec::sme::zero_za();")
+
+
+def test_adjacent_sme_regions_keep_historical_snapshot_boundary():
+  from vecops._arm_vector_state import VectorState
+
+  @T.template
+  def kernel(C: T.Tensor((16,), dtype=T.float32, access="inout"),
+             D: T.Tensor((16,), dtype=T.float32, access="output")):
+    old = T.load(C)
+    with T.sme.region():
+      T.sme.zero_za()
+    with T.sme.region():
+      T.sme.store_hor(0, 0, C)
+    T.store(D, old)
+
+  source = CPUBackend().lower(kernel.ir, (0, 1), target="SME",
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert source.count(".with_resources(") == 2
+  assert "coalesced SME instruction region" not in source
+
+
+@pytest.mark.parametrize("gap", ["private", "dependent", "external", "numeric", "checked_consumer"])
+def test_sme_deferral_preserves_preflight_and_store_dependencies(gap):
+  from vecops._arm_vector_state import VectorState
+
+  @T.template
+  def kernel(A: T.Tensor((2, 16), dtype=T.float32),
+             C: T.Tensor((16,), dtype=T.float32, access="output"),
+             D: T.Tensor((16,), dtype=T.float32, access="output"), index: int):
+    panel = T.alloc((16,), dtype=T.float32)
+    intervening = T.alloc((16,), dtype=T.float32)
+    with T.sme.region():
+      if gap == "numeric":
+        T.sme.store(T.sme.load(A[index, :]), panel)
+      else:
+        T.sme.load_hor(0, 0, A[index, :])
+        T.sme.store_hor(0, 0, panel)
+    if gap == "external":
+      T.store(D, T.full((16,), 2, dtype=T.float32))
+    elif gap == "dependent":
+      T.store(intervening, T.load(panel))
+    else:
+      T.store(intervening, T.full((16,), 2, dtype=T.float32))
+    with T.sme.region():
+      if gap == "checked_consumer":
+        T.sme.load_hor(1, 0, A[index, :])
+      T.sme.load_hor(0, 0, panel)
+      T.sme.store_hor(0, 0, C)
+    if gap != "external":
+      T.store(D, T.load(intervening))
+
+  source = CPUBackend().lower(kernel.ir, (1, 2), target="SME",
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert source.count(".with_resources(") == (1 if gap == "private" else 2)
+  if gap == "private":
+    assert source.index("hardware view index is outside") < source.index("/* deferred SME producer */")
+    assert source.index("/* deferred SME producer */") < source.index("vecops::vec::sme::load_hor<0>")
+
+
+@pytest.mark.parametrize("start, stop, step, single", [(2, 4, 2, True), (5, 3, -3, True), (2, 5, 2, False)])
+def test_instruction_metadata_propagates_a_single_trip_coordinate(start, stop, step, single):
+  coordinate = I.Expr(I.ScalarType(T.int64), "local", data="coordinate")
+  loop = I.For("coordinate", I.literal(start), I.literal(stop), I.literal(step),
+               I.Block([I.Assign("offset", I.binary("mul", coordinate, I.literal(16)))]))
+  rewritten, = simplify_loop_metadata(I.Block([loop])).statements
+  assert I.constant(rewritten.body.statements[0].value) == (start * 16 if single else None)
 
 
 def test_streaming_geometry_is_reconstructed_but_runtime_extent_stays_captured():
@@ -482,6 +634,22 @@ def test_hardware_prefetch_retains_scalar_index_bounds():
   assert len(plans) == 1
   reference = Interpreter(artifact.lowered.kernel, {"A": np.empty(8, dtype=np.float32)})
   assert any(reference.value(active) and not reference.value(condition) for active, condition, _ in plans[0].checks)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_hardware_preflight_correlated_empty_tail(extra):
+  @T.template
+  def kernel(A: T.Tensor((48,), dtype=T.float32)):
+    with T.sme.region():
+      for panel in T.serial(2, unroll=1):
+        for row in T.serial(T.min(16, 32 - 32 * panel), unroll=1):
+          T.prefetch(A[32 * panel + 32 + row + extra])
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="SME")
+  plan, = artifact.backend_ir.hardware.values()
+  reference = Interpreter(artifact.lowered.kernel, {"A": np.empty(48, dtype=np.float32)})
+  assert any(reference.value(active) and not reference.value(condition)
+             for active, condition, _ in plan.checks) == bool(extra)
 
 
 def test_hardware_preflight_uses_enclosing_runtime_step_bounds():

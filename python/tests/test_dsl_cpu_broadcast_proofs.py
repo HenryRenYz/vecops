@@ -39,6 +39,45 @@ def prepared(kernel, proofs):
   return SimpleNamespace(vectors=SimpleNamespace(kernel=kernel), broadcast_proofs=proofs)
 
 
+@pytest.mark.parametrize("exit_invalid, expected", [(True, True), (False, False)])
+def test_scalar_bounds_on_surviving_edge_prove_full_row(exit_invalid, expected):
+  index = local("index")
+  zero, extent = I.literal(0), I.literal(32)
+  start = I.binary("max", zero, I.binary("mul", index, extent))
+  stop = I.binary("min", I.literal(64), I.binary("add", start, extent))
+  width = I.binary("sub", stop, start)
+  source = I.Expr(I.TileType(T.float32, (width,)), "literal", data=2.0)
+  destination = I.View("C", T.float32, (extent,), (I.literal(1),), zero)
+  store = I.Store(destination, source)
+  guard = I.If(I.binary("ge", index, I.literal(2)),
+               I.Block([I.Control("continue")] if exit_invalid else []), I.Block([]))
+  loop = I.For("row", zero, extent, I.literal(1), I.Block([
+    I.Assign("index", I.Expr(I.ScalarType(T.int64), "raw", data="unknown_index")),
+    I.Assert(I.binary("ge", index, zero), "negative row index"),
+    guard, store,
+  ]))
+  kernel = I.KernelIR(I.Block([loop]), {}, {})
+  proof = collect_broadcast_proofs(kernel).get(broadcast_key(store, width, extent))
+  assert (proof is not None and proof.equal) == expected
+
+
+def test_checked_merge_elides_only_with_a_proof_at_every_use():
+  from vecops.language._compiler.backends.cpu.broadcasts import collect_broadcast_analysis
+
+  singleton, other = local("singleton"), I.literal(0)
+  merged = I.Expr(I.ScalarType(T.int64), "broadcast_dim", (singleton, other))
+  output = I.View("C", T.float32, (merged,), (I.literal(1),), I.literal(0))
+  store = I.Store(output, I.literal(7.0))
+  definition = I.Assign("singleton", I.literal(1))
+  analysis = collect_broadcast_analysis(I.KernelIR(I.Block([definition, store]), {}, {}))
+  geometry = analysis.geometry[id(store)]
+  assert geometry.representatives == (other,)
+
+  unsafe = I.Assign("singleton", I.literal(2), declare=False)
+  analysis = collect_broadcast_analysis(I.KernelIR(I.Block([definition, store, unsafe, store]), {}, {}))
+  assert id(store) not in analysis.geometry
+
+
 def test_simplified_capture_and_historical_clamp_keep_their_original_identities():
   kernel, store, source, destination = clamp_example()
   proof = collect_broadcast_proofs(kernel)[broadcast_key(store, source, destination)]
@@ -53,6 +92,42 @@ def test_scalar_capture_is_not_visible_before_its_declaration():
   body = kernel.body.statements[0].body
   body.statements.reverse()
   assert not collect_broadcast_proofs(kernel)
+
+
+def test_matrix_projection_reuses_equal_extent_without_rebinding_the_read():
+  from vecops.language._compiler.analysis.projection import pointwise_matrix_projection
+  from vecops.language._compiler.analysis.scoped_geometry import ScopedGeometry
+  from vecops.language._compiler.operations import current
+
+  width = I.Expr(I.ScalarType(T.int64), "raw", data="width")
+  matrix_width, bias_width = local("matrix_width"), local("bias_width")
+  kernel = I.KernelIR(I.Block([
+    I.Assign("matrix_width", width),
+    I.Assign("bias_width", width),
+  ]), {"width": T.int64}, {})
+  before_bias_width = ScopedGeometry(kernel).at(kernel.body, 1)
+  with_both_widths = ScopedGeometry(kernel).at(kernel.body, 2)
+  bias = I.View("Bias", T.float32, (I.literal(1), bias_width),
+                (bias_width, I.literal(1)), I.literal(0))
+  read = I.Expr(I.TileType(T.float32, bias.shape), "load", data=bias)
+  product = I.Expr(I.TileType(T.float32, (I.literal(8), matrix_width)), "dot")
+  active = local("active")
+  row, column = local("row"), local("column")
+  reference = I.Expr(I.TileType(T.float32, (active,)), "region_argument")
+
+  projected = pointwise_matrix_projection(
+    read, product, reference, row, column, active, current(), same_extent=with_both_widths.same,
+  )
+  assert projected.args[0] is read
+  assert I.constant(projected.args[1]) == 0
+  assert projected.args[2] is column
+
+  guarded = pointwise_matrix_projection(
+    read, product, reference, row, column, active, current(), same_extent=before_bias_width.same,
+  )
+  expanded = guarded.args[0]
+  assert expanded.data == ("broadcast_to", None)
+  assert expanded.args[0] is read
 
 
 def test_shared_store_must_be_safe_at_every_lexical_occurrence():
@@ -178,6 +253,19 @@ def test_singleton_compatibility_never_becomes_coordinate_equality():
   assert not proof.equal and not analysis.geometry
 
 
+def test_writable_layout_proof_retains_invalid_and_unsafe_axes():
+  from vecops.language._compiler.analysis.facts import IntegerFacts, ValueFacts
+  from vecops.language._compiler.analysis.scoped_geometry import prove_writable_layout
+
+  width = local("width")
+  facts = ValueFacts({("local", "width"): IntegerFacts(0, 8)})
+  shape = (I.literal(3), width)
+  assert prove_writable_layout(shape, (I.literal(8), I.literal(-1)), facts, total=lambda _: True)
+  assert not prove_writable_layout(shape, (I.literal(7), I.literal(-1)), facts, total=lambda _: True)
+  assert not prove_writable_layout(shape, (I.literal(1 << 62), I.literal(1)), facts, total=lambda _: True)
+  assert not prove_writable_layout(shape, (I.literal(8), I.literal(1)), facts, total=lambda v: v is not width)
+
+
 def test_shared_subject_intersects_equality_separately_from_compatibility():
   from vecops.language._compiler.backends.cpu.broadcasts import collect_broadcast_analysis
 
@@ -274,6 +362,35 @@ def test_memory_proofs_share_one_lexical_walk(monkeypatch):
   assert calls == [kernel]
   assert result.broadcasts[broadcast_key(store, source, destination)].equal
   assert result.geometry[id(store)].subject is store
+
+
+def test_prepared_verifier_reuses_only_unchanged_memory_proofs(monkeypatch):
+  from vecops.language._compiler.backends.cpu import memory_proofs
+  from vecops.language._compiler.backends.cpu.backend import CPUBackend
+  from vecops.language._compiler.backends.cpu.verification import verify_prepared
+
+  @T.template
+  def kernel(A: T.Tensor((16,), dtype=T.float32), Y: T.Tensor((16,), dtype=T.float32, access="output")):
+    T.store(Y, T.load(A) + 1)
+
+  calls = []
+  walk = memory_proofs.walk_lexical_scopes
+
+  def observe(*args):
+    calls.append(args[0])
+    return walk(*args)
+
+  monkeypatch.setattr(memory_proofs, "walk_lexical_scopes", observe)
+  plan = CPUBackend().lower(kernel.ir, (), target="AVX512").backend_ir
+  verify_prepared(plan)
+  assert calls == [plan.vectors.kernel]
+  statements = plan.vectors.kernel.body.statements
+  statements.append(I.Assert(I.literal(True), "added after planning"))
+  try:
+    verify_prepared(plan)
+    assert calls == [plan.vectors.kernel] * 2
+  finally:
+    statements.pop()
 
 
 def test_geometry_verifier_rejects_forged_classes_and_subjects():

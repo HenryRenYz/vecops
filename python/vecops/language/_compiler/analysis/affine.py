@@ -72,22 +72,23 @@ def positive_extent(value, catalog, names=frozenset()):
   """
   from ..operations import Trait
 
-  constant = I.constant(value)
-  return (
-    type(constant) is int
-    and constant > 0
-    or catalog.has(value, Trait.POSITIVE_EXTENT)
-    or value.op in {"local", "frozen"}
-    and value.data in names
-    or value.op == "mul"
-    and all(positive_extent(v, catalog, names) for v in value.args)
-    or value.op == "max"
-    and any(positive_extent(v, catalog, names) for v in value.args)
-    or value.op == "min"
-    and all(positive_extent(v, catalog, names) for v in value.args)
-    or value.op == "where"
-    and all(positive_extent(v, catalog, names) for v in value.args[1:])
-  )
+  visited = {}
+
+  def prove(expr):
+    key = id(expr)
+    if key not in visited:
+      constant = I.constant(expr)
+      visited[key] = (
+        type(constant) is int and constant > 0
+        or catalog.has(expr, Trait.POSITIVE_EXTENT)
+        or expr.op in {"local", "frozen"} and expr.data in names
+        or expr.op in {"mul", "min"} and all(prove(v) for v in expr.args)
+        or expr.op == "max" and any(prove(v) for v in expr.args)
+        or expr.op == "where" and all(prove(v) for v in expr.args[1:])
+      )
+    return visited[key]
+
+  return prove(value)
 
 
 def nonnegative_extent(value, catalog):
@@ -218,9 +219,22 @@ def _affine_contains_nonleaf(value, variables, definitions, seen, memo):
 
 def interval(value, bounds, *, _ordered=True):
   """Inclusive bounds in loop-invariant metadata, or None if unproved."""
-  lo = interval_endpoint(value, bounds, upper=False, _ordered=_ordered)
-  hi = interval_endpoint(value, bounds, upper=True, _ordered=_ordered)
-  return None if lo is None or hi is None else (lo, hi)
+  from ..operations import current
+
+  catalog = current()
+  state = {"catalog": catalog, "interval": {}, "ordered": {}, "canonical": {}}
+  token = _metadata_query.set(state)
+  try:
+    lo = interval_endpoint(value, bounds, upper=False, _ordered=_ordered)
+    if lo is None:
+      return None
+    # Share exact ordering and normalization work. Each direction keeps the
+    # same search budget as a standalone endpoint query.
+    state["interval"].clear()
+    hi = interval_endpoint(value, bounds, upper=True, _ordered=_ordered)
+  finally:
+    _metadata_query.reset(token)
+  return None if hi is None else (lo, hi)
 
 
 @_query_cached("interval")
@@ -519,8 +533,9 @@ def _canonical_integer(value, memo):
 def branch_bounds(condition, bounds, *, taken=True):
   """Refine enclosing integer induction ranges on one branch edge.
 
-  Only unit-coefficient affine comparisons are used. A bound may refer to
-  outer indices, never its own or an inner index; this preserves the acyclic
+  Affine comparisons allow unit coefficients with symbolic remainders and
+  arbitrary nonzero coefficients with constant remainders. A bound may refer
+  to outer indices, never its own or an inner index; this preserves the acyclic
   substitution order used by interval(). Unknown/disjunctive facts remain
   unproved, and facts from one arm cannot escape to its sibling or successor.
   """
@@ -539,6 +554,17 @@ def branch_bounds(condition, bounds, *, taken=True):
     not isinstance(v.type, I.ScalarType) or not v.type.dtype.is_signed_integer for v in condition.args
   ):
     return bounds
+  # An upper bound on max() or a lower bound on min() implies the same
+  # comparison for both arms. This commonly exposes the nonempty portion
+  # of a clipped inner-loop extent.
+  for index, argument in enumerate(condition.args):
+    clamp = "max" if (operation in {"lt", "le"}) == (index == 0) else "min"
+    if operation != "eq" and argument.op == clamp:
+      for arm in argument.args:
+        operands = list(condition.args)
+        operands[index] = arm
+        bounds = branch_bounds(I.binary(operation, *operands), bounds)
+      return bounds
   # ABI metadata is invariant outside every induction domain. Place its
   # namespace before loop indices even when first encountered in an inner
   # branch, so no metadata endpoint can depend on an inner induction value.
@@ -555,20 +581,37 @@ def branch_bounds(condition, bounds, *, taken=True):
   difference = canonical_integer(I.binary("sub", *condition.args))
   for position, name in enumerate(names):
     linear = affine(difference, {name}, {})
-    if linear is None or linear[0].get(name) not in (-1, 1):
+    if linear is None or name not in linear[0]:
       continue
     coefficient, remainder = linear[0][name], linear[1]
     if affine_contains(remainder, set(names[position:]), {}):
       continue
-    endpoint = canonical_integer(I.binary("mul", I.literal(-coefficient), remainder))
+    selected = operation
+    if coefficient < 0:
+      selected = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq"}[selected]
+    if abs(coefficient) == 1:
+      endpoint = canonical_integer(I.binary("mul", I.literal(-coefficient), remainder))
+    else:
+      literal = I.constant(canonical_integer(remainder))
+      if type(literal) is not int:
+        continue
+      rhs = -literal if coefficient > 0 else literal
+      magnitude = abs(coefficient)
+      if selected == "eq" and rhs % magnitude:
+        continue
+      if selected in {"gt", "ge"}:
+        threshold = rhs // magnitude + 1 if selected == "gt" else -(-rhs // magnitude)
+        selected = "ge"
+      else:
+        threshold = (rhs - (selected == "lt")) // magnitude
+        if selected == "lt":
+          selected = "le"
+      endpoint = I.literal(threshold)
     endpoint_value = I.constant(endpoint)
     if type(endpoint_value) is int and not -(1 << 63) < endpoint_value < (1 << 63) - 1:
       # Do not synthesize an unrepresentable signed endpoint/strict offset.
       # Keeping the original range remains conservative on extreme inputs.
       continue
-    selected = operation
-    if coefficient < 0:
-      selected = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le", "eq": "eq"}[selected]
     lower, upper = result[name]
     if selected in {"gt", "ge", "eq"}:
       candidate = I.binary("add", endpoint, I.literal(int(selected == "gt")))
@@ -602,8 +645,10 @@ def simplify_loop_metadata(block, bounds=None, *, streaming_bytes=None, _constan
   equalities = tuple(_equalities)
   memo = {}
 
-  def nested(body, ranges, *, shadow=None, facts=()):
+  def nested(body, ranges, *, shadow=None, exact=None, facts=()):
     inherited = {name: value for name, value in constants.items() if name != shadow}
+    if exact is not None:
+      inherited[shadow] = exact
     known = tuple(pair for pair in equalities if shadow is None or not affine_contains(pair[0], {shadow}, {}))
     return simplify_loop_metadata(
       body, ranges, streaming_bytes=streaming_bytes, _constants=inherited, _equalities=(*known, *facts)
@@ -657,12 +702,17 @@ def simplify_loop_metadata(block, bounds=None, *, streaming_bytes=None, _constan
       first, limit = I.constant(start), I.constant(stop)
       if type(first) is int and type(limit) is int and type(increment) is int and increment > 0 and first < limit:
         endpoints = (start, I.literal(first + ((limit - first - 1) // increment) * increment))
+      exact = (
+        start if type(first) is int and type(limit) is int and type(increment) is int
+        and (0 < limit - first <= increment or increment <= limit - first < 0)
+        else None
+      )
       return replace(
         value,
         start=start,
         stop=stop,
         step=step,
-        body=nested(value.body, {**bounds, value.target: endpoints}, shadow=value.target),
+        body=nested(value.body, {**bounds, value.target: endpoints}, shadow=value.target, exact=exact),
       )
     if isinstance(value, I.If):
       condition = visit(value.condition)

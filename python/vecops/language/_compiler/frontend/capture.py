@@ -28,6 +28,7 @@ DSL_MODULES = {
   "vecops.language.sve",
   "vecops.language.amx",
   "vecops.language.library",
+  "vecops.language.random",
   "vecops.language.debug",
 }
 
@@ -70,11 +71,28 @@ class CapturedReducer:
   associative: bool
 
 
-def capture(function, local_scope=None, seen=None, *, inline=True):
-  seen = set() if seen is None else seen
-  if id(function) in seen:
+def capture(function, local_scope=None, *, inline=True):
+  """Snapshot one lexical helper graph, sharing repeated frozen dependencies."""
+  return _capture(function, local_scope, inline, set(), {})
+
+
+def _capture(function, local_scope, inline, active, bodies):
+  if function in active:
     raise DSLError("recursive DSL helper dependency")
-  seen = seen | {id(function)}
+  key = function, inline
+  if key in bodies:
+    return bodies[key]
+  active.add(function)
+  try:
+    body = _capture_body(function, local_scope, inline,
+                         lambda helper, inline=True: _capture(helper, None, inline, active, bodies))
+  finally:
+    active.remove(function)
+  bodies[key] = body
+  return body
+
+
+def _capture_body(function, local_scope, inline, capture_dependency):
   try:
     lines, first_line = inspect.getsourcelines(function)
   except (OSError, TypeError) as error:
@@ -109,7 +127,7 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
       continue
     value = namespace[name]
     if isinstance(value, Reducer):
-      body = capture(value.function, seen=seen)
+      body = capture_dependency(value.function)
       key = (body.identity, value.identity, value.associative)
       value = CapturedReducer(body, value.identity, value.associative)
     elif isinstance(value, DSLFunction):
@@ -117,7 +135,7 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
         value = SelfCall(value.__qualname__)
         key = ("self", value.name)
       else:
-        value = capture(value.function, seen=seen, inline=value.inline)
+        value = capture_dependency(value.function, inline=value.inline)
         key = value.identity
     elif isinstance(value, type) and value in (Vector, ExecutionLayout, DT.DType):
       key = value.__name__
@@ -184,7 +202,7 @@ def capture(function, local_scope=None, seen=None, *, inline=True):
         value = SelfCall(value.__qualname__)
         key = ("self", value.name)
       else:
-        value = capture(value.function, seen=seen, inline=value.inline)
+        value = capture_dependency(value.function, inline=value.inline)
         key = value.identity
     elif isinstance(value, Intrinsic):
       key = value.name

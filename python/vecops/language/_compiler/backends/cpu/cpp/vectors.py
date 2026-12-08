@@ -21,7 +21,7 @@ class VectorsEmitter:
     """Bind a lazy scalar choice without evaluating the inactive read/DAG."""
     name = self.unique("reused")
     previous_cache = self.chunk_cache
-    representation = "Mask" if typ.mask or typ.dtype == DT.bool_ else "Vec"
+    representation = "Mask" if typ.is_predicate else "Vec"
     self.line(f"vecops::vec::{representation}<{tag}> {name};")
     self.chunk_cache = dict(previous_cache)
     self.opening(f"if ({condition})")
@@ -138,6 +138,18 @@ class VectorsEmitter:
       return self.chunk_cache[lookup]
     if value.op == "aes_key_schedule":
       return self.vector_aes_key_schedule(value, tag, root_shape, coords, active, axis)
+    if (
+      dtype == DT.bool_ and value.op in {"load", "gather"}
+      and value.data.dtype == DT.bool_ and self.tag_dtypes[tag].is_floating
+    ):
+      # A bool byte belongs to the predicate domain. Widen it directly into
+      # integer lanes of the consumer's width, then rebind the mask.
+      integer_tag = self.rebound_tag(DT.DType(f"uint{self.tag_dtypes[tag].itemsize * 8}"), tag)
+      predicate = self.vector(value, integer_tag, root_shape, coords, active, axis)
+      result = self.unique("bool_memory_mask")
+      self.line(f"auto {result} = vecops::vec::convert({tag}{{}}, {integer_tag}{{}}, {predicate});")
+      self.chunk_cache[key] = result
+      return result
     if dtype == DT.bool_ and value.op in {"load", "gather"} and value.data.dtype != DT.bool_:
       native = value.data.dtype
       source_tag = self.rebound_tag(native, tag)
@@ -188,10 +200,11 @@ class VectorsEmitter:
           if len(operand.type.shape) > len(value.type.shape):
             raise TypeError("load mask/inactive value cannot exceed the loaded region's rank")
           for a, b in zip(reversed(operand.type.shape), reversed(value.type.shape)):
-            if not getattr(self, "matrix_validated", False) and I.constant(a) != 1 and not self.same_geometry(a, b):
+            if I.constant(a) != 1 and not self.same_geometry(a, b):
               self.line(f"vecops_dsl::check_broadcast({self.scalar(a)}, {self.scalar(b)});")
       broadcast = (
         view_axis < 0
+        or I.constant(view.strides[view_axis]) == 0
         or self.fixed_tag_lanes.get(tag) == 1
         and str(active) == "1"
         and self.environment.target.architecture != "x86"
@@ -367,6 +380,10 @@ class VectorsEmitter:
       x = self.vector(a, tag, root_shape, coords, active, axis)
       y = self.vector(b, tag, root_shape, coords, active, axis)
       expression = f"vecops::vec::blend({tag}{{}}, {y}, {mask}, {x})"
+    elif value.op in {"eq", "ne"} and all(arg.type.is_predicate for arg in value.args):
+      a, b = (self.vector(arg, tag, root_shape, coords, active, axis) for arg in value.args)
+      difference = f"vecops::vec::mask_xor({tag}{{}}, {a}, {b})"
+      expression = difference if value.op == "ne" else f"vecops::vec::mask_not({tag}{{}}, {difference})"
     elif value.op == "axis_reduce":
       from ....ir.iteration import AxisResult
 
@@ -396,15 +413,16 @@ class VectorsEmitter:
       ]
       roots = self.emit_operations(plan, [tag] * unroll, coords, [active] * unroll, axis=source_axis)
       for slot, accumulator in enumerate(banks):
-        self.line(f"{accumulator} = vecops::vec::{operation}({tag}{{}}, {accumulator}, {roots[0][slot]});")
+        self.line(f"{accumulator} = {self.reduction_step(tag, operation, accumulator, roots[0][slot])};")
       self.close()
       self.opening(f"for (; {reduction_index} < ({extent}); ++{reduction_index})")
       single = self.prepared.axis(value, 1)
       source_coords = vcoords[:reduction_axis] + (reduction_index,) + vcoords[reduction_axis:]
       roots = self.emit_operations(single, [tag], [source_coords], [active], axis=source_axis)
-      self.line(f"{banks[0]} = vecops::vec::{operation}({tag}{{}}, {banks[0]}, {roots[0][0]});")
+      self.line(f"{banks[0]} = {self.reduction_step(tag, operation, banks[0], roots[0][0])};")
       self.close()
       accumulator = banks[0]
+      operation = self.reduction_merge(operation)
       for other in banks[1:]:
         self.line(f"{accumulator} = vecops::vec::{operation}({tag}{{}}, {accumulator}, {other});")
       self.chunk_cache[key] = accumulator
@@ -568,7 +586,7 @@ class VectorsEmitter:
             continue
         name = self.unique("vector_value")
         if not full:
-          is_mask = operation.type.mask or operation.type.dtype == DT.bool_
+          is_mask = operation.type.is_predicate
           representation = "Mask" if is_mask else "Vec"
           self.line(f"vecops::vec::{representation}<{tag}> {name};")
           self.opening(f"if ({count} == 0)")
@@ -660,23 +678,24 @@ class VectorsEmitter:
     native_bytes = (self.environment.vector_state.sve_bytes if target.isa in {"sve", "sme"}
                     else (target.vector_bits or 0) // 8 if target.isa in {"avx", "avx2", "avx512"} else 0)
     extent = I.constant(region.shape[0]) if len(region.shape) == 1 else None
-    native_word = (
-      type(extent) is int and extent > 0 and extent * region.dtype.itemsize == native_bytes
-      and region.base_power == 0 and region.rebind_headroom == 0
-      and peel_store is None and self.hardware_scope is None
-    )
-    variants = ([(0, 0, (VectorGroup(0, 1, 0),))] if native_word else
+    words = 0
+    if (native_bytes and type(extent) is int and extent > 0 and region.rebind_headroom == 0
+        and peel_store is None and self.hardware_scope is None):
+      count, remainder = divmod(extent * region.dtype.itemsize, native_bytes)
+      if remainder == 0 and (count == 1 and region.base_power == 0 or region.initializations and 0 < count <= 4):
+        words = count
+    variants = ([(0, 0, tuple(VectorGroup(i, 1, 0) for i in range(words)))] if words else
                 [(power, region.base_power, region.groupings[power]) for power in sorted(region.groupings, reverse=True)])
     # The least permissive CPU backend allows four native words (pow=2).
     # A grouped byte dot with an FP64 producer needs additional input lanes,
     # so even a pow=0 result may require a fractional-word fallback.
     fallback_power = min(0, 2 - region.rebind_headroom)
-    if region.base_power > fallback_power:
+    if not words and region.base_power > fallback_power:
       from ....ir.vector import group_vectors
 
       variants.append((None, fallback_power, group_vectors(region.unroll, fallback_power, fallback_power)))
     for variant, (power, base_power, groups) in enumerate(variants):
-      conditional = power is not None and (power > 0 or region.base_power > fallback_power)
+      conditional = not words and power is not None and (power > 0 or region.base_power > fallback_power)
       if conditional:
         self.line(f"#{'if' if variant == 0 else 'elif'} VEC_MAX_POW >= {base_power + power + region.rebind_headroom}")
       elif variant:
@@ -698,7 +717,7 @@ class VectorsEmitter:
         self.environment.codegen_target.architecture == "x86"
         and region.full_chunks
         and peel_store is None
-        and not native_word
+        and not words
         and not (region.single_chunk and base_power == region.base_power and len(groups) == 1)
       ):
         # x86 has an invariant physical width. Compute the complete-vector
@@ -765,7 +784,7 @@ class VectorsEmitter:
           self.chunk_cache = previous_cache
           self.full_vector = old_full
 
-      if native_word:
+      if words:
         self.line(f"const vecops::nint_t {coordinate}=0; /* exact native-word extent */")
         body(True)
       elif region.single_chunk and base_power == region.base_power and len(groups) == 1:
@@ -850,6 +869,16 @@ class VectorsEmitter:
     result, = self.reductions((expression,), plan=self.vector_ir.plans.get(id(expression)))
     return result
 
+  @staticmethod
+  def reduction_merge(operation):
+    return "add" if operation == "sum_squares" else operation
+
+  @staticmethod
+  def reduction_step(tag, operation, accumulator, value):
+    if operation == "sum_squares":
+      return f"vecops::vec::fmadd({tag}{{}}, {value}, {value}, {accumulator})"
+    return f"vecops::vec::{operation}({tag}{{}}, {accumulator}, {value})"
+
   def axis_fold(self, value, tag, vcoords, active, axis, root_shape):
     fold = value.data.fold
     key = ("axis_fold", id(fold), tag, tuple(vcoords), active, axis)
@@ -875,16 +904,17 @@ class VectorsEmitter:
     roots = self.emit_operations(plan, [tag] * fold.unroll, coords, [active] * fold.unroll, axis=source_axis)
     for r, op in enumerate(fold.operations):
       for slot, accumulator in enumerate(banks[r]):
-        self.line(f"{accumulator}=vecops::vec::{op}({tag}{{}},{accumulator},{roots[r][slot]});")
+        self.line(f"{accumulator}={self.reduction_step(tag, op, accumulator, roots[r][slot])};")
     self.close()
     self.opening(f"for (;{index}<({extent});++{index})")
     coords = vcoords[: fold.axis] + (index,) + vcoords[fold.axis :]
     single = self.prepared.axis(value, 1)
     roots = self.emit_operations(single, [tag], [coords], [active], axis=source_axis)
     for r, op in enumerate(fold.operations):
-      self.line(f"{banks[r][0]}=vecops::vec::{op}({tag}{{}},{banks[r][0]},{roots[r][0]});")
+      self.line(f"{banks[r][0]}={self.reduction_step(tag, op, banks[r][0], roots[r][0])};")
     self.close()
     for op, accumulators in zip(fold.operations, banks):
+      op = self.reduction_merge(op)
       for other in accumulators[1:]:
         self.line(f"{accumulators[0]}=vecops::vec::{op}({tag}{{}},{accumulators[0]},{other});")
     results = tuple(a[0] for a in banks)
@@ -900,7 +930,6 @@ class VectorsEmitter:
     """
     sources = [expression.args[0] for expression in expressions]
     dtype = sources[0].type.dtype
-    operations = [self.environment.operations.get(expression).reduction for expression in expressions]
     results = tuple(self.unique("reduction_result") for _ in expressions)
     for result, expression in zip(results, expressions, strict=True):
       self.line(f"{CPP_TYPES[expression.type.dtype]} {result}{{}};")
@@ -964,16 +993,31 @@ class VectorsEmitter:
             self.line(
               f"auto {masked} = vecops::vec::blend({tag}{{}}, vecops::vec::fill({tag}{{}}, {self.identity(dtype, op)}), vecops::vec::mwhilelt({tag}{{}}, 0, {count}), {value});"
             )
-          self.line(f"{accumulators[slot]} = vecops::vec::{op}({tag}{{}}, {accumulators[slot]}, {masked});")
+          accumulator = accumulators[slot]
+          self.line(f"{accumulator} = {self.reduction_step(tag, op, accumulator, masked)};")
       self.write_effects(plan, tags, coordinates, active, roots)
 
     def finish(tags, banks):
       for effect in plan.finalizations:
-        accumulators, op = banks[effect.index], effect.operation
+        accumulators, op = banks[effect.index], self.reduction_merge(effect.operation)
+        if (op == "add" and len(tags) > 1 and all(self.tag_geometry[tag] == (True, 0) for tag in tags)
+            and len(plan.shape) == 1 and I.constant(plan.shape[0]) is not None):
+          merged = accumulators[0]
+          for part in accumulators[1:]:
+            name = self.unique("acc_merge")
+            self.line(f"auto {name} = vecops::vec::add({tags[0]}{{}}, {merged}, {part});")
+            merged = name
+          self.line(f"{results[effect.index]} = vecops::vec::reduce_add({tags[0]}{{}}, {merged});")
+          continue
         parts = [f"vecops::vec::reduce_{op}({tag}{{}}, {acc})" for tag, acc in zip(tags, accumulators)]
         combined = parts[0]
         for part in parts[1:]:
-          combined = f"({combined} + {part})" if op == "add" else f"std::{op}({combined}, {part})"
+          if op == "add":
+            combined = f"({combined} + {part})"
+          elif self.environment.codegen_target.architecture == "arm":
+            combined = f"vecops_dsl::{op}_value({combined}, {part})"
+          else:
+            combined = f"std::{op}({combined}, {part})"
         self.line(f"{results[effect.index]} = {combined};")
 
     def project_tail(tags, banks, tail_tags, fragments):
@@ -1013,8 +1057,8 @@ class VectorsEmitter:
 
   def identity(self, dtype, op):
     cpp = CPP_TYPES[dtype]
-    if op == "add":
+    if self.reduction_merge(op) == "add":
       return f"{cpp}{{}}"
     if dtype.is_floating:
-      return ("-" if op == "max" else "") + f"std::numeric_limits<{cpp}>::infinity()"
-    return f"std::numeric_limits<{cpp}>::{'lowest' if op == 'max' else 'max'}()"
+      return ("-" if op == "max" else "") + f"vecops_dsl::infinity<{cpp}>"
+    return f"vecops_dsl::{'lowest' if op == 'max' else 'highest'}<{cpp}>"

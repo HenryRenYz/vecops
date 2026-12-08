@@ -22,6 +22,8 @@ class GridEmitter:
     checks = {}
     for pair in sorted(pairs):
       roots = tuple(self.storage_views[name] for name in pair)
+      if self.disjoint_proven(*roots):
+        continue
       flag = self.unique("grid_disjoint")
       test = self.try_disjoint_roots(*roots)
       if active is not None:
@@ -55,9 +57,45 @@ class GridEmitter:
     self.line(f"const auto {workers}=vecops_dsl::grid_workers({count}, dsl_grid_capacity, {cap});")
     return count, workers, extents
 
+  def resident_grid_capacity(self, plan, parameters):
+    """Advertise a safe upper bound across metadata-preserving rebinds."""
+    metadata = self.parameter_metadata
+    self.parameter_metadata = {}
+    try:
+      self.opening(f"vecops::nint_t __vecops_dsl_resident_capacity__({', '.join(parameters)})")
+      budget = "dsl_workspace.parallelism()"
+      bounds = ["1"]
+      for statement in plan.grids:
+        if id(statement) in plan.guarded:
+          # Capacity is queried before replay. A branch may intentionally
+          # protect geometry that is invalid when that branch is inactive.
+          known = constant_program_count(statement)
+          workers = I.constant(statement.workers)
+          count = str(known) if known is not None else budget
+          limit = str(workers) if type(workers) is int and workers >= 0 else "0"
+        else:
+          shape = self.scratch_geometry.entry_shape(statement.extents)
+          cap = self.scratch_geometry.entry_shape((statement.workers,))
+          extents = ", ".join(self.scalar(extent) for extent in shape) if shape is not None else None
+          count = f"vecops_dsl::grid_count({{{extents}}})" if extents is not None else budget
+          limit = "0" if cap is None else self.scalar(cap[0])
+        bounds.append(f"vecops_dsl::grid_workers({count}, {budget}, {limit})")
+      self.line(f"return std::max<vecops::nint_t>({{{', '.join(bounds)}}});")
+      self.close()
+    finally:
+      self.parameter_metadata = metadata
+
+  def grid_cursor(self, statement):
+    cursor = self.unique("cursor")
+    self.line(f"std::atomic<vecops::nint_t> {cursor}{{0}};")
+    if self.source_grid and statement.schedule == "dynamic":
+      phase = self.prepared.resident_grid.cursors[id(statement)]
+      return f"dsl_invocation.cursor({cursor}, {phase})"
+    return cursor
+
   def bind_grid_program(self, statement):
     plan = self.prepared.grids[id(statement)]
-    if plan.program_batch != 1 or plan.alias_version_budget or self.grid_serial_only(statement):
+    if plan.program_batch != 1 or self.grid_version_checks(plan) or self.grid_serial_only(statement):
       return None
     # The program and its workspace sites do not depend on how the caller
     # got its coordinates. Give both dispatch paths the same body and slots.
@@ -74,6 +112,15 @@ class GridEmitter:
     self.close()
     self.lines[-1] += ";"
     return name
+
+  def grid_version_checks(self, plan):
+    if not plan.alias_version_budget:
+      return ()
+    checks = tuple(
+      check for pair, check in self.grid_root_aliases.items()
+      if any(a in plan.writes and b in plan.reads | plan.writes for a, b in (pair, pair[::-1]))
+    )
+    return checks if len(checks) <= plan.alias_version_budget else ()
 
   def emit_serial_grid(self, statement, count, extents, body=None):
     """Use the same serial repetition and scope as an ordinary T.serial."""
@@ -177,15 +224,12 @@ class GridEmitter:
       self.indent -= 1
       self.line("});")
 
-    checked = {
-      pair: check for pair, check in self.grid_root_aliases.items()
-      if any(a in plan.writes and b in plan.reads | plan.writes for a, b in (pair, pair[::-1]))
-    }
-    if 0 < len(checked) <= plan.alias_version_budget:
+    checked = self.grid_version_checks(plan)
+    if checked:
       previous = getattr(self, "disjoint_roots", {})
-      condition = " && ".join(flag for _, flag in checked.values())
+      condition = " && ".join(flag for _, flag in checked)
       self.opening(f"if ({condition}) /* disjoint task-local memory path */")
-      self.disjoint_roots = {**previous, **{pair: roots for pair, (roots, _) in checked.items()}}
+      self.disjoint_roots = {**previous, **{tuple(root.storage for root in roots): roots for roots, _ in checked}}
       try:
         programs()
       finally:
@@ -207,21 +251,26 @@ class GridEmitter:
     self.protect_region(statement.body, {})
     count, workers, extents = self.grid_metadata(statement) if metadata is None else metadata
     if self.grid_serial_only(statement):
+      if self.source_grid:
+        self.opening("if (dsl_invocation.leader())")
       self.emit_serial_grid(statement, count, extents)
+      if self.source_grid:
+        self.close()
       return
     old_aliases = self.grid_root_aliases
     if metadata is None and not old_aliases:
       self.grid_root_aliases = self.grid_alias_checks((statement,), f"{count}>0")
     if metadata is None:
       body = self.bind_grid_program(statement)
-    self.opening(f"if ({workers}==1)")
+    leader = " && dsl_invocation.leader()" if self.source_grid else ""
+    self.opening(f"if ({workers}==1{leader})")
     self.emit_serial_grid(statement, count, extents, body)
     self.close()
     self.opening(f"else if ({workers}>1)")
-    lane, cursor = self.unique("lane"), self.unique("cursor")
-    self.line(f"std::atomic<vecops::nint_t> {cursor}{{0}};")
+    lane, cursor = self.unique("lane"), self.grid_cursor(statement)
+    lanes = "dsl_invocation.lanes" if self.source_grid else "vecops::execution::grid_lanes"
     self.opening(
-      f"vecops::execution::grid_lanes(dsl_grid_pool,{workers},"
+      f"{lanes}(dsl_grid_pool,{workers},"
       f"[{self.value_capture(statement)}](vecops::execution::ParallelContext {lane}) VECOPS_INLINE_LAMBDA"
     )
     old = self.buffer_declarations
@@ -260,31 +309,36 @@ class GridEmitter:
     old_aliases = self.grid_root_aliases
     self.grid_root_aliases = self.grid_alias_checks(grids, f"{maximum}>0")
     bodies = {id(grid): self.bind_grid_program(grid) for grid in grids}
+    team_available = "vecops::execution::supports_grid_team(dsl_grid_pool)"
+    if self.source_grid:
+      team_available = f"(dsl_invocation.borrows_team() || {team_available})"
     self.opening(
-      f"if ({maximum}>1 && vecops::execution::supports_grid_team(dsl_grid_pool)) /* shared grid team */"
+      f"if ({maximum}>1 && {team_available}) /* shared grid team */"
     )
-    cursors = {}
-    for grid in grids:
-      cursor = self.unique("cursor")
-      self.line(f"std::atomic<vecops::nint_t> {cursor}{{0}};")
-      cursors[id(grid)] = cursor
+    cursors = {id(grid): self.grid_cursor(grid) for grid in grids}
+    submit = "dsl_invocation.region" if self.source_grid else "vecops::execution::grid_team"
     self.opening(
-      f"vecops::execution::grid_team(dsl_grid_pool,{maximum},[{self.value_capture(*grids)}]"
+      f"{submit}(dsl_grid_pool,{maximum},[{self.value_capture(*grids)}]"
       f"(vecops::execution::GridTeam {team}) VECOPS_INLINE_LAMBDA"
     )
     old = self.buffer_declarations
     self.buffer_declarations = {}
     insertion = len(self.lines)
     pending_read, pending_write = set(), set()
+    pending_assertion = False
     for phase in phases:
       if isinstance(phase, I.Assign):
         self.line(f"{team}.barrier();")
-        self.opening(f"if ({team}.worker_id()==0)")
+        # Resident lanes have separate stack frames. The plan admits only
+        # metadata assignments, so each lane can evaluate its local value.
+        local = "dsl_invocation.borrows_team() || " if self.source_grid else ""
+        self.opening(f"if ({local}{team}.worker_id()==0)")
         self.block(I.Block([replace(phase, declare=False)]))
         self.close()
         self.line(f"{team}.barrier(); /* publish single-worker scalar */")
         pending_read.clear()
         pending_write.clear()
+        pending_assertion = False
         continue
       plan = self.prepared.grids[id(phase)]
       hazards = []
@@ -295,14 +349,20 @@ class GridEmitter:
               hazards.append("true")
             else:
               pair = tuple(sorted((a, b)))
+              roots = tuple(self.storage_views[name] for name in pair)
+              # Scratch slots may be reused between lexical phases. Only an
+              # ABI storage proof can eliminate this cross-phase hazard here.
+              if a in self.ir.parameters and b in self.ir.parameters and self.disjoint_proven(*roots):
+                continue
               check = self.grid_root_aliases.get(pair)
               # Unknown spans conservatively synchronize the entire phase.
               if check is None:
-                hazards.append(f"!({self.try_disjoint_roots(self.storage_views[a], self.storage_views[b])})")
+                hazards.append(f"!({self.try_disjoint_roots(*roots)})")
               else:
                 hazards.append(f"!{check[1]}")
-      if "true" in hazards:
-        self.line(f"{team}.barrier(); /* RAW/WAR/WAW phase edge */")
+      if pending_assertion or "true" in hazards:
+        reason = "assertion completion" if pending_assertion else "RAW/WAR/WAW phase edge"
+        self.line(f"{team}.barrier(); /* {reason} */")
         # A definite barrier completes every earlier phase. Keeping their
         # effects pending would add redundant edges for later read-only reuse.
         pending_read.clear()
@@ -325,6 +385,7 @@ class GridEmitter:
         self.close()
       pending_read.update(plan.reads)
       pending_write.update(plan.writes)
+      pending_assertion = plan.asserts
     self.worker_buffers(insertion)
     self.buffer_declarations = old
     self.indent -= 1

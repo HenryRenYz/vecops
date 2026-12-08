@@ -147,6 +147,29 @@ def pack_fringe(
 
 
 @T.func
+def pack_grouped_view(dense, panels, word, group):
+  """Pack K-contiguous rows, masking a partial logical panel in place."""
+  spatial, reduction = dense.shape
+  with sme.region():
+    pack_width = sme.streaming_lanes(word)
+    chunk = sme.streaming_lanes(panels.dtype)
+    for panel in T.serial(panels.shape[0], unroll=1):
+      # Full chunks have constant group counts. Keeping the terminal chunk
+      # separate also preserves the destination group's exact upper bound
+      # in hardware preflight, without combining unrelated loop extrema.
+      for ki in T.serial(reduction // chunk, unroll=1):
+        pack_fringe(dense, panels[panel, :, :], origin=panel * 2 * pack_width,
+                    k_origin=ki * chunk, width=pack_width,
+                    active_k=chunk,
+                    spatial=spatial, output_origin=ki * chunk // group, bounded_rows=True)
+      if reduction % chunk:
+        pack_fringe(dense, panels[panel, :, :], origin=panel * 2 * pack_width,
+                    k_origin=reduction - reduction % chunk, width=pack_width,
+                    active_k=reduction % chunk, spatial=spatial,
+                    output_origin=(reduction - reduction % chunk) // group, bounded_rows=True)
+
+
+@T.func
 def _pack_remainder(source, destination, origin, first_chunk, width, chunk, ratio, group_unroll):
   # Complete chunks have constant masks/group counts. A clipped loop over
   # both full and partial chunks hides that fact even from native unrolling.

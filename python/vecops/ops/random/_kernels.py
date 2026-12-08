@@ -21,16 +21,15 @@ def _sampler(kind, dtype):
 
   @T.func
   def sample(block, k0, k1):
+    if kind == "uniform":
+      return T.random.uniform_pair(block, domain, k0, k1, dtype=dtype)
     a, b = T.threefry2(T.cast(block, "uint64"), domain, k0, k1)
-    if kind != "bits" and dtype != "float64":
-      # Float32 and narrower uniform grids only use the leading 24 bits.
+    if kind == "normal" and dtype != "float64":
       # Use a 32-bit midpoint grid for their normal transform.
       a = T.cast(a >> 32, "uint32", overflow="wrap")
       b = T.cast(b >> 32, "uint32", overflow="wrap")
     if kind == "normal":
       return T.box_muller(a, b, dtype=dtype)
-    elif kind == "uniform":
-      return T.uniform_closed_open(a, dtype=dtype), T.uniform_closed_open(b, dtype=dtype)
     elif dtype == "uint64":
       return a, b
     else:
@@ -118,12 +117,13 @@ def template(kind, dtype, layout):
         count = T.min(rows - start, _ROWS_PER_TILE)
         # Decode row origins into bounded worker-local storage, then sample
         # the whole tile. Short rows can share a native vector and its tail.
-        indices = T.alloc((count * width,), dtype="int64")
+        indices = T.alloc((T.min(rows, _ROWS_PER_TILE), width), dtype="int64")
         for row in T.serial(count, unroll=1):
           address = _row_origin(projection, start + row, origin)
-          T.store(indices[row * width:(row + 1) * width], address + T.arange(width) * step)
+          T.store(indices[row, :], address + T.arange(width) * step)
         destination = T.reshape(dst[start:start + count, :], (count * width,))
-        T.store(destination, sample_at(T.load(indices), T.bitcast(k0, "uint64"), T.bitcast(k1, "uint64")))
+        active_indices = T.reshape(indices[:count, :], (count * width,))
+        T.store(destination, sample_at(T.load(active_indices), T.bitcast(k0, "uint64"), T.bitcast(k1, "uint64")))
 
     return fill_tiled
 

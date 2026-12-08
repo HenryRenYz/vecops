@@ -8,7 +8,7 @@ compiler may cache reused expensive expressions instead of recomputing them.
 """
 
 from . import dsl as T
-from ._library.attention import scaled_dot_product_attention
+from ._library.attention import pack_attention_blocks, prepare_attention_key_mask, scaled_dot_product_attention
 from ._library.batched_matmul import batched_matmul
 from ._library.math import layernorm_axis, layernorm_row, masked_softmax, rmsnorm, sigmoid, silu, softmax_row
 from ._library.packing import pack_b_compensated
@@ -21,8 +21,10 @@ __all__ = [
   "dequantize_per_row_column",
   "layernorm",
   "masked_softmax",
+  "pack_attention_blocks",
   "pack_interleave",
   "pack_b_compensated",
+  "prepare_attention_key_mask",
   "quantize_per_row_u8",
   "rmsnorm",
   "scaled_dot_product_attention",
@@ -48,12 +50,14 @@ def _norm_parameter(parameter, shape, axis, dtype):
 
 
 @T.func
-def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5, variance="centered", unroll=2):
+def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5,
+              variance="centered", unroll=2, fused_moments=False):
   """Normalize one axis, then apply optional scale and bias in the compute dtype.
 
   Rank-one parameters align with the normalized axis. Higher-rank parameters
   use trailing-axis broadcasting, and scalar parameters apply to every lane.
   The result computes in float32 by default, preserving float64 input.
+  In moments mode fused_moments rounds the square and its accumulation once.
   """
   x = T.as_value(x)
   if compute_dtype is None:
@@ -66,9 +70,9 @@ def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5
   T.static_assert(rank >= 1 and -rank <= axis and axis < rank)
   axis = axis % rank
   if rank == 2 and axis == 1:
-    result = T.map_rows(layernorm_row, x, eps=eps, variance=variance, unroll=unroll)
+    result = T.map_rows(layernorm_row, x, eps=eps, variance=variance, unroll=unroll, fused_moments=fused_moments)
   else:
-    result = layernorm_axis(x, axis=axis, eps=eps, variance=variance, unroll=unroll)
+    result = layernorm_axis(x, axis=axis, eps=eps, variance=variance, unroll=unroll, fused_moments=fused_moments)
   if scale is not None:
     result = result * _norm_parameter(scale, x.shape, axis, x.dtype)
   if bias is not None:

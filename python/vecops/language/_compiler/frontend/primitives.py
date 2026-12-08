@@ -7,6 +7,7 @@ from dataclasses import replace
 from ... import _dtype as DT
 from ...dsl import Vector
 from .. import ir as I
+from ..analysis.view_footprints import reindex_bounded_view
 from ..ir.traversal import walk, walk_unique
 from ..operations import Trait
 from .conversion import apply_conversion, numeric_conversion
@@ -21,6 +22,10 @@ class PrimitivesFrontend:
     return value
 
   def primitive(self, operation, args, kwargs, node):
+    if operation == "_schedule_policy":
+      if len(args) != 1 or kwargs or type(args[0]) is not str:
+        self.error(node, "_schedule_policy expects one compile-time policy name")
+      return I.literal(self.schedule_policies.get(args[0], False))
     family = self.operations.get(operation).family
     if family == "sve_register":
       if self.hardware_regions:
@@ -113,7 +118,7 @@ class PrimitivesFrontend:
       if len(args) != 1:
         self.error(node, "mask queries expect one predicate")
       value = self.value(args[0], node)
-      if not isinstance(value.type, I.TileType) or not value.type.mask:
+      if not isinstance(value.type, I.TileType) or not value.type.is_predicate:
         self.error(node, "mask queries require a tile/vector predicate")
       dtype = DT.bool_ if operation in {"mask_all", "mask_any", "mask_none"} else DT.int64
       return I.Expr(
@@ -253,6 +258,8 @@ class PrimitivesFrontend:
       elif len(args) != 2:
         self.error(node, "reshape/broadcast_to expects a value and shape")
       value = args[0]
+      if operation == "broadcast_to" and isinstance(value, I.View):
+        return self.broadcast_view(value, self.shape(args[1], node), node)
       if operation == "broadcast_to" and isinstance(value, I.Expr) and isinstance(value.type, I.ScalarType):
         shape = self.shape(args[1], node)
         for extent in shape:
@@ -306,6 +313,26 @@ class PrimitivesFrontend:
       # fast path once it can prove the source read was not captured.
       return I.Expr(I.TileType(value.type.dtype, shape, value.type.mask), "value_transform", (value,), data)
     return NotImplemented
+
+  def broadcast_view(self, view, shape, node):
+    extra = len(shape) - len(view.shape)
+    if extra < 0:
+      self.error(node, "broadcast_to cannot reduce rank")
+    for extent in shape:
+      self.block.statements.append(I.Assert(I.binary("ge", extent, I.literal(0)), "negative broadcast extent"))
+    zero = I.literal(0)
+    strides = [zero] * extra
+    for source, target, stride in zip(view.shape, shape[extra:], view.strides):
+      singleton = I.binary("eq", source, I.literal(1))
+      same_extent = I.binary("eq", source, target)
+      self.block.statements.append(I.Assert(I.binary("or", singleton, same_extent), "broadcast_to shape mismatch"))
+      if I.same_expr(source, target) or I.constant(singleton) is False:
+        strides.append(stride)
+      elif I.constant(singleton) is True:
+        strides.append(zero)
+      else:
+        strides.append(self.select(singleton, zero, stride))
+    return replace(reindex_bounded_view(view, shape, tuple(strides)), writable=False)
 
   def lane_sequence(self, operation, args, kwargs, node):
     if not args or not isinstance(args[0], Vector):

@@ -19,6 +19,7 @@ from ..base import LoweredArtifact
 from .cpp.emitter import generate
 from .packing import resolve_packed_formats
 from .planning import prepare
+from .policies import source_schedule_policies
 
 
 def _compound_vector_owner(kernel, catalog):
@@ -76,7 +77,10 @@ class CPUBackend:
       annotation = annotations.get(name)
       if isinstance(annotation, TensorType) and annotation.access == "input":
         annotations[name] = replace(annotation, access="output")
-    frontend = lower(replace(template, annotations=annotations), catalog=environment.operations)
+    # Kernels use the compiler's attested target. A schedule choice is folded
+    # during helper expansion, before either recipes or workspace are planned.
+    frontend = lower(replace(template, annotations=annotations), catalog=environment.operations,
+                     schedule_policies=source_schedule_policies(environment.codegen_target))
     session = options.get("_debug_session")
     if session is not None:
       session.stage("frontend", frontend)

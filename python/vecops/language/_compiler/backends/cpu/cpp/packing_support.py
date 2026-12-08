@@ -29,8 +29,8 @@ VECOPS_ALWAYS_INLINE bool packed_storage_valid(const T* base, vecops::nint_t off
   const auto end = (static_cast<unsigned __int128>(offset) + capacity) * sizeof(T);
   const auto address = reinterpret_cast<std::uintptr_t>(base);
   return base != nullptr && address % alignof(T) == 0 &&
-         end <= static_cast<std::uintmax_t>(std::numeric_limits<std::ptrdiff_t>::max()) &&
-         end <= std::numeric_limits<std::uintptr_t>::max() - address;
+         end <= static_cast<std::uintmax_t>(highest<std::ptrdiff_t>) &&
+         end <= highest<std::uintptr_t> - address;
 }
 template<class T, int Format> VECOPS_ALWAYS_INLINE vecops::nint_t pack_panel() noexcept {
   if constexpr (Format == 1) {
@@ -60,7 +60,7 @@ template<class T, int Format> inline vecops::nint_t pack_size(vecops::nint_t s, 
   if (s < 0 || k < 0 || panel <= 0 || block <= 0) throw std::invalid_argument("invalid packed matrix extents/target");
   const __int128 count = ((static_cast<__int128>(s) + panel - 1) / panel) * panel
                       * ((static_cast<__int128>(k) + block - 1) / block) * block;
-  if (count > std::numeric_limits<vecops::nint_t>::max() / sizeof(T))
+  if (count > highest<vecops::nint_t> / sizeof(T))
     throw std::overflow_error("packed matrix extent overflow");
   return static_cast<vecops::nint_t>(count);
 }

@@ -3,14 +3,11 @@
 """Lexical proof for replacing captured reads with physical matrix operands."""
 
 from .. import ir as I
-from .effects import ARCH_MEMORY_READS, ARCH_MEMORY_WRITES, ARCH_REGISTER_ONLY
+from .effects import ARCH_MEMORY_READS, ARCH_MEMORY_WRITES, ARCH_REGISTER_ONLY, ValueEffects
 from ..ir.iteration import FoldLoop
-from ..ir.traversal import children, walk_unique
+from ..ir.traversal import children, nodes, walk_unique
 from ..operations import Trait
-
-
-def same_geometry(first, second):
-  return len(first) == len(second) and all(I.same_expr(a, b) for a, b in zip(first, second))
+from .view_footprints import covered_by_root, entry_tensor_root
 
 
 def physical_reads(ir, catalog):
@@ -41,35 +38,20 @@ def physical_reads(ir, catalog):
   # two projected windows cannot certify other views with the same names.
   disjoint_inputs = {}
 
-  def covered_by_root(view, root):
-    region = view.region
-    return (
-      region is not None and region.root_offset is not None
-      and view.storage == root.storage and view.dtype == root.dtype
-      and I.same_expr(region.root_offset, root.offset)
-      and same_geometry(region.root_shape, root.shape)
-      and same_geometry(region.root_strides, root.strides)
-    )
-
   def record_disjoint(condition):
     if condition.op == "and":
       for argument in condition.args:
         record_disjoint(argument)
     elif condition.op == "view_disjoint":
       a, b = condition.data
-      if all(
-        view.storage in ir.parameters and not view.owned and I.constant(view.offset) == 0
-        and covered_by_root(view, view)
-        and all(value.op in {"literal", "raw", "symbol"} for value in (*view.shape, *view.strides))
-        for view in (a, b)
-      ):
+      if all(entry_tensor_root(ir.parameters, view) for view in (a, b)):
         disjoint_inputs.setdefault((a.storage, b.storage), []).append((a, b))
         disjoint_inputs.setdefault((b.storage, a.storage), []).append((b, a))
 
   for statement in ir.body.statements:
     if type(statement) is I.Assert:
       record_disjoint(statement.condition)
-    elif type(statement) not in {I.Assign, I.BindTile, I.Allocate, I.WorkspaceAllocate}:
+    elif type(statement) not in {I.Assign, I.BindTile, I.Allocate}:
       break
 
   def disjoint_read(view, other):
@@ -81,22 +63,17 @@ def physical_reads(ir, catalog):
     )
 
   effects = {}
+  values = ValueEffects(catalog)
 
   def writes(statement):
     identity = id(statement)
     if identity in effects:
       return effects[identity]
-    if type(statement) in {I.BindTile, I.Assert, I.Assign, I.Control}:
+    if type(statement) in {I.BindTile, I.Assert, I.Assign, I.Control, I.DeclareState, I.UpdateState}:
+      # State names belong to the value domain. A backend can spill them
+      # without introducing any write to a program-visible view.
       result = ()
-      for name in ("value", "condition"):
-        value = getattr(statement, name, None)
-        if isinstance(value, I.Expr) and any(
-          catalog.get(expression).effects not in {"none", "read"}
-          for expression in walk_unique(value)
-        ):
-          result = None
-          break
-    elif type(statement) in {I.Allocate, I.WorkspaceAllocate}:
+    elif type(statement) in {I.Allocate}:
       result = (statement.view,)
     elif type(statement) is I.Barrier:
       result = ()
@@ -122,6 +99,12 @@ def physical_reads(ir, catalog):
       ]
       result = None if None in effects_in_children else tuple(view for group in effects_in_children for view in group)
     else:
+      result = None
+    if result is not None and any(
+      not values.read_only(value)
+      for value in nodes(statement, skip=(I.Block,), stop=(I.Expr,))
+      if isinstance(value, I.Expr)
+    ):
       result = None
     effects[identity] = result
     return result

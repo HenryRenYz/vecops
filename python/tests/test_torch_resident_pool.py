@@ -11,6 +11,69 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize('schedule', ['static', 'dynamic'])
+@pytest.mark.parametrize('preflight', [False, True])
+def test_dsl_grid_borrows_one_team_for_dependent_calls(monkeypatch, schedule, preflight):
+  import vecops.language as T
+  from vecops.graph import GraphCapture
+
+  monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
+  extent = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(
+    X: T.Tensor((extent,), dtype=T.float32),
+    Y: T.Tensor((extent,), dtype=T.float32, access='output'),
+    workers: T.int64,
+  ):
+    if preflight:
+      assert T.view_disjoint(X, Y), 'resident grid input aliases output'
+    for i in T.grid(extent, workers=workers, schedule=schedule, chunk=3):
+      value = T.load(X[i])
+      assert value >= 0, 'negative value in resident grid'
+      T.store(Y[i], value + 1)
+
+  run_kernel = T.compile(kernel, out_idx=[1]).explicit_torch_function()
+
+  with torch.inference_mode():
+    for size, workers in ((97, 1), (97, 2), (97, 0), (1, 0)):
+      def run(x, temporary, output):
+        run_kernel(x, temporary, workers)
+        run_kernel(temporary, output, workers)
+        return output
+
+      x = torch.arange(size, dtype=torch.float32)
+      graph = GraphCapture('dependent-dsl-grids')
+      graph.capture_torch(run, x, torch.empty_like(x), torch.empty_like(x))
+      executable = graph.compile_torch()
+      assert tuple(executable.allocator_policy['resident_island_sizes']) == (2,)
+      for shift in (1, 2):
+        actual = executable(x + shift, torch.empty_like(x), torch.empty_like(x))
+        torch.testing.assert_close(actual, x + shift + 2)
+      if workers == 2:
+        invalid = x.clone()
+        invalid[-1] = -1
+        dependent = torch.full_like(x, -73)
+        with pytest.raises(RuntimeError, match='negative value in resident grid'):
+          executable(invalid, torch.empty_like(x), dependent)
+        assert torch.all(dependent == -73)
+        torch.testing.assert_close(executable(x, torch.empty_like(x), torch.empty_like(x)), x + 2)
+        if preflight:
+          dependent.fill_(-73)
+          with pytest.raises(RuntimeError, match='resident grid input aliases output'):
+            run_kernel(x, x, workers)
+          with pytest.raises(RuntimeError, match='storage-alias guard failed'):
+            executable(x, x, dependent)
+          assert torch.all(dependent == -73)
+          torch.testing.assert_close(executable(x, torch.empty_like(x), torch.empty_like(x)), x + 2)
+      if size == 1:
+        actual, timings = executable.run_tensors(
+          (x, torch.empty_like(x), torch.empty_like(x)), profile_native_island=0,
+        )
+        torch.testing.assert_close(actual, x + 2)
+        assert {(row[0], row[2]) for row in timings} == {(0, 0), (1, 0)}
+
+
 @pytest.fixture(scope='module')
 def probe(tmp_path_factory):
   root = tmp_path_factory.mktemp('torch-team-probe')
@@ -132,7 +195,7 @@ assert '-Wl,--as-needed' in command
 assert a.value==_schema_bridge._thread_pool_pointer(torch).value
 library=ctypes.CDLL(os.environ['TEST_PROBE'])
 library.check.argtypes=[ctypes.c_void_p,ctypes.c_uint,ctypes.c_int,ctypes.POINTER(ctypes.c_uint)]
-for n,fail in [(1,-1),(4,-1),(3,2),(4,-1),(2,-1),(5,-1)]:
+for n,fail in [(1,-1),(1,0),(1,-1),(4,-1),(3,2),(4,-1),(2,-1),(5,-1)]:
  answer=ctypes.c_uint()
  result=library.check(a,n,fail,ctypes.byref(answer))
  if n>4:assert result!=0 and answer.value==0
@@ -164,6 +227,9 @@ with torch.inference_mode():
   torch.testing.assert_close(p(y),((y+1)*2).relu())
  output, rows = p.run_tensors((x,), profile_native_island=0)
  torch.testing.assert_close(output, ((x+1)*2).relu())
+ islands = p.native_island_operators()
+ assert list(map(len, islands)) == p.allocator_policy['resident_island_sizes']
+ assert all(islands[0][index] == name for index, name, *_ in rows)
  assert len({row[0] for row in rows}) == p.allocator_policy['resident_island_sizes'][0]
  assert len({row[0] for row in rows}) >= 3
  assert all(name and start > 0 and 0 <= barrier <= elapsed and calls >= 0

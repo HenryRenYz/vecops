@@ -4,11 +4,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..... import _dtype as DT
 from .....expr import Dynamic
 from .....types import TensorType
 from .... import ir as I
-from ....analysis.facts import abi_metadata_constants
+from ....analysis.facts import abi_metadata_aliases, abi_metadata_constants
 from ....ir.traversal import nodes
 from ....operations import use_catalog
 from ..capabilities import CPP_TYPES
@@ -58,6 +60,7 @@ class CPUEmitter(
     self.emitted_regions = []
     self.ir = vector_ir.kernel
     self.abi_metadata_constants = abi_metadata_constants(self.ir)
+    self.abi_metadata_aliases = abi_metadata_aliases(self.ir)
     self.lines = []
     self.indent = 0
     self.counter = 0
@@ -86,6 +89,8 @@ class CPUEmitter(
     self.materialized = {}
     self.reduction_materialized = {}
     self.hardware_scope = None
+    self.serial_amx_tiles = None
+    self.amx_configuration_ids = {}
     self.hardware_scalar_bindings = {}
     # Only singly defined, immutable geometry may be reconstructed across
     # an outlined architectural owner. Runtime metadata stays snapshotted.
@@ -215,8 +220,13 @@ class CPUEmitter(
 
         parameters.append(f"{CPP_TYPES[annotation]} {name}")
     parameters.insert(0, "vecops::execution::WorkspaceContext& dsl_workspace")
+    resident = self.prepared.resident_grid
+    self.source_grid = resident is not None
+    dispatch = "const vecops::execution::GridInvocation& dsl_invocation"
+    kernel_name = "__vecops_dsl_resident_lane__" if self.source_grid else "__kernel__"
+    body_parameters = (parameters[0], dispatch, *parameters[1:]) if self.source_grid else parameters
     declaration = len(self.lines)
-    self.opening(f"void __kernel__({', '.join(parameters)})")
+    self.opening(f"void {kernel_name}({', '.join(body_parameters)})")
     snapshot_parameters = self.vector_ir.manager.options.get("cpu_parameter_metadata_snapshot", True)
     if not isinstance(snapshot_parameters, bool):
       raise TypeError("cpu_parameter_metadata_snapshot must be bool")
@@ -256,9 +266,17 @@ class CPUEmitter(
       self.line(f"vecops_dsl::TraceScope dsl_kernel_trace(dsl_allocation_observer,{json.dumps(self.ir.name)});")
     if self.uses_executor:
       self.line("const auto* dsl_grid_pool = dsl_workspace.thread_pool();")
-      self.line("const auto dsl_grid_capacity=vecops::execution::grid_capacity(dsl_grid_pool,dsl_entry_worker_capacity);")
+      capacity = "dsl_invocation.capacity" if self.source_grid else "vecops::execution::grid_capacity"
+      self.line(f"const auto dsl_grid_capacity={capacity}(dsl_grid_pool,dsl_entry_worker_capacity);")
     insertion = len(self.lines)
-    self.block(self.ir.body)
+    if resident is None:
+      self.block(self.ir.body)
+    else:
+      proofs = self.disjoint_roots = {}
+      for check in resident.preflight:
+        self.disjoint_roots = self.alias_proofs(check.condition)
+      self.block(I.Block(list(resident.statements)))
+      self.disjoint_roots = proofs
     cached = [f"  bool {name}_ready = false; bool {name}_value = false;" for name in self.invariant_alias_predicates.values()]
     self.lines[insertion:insertion] = cached + list(self.buffer_declarations.values())
     self.close()
@@ -275,6 +293,21 @@ class CPUEmitter(
         )
       ]
     self.lines.extend(body)
+    if resident is not None:
+      self.resident_grid_capacity(resident, parameters)
+      if resident.preflight:
+        metadata, pointers = self.parameter_metadata, self.parameter_pointers
+        self.parameter_metadata, self.parameter_pointers = {}, {}
+        self.opening(f"void __vecops_dsl_resident_preflight__({', '.join(parameters[1:])})")
+        self.block(I.Block([replace(check.source, condition=check.condition) for check in resident.preflight]))
+        self.close()
+        self.parameter_metadata, self.parameter_pointers = metadata, pointers
+      self.opening(f"void __kernel__({', '.join(parameters)})")
+      if resident.preflight:
+        self.line(f"__vecops_dsl_resident_preflight__({', '.join(self.ir.parameters)});")
+      arguments = ", ".join(("dsl_workspace", "{}", *self.ir.parameters))
+      self.line(f"{kernel_name}({arguments});")
+      self.close()
     headers = (_SME_MATH_POLICY if self.uses_streaming_math_policy else "") + '#include "vecops/execution/Atomic.h"\n'
     if any(isinstance(n, I.Print) for n in nodes(self.ir.body)) and self.vector_ir.manager.options.get(
       "debug_prints", True
@@ -283,6 +316,16 @@ class CPUEmitter(
     headers = (
       '#define VECOPS_DSL_SCRATCH_PLAN 1\n#include "vecops/execution/WorkspaceContext.h"\n' + headers
     )
+    if not self.uses_executor:
+      headers = '#define VECOPS_DSL_LEADER_PLAN 1\n' + headers
+    elif self.source_grid:
+      headers = (
+        '#define VECOPS_DSL_RESIDENT_GRID_PLAN 1\n'
+        f'#define VECOPS_DSL_RESIDENT_GRID_CURSORS {len(resident.cursors)}\n'
+        f'#define VECOPS_DSL_RESIDENT_GRID_JOINED {int(len(resident.grids) > 1)}\n'
+      ) + headers
+      if resident.preflight:
+        headers = '#define VECOPS_DSL_RESIDENT_GRID_PREFLIGHT 1\n' + headers
     if getattr(self, "uses_stream_store_fence", False):
       headers += STREAM_STORE_SUPPORT
     notices = (

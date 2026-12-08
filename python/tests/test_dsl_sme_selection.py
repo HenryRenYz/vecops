@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import vecops.language as T
 from dsl_test_utils import matrix_test_target, make_compiler
-from vecops._arm_vector_state import VectorState
+from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
@@ -44,6 +44,102 @@ def test_sme_apply_source_is_one_owner_without_memory_staging(dtype):
   owner = artifact.source.split(".with_resources(", 1)[1]
   assert "vecops::vec::max(" in owner and "vecops::vec::store_convert(" in owner
   assert "throw " not in owner.split("#else", 1)[0]
+
+
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize("storage_type", [T.bfloat16, T.float16])
+def test_paired_narrow_matrix_writeback_eliminates_result_staging(storage_type, column_major):
+  width = 64
+  strides = (1, width) if column_major else (width, 1)
+
+  @T.template
+  def kernel(
+    A: T.Tensor((width, width), dtype=T.bfloat16),
+    B: T.Tensor((width, width), dtype=T.bfloat16),
+    C: T.Tensor((width, width), strides, storage_type, access="output"),
+  ):
+    T.store(C, T.dot(A, B, acc_dtype=T.float32, implementation="sme"))
+
+  artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("SME"),
+                                options={"_vector_state": VectorState(64, 64)})
+  ops = tuple(nodes(artifact.kernel.body, skip=(I.Expr, I.View)))
+  assert any(isinstance(op, I.ArchitectureCall) and op.operation == "sme.store" and op.operands for op in ops)
+  assert any(
+    isinstance(op, I.ArchitectureCall)
+    and op.operation == ("sme.read_ver" if column_major else "sme.read_hor")
+    for op in ops
+  )
+  assert not any(isinstance(op, I.Allocate) and op.view.dtype == T.float32 for op in ops)
+  assert "vecops::vec::concat(" in artifact.source
+
+
+def test_sme_paired_store_checks_the_second_word_before_entering():
+  count = T.dynamic(lower=0, upper=16)
+
+  @T.template
+  def kernel(A: T.Tensor((16,), dtype=T.float32), B: T.Tensor((count,), dtype=T.float32),
+             Y: T.Tensor((32,), dtype=T.bfloat16, access="output")):
+    with T.sme.region():
+      first = T.sme.load(A)
+      second = T.sme.load(B)
+      T.sme.store((first, second), Y)
+
+  source = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("SME"),
+                              options={"_vector_state": VectorState(64, 64)}).source
+  assert "SME store pair requires two full streaming words" in source.split(".with_resources(", 1)[0]
+
+
+@pytest.mark.skipif(platform.machine().lower() not in {"aarch64", "arm64"}, reason="requires native SME")
+@pytest.mark.parametrize("storage_type", [T.bfloat16, T.float16])
+def test_native_sme_paired_store_preserves_order_and_validates_destination(storage_type, tmp_path):
+  torch = pytest.importorskip("torch")
+  streaming_bytes = get_vector_state().sme_bytes
+  if streaming_bytes is None:
+    pytest.skip("SME streaming length is unavailable")
+  width = streaming_bytes // T.float32.itemsize
+  second_extent = T.dynamic(lower=0, upper=width)
+  output_extent = T.dynamic(lower=0, upper=2 * width)
+
+  @T.template
+  def kernel(A: T.Tensor((width,), dtype=T.float32), B: T.Tensor((second_extent,), dtype=T.float32),
+             Y: T.Tensor((output_extent,), dtype=storage_type, access="output")):
+    with T.sme.region():
+      first = T.sme.load(A)
+      second = T.sme.load(B)
+      T.sme.store((first, second), Y)
+
+  compiler = make_compiler(target="Native", jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  store = T.compile(kernel, compiler=compiler, out_idx=[2]).explicit_torch_function()
+  first = torch.arange(width, dtype=torch.float32) / 3
+  second = -first - .25
+  dtype = torch.bfloat16 if storage_type == T.bfloat16 else torch.float16
+  result = torch.full((2 * width,), 11, dtype=dtype)
+  with torch.inference_mode():
+    store(first, second, result)
+    expected = torch.cat((first, second)).to(dtype)
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    with pytest.raises(RuntimeError, match="two full streaming words"):
+      store(first, second[:-1], result)
+    with pytest.raises(RuntimeError, match="destination is shorter"):
+      store(first, second, result[:-1])
+    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("target,accumulate", [("SME", "sme.mopa"), ("AVX512", "amx.tdp")])
+@pytest.mark.parametrize("m,n,k,native", [(48, 8, 192, True), (8, 48, 192, True), (48, 8, 16, False)])
+def test_thin_raw_dot_native_selection_is_symmetric(target, accumulate, m, n, k, native):
+  @T.template
+  def kernel(
+    A: T.Tensor((m, k), dtype=T.bfloat16),
+    B: T.Tensor((k, n), dtype=T.bfloat16),
+    Y: T.Tensor((m, n), dtype=T.float32, access="output"),
+  ):
+    T.store(Y, T.dot(A, B))
+
+  artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target(target),
+                                options={"_vector_state": VectorState(64, 64)})
+  assert any(isinstance(s, I.ArchitectureCall) and s.operation == accumulate
+             for s in nodes(artifact.kernel.body)) == native
 
 
 @pytest.mark.parametrize("kind, fused", [("relu", True), ("rounding", True), ("arithmetic", True),
@@ -125,6 +221,38 @@ def test_full_sme_pairs_survive_fringe_on_the_other_axis(rows, cols):
   assert "paired SME tiles along the complete spatial axis" in artifact.kernel.diagnostics
   calls = (s for s in nodes(artifact.kernel.body) if isinstance(s, I.ArchitectureCall))
   assert any(s.operation == "sme.mopa" and s.tile == 1 for s in calls)
+
+
+@pytest.mark.parametrize("rows,cols", [(65, 64), (64, 65), (65, 65)])
+@pytest.mark.parametrize("side", ["A", "B"])
+def test_packed_sme_dot_pairs_the_interior_before_spatial_fringe(rows, cols, side):
+  reduction = 33
+  lhs_shape = (4096,) if side == "A" else (rows, reduction)
+  rhs_shape = (4096,) if side == "B" else (reduction, cols)
+  rhs_strides = (1,) if side == "B" else (1, reduction)
+
+  @T.template
+  def kernel(A: T.Tensor(lhs_shape, dtype=T.bfloat16),
+             B: T.Tensor(rhs_shape, rhs_strides, dtype=T.bfloat16),
+             C: T.Tensor((rows, cols), dtype=T.float32, access="output")):
+    if side == "A":
+      left = T.packed_view(A, (rows, reduction), side="A", format="sme")
+      T.store(C, T.dot(left, B, implementation="sme"))
+    else:
+      right = T.packed_view(B, (reduction, cols), side="B", format="sme")
+      T.store(C, T.dot(A, right, implementation="sme"))
+
+  artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("SME"),
+                                options={"_vector_state": VectorState(64, 64)})
+  compute_tiles = [
+    {call.tile for call in nodes(region.body)
+     if isinstance(call, I.ArchitectureCall) and call.operation == "sme.mopa"}
+    for region in nodes(artifact.kernel.body) if isinstance(region, I.HardwareRegion)
+  ]
+  assert [tiles for tiles in compute_tiles if tiles] == [{0, 1, 2, 3}]
+  raw = "B" if side == "A" else "A"
+  assert any(call.operation == "sme.load_hor" and call.view.storage == raw
+             for call in nodes(artifact.kernel.body) if isinstance(call, I.ArchitectureCall))
 
 
 @pytest.mark.skipif(platform.machine() != "aarch64", reason="requires native SME")

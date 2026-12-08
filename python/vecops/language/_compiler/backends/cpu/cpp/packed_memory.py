@@ -3,11 +3,12 @@
 """Physical packed-ABI decoding; no matrix algorithm or packing traversal."""
 
 import json
-from functools import wraps
 from contextlib import contextmanager
+from functools import wraps
 
+from ....ir.matmul import packed_contract
 from ..capabilities import CPP_TYPES
-from ..packing import packed_contract, packed_operands
+from ..packing import packed_operands
 
 FORMATS = {"dense": 0, "amx": 1, "sme": 2}
 

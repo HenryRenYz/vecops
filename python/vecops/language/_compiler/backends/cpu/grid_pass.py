@@ -9,7 +9,7 @@ from ... import ir as I
 from ...ir.pipeline import PipelineFor
 from ...ir.traversal import children
 from ...passes.manager import register_pass
-from .grid import plan_grid, plan_regions
+from .grid import plan_grid, plan_regions, plan_resident_grid
 from .workspace import ScratchGeometry
 
 
@@ -46,4 +46,5 @@ def plan_grids(prepared, context):
   regions = {
     key: phases for block in blocks for key, phases in plan_regions(block, plans, context.environment).items()
   }
-  return replace(prepared, grids=MappingProxyType(plans), grid_regions=MappingProxyType(regions))
+  return replace(prepared, grids=MappingProxyType(plans), grid_regions=MappingProxyType(regions),
+                 resident_grid=plan_resident_grid(kernel, plans, regions, context.environment.operations))

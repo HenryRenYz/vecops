@@ -82,7 +82,7 @@ def test_reduction_layout_uses_automatic_transpose(compiler):
   # Normalize the column-contiguous input into row-contiguous scratch. A
   # target may execute that copy with a register butterfly or a ZA plan.
   assert any(
-    isinstance(node, (I.Allocate, I.WorkspaceAllocate))
+    isinstance(node, I.Allocate)
     and tuple(I.constant(value) for value in node.view.shape) == (17, 19)
     and tuple(I.constant(value) for value in node.view.strides) == (19, 1)
     for node in nodes(compiled.kernel_ir.body)

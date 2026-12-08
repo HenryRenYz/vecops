@@ -231,6 +231,7 @@ class SMEVector(Node):
   dtype: DT.DType
   extent: Expr
   region: int
+  word_power: int = 0
 
 
 @dataclass(frozen=True)
@@ -320,6 +321,26 @@ def binary(op, left, right):
       # Preserve strong provenance without adding signed/width promotion here.
       result = literal(fold(left.data, right.data))
       return Expr(ScalarType(result.type.dtype), "literal", data=result.data)
+  comparison = operation_snapshot().has(op, Trait.COMPARISON)
+  if op in {"eq", "ne", "lt", "le", "gt", "ge"} and (left.type.is_predicate or right.type.is_predicate):
+    if op in {"eq", "ne"}:
+      for decision, other in ((left, right), (right, left)):
+        if decision.type.is_predicate and other.op == "literal" and other.data in (0, 1):
+          negate = (op == "eq") != bool(other.data)
+          return Expr(decision.type, "not", (decision,)) if negate else decision
+    # Comparisons of two predicates can use mask algebra. A mixed or ordered
+    # comparison instead observes the numeric representation of the predicate.
+    if op not in {"eq", "ne"} or left.type.is_predicate != right.type.is_predicate:
+      numeric_dtype = next((v.type.dtype for v in (left, right) if not v.type.is_predicate), DT.uint8)
+
+      def numeric(value):
+        if not value.type.is_predicate:
+          return value
+        typ = (shaped_type(numeric_dtype, value.type.shape, value.type)
+               if isinstance(value.type, TileType) else ScalarType(numeric_dtype))
+        return Expr(typ, "cast", (value,))
+
+      left, right = numeric(left), numeric(right)
   tiles = [v for v in (left, right) if isinstance(v.type, TileType)]
   promoted = floating_dtype((left, right), shaped=bool(tiles))
   if promoted is not None and operation_snapshot().get(op).family != "logical":
@@ -343,12 +364,11 @@ def binary(op, left, right):
       ),
       typ,
     )
-    comparison = operation_snapshot().has(op, Trait.COMPARISON)
     dtype = promoted or (DT.float64 if op == "div" else typ.dtype)
     typ = shaped_type(dtype, shape, typ, comparison)
   else:
     dtype = promoted or (DT.float64 if op == "div" else left.type.dtype)
-    typ = ScalarType(DT.bool_ if operation_snapshot().has(op, Trait.COMPARISON) else dtype)
+    typ = ScalarType(DT.bool_ if comparison else dtype)
   return Expr(typ, op, (left, right))
 
 

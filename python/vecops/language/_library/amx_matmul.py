@@ -174,15 +174,7 @@ def prepare_b(value, acc_dtype, raw=None):
   kp = (b.shape[0] + kr - 1) // kr * kr
   panels = T.alloc((np // 16, kp // kr, 16, 16 * group), dtype=b.dtype)
   if raw is not None:
-    if b.shape[1] % 16 == 0 and b.shape[0] % kr == 0:
-      if raw.strides[0] == 1:
-        _pack_b_full_k(b, panels, kr)
-      elif raw.strides[1] == 1:
-        _pack_b_full(b, panels, kp, kr, group)
-      else:
-        _pack_b_fringe(b, panels, kp, kr, raw)
-    else:
-      _pack_b_fringe(b, panels, kp, kr, raw)
+    pack_b_with_layout(b, panels, kp, kr, group, raw)
   else:
     # Preserve the existing no-layout-proof packing and its conversion
     # boundaries; rank-three transpose alone can scalarize this permutation.
@@ -455,18 +447,7 @@ def _input_b_proven_layout(
   # stack even when only one branch executed. Complete panels read producers
   # directly into one shared permutation DAG, including boundary conversion.
   panels = T.alloc((np // 16, kp // kr, 16, 16 * group), dtype=b.dtype)
-  if raw_b is not None:
-    if b.shape[1] % 16 == 0 and b.shape[0] % kr == 0:
-      if raw_b.strides[0] == 1:
-        _pack_b_full_k(b, panels, kr)
-      elif raw_b.strides[1] == 1:
-        _pack_b_full(b, panels, kp, kr, group)
-      else:
-        _pack_b_fringe(b, panels, kp, kr, raw_b)
-    else:
-      _pack_b_fringe(b, panels, kp, kr, raw_b)
-  else:
-    _pack_b_fringe(b, panels, kp, kr, raw_b)
+  pack_b_with_layout(b, panels, kp, kr, group, raw_b)
   _input_a(
     a,
     raw_a,
@@ -485,73 +466,102 @@ def _input_b_proven_layout(
 
 
 @T.func
-def _pack_b_full(b, panels, kp, kr, group):
+def pack_b_with_layout(value, panels, kp, kr, group, layout, *, direct_read=False):
+  """Select the B panel producer from logical extents and the read layout."""
+  if layout is not None:
+    if value.shape[1] % 16 == 0 and value.shape[0] % kr == 0:
+      if layout.strides[0] == 1:
+        _pack_b_full_k(value, panels, kr, direct_read)
+      elif layout.strides[1] == 1:
+        _pack_b_full(value, panels, kp, kr, group, direct_read)
+      else:
+        _pack_b_fringe(value, panels, kp, kr, layout, direct_read)
+    else:
+      _pack_b_fringe(value, panels, kp, kr, layout, direct_read)
+  else:
+    _pack_b_fringe(value, panels, kp, kr, None)
+
+
+@T.func
+def _pack_b_vector(source, dtype, count, width, direct_read):
+  if direct_read:
+    source = T.load(source, dtype=dtype)
+  return T.as_vector(T.reshape(source, (count,)), T.Vector(dtype, N=width))
+
+
+@T.func
+def _pack_b_full(b, panels, kp, kr, group, direct_read=False):
   # A complete spatial word from each member of one K dword group.
   for ni in T.serial(panels.shape[0], unroll=1):
     for kg in T.serial(kp // group, unroll=1):
       columns = ()
       for member in T.unroll(group):
-        word = T.reshape(b[kg * group + member, ni * 16 : ni * 16 + 16], (16,))
-        value = T.as_vector(word, T.Vector(b.dtype, N=16))
+        word = b[kg * group + member, ni * 16 : ni * 16 + 16]
+        value = _pack_b_vector(word, panels.dtype, 16, 16, direct_read)
         columns = columns + (value,)
       T.store(panels[ni, kg // 16, kg % 16, :], pack_interleave(columns)[0])
 
 
 @T.func
-def _pack_b_full_k(b, panels, kr):
+def _pack_b_full_k(b, panels, kr, direct_read=False):
   # Each producer is evaluated once in the combined 16-output register DAG.
   # A fixed one-word destination also bounds converting inputs to two FP32
   # words, avoiding the unused wide aggregates of a generic row tail.
   for ni in T.serial(panels.shape[0], unroll=1):
     for ki in T.serial(panels.shape[1], unroll=1):
+      # Give all sixteen vector loads the same bounded panel origin. The
+      # register transpose only needs their constant offsets inside it.
+      panel = b[ki * kr : ki * kr + kr, ni * 16 : ni * 16 + 16]
       rows = ()
       for row in T.unroll(16):
-        word = T.reshape(b[ki * kr : ki * kr + kr, ni * 16 + row], (kr,))
-        value = T.as_vector(word, T.Vector(b.dtype, N=kr))
+        value = _pack_b_vector(panel[:, row], panels.dtype, kr, kr, direct_read)
         rows = rows + (T.bitcast(value, T.uint32),)
       transposed = transpose_dwords_512(rows)
       for column in T.unroll(16):
-        T.store(panels[ni, ki, column, :], T.bitcast(transposed[column], b.dtype))
+        T.store(panels[ni, ki, column, :], T.bitcast(transposed[column], panels.dtype))
 
 
 @T.func
-def _stage_b_k_rows(b, dense, ni, ki, kr, columns, reduction):
+def _stage_b_k_rows(b, dense, ni, ki, kr, columns, reduction, direct_read):
   # Explicit one-word vectors avoid constructing a two-word BF16/four-word
   # FP32 tail for a row that is at most one physical AMX K word. All source
   # coordinates remain inside the logical domain; the fringe fill supplies
   # every absent storage element before the bit-level transpose.
   for row in T.serial(columns, unroll=1):
-    word = T.reshape(b[ki * kr : ki * kr + kr, ni * 16 + row], (reduction,))
-    value = T.as_vector(word, T.Vector(b.dtype, N=kr))
+    word = b[ki * kr : ki * kr + kr, ni * 16 + row]
+    value = _pack_b_vector(word, dense.dtype, reduction, kr, direct_read)
     T.store(dense[row, :reduction], value)
 
 
 @T.func
-def _pack_b_fringe(b, panels, kp, kr, raw_b):
+def _pack_b_fringe(b, panels, kp, kr, raw_b, direct_read=False):
   # A bounded tile cache retains producer rounding and avoids a full NxK
   # dense transpose. Preserve the register transpose for spatial-contiguous
   # inputs instead of turning their rows into K-strided gathers.
   if kp > 0:
-    dense = T.alloc((16, kr), dtype=b.dtype)
+    dense = T.alloc((16, kr), dtype=panels.dtype)
     for ni in T.serial(panels.shape[0], unroll=1):
       for ki in T.serial(panels.shape[1], unroll=1):
         columns = T.min(16, b.shape[1] - ni * 16)
         reduction = T.min(kr, b.shape[0] - ki * kr)
         if columns != 16 or reduction != kr:
-          T.store(dense, T.zeros(dense.shape, dtype=b.dtype))
+          T.store(dense, T.zeros(dense.shape, dtype=panels.dtype))
         if raw_b is None:
           T.store(dense[:columns, :reduction], T.transpose(b[ki * kr : ki * kr + kr, ni * 16 : ni * 16 + 16]))
         elif raw_b.strides[0] == 1:
-          _stage_b_k_rows(b, dense, ni, ki, kr, columns, reduction)
+          _stage_b_k_rows(b, dense, ni, ki, kr, columns, reduction, direct_read)
+        elif direct_read:
+          source = b[ki * kr : ki * kr + kr, ni * 16 : ni * 16 + 16]
+          T.store(dense[:columns, :reduction], T.transpose(T.load(source, dtype=panels.dtype)))
         else:
           T.store(dense[:columns, :reduction], T.transpose(b[ki * kr : ki * kr + kr, ni * 16 : ni * 16 + 16]))
         rows = ()
         for row in T.unroll(16):
-          value = T.as_vector(T.load(dense[row, :]), T.Vector(b.dtype, N=kr))
+          value = T.as_vector(T.load(dense[row, :]), T.Vector(panels.dtype, N=kr))
           rows = rows + (T.bitcast(value, T.uint32),)
         transposed = transpose_dwords_512(rows)
         for column in T.unroll(16):
-          T.store(panels[ni, ki, column, :], T.bitcast(transposed[column], b.dtype))
+          T.store(panels[ni, ki, column, :], T.bitcast(transposed[column], panels.dtype))
 
 
 @T.func

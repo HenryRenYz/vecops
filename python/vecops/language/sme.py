@@ -35,6 +35,8 @@ mask(count, dtype="uint32") creates a checked region-local prefix predicate.
 read_hor/ver accept that predicate instead of a count, allowing a helper to
 reuse it across an instruction loop. Lane widths must match; predicates, like
 streaming vectors, cannot cross an owner boundary.
+store((first, second), view) converts two full, matching streaming words
+into one contiguous destination in their given order.
 apply(pure_helper, vector, ...) evaluates a memory-free selection/conversion
 expression on region-local vectors with identical prefixes. It accepts casts,
 min/max, comparisons, bitwise logic and where, fitting one compute word.

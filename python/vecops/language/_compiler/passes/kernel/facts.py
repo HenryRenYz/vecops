@@ -78,7 +78,7 @@ def propagate_value_facts(ir, context):
            I.ReductionGroup, I.ElementwiseGroup, I.BindTile, I.Store, I.IndexedStore,
            I.Allocate, I.Print, I.DeclareState, I.UpdateState, I.Prefetch, I.Barrier,
            I.Grid, I.Team, I.HardwareRegion, I.ExitRegion, I.UnrolledFor, I.PipelineFor,
-           I.Pack, I.WorkspaceAllocate, I.ArchitectureCall)
+           I.Pack, I.ArchitectureCall)
   owned_nodes = frozenset((*known, I.Expr, I.Block, I.ScalarType, I.TileType, I.VectorType,
                           I.VectorTag, I.View, I.ViewRegion, I.PackedView, I.DotOptions,
                           I.TileState, I.FormattedText, I.RowMap, I.AMXTile, I.SMEVector,

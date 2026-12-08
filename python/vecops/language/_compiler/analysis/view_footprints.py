@@ -27,6 +27,46 @@ def layouts_can_match(first, second):
   return True
 
 
+def root_layout_matches(view, root, same=I.same_expr):
+  """Match a view's physical root against the view checked at the boundary."""
+  region = view.region
+  return (
+    region is not None and region.root_offset is not None
+    and view.storage == root.storage and view.dtype.itemsize == root.dtype.itemsize
+    and len(region.root_shape) == len(root.shape)
+    and same(region.root_offset, root.offset)
+    and all(same(a, b) for a, b in zip(
+      (*region.root_shape, *region.root_strides), (*root.shape, *root.strides), strict=True,
+    ))
+  )
+
+
+def covered_by_root(view, root, same=I.same_expr):
+  """Follow only checked root mappings and recorded bounded reindexings."""
+  while view.storage == root.storage and view.dtype.itemsize == root.dtype.itemsize:
+    if root_layout_matches(view, root, same) or (
+      len(view.shape) == len(root.shape) and same(view.offset, root.offset)
+      and all(same(a, b) for a, b in zip(
+        (*view.shape, *view.strides), (*root.shape, *root.strides), strict=True,
+      ))
+    ):
+      return True
+    source = None if view.region is None else view.region.span_source
+    if source is None or source.dtype != view.dtype:
+      break
+    view = source
+  return False
+
+
+def entry_tensor_root(parameters, view):
+  """Whether a checked view is a whole, invocation-stable ABI tensor."""
+  return (
+    view.storage in parameters and not view.owned and I.constant(view.offset) == 0
+    and root_layout_matches(view, view)
+    and all(value.op in {"literal", "raw", "symbol"} for value in (*view.shape, *view.strides))
+  )
+
+
 def select_view_axis(view, axis, index):
   """Fix one logical axis at an index proven in bounds by the caller."""
   region = view.region

@@ -15,6 +15,8 @@ using namespace vecops::tensor;
 struct CountingPool {
   const VecopsThreadPoolV1* underlying = vecops_native_thread_pool_v1(4);
   unsigned submissions = 0;
+  unsigned last_tasks = 0;
+  unsigned last_workers = 0;
   static uint32_t capacity(void*) {
     return 4;
   }
@@ -22,12 +24,15 @@ struct CountingPool {
     return 0;
   }
   static int32_t tasks(void* opaque, uint32_t count, void* context, VecopsParallelTaskFn body, VecopsError* error) {
-    const auto* pool = static_cast<CountingPool*>(opaque)->underlying;
+    auto& self = *static_cast<CountingPool*>(opaque);
+    self.last_tasks = count;
+    const auto* pool = self.underlying;
     return pool->parallel_for(pool->context, count, context, body, error);
   }
   static int32_t run(void* opaque, uint32_t workers, void* context, VecopsTeamBodyFn body, VecopsError* error) {
     auto& self = *static_cast<CountingPool*>(opaque);
     ++self.submissions;
+    self.last_workers = workers;
     return self.underlying->team_executor->run(self.underlying->context, workers, context, body, error);
   }
   VecopsTeamExecutorV1 executor{sizeof(executor), 1, run};
@@ -251,6 +256,46 @@ TEST(KernelPlanTest, IndirectGridRecomputesDataWorkWithoutRebuildingTopology) {
   EXPECT_THROW(instance.replay(), std::runtime_error);
   instance.set(live, 1);
   EXPECT_NO_THROW(instance.replay());
+}
+
+TEST(KernelPlanTest, StandaloneIndirectGridDispatchesOnlyNonemptyShards) {
+  CountingPool pool;
+  std::array<int, 9> output{};
+  nint_t live = 0;
+  KernelBuilder builder(4);
+  auto out = builder.input(make_tensor(output.data(), make_shape(meta::cint<9>)));
+  auto count = builder.input(make_tensor(&live, make_shape(meta::cint<1>)));
+  builder.indirect_grid<4>("active", 9, count, kernel_bind(out),
+                           [](auto, const auto& item, auto out) { out(item.begin()) += 1; });
+  auto plan = builder.finish();
+  EXPECT_EQ(plan.workers(), 4);
+  KernelInstance instance(plan, &pool.abi);
+  instance.set(out, output.data());
+  instance.set(count, &live);
+  instance.replay();
+  EXPECT_EQ(pool.last_tasks, 0u);
+  EXPECT_EQ(pool.submissions, 0u);
+  for (nint_t value : {1, 3, 9}) {
+    live = value;
+    pool.last_tasks = 0;
+    instance.replay();
+    if (value < plan.workers()) {
+      EXPECT_EQ(pool.last_tasks, value);
+      EXPECT_EQ(pool.submissions, 0u);
+    } else {
+      EXPECT_EQ(pool.last_tasks, 0u);
+      EXPECT_EQ(pool.last_workers, plan.workers());
+      EXPECT_EQ(pool.submissions, 1u);
+    }
+  }
+  for (int i = 0; i < 9; ++i)
+    EXPECT_EQ(output[i], 1 + (i < 1) + (i < 3));
+  for (nint_t invalid : {-1, 10}) {
+    live = invalid;
+    EXPECT_THROW(instance.replay(), std::out_of_range);
+  }
+  EXPECT_EQ(pool.submissions, 1u);
+  EXPECT_EQ(pool.last_tasks, 0u);
 }
 
 TEST(KernelPlanTest, LogicalOnlyProviderUsesSynchronousGridsWithoutResidentBarriers) {

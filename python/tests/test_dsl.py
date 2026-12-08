@@ -15,6 +15,26 @@ def compiler(tmp_path_factory):
                        cache_dir=path / "cache", build_dir=path / "build")
 
 
+def test_predicate_numeric_comparison_with_vector_tail(compiler):
+  @T.template
+  def kernel(
+    A: T.Tensor((37,), dtype=T.bool_),
+    B: T.Tensor((37,), dtype=T.float32),
+    Y: T.Tensor((37,), dtype=T.float32, access="output"),
+  ):
+    predicate = T.load(A)
+    numbers = T.load(B)
+    T.store(Y, T.where((predicate != 0) & (1 == predicate), 2., 0.) +
+               T.where((predicate < numbers) | (predicate == numbers), 1., 0.))
+
+  fn = T.compile(kernel, compiler=compiler)
+  mask = (np.arange(37) % 3 == 0)
+  numbers = (np.arange(37) % 7 - 3).astype(np.float32) / 2
+  actual = np.empty_like(numbers)
+  fn(mask, numbers, actual)
+  np.testing.assert_array_equal(actual, 2 * mask + (mask <= numbers))
+
+
 def normalization(compiler, which, dtype="float32", output_dtype="float32"):
   M = T.dynamic(lower=0)
   N = T.dynamic(lower=0)
@@ -362,6 +382,9 @@ def test_dsl_batch_capture_isolation(compiler):
     vecops.compile_batch(collection.requests, parallelism=2, execution_parallelism=1)
     assert sum(event["kind"] == "dsl-lowering-kernel" for event in session.events) == 2
   assert built.prepared == 2
+  assert not first.debug._session.stages
+  assert isinstance(first.get_ir("frontend"), str)
+  assert isinstance(first.get_ir("kernel"), str)
   np.testing.assert_array_equal(first(np.ones(17, dtype=np.float32)), 2)
   np.testing.assert_array_equal(second(np.ones(37, dtype=np.float32)), 3)
   assert first.template.ir.body.identity != second.template.ir.body.identity
@@ -523,6 +546,26 @@ def test_runtime_assertions_and_reshape_are_checked_in_release(compiler):
     kernel(np.ones(30, dtype=np.float32)[::2])
 
 
+def test_reshape_preserves_unchanged_pitched_rows(compiler):
+  outer, inner = T.dynamic(), T.dynamic()
+
+  @T.template
+  def kernel(A: T.Tensor((3, 12), (outer, inner), T.float32),
+             Out: T.Tensor((3, 12), (outer, 1), T.float32, access="output")):
+    source = T.reshape(A, (3, 3, 4))
+    destination = T.reshape(Out, (3, 3, 4))
+    T.store(destination, T.load(source) + 1)
+
+  call = T.compile(kernel, compiler=compiler)
+  data = np.arange(96, dtype=np.float32).reshape(3, 32)
+  output = np.full_like(data, -1)
+  call(data[:, 2:14], output[:, 4:16])
+  np.testing.assert_array_equal(output[:, 4:16], data[:, 2:14] + 1)
+  assert (output[:, :4] == -1).all() and (output[:, 16:] == -1).all()
+  with pytest.raises((ValueError, RuntimeError), match="reshape requires a dense view"):
+    call(data[:, :24:2], output[:, 4:16])
+
+
 @pytest.mark.parametrize(
   "target",
   ["Scalar", pytest.param("AVX2", marks=pytest.mark.skipif(not x86_target_available_for_test(), reason="AVX2 target requires x86"))],
@@ -579,19 +622,23 @@ def test_independent_reductions_fuse_one_memory_pass(compiler):
   assert len([r for r in kernel.vector_ir.regions if len(r.roots) == 2]) == 1
 
 
-def test_layernorm_moments_is_visible_and_fused(compiler):
+@pytest.mark.parametrize("fused", [False, True])
+def test_layernorm_moments_is_visible_and_fused(compiler, fused):
   @T.jit(out_idx=[-1], compiler=compiler)
   def factory():
     @T.template
     def kernel(A: T.Tensor((257,), dtype=T.float32), C: T.Tensor((257,), dtype=T.float32)):
       x = T.load(A)
-      T.store(C, T.layernorm(x, variance="moments"))
+      T.store(C, T.layernorm(x, variance="moments", fused_moments=fused))
     return kernel
   kernel = factory()
   a = np.linspace(-3, 3, 257, dtype=np.float32)
   np.testing.assert_allclose(kernel(a), (a - a.mean()) / np.sqrt(a.var() + 1e-5), atol=1e-6, rtol=1e-5)
   assert "std::tuple{" not in kernel.generated_source
   assert "vecops::ops::" not in kernel.generated_source
+  if fused:
+    assert "vecops::vec::fmadd" in kernel.generated_source
+    assert any(len(region.roots) == 2 for region in kernel.vector_ir.regions)
 
 
 def test_blocked_regions_freeze_coordinates_and_validate_dynamic_shapes(compiler):
@@ -629,3 +676,58 @@ def test_dynamic_broadcast_dimensions_are_checked(compiler):
   np.testing.assert_array_equal(kernel(a, a), a * 2)
   with pytest.raises((ValueError, RuntimeError), match="broadcast"):
     kernel(np.ones(3, dtype=np.float32), np.ones(5, dtype=np.float32))
+
+
+def test_broadcast_view_reads_storage_and_checks_shape(compiler):
+  M = T.dynamic(lower=0)
+  N = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(A: T.Tensor((M,), dtype=T.float32, access="inout"),
+             C: T.Tensor((2, N), dtype=T.float32, access="output")):
+    source = T.broadcast_to(A, C.shape)
+    if A.shape[0] > 0:
+      T.store(A[0], 9.0)
+    T.store(C, T.load(source))
+
+  call = T.compile(kernel, compiler=compiler)
+  for m, n in ((1, 37), (37, 37), (1, 0), (0, 0)):
+    data = np.arange(m, dtype=np.float32)
+    result = np.empty((2, n), dtype=np.float32)
+    call(data, result)
+    np.testing.assert_array_equal(result, np.broadcast_to(data, result.shape))
+    if m:
+      assert data[0] == 9
+  with pytest.raises((ValueError, RuntimeError), match="broadcast"):
+    call(np.zeros(3, dtype=np.float32), np.empty((2, 5), dtype=np.float32))
+
+
+def test_broadcast_view_rejects_store(compiler):
+  @T.template
+  def kernel(A: T.Tensor((1,), dtype=T.float32, access="inout")):
+    T.store(T.broadcast_to(A, (4,)), 1.0)
+
+  with pytest.raises((TypeError, ValueError), match="read.only|writable"):
+    T.compile(kernel, compiler=compiler)
+
+
+def test_bool_memory_masks_use_consumer_lanes(compiler):
+  @T.template
+  def kernel(A: T.Tensor((37,), dtype=T.float32),
+             Mask: T.Tensor((74,), dtype=T.bool_),
+             B: T.Tensor((2, 37), dtype=T.float32, access="output")):
+    values = T.load(A)
+    T.store(B[0, :], T.where(T.load(Mask[:37]), values, -values))
+    positions = T.arange(37)
+    active = T.gather(Mask, positions * 2, mask=positions != 36, other=True)
+    T.store(B[1, :], T.where(active, values, -values))
+
+  call = T.compile(kernel, compiler=compiler)
+  values = np.arange(37, dtype=np.float32) + 1
+  mask = np.arange(74) % 3 != 0
+  output = np.empty((2, 37), dtype=np.float32)
+  call(values, mask, output)
+  selected = mask[::2].copy()
+  selected[-1] = True
+  np.testing.assert_array_equal(output[0], np.where(mask[:37], values, -values))
+  np.testing.assert_array_equal(output[1], np.where(selected, values, -values))

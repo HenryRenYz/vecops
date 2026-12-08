@@ -46,4 +46,3 @@ from .pipeline import PipelineFor, Prefetch
 from .printing import FormattedText, Print
 from .state import DeclareState, Exit, ExitRegion, TileState, UpdateState
 from .types import Node, ScalarType, TileType, VectorTag, VectorType
-from .workspace import WorkspaceAllocate

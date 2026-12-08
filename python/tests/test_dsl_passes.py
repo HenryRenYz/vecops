@@ -228,6 +228,29 @@ def test_reduction_elementwise_fusion_inplace_and_overlap(compiler):
   np.testing.assert_allclose(total, [expected.sum()])
 
 
+@pytest.mark.parametrize("case", ("independent", "mutable_extent", "dependent_offset"))
+def test_reduction_side_store_uses_scoped_extent_equality(case):
+  from types import SimpleNamespace
+
+  from vecops.language._compiler.operations import snapshot
+  from vecops.language._compiler.passes.kernel.fusion import fuse_reduction_elementwise
+
+  extent = I.Expr(I.ScalarType(T.int64), "local", data="extent")
+  width = I.literal(16)
+  value = I.Expr(I.TileType(T.int64, (extent,)), "literal", data=1)
+  reduction = I.Expr(I.ScalarType(T.int64), "reduce_add", (value,), 2)
+  offset = I.Expr(I.ScalarType(T.int64), "local", data="total") if case == "dependent_offset" else I.literal(0)
+  target = I.View("B", T.int64, (width,), (I.literal(1),), offset)
+  before = [I.Assign("extent", width)]
+  if case == "mutable_extent":
+    before.append(I.Assign("extent", I.literal(1), declare=False))
+  body = I.Block([*before, I.Assign("total", reduction), I.Store(target, value)])
+  kernel = I.KernelIR(body, {}, {})
+  context = SimpleNamespace(environment=SimpleNamespace(operations=snapshot()))
+  fuse_reduction_elementwise(kernel, context)
+  assert any(isinstance(s, I.ReductionGroup) and s.stores for s in body.statements) == (case == "independent")
+
+
 def test_expanding_load_narrowing_store_vector_groups(compiler):
   @T.jit(out_idx=[-2, -1], compiler=compiler)
   def factory():

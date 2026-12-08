@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .types import Node
+from ... import _dtype as DT
+from .kernel import Assert, Expr
+from .types import Node, ScalarType
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,16 @@ class PackedView(Node):
   # packed ABI. Slicing must never recompute physical strides from panel sizes.
   origins: tuple = ()
   streaming_bytes: object | None = None
+
+
+def packed_contract(packed, *, output=False):
+  """Build the physical bounds check shared by producers and readers."""
+  spatial, reduction = packed.shape if packed.side == "A" else packed.shape[::-1]
+  count = Expr(ScalarType(DT.int64), "packing_size", (spatial, reduction), (packed.view.dtype, packed.format))
+  args = (count,) if packed.streaming_bytes is None else (count, packed.streaming_bytes)
+  check = Expr(ScalarType(DT.bool_), "packed_storage_valid", args, packed.view)
+  direction = "output" if output else "input"
+  return count, Assert(check, f"packed {direction} buffer too small or invalid storage layout")
 
 
 @dataclass(frozen=True)

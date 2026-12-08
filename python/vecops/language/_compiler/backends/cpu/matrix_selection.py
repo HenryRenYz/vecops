@@ -65,7 +65,7 @@ def extent_upper_bound(extent, scope, facts):
   return fact.upper if fact is not None and 0 <= fact.upper < (1 << 63) - 1 else None
 
 
-def prefer_native_matrix(product, family, scope, facts, packed):
+def prefer_native_matrix(product, family, scope, facts, packed, *, vector_state):
   """Select one recipe for the entire lexical tile domain.
 
   A clipped last tile uses the same recipe as the interior. A shape-specialized
@@ -87,6 +87,19 @@ def prefer_native_matrix(product, family, scope, facts, packed):
     return False
   if packed and (narrow or byte):
     return None in (m, n, k) or m * n * k >= 512
+  if narrow and None not in (m, n, k):
+    # The vector path widens raw elements and repeats that work along K.
+    # A half-occupied matrix tile can amortize preparation on a long
+    # reduction, even with one narrow spatial axis. Keep short reductions
+    # and smaller fringes on the existing vector path. Both orientations
+    # have the same decision before layout-specific recipe selection.
+    spatial_tile = (vector_state.sme_bytes or 0) // product.type.dtype.itemsize if family == "sme" else 16
+    return (
+      spatial_tile > 0
+      and min(m, n) >= max(1, spatial_tile // 2)
+      and max(m, n) >= 2 * spatial_tile
+      and k >= 8 * spatial_tile
+    )
   if family == "amx" and byte and all(v is None or v >= 4 for v in (m, n)):
     return (m is None or n is None or max(m, n) >= 16) and (
       None in (m, n, k) or m * n * k >= 16384

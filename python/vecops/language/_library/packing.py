@@ -4,8 +4,19 @@
 
 from .. import dsl as T
 from .. import sme
-from .amx_matmul import _pack_b_fringe, _pack_b_full, _pack_b_full_k, prepare_b
-from .sme_packing import pack_fringe
+from .amx_matmul import pack_b_with_layout, prepare_b
+from .sme_packing import pack_grouped_view
+
+
+@T.func
+def packed_b_panel_span(dtype, format):
+  """Spatial stride of a native B panel before K padding."""
+  if format == "amx":
+    return 16
+  if format == "sme":
+    word = dtype if dtype.itemsize == 8 else T.float32
+    return 2 * sme.streaming_lanes(word)
+  return 1
 
 
 @T.func
@@ -27,7 +38,7 @@ def pack_sme(source, destination, *, side, raw=None, raw_safe=False):
   if raw is not None:
     if raw_safe and (raw.strides[1] == 1 if side == "A" else raw.strides[0] == 1):
       dense = raw if side == "A" else T.transpose(raw)
-      _pack_sme_view(dense, panels, word, group)
+      pack_grouped_view(dense, panels, word, group)
     else:
       _pack_sme_staged(logical, panels, word, group)
   else:
@@ -38,38 +49,16 @@ def pack_sme(source, destination, *, side, raw=None, raw_safe=False):
 def _pack_sme_staged(logical, panels, word, group):
   dense = T.alloc(logical.shape, dtype=panels.dtype)
   T.store(dense, logical)
-  _pack_sme_view(dense, panels, word, group)
+  pack_grouped_view(dense, panels, word, group)
 
 
 @T.func
-def _pack_sme_view(dense, panels, word, group):
-  spatial, reduction = dense.shape
-  with sme.region():
-    pack_width = sme.streaming_lanes(word)
-    chunk = sme.streaming_lanes(panels.dtype)
-    for panel in T.serial(panels.shape[0], unroll=1):
-      # Full chunks have constant group counts. Keeping the terminal chunk
-      # separate also preserves the destination group's exact upper bound
-      # in hardware preflight, without combining unrelated loop extrema.
-      for ki in T.serial(reduction // chunk, unroll=1):
-        pack_fringe(dense, panels[panel, :, :], origin=panel * 2 * pack_width,
-                    k_origin=ki * chunk, width=pack_width,
-                    active_k=chunk,
-                    spatial=spatial, output_origin=ki * chunk // group, bounded_rows=True)
-      if reduction % chunk:
-        pack_fringe(dense, panels[panel, :, :], origin=panel * 2 * pack_width,
-                    k_origin=reduction - reduction % chunk, width=pack_width,
-                    active_k=reduction % chunk, spatial=spatial,
-                    output_origin=(reduction - reduction % chunk) // group, bounded_rows=True)
-
-
-@T.func
-def pack_amx(source, destination, *, side, raw=None):
+def pack_amx(source, destination, *, side, raw=None, proven_disjoint=False, direct_read=False):
   """Construct public 16-row, 64-byte AMX panels with safe logical staging."""
   source = T.as_value(source)
   if side == "B":
-    if T.view_disjoint(source, destination):
-      _pack_amx_b(source, destination, raw)
+    if proven_disjoint or T.view_disjoint(source, destination):
+      _pack_amx_b(source, destination, raw, direct_read)
     else:
       # An overlapping caller needs complete preparation before its first
       # write. Keep one staged alias path rather than duplicating all native
@@ -77,7 +66,7 @@ def pack_amx(source, destination, *, side, raw=None):
       panels = prepare_b(source, T.float32)
       T.store(T.reshape(destination, panels.shape), T.load(panels))
   else:
-    if T.view_disjoint(source, destination):
+    if proven_disjoint or T.view_disjoint(source, destination):
       _pack_amx_a(source, destination)
     else:
       dense = T.alloc(source.shape, dtype=source.dtype)
@@ -86,23 +75,12 @@ def pack_amx(source, destination, *, side, raw=None):
 
 
 @T.func
-def _pack_amx_b(source, destination, raw):
+def _pack_amx_b(source, destination, raw, direct_read):
   kr = 64 // destination.dtype.itemsize
   group = 4 // destination.dtype.itemsize
   kp = (source.shape[0] + kr - 1) // kr * kr
   panels = T.reshape(destination, ((source.shape[1] + 15) // 16, kp // kr, 16, 16 * group))
-  if raw is not None:
-    if source.shape[1] % 16 == 0 and source.shape[0] % kr == 0:
-      if raw.strides[0] == 1:
-        _pack_b_full_k(source, panels, kr)
-      elif raw.strides[1] == 1:
-        _pack_b_full(source, panels, kp, kr, group)
-      else:
-        _pack_b_fringe(source, panels, kp, kr, raw)
-    else:
-      _pack_b_fringe(source, panels, kp, kr, raw)
-  else:
-    _pack_b_fringe(source, panels, kp, kr, None)
+  pack_b_with_layout(raw if direct_read else source, panels, kp, kr, group, raw, direct_read=direct_read)
 
 
 @T.func
@@ -170,7 +148,7 @@ def pack_b_compensated(source, destination, correction, *, zero_point, format):
   assert correction.shape[0] == source.shape[1], "compensation sidecar length mismatch"
   assert destination.strides[0] == 1, "packed output must be dense"
   assert T.view_disjoint(destination, correction), "packed output and compensation may not overlap"
-  span = 16 if format == "amx" else 2 * sme.streaming_lanes(T.int32)
+  span = packed_b_panel_span(source.dtype, format)
   quantum = 64 if format == "amx" else 4
   panels = (source.shape[1] + span - 1) // span
   groups = (source.shape[0] + quantum - 1) // quantum

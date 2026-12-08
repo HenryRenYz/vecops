@@ -168,6 +168,7 @@ _OPERATIONS = (
   "dot",
   "matmul",
   "pack",
+  "packed_size",
   "packed_view",
   "cache_bytes",
   "_packing_offset",
@@ -223,7 +224,6 @@ _OPERATIONS = (
   "expand_dims",
   "squeeze",
   "indices",
-  "workspace",
   "worker_capacity",
   "parallel",
   "simd",
@@ -251,6 +251,7 @@ _OPERATIONS += tuple(
   name for name, op in operation_snapshot().definitions.items() if op.pointwise is not None and name not in _OPERATIONS
 )
 globals().update({name: Intrinsic(name) for name in _OPERATIONS})
+_schedule_policy = Intrinsic("_schedule_policy")
 ceildiv = _CeilDiv("ceildiv")
 _REGISTER_INTRINSICS = tuple(name for name in REGISTER_INTRINSICS if "." not in name)
 globals().update({name: Intrinsic(name) for name in _REGISTER_INTRINSICS})

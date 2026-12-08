@@ -48,6 +48,24 @@ def verify_prepared(prepared):
         "stale referenced storage plan",
       )
   verify_private_captures(prepared)
+  resident_grid = getattr(prepared, "resident_grid", None)
+  if resident_grid is not None:
+    from .grid import plan_resident_grid
+
+    operations = prepared.vectors.manager.options["_compiler_environment"].operations
+    confirmed_grid = plan_resident_grid(prepared.vectors.kernel, prepared.grids, prepared.grid_regions, operations)
+    require(
+      confirmed_grid is not None
+      and tuple(map(id, resident_grid.statements)) == tuple(map(id, confirmed_grid.statements))
+      and tuple(map(id, resident_grid.grids)) == tuple(map(id, confirmed_grid.grids))
+      and len(resident_grid.preflight) == len(confirmed_grid.preflight)
+      and all(actual.source is expected.source and I.same_expr(actual.condition, expected.condition)
+              for actual, expected in zip(resident_grid.preflight, confirmed_grid.preflight, strict=True))
+      and resident_grid.join_after == confirmed_grid.join_after
+      and resident_grid.guarded == confirmed_grid.guarded
+      and resident_grid.cursors == confirmed_grid.cursors,
+      "detached resident grid or preflight",
+    )
   entry = getattr(prepared, "entry_geometry", None)
   if entry is not None:
     from .invariants import EntryGeometry
@@ -63,6 +81,8 @@ def verify_prepared(prepared):
   verify_scalar_geometry(prepared, confirmed.geometry)
   verify_store_alignment(prepared, confirmed.alignment)
   verify_loop_versions(prepared, confirmed.loop_versions)
+  for identity, store in getattr(prepared, "writable_stores", {}).items():
+    require(confirmed.writable_stores.get(identity) is store, "invalid writable layout proof")
   return prepared
 
 
@@ -145,10 +165,13 @@ def verify_closed_fixed_states(prepared):
 
 def _memory_proofs(prepared):
   from ...operations import current, use_catalog
-  from .memory_proofs import collect_memory_proofs
+  from .memory_proofs import MemoryProofWitness, collect_memory_proofs
 
   manager = getattr(prepared.vectors, "manager", None)
   environment = (getattr(manager, "options", {}) or {}).get("_compiler_environment")
+  witness = getattr(prepared, "memory_proof_witness", None)
+  if environment is not None and type(witness) is MemoryProofWitness and witness.matches(prepared.vectors, environment):
+    return witness.proofs
   with use_catalog(environment.operations if environment is not None else current()):
     return collect_memory_proofs(
       prepared.vectors.kernel,

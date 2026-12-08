@@ -45,15 +45,33 @@ def test_streamed_attention_keeps_named_vectors_and_inline_callbacks():
   assert "vecops::vec::fmadd" in source
 
 
-def test_executor_only_kernels_keep_lightweight_source_contract():
+def test_streamed_attention_selects_a_blocked_rescale_for_sve():
+  from vecops._arm_vector_state import VectorState
+
+  @T.template
+  def kernel(Q: T.Tensor((32, 8), dtype=T.float32), K: T.Tensor((32, 8), dtype=T.float32),
+             V: T.Tensor((32, 4), dtype=T.float32), C: T.Tensor((32, 4), dtype=T.float32, access="output")):
+    T.library.scaled_dot_product_attention(Q, K, V, C, block_k=32)
+
+  arm = CPUBackend().lower(kernel.ir, (3,), target="SME",
+                           options={"_vector_state": VectorState(64, 64)}).source
+  x86 = CPUBackend().lower(kernel.ir, (3,), target="AVX512").source
+  assert re.search(r"auto dsl_f_delta_\d+\s*=", arm)
+  assert re.search(r"auto dsl_f_rescale_\d+\s*=", x86)
+  assert "auto dsl_f_rescale_" not in arm
+
+
+def test_executor_only_kernels_keep_an_empty_scratch_contract():
   @T.template
   def kernel(C: T.Tensor((11,), dtype=T.int64, access="output")):
     for i in T.grid(11):
       C[i] = i
 
   source = CPUBackend().lower(kernel.ir, ()).source
-  assert "#define VECOPS_KERNEL_EXECUTION_CONTEXT 1" in source
-  assert "WorkspaceContext& dsl_workspace" not in source
+  assert "#define VECOPS_DSL_SCRATCH_PLAN 1" in source
+  assert "#define VECOPS_DSL_LEADER_PLAN" not in source
+  assert "dsl_workspace.thread_pool()" in source
+  assert "alloc_scratch" not in source
 
 
 def test_constant_helper_returns_keep_compile_time_identity():

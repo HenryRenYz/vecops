@@ -98,19 +98,27 @@ def row_window_source(value):
   )
 
 
-def pointwise_matrix_projection(value, boundary, reference, row, column, extent, catalog, *, axis=1, operands=None):
+def pointwise_matrix_projection(value, boundary, reference, row, column, extent, catalog, *, axis=1, operands=None,
+                                exact_extent=None, same_extent=I.same_extent):
   """Project a pointwise caller DAG onto a matrix axis without new reads.
 
   Independent shape transforms and loads retain their original coordinates and
   identities behind ordinary value windows, so the standard alias planner
-  still resolves historical captures. A singleton axis broadcasts
-  from zero; it must not advance with the destination's induction variables.
+  still resolves historical captures. Extent equality proved at the matrix
+  store preserves the matrix coordinate. Other axes use the ordinary
+  singleton broadcast rules.
   """
   from ..operations import Trait
 
   memo = {}
   coordinates = (row, column)
-  output_width = boundary.type.shape[axis]
+  output_shape = boundary.type.shape
+  if exact_extent is not None:
+    output_shape = tuple(map(exact_extent, output_shape))
+  output_width = output_shape[axis]
+
+  def projected_coordinate(size, target, coordinate):
+    return coordinate if same_extent(size, target) else broadcast_coordinate(size, coordinate)
 
   def visit(value):
     if value is boundary:
@@ -121,12 +129,12 @@ def pointwise_matrix_projection(value, boundary, reference, row, column, extent,
       return value
     if id(value) in memo:
       return memo[id(value)]
-    shape = value.type.shape
+    shape = value.type.shape if exact_extent is None else tuple(map(exact_extent, value.type.shape))
     if not 1 <= len(shape) <= 2:
       raise TypeError("pointwise matrix projection requires rank-one/two operands")
     matrix_axis = axis + len(shape) - 2
     singleton = matrix_axis < 0 or (
-      I.constant(shape[matrix_axis]) == 1 and I.constant(output_width) != 1
+      I.constant(shape[matrix_axis]) == 1 and not same_extent(shape[matrix_axis], output_width)
     )
     # A one-element output axis still has the writeback's live prefix.
     # Treating its result as a broadcast singleton changes that prefix.
@@ -140,26 +148,27 @@ def pointwise_matrix_projection(value, boundary, reference, row, column, extent,
       source = value
       kept_axis = max(0, matrix_axis)
       if (matrix_axis >= 0 and I.constant(shape[kept_axis]) is None
-          and not I.same_extent(shape[kept_axis], output_width)):
+          and not same_extent(shape[kept_axis], output_width)):
         # Broadcast before taking the window. A zero origin alone would still
         # load several lanes from a dynamically singleton source.
         shape = (*shape[:kept_axis], output_width, *shape[kept_axis + 1:])
         broadcast_type = I.TileType(value.type.dtype, shape, value.type.mask)
         source = I.Expr(broadcast_type, "value_transform", (value,), ("broadcast_to", None))
-      starts = tuple(broadcast_coordinate(size, c) for size, c in zip(shape, coordinates[-len(shape):]))
+      starts = tuple(projected_coordinate(size, target, c)
+                     for size, target, c in zip(shape, output_shape[-len(shape):], coordinates[-len(shape):]))
       result = I.Expr(typ, "value_transform", (source, *starts), ("slice", (kept_axis,)))
     elif value.op == "arange":
       # An index along the fixed axis becomes uniform within the vector.
       index_axis = value.data if value.data is not None else len(shape) - 1
       coordinate = coordinates[-len(shape):][index_axis]
-      coordinate = broadcast_coordinate(shape[index_axis], coordinate)
+      coordinate = projected_coordinate(shape[index_axis], output_shape[-len(shape):][index_axis], coordinate)
       start = I.binary("add", value.args[0], coordinate)
       uniform = I.Expr(typ, "fill", (start,))
       if index_axis != matrix_axis or I.constant(shape[index_axis]) == 1:
         result = uniform
       else:
         result = I.Expr(typ, "arange", (start,), 0)
-        if I.constant(shape[index_axis]) is None and not I.same_extent(shape[index_axis], output_width):
+        if I.constant(shape[index_axis]) is None and not same_extent(shape[index_axis], output_width):
           singleton = I.binary("eq", shape[index_axis], I.literal(1))
           result = I.Expr(typ, "where", (singleton, uniform, result))
     elif catalog.has(value, Trait.ELEMENTWISE):

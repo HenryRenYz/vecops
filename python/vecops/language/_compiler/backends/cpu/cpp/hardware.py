@@ -135,7 +135,43 @@ class HardwareEmitter(SMEInstructionEmitter):
       self.close()
       self.parameter_metadata, self.parameter_pointers, self.hardware_scope = previous
 
-  def hardware_region(self, region, future):
+  def hardware_continuations(self, region, statements, index):
+    """Share an owner only while the next boundary has no pending snapshots."""
+    candidates = self.prepared.hardware[id(region)].continuations
+    if not candidates:
+      return ()
+    # All candidate programs contain only architectural memory accesses.
+    # Conservatively share one live-load set for the whole continuation.
+    future = self.expression_loads(I.Block(statements[index + 1 :]))
+    live = self.live_loads(future)
+    joined = []
+    for following in candidates:
+      plan = self.prepared.hardware[id(following)]
+      if any(
+        self.snapshot_required(self.active_loads[identity], root)
+        for view in plan.writes if (root := self.storage_views.get(view.storage)) is not None
+        for identity in live
+      ):
+        break
+      joined.append(following)
+    return tuple(joined)
+
+  def hardware_deferral(self, region, remaining):
+    region_plan = self.prepared.hardware[id(region)]
+    plan = region_plan.deferral
+    if plan is not None and any(statement is plan.consumer for statement in remaining):
+      def slot(storage):
+        return self.scratch_slots.get(storage, storage)
+
+      producer = {slot(storage) for storage in plan.producer_storage}
+      producer_writes = {slot(view.storage) for view in region_plan.writes}
+      consumer_writes = self.prepared.hardware[id(plan.consumer)].writes
+      if (producer.isdisjoint(slot(storage) for storage in plan.intervening_storage)
+          and producer_writes.isdisjoint(slot(view.storage) for view in consumer_writes)):
+        return plan.consumer
+    return None
+
+  def open_hardware_preflight(self, region, future):
     kind = region.kind
     guard = "HAS_SME_FA64" if kind == "sme" else "HAS_AMX_TILE"
     self.line(f"#if defined({guard})")
@@ -170,6 +206,17 @@ class HardwareEmitter(SMEInstructionEmitter):
       if root is not None:
         for identity in self.live_loads(future):
           self.snapshot(self.active_loads[identity], root, True)
+    return plan
+
+  def close_hardware_guard(self, kind):
+    guard = "HAS_SME_FA64" if kind == "sme" else "HAS_AMX_TILE"
+    self.line("#else")
+    self.line(f'#error "explicit {kind.upper()} region requires target feature {guard}"')
+    self.line("#endif")
+
+  def hardware_region(self, region, future, continuations=(), *, deferred=None):
+    kind = region.kind
+    plan = self.open_hardware_preflight(region, future)
     # Generic fusion may group stores; restore instruction order for a region
     # that explicitly owns destructive architectural state.
     statements = []
@@ -179,13 +226,13 @@ class HardwareEmitter(SMEInstructionEmitter):
       destinations = [s.destination for s in statements if isinstance(s, I.Store)]
       for statement in statements:
         if isinstance(statement, I.Store):
-          plan = self.prepared.transposes.get(id(statement))
-          if plan is None or not plan.sme or plan.shape_guards or len(statement.destination.shape) != 2:
+          transpose = self.prepared.transposes.get(id(statement))
+          if transpose is None or not transpose.sme or transpose.shape_guards or len(statement.destination.shape) != 2:
             raise TypeError("SME region only admits simple whole-view transposes")
           self.check_store(statement)
           loads = tuple(I.loads(statement.value))
           guards = [f"({self.scalar(statement.destination.strides[-1])}) == 1"]
-          guards += [f"({self.scalar(load.data.strides[plan.source_axis])}) == 1" for load in loads]
+          guards += [f"({self.scalar(load.data.strides[transpose.source_axis])}) == 1" for load in loads]
           guards += [f"!({self.overlap(load.data, destination)})" for load in loads for destination in destinations]
           self.line(
             "if (!("
@@ -194,36 +241,72 @@ class HardwareEmitter(SMEInstructionEmitter):
           )
     else:
       configuration = self.unique("tilecfg")
-      self.line(f"vecops::execution::amx::TileConfiguration {configuration};")
-      for index, (rows, columns) in enumerate(region.configuration):
-        self.line(f"{configuration}.rows[{index}] = {rows};")
-        self.line(f"{configuration}.column_bytes[{index}] = {columns};")
+      rows, columns = zip(*region.configuration, strict=True)
+      row_counts = ", ".join(map(str, rows))
+      column_bytes = ", ".join(map(str, columns))
+      self.line(
+        f"static constexpr vecops::execution::amx::TileConfiguration {configuration}"
+        f"{{.column_bytes = {{{column_bytes}}}, .rows = {{{row_counts}}}}};"
+      )
+      serial_tiles = self.serial_amx_tiles
+      if serial_tiles is not None:
+        layouts = self.amx_configuration_ids
+        layout_id = layouts.setdefault(region.configuration, len(layouts) + 1)
+        initializes_tiles = str(plan.initializes_tiles).lower()
+        self.opening("/* configure AMX for this instruction region */")
+        self.line(f"{serial_tiles}.configure({configuration}, {layout_id}, {initializes_tiles});")
+        previous, self.hardware_scope = self.hardware_scope, (kind, None)
+        try:
+          self.hardware_instructions(I.Block(statements))
+        finally:
+          self.hardware_scope = previous
+        self.close()
+        self.close_hardware_guard(kind)
+        return
     session, scope = self.unique("hardware_session"), self.unique("hardware_scope")
     self.line(f"vecops::execution::ExecutionSession {session};")
     self.opening_hardware_owner(kind, session, f"[&](auto& {scope})")
     previous, self.hardware_scope = self.hardware_scope, (kind, scope)
     if kind == "amx":
       self.opening(f"{scope}.with_configuration({configuration}, [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT")
-    prior_pointers, prior_scalars = self.parameter_pointers, self.hardware_scalar_bindings
-    if not any(isinstance(s, I.Store) for s in nodes(I.Block(statements))):
-      self.parameter_pointers = dict(prior_pointers)
-      self.hardware_scalar_bindings = dict(prior_scalars)
-      self.snapshot_hardware_inputs(I.Block(statements))
-    try:
-      self.hardware_block(I.Block(statements))
-    finally:
-      self.parameter_pointers, self.hardware_scalar_bindings = prior_pointers, prior_scalars
+    if deferred is not None:
+      self.opening("/* deferred SME producer */")
+      self.hardware_instructions(deferred.body, self.prepared.hardware[id(deferred)].instruction_views)
+      self.close()
+      self.reset_coalesced_za(region)
+    self.hardware_instructions(I.Block(statements), plan.instruction_views)
+    for following in continuations:
+      # Keep each program's fresh ZA and shorten the lifetime of its captures.
+      self.opening("/* coalesced SME instruction region */")
+      self.reset_coalesced_za(following)
+      self.hardware_instructions(following.body, self.prepared.hardware[id(following)].instruction_views)
+      self.close()
     if kind == "amx":
       self.indent -= 1
       self.line("});")
     self.hardware_scope = previous
     self.indent -= 1
     self.line("});")
-    self.line("#else")
-    self.line(f'#error "explicit {kind.upper()} region requires target feature {guard}"')
-    self.line("#endif")
+    self.close_hardware_guard(kind)
 
-  def hardware_block(self, block):
+  def reset_coalesced_za(self, following):
+    first = following.body.statements[0] if following.body.statements else None
+    if not isinstance(first, I.ArchitectureCall) or first.operation != "sme.zero_za":
+      self.line("vecops::vec::sme::zero_za();")
+
+  def hardware_instructions(self, block, instruction_views=()):
+    prior_pointers, prior_scalars = self.parameter_pointers, self.hardware_scalar_bindings
+    views = dict(instruction_views)
+    if not any(isinstance(s, I.Store) for s in nodes(block)):
+      self.parameter_pointers = dict(prior_pointers)
+      self.hardware_scalar_bindings = dict(prior_scalars)
+      self.snapshot_hardware_inputs(block)
+    try:
+      self.hardware_block(block, views)
+    finally:
+      self.parameter_pointers, self.hardware_scalar_bindings = prior_pointers, prior_scalars
+
+  def hardware_block(self, block, instruction_views=None):
     """Print already-validated loops without ordinary memory preparation."""
     for statement in block.statements:
       if isinstance(statement, I.For):
@@ -237,15 +320,15 @@ class HardwareEmitter(SMEInstructionEmitter):
         self.opening(
           f"for (vecops::nint_t {statement.target} = {self.scalar(statement.start)}; {statement.target} {comparison} ({self.scalar(statement.stop)}); {statement.target} += {self.scalar(statement.step)})"
         )
-        self.hardware_block(statement.body)
+        self.hardware_block(statement.body, instruction_views)
         self.close()
       elif isinstance(statement, I.If):
         self.opening(f"if ({self.scalar(statement.condition)})")
-        self.hardware_block(statement.body)
+        self.hardware_block(statement.body, instruction_views)
         self.close()
         if statement.otherwise.statements:
           self.opening("else")
-          self.hardware_block(statement.otherwise)
+          self.hardware_block(statement.otherwise, instruction_views)
           self.close()
       elif isinstance(statement, I.Assign):
         self.line(f"const auto {statement.target} = {self.scalar(statement.value)};")
@@ -256,6 +339,8 @@ class HardwareEmitter(SMEInstructionEmitter):
         self.emitted_regions.append(plan)
         self.sme_transpose(plan, ())
       elif isinstance(statement, I.ArchitectureCall):
+        if instruction_views and (view := instruction_views.get(id(statement))) is not None:
+          statement = replace(statement, view=view)
         if self.emit_sme_instruction(statement):
           pass
         elif statement.operation == "sme.zero_za":

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <limits>
+#include <span>
 #include "vecops/CoreDefs.h"
 #include "vecops/execution/Parallel.h"
 #include "vecops/execution/FloatControl.h"
@@ -139,6 +140,46 @@ void grid_lanes(const VecopsThreadPoolV1* pool, nint_t workers, Fn&& body) {
   }
   parallel_tasks(pool, workers, std::forward<Fn>(body));
 }
+
+/** Dispatch source grids either eagerly or on an enclosing resident team. */
+class GridInvocation {
+public:
+  GridInvocation() = default;
+  GridInvocation(const GridTeam& team, std::span<std::atomic<nint_t>> cursors) : team_(&team), cursors_(cursors) {}
+
+  [[nodiscard]] nint_t capacity(const VecopsThreadPoolV1* pool, nint_t budget) const noexcept {
+    return team_ ? std::min(budget, team_->worker_count()) : grid_capacity(pool, budget);
+  }
+
+  [[nodiscard]] bool leader() const noexcept { return !team_ || team_->worker_id() == 0; }
+  [[nodiscard]] bool borrows_team() const noexcept { return team_ != nullptr; }
+
+  [[nodiscard]] std::atomic<nint_t>& cursor(std::atomic<nint_t>& local, std::size_t phase) const noexcept {
+    return team_ ? cursors_[phase] : local;
+  }
+
+  void join() const {
+    if (team_) team_->barrier();
+  }
+
+  template <typename Fn>
+  void region(const VecopsThreadPoolV1* pool, nint_t workers, Fn&& body) const {
+    if (team_) body(*team_);
+    else grid_team(pool, workers, std::forward<Fn>(body));
+  }
+
+  template <typename Fn>
+  void lanes(const VecopsThreadPoolV1* pool, nint_t workers, Fn&& body) const {
+    if (!team_)
+      grid_lanes(pool, workers, std::forward<Fn>(body));
+    else if (team_->worker_id() < workers)
+      body(ParallelContext(team_->worker_id(), workers));
+  }
+
+private:
+  const GridTeam* team_ = nullptr;
+  std::span<std::atomic<nint_t>> cursors_{};
+};
 
 } // namespace vecops::execution
 #endif

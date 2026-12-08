@@ -151,7 +151,7 @@ def source(kind):
 
     @T.template
     def kernel(A: T.Tensor((37,), dtype=T.float16), C: T.Tensor((37,), dtype=T.float32, access="output")):
-      scratch = T.workspace((T.worker_capacity(), 37), dtype=T.float32)
+      scratch = T.alloc((T.worker_capacity(), 37), dtype=T.float32)
       with T.team(4) as worker:
         T.store(scratch[worker, :], T.library.sigmoid(A))
         T.barrier()

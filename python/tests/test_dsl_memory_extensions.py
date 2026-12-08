@@ -7,7 +7,6 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
-from vecops.language._compiler.frontend.parser import lower
 
 
 @pytest.fixture(scope="module")
@@ -75,8 +74,9 @@ def test_workspace_replay_grid_and_budgets(compiler, monkeypatch):
 
   @T.template
   def kernel(A: T.Tensor((rows, 17), dtype=T.float32), C: T.Tensor((rows, 17), dtype=T.float32, access="output")):
-    scratch = T.workspace((rows, 17), dtype=T.float32)
-    T.store(scratch, T.load(A) + 2)
+    scratch = T.alloc((rows, 17), dtype=T.float32)
+    for i in T.grid(rows):
+      T.store(scratch[i, :], T.load(A[i, :]) + 2)
     for i in T.grid(rows):
       T.store(C[i, :], T.load(scratch[i, :]) * 3)
 
@@ -110,7 +110,7 @@ def test_worker_workspace_replicas(compiler, monkeypatch):
 
   @T.template
   def kernel(C: T.Tensor((4,), dtype=T.int64, access="output")):
-    scratch = T.workspace((T.worker_capacity(), 19), dtype=T.int64)
+    scratch = T.alloc((T.worker_capacity(), 19), dtype=T.int64)
     with T.team(workers=4) as worker:
       T.store(scratch[worker, :], T.indices((19,)) + worker)
       C[worker] = T.reduce_add(T.load(scratch[worker, :]))
@@ -124,19 +124,3 @@ def test_worker_workspace_replicas(compiler, monkeypatch):
     expected = np.full(4, -1, dtype=np.int64)
     expected[:limit] = 171 + np.arange(limit) * 19
     np.testing.assert_array_equal(c, expected)
-
-
-def test_workspace_serial_site_rules():
-  @T.template
-  def inside(A: T.Tensor((7,), dtype=T.float32)):
-    for i in T.serial(3):
-      T.workspace((7,))
-
-  @T.template
-  def runtime_extent(A: T.Tensor((7,), dtype=T.float32), count: int):
-    T.workspace((count,))
-
-  with pytest.raises(TypeError, match="must be declared before"):
-    lower(inside.ir)
-  with pytest.raises(TypeError, match="tensor metadata"):
-    lower(runtime_extent.ir)

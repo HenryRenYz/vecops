@@ -7,7 +7,14 @@ from dataclasses import replace
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import expand_definitions, interval_endpoint, metadata_reference, positive_extent
+from ...analysis.affine import (
+  canonical_integer,
+  expand_definitions,
+  interval_endpoint,
+  metadata_reference,
+  nonnegative_extent,
+  positive_extent,
+)
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts
 from ...ir.traversal import nodes, walk_unique
@@ -20,6 +27,27 @@ def team_capacity(statement):
   if type(workers) is int and workers > 0:
     return I.binary("min", capacity, I.literal(workers))
   return capacity
+
+
+def _clipped_slice(value):
+  """Recover the requested endpoints and backing extent of a clipped slice."""
+  if value.op != "sub":
+    return None
+  end, start = value.args
+  if end.op != "max" or start.op != "max":
+    return None
+  index = next((i for i, item in enumerate(end.args) if I.same_expr(item, start)), None)
+  zero = next((i for i, item in enumerate(start.args) if I.constant(item) == 0), None)
+  if index is None or zero is None:
+    return None
+  end, first = end.args[1 - index], start.args[1 - zero]
+  if end.op != "min" or first.op != "min":
+    return None
+  for index, extent in enumerate(first.args):
+    for position, candidate in enumerate(end.args):
+      if I.same_expr(extent, candidate):
+        return first.args[1 - index], end.args[1 - position], extent
+  return None
 
 
 class ScratchGeometry:
@@ -72,12 +100,14 @@ class ScratchGeometry:
       if name not in mutable
     }
 
-  def metadata(self, value, *, scalar_arguments=False):
+  def metadata(self, value, *, scalar_arguments=False, stable_load=None):
     for expression in walk_unique(value):
       kind = expression.type
       if not isinstance(kind, I.ScalarType) or (not kind.dtype.is_integer and kind.dtype != DT.bool_):
         return False
       if expression.op in {"literal", "worker_capacity", "lanes", "streaming_lanes", "cache_bytes"}:
+        continue
+      if expression.op == "load" and stable_load is not None and stable_load(expression):
         continue
       if expression.op in {"local", "frozen"}:
         return False
@@ -155,6 +185,16 @@ class ScratchGeometry:
       upper = tuple(self._upper(arg) for arg in value.args)
       if all(arg is not None for arg in upper):
         return replace(value, args=upper)
+    span = _clipped_slice(value)
+    if span is not None:
+      start, stop, extent = span
+      # Clipping to a nonnegative extent cannot widen the requested span.
+      requested = self._upper(canonical_integer(I.binary("sub", stop, start)))
+      backing = self._upper(extent)
+      if requested is not None and backing is not None:
+        return I.binary("min", requested, backing)
+      if requested is not None or backing is not None:
+        return requested if requested is not None else backing
     ranges = self.dependencies(value)
     if ranges:
       upper = interval_endpoint(value, ranges, upper=True)
@@ -164,7 +204,7 @@ class ScratchGeometry:
     # payload itself. Both selected arms must be bounded before reserving.
     args = value.args[1:] if value.op == "where" else value.args
     if (
-      value.op in {"add", "min", "max", "where"}
+      value.op in {"add", "min", "max", "where", "broadcast_dim"}
       and value.type.dtype == DT.int64
       and all(arg.type.dtype == DT.int64 for arg in args)
     ):
@@ -173,6 +213,23 @@ class ScratchGeometry:
         return parts[0] if len(parts) == 1 else I.binary("min", *parts)
       if len(parts) == len(args) == 2:
         return I.binary("add" if value.op == "add" else "max", *parts)
+    if value.op in {"floordiv", "ceildiv"} and value.type.dtype == DT.int64:
+      numerator, divisor = value.args
+      if self.metadata(divisor) and positive_extent(divisor, self.catalog):
+        upper = self._upper(numerator)
+        if upper is not None:
+          return I.binary(value.op, upper, divisor)
+    if value.op == "mul" and value.type.dtype == DT.int64:
+      for index, factor in enumerate(value.args):
+        if self.metadata(factor) and nonnegative_extent(factor, self.catalog):
+          upper = self._upper(value.args[1 - index])
+          if upper is not None:
+            return I.binary("mul", upper, factor)
+    if value.op == "sub" and value.type.dtype == DT.int64 and type(I.constant(value.args[1])) is int:
+      first, second = value.args
+      upper = self._upper(first)
+      if upper is not None:
+        return I.binary("max", I.literal(0), I.binary("sub", upper, second))
     facts = self.effects.facts.infer(value)
     if facts is not None and 0 <= facts.upper < (1 << 63) - 1 and facts.lower >= 0:
       return I.literal(facts.upper)

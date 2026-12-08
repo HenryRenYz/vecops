@@ -31,12 +31,12 @@ class SMEInstructionEmitter:
       self.tag_dtypes[source_tag] = source.dtype
       # A previous selection may have narrowed this logical word. Preserve
       # its geometry when another helper consumes the region-local handle.
-      source_geometry = self.tag_geometry.setdefault(source_tag, (True, 0))
+      self.tag_geometry.setdefault(source_tag, (True, source.word_power))
       tag = handle.name + "_tag"
       result_tag = self.rebound_tag(handle.dtype, source_tag)
       self.line(f"using {tag} = {result_tag};")
       self.tag_dtypes[tag] = handle.dtype
-      self.tag_geometry[tag] = (True, source_geometry[1] + handle.dtype.itemsize.bit_length() - source.dtype.itemsize.bit_length())
+      self.tag_geometry[tag] = (True, handle.word_power)
       previous_cache = self.chunk_cache
       previous_selection = getattr(self, "streaming_selection_scope", False)
       self.chunk_cache, self.streaming_selection_scope = {}, True
@@ -126,9 +126,15 @@ class SMEInstructionEmitter:
       )
     elif statement.operation == "sme.store":
       handle = statement.vector
-      self.line(
-        f"vecops::vec::store_convert({handle.name}_tag{{}}, {self.pointer(statement.view)}, {handle.name}, vecops::vec::opt::masked({handle.name}_mask));"
-      )
+      tag, pointer = handle.name + "_tag", self.pointer(statement.view)
+      if statement.operands:
+        second, = statement.operands
+        wide = self.unique("za_pair_tag")
+        self.line(f"using {wide} = vecops::vec::Twice<{tag}>;")
+        pair = f"vecops::vec::concat({wide}{{}}, {handle.name}, {second.name})"
+        self.line(f"vecops::vec::store_convert({wide}{{}}, {pointer}, {pair});")
+      else:
+        self.line(f"vecops::vec::store_convert({tag}{{}}, {pointer}, {handle.name}, vecops::vec::opt::masked({handle.name}_mask));")
     elif statement.operation in {"sme.read_hor", "sme.read_ver", "sme.write_hor", "sme.write_ver"}:
       handle, index = statement.vector, statement.slice_index
       tag, bits = handle.name + "_tag", self.unique("za_vector_bits")

@@ -51,6 +51,7 @@ class ValueEffects:
     # effectful expression cannot inherit a recycled object's proof.
     self._discard = {}
     self._speculate = {}
+    self._read_only = {}
     self._owned = {}
     self._metadata = {}
     self.facts = facts or ValueFacts()
@@ -97,6 +98,30 @@ class ValueEffects:
       data = self._metadata_edges(expression.data)
       self._owned[expression] = None if kind is None or data is None else tuple(dict.fromkeys((*kind, *data)))
     return self._owned[expression]
+
+  @staticmethod
+  def _known_raw(expression):
+    return expression.op != "raw" or isinstance(expression.data, str) and bool(
+      re.fullmatch(r"[A-Za-z_]\w*(?:\.(?:(?:size|stride)\(\d+\)|worker_(?:id|count)\(\)))?", expression.data)
+    )
+
+  def read_only(self, expression):
+    """Whether evaluating a value leaves program memory unchanged.
+
+    Reads, private state references and traps are allowed. This query makes
+    no claim about whether an evaluation can be dropped, moved or repeated.
+    """
+    if expression not in self._read_only:
+      self._read_only[expression] = False
+      owned = self.owned_expressions(expression)
+      self._read_only[expression] = (
+        self.catalog.get(expression).effects in {"none", "read"}
+        and self._known_raw(expression)
+        and owned is not None
+        and all(self.read_only(value) for value in expression.args)
+        and all(self.read_only(value) for value in owned)
+      )
+    return self._read_only[expression]
 
   def overflow_safe(self, expression):
     if expression.op not in {"add", "sub", "mul", "neg"} or not expression.type.dtype.is_signed_integer:

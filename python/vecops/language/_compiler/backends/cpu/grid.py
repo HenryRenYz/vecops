@@ -5,7 +5,9 @@
 from dataclasses import dataclass
 
 from ... import ir as I
+from ...analysis.affine import expand_definitions
 from ...analysis.effects import ARCH_MEMORY_READS, ARCH_MEMORY_WRITES, ARCH_REGISTER_ONLY
+from ...analysis.view_footprints import covered_by_root, entry_tensor_root
 from ...cost import estimate
 from ...ir.traversal import nodes
 from ...operations import Trait
@@ -16,8 +18,137 @@ class GridPlan:
   reads: frozenset
   writes: frozenset
   opaque: bool
+  asserts: bool
   program_batch: int
   alias_version_budget: int
+
+
+@dataclass(frozen=True)
+class ResidentGridCheck:
+  source: I.Assert
+  condition: I.Expr
+
+
+@dataclass(frozen=True)
+class ResidentGridPlan:
+  statements: tuple
+  grids: tuple[I.Grid, ...]
+  preflight: tuple[ResidentGridCheck, ...]
+  join_after: frozenset[int]
+  guarded: frozenset[int]
+  cursors: dict[int, int]
+
+
+def plan_resident_grid(kernel, plans, regions, catalog):
+  """Borrow the replay team across uniform, ordered grid regions."""
+  statements = kernel.body.statements
+  if not statements or not isinstance(statements[-1], (I.Grid, I.If)):
+    return None
+  geometry = None
+  disjoint = {}
+
+  def entry_geometry():
+    nonlocal geometry
+    if geometry is None:
+      from .workspace import ScratchGeometry
+      geometry = ScratchGeometry(kernel, catalog)
+    return geometry
+
+  def metadata(value):
+    return entry_geometry().entry_shape((value,), scalar_arguments=True) is not None
+
+  def entry_check(condition):
+    if condition.op == "and":
+      return all(entry_check(value) for value in condition.args)
+    if condition.op == "view_disjoint" and all(
+      entry_tensor_root(kernel.parameters, view) for view in condition.data
+    ):
+      for first, second in (condition.data, condition.data[::-1]):
+        disjoint[first.storage, second.storage] = first
+      return True
+    return uniform(condition)
+
+  body, grids, checks, captured = [], [], [], []
+  workspace, join_after, guarded = set(), set(), set()
+
+  def capture(view):
+    if not isinstance(view, I.View) or view.owned or view.storage not in kernel.parameters:
+      return False
+    captured.append(view)
+    return True
+
+  def stable_load(value):
+    view = value.data
+    return isinstance(view, I.View) and not view.shape and metadata(view.offset) and capture(view)
+
+  def uniform(condition):
+    geometry = entry_geometry()
+    condition = expand_definitions(condition, geometry.definitions)
+    return geometry.metadata(condition, scalar_arguments=True, stable_load=stable_load)
+
+  def scan(block, *, conditional=False, continuation=False):
+    entry = not conditional
+    for index, statement in enumerate(block):
+      if isinstance(statement, I.Grid):
+        phase = id(statement)
+        if phase not in plans or any(isinstance(node, (I.Grid, I.Team, I.Barrier)) for node in nodes(statement.body)):
+          return False
+        if not all(uniform(value) for value in (*statement.extents, statement.workers)):
+          return False
+        grids.append(statement)
+        region = regions.get(phase)
+        if region and (continuation or index + len(region) < len(block)):
+          # Fused regions already synchronize their internal hazard edges.
+          join_after.add(phase)
+        if conditional:
+          guarded.add(phase)
+        entry = False
+      elif isinstance(statement, I.If):
+        future = continuation or index + 1 < len(block)
+        if not uniform(statement.condition) or not all(
+          scan(branch.statements, conditional=True, continuation=future) for branch in (statement.body, statement.otherwise)
+        ):
+          return False
+        entry = False
+      elif isinstance(statement, I.Assert) and entry:
+        # The separate preflight has parameters but no worker-body locals.
+        condition = expand_definitions(statement.condition, entry_geometry().definitions)
+        if not entry_check(condition):
+          return False
+        checks.append(ResidentGridCheck(statement, condition))
+        continue
+      elif isinstance(statement, I.Assign) and statement.declare:
+        if not uniform(statement.value):
+          return False
+      elif isinstance(statement, I.BindTile):
+        if not all(capture(load.data.view if isinstance(load.data, I.PackedView) else load.data)
+                   for load in I.loads(statement.value)):
+          return False
+      elif isinstance(statement, I.Allocate):
+        workspace.add(statement.view.storage)
+      else:
+        return False
+      if not conditional:
+        body.append(statement)
+    return True
+
+  if not scan(statements):
+    return None
+  if not any(I.constant(grid.workers) != 1 and constant_program_count(grid) not in (0, 1) for grid in grids):
+    return None
+  if (len(grids) > 1 or captured) and any(plans[id(grid)].opaque for grid in grids):
+    return None
+  # Each lane evaluates its own control. Entry reads must stay unchanged
+  # throughout this kernel, including while another lane runs a selected arm.
+  writes = set().union(*(plans[id(grid)].writes for grid in grids))
+  for view in captured:
+    for writer in writes:
+      if writer not in workspace:
+        root = disjoint.get((view.storage, writer))
+        if root is None or not covered_by_root(view, root):
+          return None
+  cursors = {id(grid): index for index, grid in enumerate(g for g in grids if g.schedule == "dynamic")}
+  return ResidentGridPlan(tuple(body), tuple(grids), tuple(checks), frozenset(join_after), frozenset(guarded), cursors)
 
 
 def constant_program_count(grid):
@@ -36,10 +167,10 @@ def plan_grid(grid, environment):
   """Conservatively summarize phase effects without proving task independence."""
   reads, writes, private, expressions = [], [], set(), []
   assigns, locals_, updated_state = set(), set(), set()
-  opaque = False
+  opaque, asserts = False, False
   hardware, store_count = False, 0
   for node in nodes(grid.body, skip=(I.ViewRegion,)):
-    if isinstance(node, (I.Allocate, I.WorkspaceAllocate)):
+    if isinstance(node, I.Allocate):
       private.add(node.view.storage)
     elif isinstance(node, I.DeclareState):
       private.add(node.state.name)
@@ -47,6 +178,8 @@ def plan_grid(grid, environment):
       updated_state.add(node.state.name)
     elif isinstance(node, I.Assign):
       (locals_ if node.declare else assigns).add(node.target)
+    elif isinstance(node, I.Assert):
+      asserts = True
     elif isinstance(node, (I.Store, I.IndexedStore)):
       writes.append(node.destination)
       store_count += 1
@@ -95,7 +228,7 @@ def plan_grid(grid, environment):
       alias_version_budget = 6
     elif hardware and len(external_outputs) >= 2 and len(expressions) <= 2048:
       alias_version_budget = 24
-  return GridPlan(reads, root_writes, opaque, row_batch(grid, environment, expressions, writes, private),
+  return GridPlan(reads, root_writes, opaque, asserts, row_batch(grid, environment, expressions, writes, private),
                   alias_version_budget)
 
 

@@ -56,6 +56,15 @@ int32_t run(void*,uint32_t requested,void* context,VecopsTeamBodyFn body,VecopsE
     TORCH_CHECK(!nested(nullptr),"nested Torch resident team is unsupported");
     at::internal::lazy_init_num_threads();
     TORCH_CHECK(requested<=maximum(nullptr),"Torch resident team exceeds prepared thread budget");
+    if (requested == 1) {
+      // Keep the resident callback contract without creating an OpenMP team.
+      at::internal::ThreadIdGuard thread_id(0);
+      c10::ParallelGuard guard(true);
+      const VecopsTeamContextV1 team{sizeof(VecopsTeamContextV1), 0, 1, nullptr,
+          [](void*, VecopsError*) -> int32_t { return VECOPS_STATUS_OK; }};
+      body(context, &team);
+      return VECOPS_STATUS_OK;
+    }
     static thread_local std::map<std::vector<int>,std::unique_ptr<ResidentBarrier>> barriers;
     auto* cache = &barriers;
     ResidentBarrier* barrier = nullptr;

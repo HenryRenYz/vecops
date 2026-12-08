@@ -2123,17 +2123,12 @@ Linear/pack/transition，再 attention/indexed，最后 contraction/distributed
 2. `gather(view,(i0,...,in),...)` 对每个逻辑 axis 做 active bounds check，
    合成物理 stride offset，然后 native indexed load_convert；支持负
    stride、padding、mask 和 alias snapshot。scatter 仍限 rank-one view。
-3. 新 `ir/workspace.py` / `frontend/workspace.py` 保留 serial allocation
-   sites。C++ emitter 选 `WorkspaceContext&`，复用既有 replay adapter。
-   新公开 accessor `WorkspaceContext::thread_pool()` 借用 executor，不
-   赋予 worker 并发分配权限。元数据和当前执行预算确定 plan key；任意
-   scalar/data-dependent extent 被拒绝，避免错误 replay；被更新过的
-   metadata local（含前置 branch/loop）不能继续作为尺寸证明。不可变
-   shape tuple 还支持 constexpr slice 和 starred tuple expansion。
-4. `T.workspace((T.worker_capacity(),*tile_shape))` + `T.team` 可手工
-   复制持久 worker scratch，但默认 dense、无自动 cache-line padding。
-   这不等同于 AF3 C++ `worker_tensor` 的完整 prepared/lifetime 规划；
-   普通 grid 内 T.alloc 仍仅是 invocation/worker-private reuse。
+3. `T.alloc` 统一表示 scratch。C++ emitter 将保留下来的分配绑定到
+   `WorkspaceContext&` 的 replay adapter。元数据、编译期值和执行预算
+   决定容量；计算期间变化的逻辑尺寸需要能够证明容量上界。
+4. 在 Grid 外声明的分配可跨 Grid 共享，Grid 内保留下来的分配可以按
+   worker 分配和复用。不可变 shape tuple 支持 constexpr slice 和
+   starred tuple expansion。
 5. `_library/math.py` 提供 AF3 schedule 的 stable sigmoid/SiLU、RMSNorm、
    finite-logit masked softmax。SME polynomial 显式选择，不把目标 cost
    profile 误当成实际硬件 capability。rank-two last-axis 的后两者扩展

@@ -5,9 +5,10 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import make_compiler, matrix_test_target
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import interval
+from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
 def test_affine_interval_bounds_independent_and_nested_inductions():
@@ -25,27 +26,31 @@ def test_affine_interval_bounds_independent_and_nested_inductions():
   assert interval(I.binary("mod", quotient, I.literal(4)), bounds) is None
 
 
-def test_grid_cannot_merge_different_coordinate_roots():
+def test_grid_writes_disjoint_elements_through_different_coordinate_roots(tmp_path):
   @T.template
   def kernel(Y: T.Tensor((2, 2), dtype=T.float32, access="inout")):
     flattened = T.reshape(Y, (4,))
     for row in T.grid(2):
       Y[row, 1] = 1.0
-      flattened[row] = 2.0
+      flattened[2 * row] = 2.0
 
-  with pytest.raises(TypeError, match="incompatible physical roots"):
-    T.lower(kernel, target="avx512")
+  compiler = make_compiler(target="Native", jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  output = np.zeros((2, 2), dtype=np.float32)
+  T.compile(kernel, compiler=compiler)(output)
+  np.testing.assert_array_equal(output, [[2, 1], [2, 1]])
 
 
-def test_grid_cannot_rebase_storage_per_program():
+def test_grid_rebases_each_program_to_its_own_storage(tmp_path):
   @T.template
   def kernel(Y: T.Tensor((4, 2), dtype=T.float32, access="inout")):
     for row in T.grid(2):
       window = T.reshape(Y[1 - row:3 - row, :], (4,))
-      window[2 * row] = 1.0
+      window[0] = 1.0
 
-  with pytest.raises(TypeError, match="incompatible physical roots"):
-    T.lower(kernel, target="avx512")
+  compiler = make_compiler(target="Native", jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  output = np.zeros((4, 2), dtype=np.float32)
+  T.compile(kernel, compiler=compiler)(output)
+  np.testing.assert_array_equal(output, [[1, 0], [1, 0], [0, 0], [0, 0]])
 
 
 def test_grid_uses_the_footprint_of_unrolled_inner_loops():
@@ -56,7 +61,7 @@ def test_grid_uses_the_footprint_of_unrolled_inner_loops():
         T.store(Y[row, :], 1.0)
 
   source = T.lower(kernel, target="avx512").artifact.source
-  assert "vecops::execution::grid_lanes" in source
+  assert "dsl_invocation.lanes" in source
 
 
 def test_required_grid_proves_the_active_rows_of_stepped_stores(tmp_path):
@@ -91,7 +96,7 @@ def test_packed_capture_reuses_only_a_checked_whole_root(whole_root):
     T.store(Scratch, 0)
     T.store(Y, T.dot(T.load(A), weight))
 
-  source = T.lower(kernel, target="avx512").artifact.source
+  source = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("AVX512")).source
   assert ("_packed_b_capacity" in source) == whole_root
 
 

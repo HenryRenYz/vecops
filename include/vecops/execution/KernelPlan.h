@@ -136,6 +136,7 @@ struct Action {
   std::string name;
   nint_t active = 0;
   void (*run)(const Action&, const Frame&, nint_t) = nullptr;
+  virtual nint_t synchronous_lanes(const Frame&) const { return active; }
   virtual ~Action() = default;
 };
 struct PlanData {
@@ -593,10 +594,11 @@ public:
   template <nint_t Parallelism, typename Op, typename... Args>
   auto prepare_operation(std::string_view name, Op op, Args... args);
 
-  /** Record a compact data-dependent program domain. count is a one-element
-   * integer tensor written by an earlier grid; maximum is an owned static
-   * capacity. Storage/prepare topology remains fixed while the live task count
-   * may change on every replay. Program chunk is one.
+  /** Record a compact data-dependent program domain. The one-element integer
+   * count can be bound at entry or written by a preceding grid. The maximum
+   * fixes plan capacity and the program chunk is one. Synchronous execution
+   * of a standalone grid dispatches just the nonempty shards. Execution on
+   * a resident team retains the planned capacity.
    */
   template <nint_t Parallelism, meta::ValueInput Maximum, typename CountArgument, typename Bindings, typename Fn>
   KernelStage indirect_grid(std::string_view name, Maximum maximum, CountArgument count, Bindings bindings, Fn body);

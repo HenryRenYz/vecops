@@ -6,13 +6,19 @@ import math
 
 from ... import _dtype as DT
 from .. import ir as I
+from ..analysis.effects import ValueEffects
+from ..analysis.scoped_geometry import ScopedGeometry
 from ..ir import vector as V
-from ..ir.traversal import walk_unique
+from ..ir.traversal import children, walk_unique
 from ..operations import Trait, snapshot
 from ..passes.manager import PassManager
 
 
 def lower_region(shape, dtype, roots, *, unroll=2, opaque=(), manager=None, run_passes=True):
+  # Boolean values occupy predicate registers with an unsigned-byte lane
+  # basis. The native Vec catalog has no numeric ScalableTag<bool>.
+  if dtype == DT.bool_:
+    dtype = DT.uint8
   operations, memo = [], {}
   opaque = set(opaque)
   catalog = manager.options["_compiler_environment"].operations if manager is not None else snapshot()
@@ -91,13 +97,14 @@ def attach_stores(region, stores, *, offset=0):
   return region
 
 
-def lower_reduction(expressions, *, stores=(), manager=None):
+def lower_reduction(expressions, *, stores=(), shape=None, manager=None):
   source = expressions[0].args[0]
   roots = tuple(e.args[0] for e in expressions) + store_roots(stores)
   manager = manager or PassManager(stage="vector")
   catalog = manager.options["_compiler_environment"].operations
   region = lower_region(
-    source.type.shape, source.type.dtype, roots, unroll=expressions[0].data, manager=manager, run_passes=False
+    source.type.shape if shape is None else shape, source.type.dtype, roots,
+    unroll=expressions[0].data, manager=manager, run_passes=False,
   )
   region.initializations = tuple(
     V.VectorEffect("acc_init", catalog.get(e).reduction, i, dtype=e.type.dtype) for i, e in enumerate(expressions)
@@ -156,6 +163,44 @@ def lower_axis_fold(fold, dtype, unroll, *, manager=None):
 def lower_kernel(ir, *, manager=None):
   manager = manager or PassManager(stage="vector")
   result = V.VectorKernel(ir, manager)
+  catalog = manager.options["_compiler_environment"].operations
+  exact_shapes = {}
+  geometry = None
+
+  def observe(subject, reduction, body, index):
+    nonlocal geometry
+    shape = reduction.args[0].type.shape
+    if len(shape) != 1 or I.constant(shape[0]) is not None:
+      return
+    if geometry is None:
+      geometry = ScopedGeometry(ir)
+    scope = geometry.at(body, index)
+    effects = ValueEffects(catalog, scope.value_facts(geometry.bindings))
+    literal = scope.exact_extent(shape[0], effects)
+    candidate = I.constant(literal)
+    key = id(subject)
+    if exact_shapes.setdefault(key, candidate) != candidate:
+      exact_shapes[key] = None
+
+  def observe_block(body):
+    for index, statement in enumerate(body.statements):
+      if isinstance(statement, I.ReductionGroup):
+        observe(statement, statement.assignments[0].value, body, index)
+      for name in ("value", "condition", "mask"):
+        value = getattr(statement, name, None)
+        if isinstance(value, I.Expr):
+          for expression in walk_unique(value):
+            if catalog.has(expression, Trait.SCALAR_REDUCTION):
+              observe(expression, expression, body, index)
+      for child in children(statement):
+        observe_block(child)
+
+  observe_block(ir.body)
+
+  def reduction_plan(subject, expressions, stores=()):
+    extent = exact_shapes.get(id(subject))
+    shape = None if extent is None else (I.literal(extent),)
+    return lower_reduction(expressions, stores=stores, shape=shape, manager=manager)
 
   def remember(identity, region):
     result.plans[identity] = region
@@ -164,10 +209,10 @@ def lower_kernel(ir, *, manager=None):
   def expressions(value):
     for expression in walk_unique(value):
       if (
-        manager.options["_compiler_environment"].operations.has(expression, Trait.SCALAR_REDUCTION)
+        catalog.has(expression, Trait.SCALAR_REDUCTION)
         and id(expression) not in result.plans
       ):
-        remember(id(expression), lower_reduction((expression,), manager=manager))
+        remember(id(expression), reduction_plan(expression, (expression,)))
 
   def block(body):
     for statement in body.statements:
@@ -177,7 +222,7 @@ def lower_kernel(ir, *, manager=None):
       elif isinstance(statement, I.ReductionGroup):
         remember(
           id(statement),
-          lower_reduction(tuple(a.value for a in statement.assignments), stores=statement.stores, manager=manager),
+          reduction_plan(statement, tuple(a.value for a in statement.assignments), statement.stores),
         )
       elif isinstance(statement, (I.Store, I.ElementwiseGroup)):
         stores = (statement,) if isinstance(statement, I.Store) else statement.stores

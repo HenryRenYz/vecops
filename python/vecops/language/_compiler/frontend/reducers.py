@@ -15,7 +15,7 @@ from .capture import CapturedReducer, symbol
 
 
 def reduction_identity(operation, dtype):
-  if operation == "add":
+  if operation in {"add", "sum_squares"}:
     return 0
   if dtype.is_floating:
     return float("inf") if operation == "min" else float("-inf")

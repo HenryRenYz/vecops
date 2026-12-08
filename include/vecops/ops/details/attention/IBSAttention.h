@@ -824,8 +824,15 @@ private:
           remaining += dynamic_weight[i];
         if (!(remaining > Score{}))
           break;
-        std::uniform_real_distribution<Score> distribution(Score{}, remaining);
-        const Score target = distribution(rng);
+        Score target;
+        if constexpr (requires { rng(row, draw); }) {
+          // Explicit query-tile addressing decouples candidates from draw
+          // counts and kernel traversal. An open uniform avoids endpoints.
+          target = static_cast<Score>(rng(row, draw)) * remaining;
+        } else {
+          std::uniform_real_distribution<Score> distribution(Score{}, remaining);
+          target = distribution(rng);
+        }
         Score cdf{};
         nint_t chosen = dynamic_count - 1;
         for (nint_t i = 0; i < dynamic_count; ++i) {

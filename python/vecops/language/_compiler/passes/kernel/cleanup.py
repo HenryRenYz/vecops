@@ -14,6 +14,7 @@ from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts, type_range
+from ...ir.matmul import packed_contract
 from ...ir.traversal import children, nodes
 from ...operations import Trait
 from ..manager import PassResult, register_pass
@@ -179,18 +180,52 @@ def dead_store_elimination(ir, context):
   return PassResult(ir, changed=changed)
 
 
+def _unused_state_checks(statement, effects):
+  value = statement.value
+  if not all(I.same_expr(a, b) for a, b in zip(statement.state.type.shape, value.type.shape)):
+    # The backend checks shape equality for values with different metadata.
+    return None
+  if effects.discardable(value):
+    return ()
+
+  # A private packed read has a validation effect and a separate decode.
+  # Retain the former at the original statement, even if the data is dead.
+  while value.op == "identity" or (value.op == "value_transform" and value.data[0] == "slice"):
+    owned = effects.owned_expressions(value)
+    if owned is None or not all(effects.discardable(v) for v in (*owned, *value.args[1:])):
+      return None
+    value = value.args[0]
+  if value.op != "packed_load" or not isinstance(value.data, I.PackedView):
+    return None
+  packed = value.data
+  if not packed.view.owned or packed.origins or len(value.args) != 1:
+    return None
+  backing = value.args[0]
+  if backing.op != "load" or backing.args or backing.data != packed.view:
+    return None
+  owned = effects.owned_expressions(value)
+  if owned is None or not all(effects.discardable(v) for v in owned):
+    return None
+  return (packed_contract(packed)[1],)
+
+
 @register_pass("dead-code-elimination", stage="kernel-cleanup")
 def dead_code_elimination(ir, context):
   effects = ValueEffects(context.environment.operations)
   live_nodes, referenced_names, storage_uses = set(), set(), set()
+  used_states = set()
 
   for node in nodes(ir.body, skip=(I.BindTile, I.Allocate)):
     if isinstance(node, I.Expr):
       live_nodes.add(id(node))
       if node.op in {"local", "frozen", "symbol"} and isinstance(node.data, str):
         referenced_names.add(node.data)
+      elif node.op == "state_ref":
+        used_states.add(node.data.name)
     elif isinstance(node, I.View):
       storage_uses.add(node.storage)
+    elif isinstance(node, I.UpdateState):
+      used_states.add(node.state.name)
     elif isinstance(node, I.Assign) and not node.declare and not effects.discardable(node.value):
       # An observable/trapping update still needs its lexical declaration,
       # even when no later expression reads the scalar's resulting value.
@@ -224,6 +259,13 @@ def dead_code_elimination(ir, context):
         remove = statement.target not in referenced_names and effects.discardable(statement.value)
       elif isinstance(statement, I.BindTile):
         remove = id(statement.value) not in live_nodes and not live_capture(statement.value)
+      elif isinstance(statement, I.DeclareState):
+        name = statement.state.name
+        if name not in used_states and name not in storage_uses:
+          checks = _unused_state_checks(statement, effects)
+          if checks is not None:
+            output.extend(checks)
+            remove = True
       elif isinstance(statement, I.Allocate):
         # Allocate is a lazy storage declaration; its metadata is only
         # evaluated at a real use. Workspace sites have distinct authority

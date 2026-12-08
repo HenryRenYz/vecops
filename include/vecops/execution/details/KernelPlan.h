@@ -109,9 +109,7 @@ struct TypedIndirectGrid final : Action {
     active = std::min<nint_t>(Parallelism, maximum);
     run = [](const Action& action, const Frame& frame, nint_t lane) {
       const auto& self = static_cast<const TypedIndirectGrid&>(action);
-      const nint_t live = self.count.resolve(frame)(0);
-      if (live < 0 || live > self.maximum)
-        throw std::out_of_range("indirect grid count exceeds recorded capacity");
+      const nint_t live = self.validated_count(frame);
       using Count = meta::Dynamic<1, 0>;
       const Count count{live};
       const auto partition = plan_task_partition(meta::cint<Parallelism>, count);
@@ -120,6 +118,16 @@ struct TypedIndirectGrid final : Action {
         worker.programs([&](auto task, const auto& item) { std::invoke(self.body, task, item, args...); });
       });
     };
+  }
+  nint_t synchronous_lanes(const Frame& frame) const override {
+    return std::min<nint_t>(active, validated_count(frame));
+  }
+private:
+  nint_t validated_count(const Frame& frame) const {
+    const nint_t live = count.resolve(frame)(0);
+    if (live < 0 || live > maximum)
+      throw std::out_of_range("indirect grid count exceeds recorded capacity");
+    return live;
   }
 };
 } // namespace kernel_plan_details

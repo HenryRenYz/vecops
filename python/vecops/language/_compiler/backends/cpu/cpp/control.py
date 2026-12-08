@@ -8,6 +8,7 @@ import json
 
 from .... import ir as I
 from ....analysis.effects import read_accesses
+from ....ir.traversal import nodes
 from .memory import scoped_scalar_geometry
 
 
@@ -187,7 +188,7 @@ class ControlEmitter:
     # Vector temporaries emitted in one branch or loop do not dominate a
     # sibling body, even when both specialize the same IR expression.
     before_chunk_cache, self.chunk_cache = self.chunk_cache, {}
-    consumed = set()
+    consumed, deferred_hardware = set(), {}
     for index, statement in enumerate(block.statements):
       if index in consumed:
         continue
@@ -207,10 +208,25 @@ class ControlEmitter:
         consumed.update(range(index + 1, index + len(phases)))
         self.protect_region(I.Block(phases), self.expression_loads(I.Block(block.statements[index + len(phases) :])))
         self.grid_region(phases)
+        if self.source_grid and id(statement) in self.prepared.resident_grid.join_after:
+          self.line("dsl_invocation.join();")
       elif isinstance(statement, I.HardwareRegion):
-        future = self.expression_loads(I.Block(block.statements[index + 1 :]))
+        deferred = deferred_hardware.pop(id(statement), None)
+        remaining = block.statements[index + 1 :]
+        target = None if deferred is not None else self.hardware_deferral(statement, remaining)
+        if target is not None:
+          future = self.expression_loads(I.Block(remaining))
+          self.protect_region(statement.body, future)
+          self.open_hardware_preflight(statement, future)
+          self.close_hardware_guard(statement.kind)
+          deferred_hardware[id(target)] = statement
+          continue
+        continuations = self.hardware_continuations(statement, block.statements, index)
+        end = index + 1 + len(continuations)
+        consumed.update(range(index + 1, end))
+        future = self.expression_loads(I.Block(block.statements[end:]))
         self.protect_region(statement.body, future)
-        self.hardware_region(statement, future)
+        self.hardware_region(statement, future, continuations, deferred=deferred)
       elif isinstance(statement, (I.DeclareState, I.UpdateState)):
         self.emit_state(statement)
       elif isinstance(statement, I.ExitRegion):
@@ -233,19 +249,17 @@ class ControlEmitter:
         self.reduction_materialized.clear()
       elif isinstance(statement, I.ReductionGroup):
         future = self.expression_loads(I.Block(block.statements[index + 1 :]))
+        dependencies = tuple(a.value.args[0] for a in statement.assignments)
         for store in statement.stores:
-          # Protect every reduction input, not just the side output's operand.
-          combined = I.Expr(
-            store.value.type,
-            "fusion_dependencies",
-            tuple(a.value.args[0] for a in statement.assignments) + (store.value,),
+          # Keep the real side store's geometry certificate while protecting
+          # both its input and the roots of the fused reductions.
+          self.protect_store(store, future, dependencies=dependencies)
+        with self.scalar_geometry(statement):
+          reduced = self.reductions(
+            tuple(a.value for a in statement.assignments),
+            plan=self.vector_ir.plans.get(id(statement)),
+            stores=statement.stores,
           )
-          self.protect_store(I.Store(store.destination, combined, store.mask), future)
-        reduced = self.reductions(
-          tuple(a.value for a in statement.assignments),
-          plan=self.vector_ir.plans.get(id(statement)),
-          stores=statement.stores,
-        )
         for assignment, value in zip(statement.assignments, reduced, strict=True):
           self.line(f"{'auto ' if assignment.declare else ''}{assignment.target} = {value};")
         self.materialized.update(self.reduction_materialized)
@@ -267,20 +281,8 @@ class ControlEmitter:
         ordered_unroll = self.vector_ir.manager.options.get("cpu_ordered_loop_unroll", False)
         if type(ordered_unroll) is not bool:
           raise TypeError("cpu_ordered_loop_unroll must be bool")
-        if ordered_unroll and statement.unroll > 1:
-          # The operation-major pass kept this recurrence ordered. Native
-          # unrolling may still duplicate complete iterations without moving
-          # one iteration's state/effects ahead of another iteration's input.
-          self.line("#if defined(__clang__)")
-          self.line(f"#pragma clang loop unroll_count({statement.unroll})")
-          self.line("#elif defined(__GNUC__)")
-          self.line(f"#pragma GCC unroll {statement.unroll}")
-          self.line("#endif")
         comparison = "<" if I.constant(statement.step) is None or I.constant(statement.step) > 0 else ">"
-        self.serial_loop_header(statement.target, self.scalar(statement.start), self.scalar_inline(statement.stop),
-                                self.scalar(statement.step), comparison)
-        self.serial_block(statement.body)
-        self.close()
+        self.serial_loop(statement, comparison, ordered_unroll)
       elif isinstance(statement, I.If):
         self.protect_region(I.Block([statement]), self.expression_loads(I.Block(block.statements[index + 1 :])))
         scratch_guard = self.scratch_geometry.branch_guard(statement.condition)
@@ -317,9 +319,6 @@ class ControlEmitter:
           self.store_statement(statement)
       elif isinstance(statement, I.BindTile):
         self.active_loads.update({id(load): load for load in I.loads(statement.value)})
-      elif isinstance(statement, I.WorkspaceAllocate):
-        self.storage_views[statement.view.storage] = statement.view
-        self.workspace_tensor(statement.view, statement.view.storage)
       elif isinstance(statement, I.Allocate):
         view = statement.view
         self.storage_views[view.storage] = view
@@ -342,3 +341,41 @@ class ControlEmitter:
     self.disjoint_roots = before_disjoint
     self.materialized = before_materialized
     self.chunk_cache = before_chunk_cache
+
+  def serial_loop(self, statement, comparison, ordered_unroll):
+    previous = self.serial_amx_tiles
+    scopes = ()
+    if previous is None and "HAS_AMX_TILE" in self.environment.codegen_target.matrix_features:
+      scopes = tuple(nodes(statement.body, skip=(I.Expr, I.View), stop=(I.Grid, I.Team, I.HardwareRegion)))
+    owns_tiles = (
+      any(isinstance(value, I.HardwareRegion) and value.kind == "amx" for value in scopes)
+      and not any(isinstance(value, (I.Grid, I.Team)) for value in scopes)
+      and not any(
+        isinstance(value, I.ExitRegion) and value.outlined
+        and any(isinstance(nested, I.HardwareRegion) and nested.kind == "amx"
+                for nested in nodes(value.body, skip=(I.Expr, I.View)))
+        for value in scopes
+      )
+    )
+    if owns_tiles:
+      self.opening("/* AMX tile lifetime for serial loop */")
+      self.serial_amx_tiles = self.unique("serial_tiles")
+      self.line("#if defined(HAS_AMX_TILE)")
+      self.line(f"vecops::execution::amx::SerialTiles {self.serial_amx_tiles};")
+      self.line("#endif")
+    try:
+      start, stop, step = self.scalar(statement.start), self.scalar_inline(statement.stop), self.scalar(statement.step)
+      if ordered_unroll and statement.unroll > 1:
+        # Duplicate complete iterations while preserving the recurrence.
+        self.line("#if defined(__clang__)")
+        self.line(f"#pragma clang loop unroll_count({statement.unroll})")
+        self.line("#elif defined(__GNUC__)")
+        self.line(f"#pragma GCC unroll {statement.unroll}")
+        self.line("#endif")
+      self.serial_loop_header(statement.target, start, stop, step, comparison)
+      self.serial_block(statement.body)
+      self.close()
+    finally:
+      if owns_tiles:
+        self.serial_amx_tiles = previous
+        self.close()

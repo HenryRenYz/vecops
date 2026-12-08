@@ -281,6 +281,8 @@ class PrimitivesEmitter:
     if value.op == "value_transform":
       source = value.args[0]
       kind, axes = value.data
+      fill = "mfill" if value.type.is_predicate else "fill"
+      zero = f"vecops::vec::mfill({tag}{{}}, false)" if value.type.is_predicate else f"vecops::vec::zeros({tag}{{}})"
       own = self.coordinates(value.type.shape, shape, coords)
       own_axis = axis - (len(shape) - len(value.type.shape))
       # Consumer axes are not value axes when a transform is broadcast into
@@ -290,7 +292,6 @@ class PrimitivesEmitter:
       ):
         indices = tuple(I.Expr(I.ScalarType(DT.int64), "raw", data=c) for c in own)
         scalar = self.element_at(I.Expr(I.ScalarType(value.type.dtype), "element_at", (value, *indices)))
-        fill = "mfill" if value.type.mask else "fill"
         return f"vecops::vec::{fill}({tag}{{}}, {scalar})"
 
       def transformed(source_coords, source_axis):
@@ -314,7 +315,6 @@ class PrimitivesEmitter:
         if own_axis == axes:
           indices = tuple(I.Expr(I.ScalarType(DT.int64), "raw", data=c) for c in mapped)
           scalar = self.element_at(I.Expr(I.ScalarType(source.type.dtype), "element_at", (source, *indices)))
-          fill = "mfill" if value.type.mask else "fill"
           return f"vecops::vec::{fill}({tag}{{}}, {scalar})"
         return transformed(mapped, own_axis - (own_axis > axes))
       if kind == "squeeze":
@@ -354,7 +354,6 @@ class PrimitivesEmitter:
             mapped.append(f"(({prefix}) / ({divisor})) % ({self.scalar(extent)})")
           mapped.extend(own[output_prefix:])
           result = self.unique("reshape_suffix")
-          zero = f"vecops::vec::mfill({tag}{{}}, false)" if value.type.mask else f"vecops::vec::zeros({tag}{{}})"
           self.line(f"auto {result} = {zero}; /* preserved reshape suffix */")
           condition = " && ".join(
             [f"({active}) > 0", *(f"({self.scalar(n)}) > 0" for n in source.type.shape[:source_prefix])]
@@ -368,7 +367,7 @@ class PrimitivesEmitter:
               mask = f"vecops::vec::mwhilelt({tag}{{}}, 0, {active})"
               produced = (
                 f"vecops::vec::mask_and({tag}{{}}, {mask}, {produced})"
-                if value.type.mask
+                if value.type.is_predicate
                 else f"vecops::vec::blend({tag}{{}}, {zero}, {mask}, {produced})"
               )
             self.line(f"{result} = {produced};")
@@ -380,7 +379,6 @@ class PrimitivesEmitter:
       # Lane-wise fallback remains register-only; contiguous reads are folded
       # into a view by a separate pass rather than a hidden emitter optimizer.
       result, lane = self.unique("reshape"), self.unique("reshape_lane")
-      zero = f"vecops::vec::mfill({tag}{{}}, false)" if value.type.mask else f"vecops::vec::zeros({tag}{{}})"
       self.line(f"auto {result} = {zero};")
       self.opening(f"for (vecops::nint_t {lane}=0; {lane}<({active}); ++{lane})")
       offset = "0"
@@ -472,7 +470,7 @@ class PrimitivesEmitter:
 
     def broadcast(origin):
       self.opening(f"if (({index}) == ({origin}))")
-      fill = "mfill" if value.type.mask or value.type.dtype == DT.bool_ else "fill"
+      fill = "mfill" if value.type.is_predicate else "fill"
       self.line(f"{out} = vecops::vec::{fill}({tag}{{}}, {self.scalar(replacement)});")
       self.close()
       return out
@@ -806,7 +804,7 @@ class PrimitivesEmitter:
     return concatenate(f"(({extent}) / 2)", part)
 
   def project_register_lanes(self, value, tag, shape, coords, active, axis):
-    mask = value.type.mask or value.type.dtype == DT.bool_
+    mask = value.type.is_predicate
 
     def broadcast(origin):
       fill = "mfill" if mask else "fill"

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from ... import ir as I
+from ...ir.traversal import walk_unique
 from .partitions import walk_lexical_scopes
 
 
@@ -50,10 +51,10 @@ class _ScalarEqualityCollector:
   def __init__(self):
     self.edges, self.failed, self.available = {}, set(), {}
 
-  def observe(self, subject, source, destination, scope):
+  def observe(self, subject, source, destination, scope, *, equal=None):
     key = (id(subject), id(source), id(destination))
-    a, b = scope.normalize(source), scope.normalize(destination)
-    equal = a is not None and b is not None and scope.range(I.binary("sub", a, b)) == (0, 0)
+    if equal is None:
+      equal = scope.prove_equal(source, destination)
     if not equal:
       self.failed.add(key)
     visible = {
@@ -76,7 +77,7 @@ def make_broadcast_collector(region_shapes=None):
   """Collect compatibility and equality independently at every occurrence."""
   proofs, counts, failed, subjects = {}, {}, set(), {}
   definitions, excluded = {}, set()
-  shape_equalities, group_equalities, metadata_equalities = (_ScalarEqualityCollector() for _ in range(3))
+  shape_equalities, group_equalities, metadata_equalities, merges = (_ScalarEqualityCollector() for _ in range(4))
   region_shapes = region_shapes or {}
 
   def observe(statement, scope):
@@ -88,13 +89,30 @@ def make_broadcast_collector(region_shapes=None):
       excluded.add(statement.target)
     elif isinstance(statement, I.Grid):
       excluded.update(statement.targets)
-    stores = statement.stores if type(statement) is I.ElementwiseGroup else (statement,)
-    if type(statement) in {I.Store, I.ElementwiseGroup}:
+    stores = statement.stores if isinstance(statement, (I.ElementwiseGroup, I.ReductionGroup)) else (statement,)
+    if type(statement) is I.Store or isinstance(statement, (I.ElementwiseGroup, I.ReductionGroup)):
       subjects[id(statement)] = (statement, stores)
     for store in stores:
       if type(store) is not I.Store:
         continue
       subjects[id(store)] = (store, (store,))
+      extents = list(store.destination.shape)
+      for operand in (store.value, store.mask):
+        if operand is not None and isinstance(operand.type, I.TileType):
+          extents.extend(operand.type.shape)
+      observed_merges = set()
+      for extent in extents:
+        for expression in walk_unique(extent):
+          if expression.op != "broadcast_dim" or id(expression) in observed_merges:
+            continue
+          observed_merges.add(id(expression))
+          a, b = expression.args
+          selected = scope.broadcast_operand(a, b, total=scope.safe)
+          # Report both choices at every occurrence. A result usable in one
+          # occurrence of a reused store may still require a check in another.
+          merges.observe(store, expression, a, scope, equal=selected is a)
+          if a is not b:
+            merges.observe(store, expression, b, scope, equal=selected is b)
       # Reuse total scalar metadata already available at this memory operation.
       # Equality does not establish pointer disjointness or move any read.
       if type(store.destination) is I.View:
@@ -107,6 +125,9 @@ def make_broadcast_collector(region_shapes=None):
               continue
             pairs.append((load.data.offset, store.destination.offset))
             pairs.extend(zip(reversed(load.data.strides), reversed(store.destination.strides)))
+            if (load.data.storage == store.destination.storage and load.data.dtype == store.destination.dtype
+                and len(load.data.shape) == len(store.destination.shape)):
+              pairs.extend(zip(load.data.shape, store.destination.shape))
         for source, destination in pairs:
           if I.same_extent(source, destination):
             continue
@@ -127,25 +148,27 @@ def make_broadcast_collector(region_shapes=None):
           occurrence.add(key)
           counts[key] = counts.get(key, 0) + 1
           equal = shape_equalities.observe(store, source, destination, scope)
-          a = scope.normalize(source)
-          compatible = equal or a is not None and scope.range(a) == (1, 1)
+          compatible = equal or scope.prove_equal(source, I.literal(1))
           if not compatible:
             failed.add(key)
           proofs[key] = BroadcastProof(store, source, destination, counts[key])
 
-    if type(statement) is I.ElementwiseGroup and stores:
+    if isinstance(statement, (I.ElementwiseGroup, I.ReductionGroup)) and stores:
       # lower_stores uses the first destination as its iteration root. A
       # prepared plan can retain a distinct historical root, so production
       # supplies the actual final vector region shape instead.
       root = region_shapes.get(id(statement), stores[0].destination.shape)
       occurrence = set()
+      reductions = (
+        tuple(assignment.value.args[0] for assignment in statement.assignments)
+        if isinstance(statement, I.ReductionGroup) else ()
+      )
       for store in stores:
         shapes = [store.destination.shape]
-        shapes.extend(
-          operand.type.shape
-          for operand in (store.value, store.mask)
-          if operand is not None and isinstance(operand.type, I.TileType)
-        )
+        operands = tuple(value for value in (store.value, store.mask, *reductions) if value is not None)
+        shapes.extend(value.type.shape for value in operands if isinstance(value.type, I.TileType))
+        shapes.extend(load.data.shape for value in operands for load in I.loads_unique(value)
+                      if type(load.data) is I.View)
         for shape in shapes:
           if len(shape) > len(root):
             continue
@@ -172,13 +195,17 @@ def make_broadcast_collector(region_shapes=None):
       and type(next(iter(sites.values()))) is I.Assign
       and next(iter(sites.values())).declare
     }
-    by_store, by_group, by_metadata = shape_equalities.confirmed(), group_equalities.confirmed(), metadata_equalities.confirmed()
+    by_store = shape_equalities.confirmed()
+    by_group = group_equalities.confirmed()
+    by_metadata = metadata_equalities.confirmed()
+    by_merge = merges.confirmed()
     geometry = {}
     for identity, (subject, stores) in subjects.items():
       components, visible = [], set()
       edges = [edge for store in stores for edge in by_store.get(id(store), ())]
       edges.extend(edge for store in stores for edge in by_metadata.get(id(store), ()))
-      if type(subject) is I.ElementwiseGroup:
+      edges.extend(edge for store in stores for edge in by_merge.get(id(store), ()))
+      if isinstance(subject, (I.ElementwiseGroup, I.ReductionGroup)):
         edges.extend(by_group.get(identity, ()))
       for a, b, available_here in edges:
         visible.update(available_here)
@@ -201,8 +228,6 @@ def make_broadcast_collector(region_shapes=None):
 
 def _representatives(classes, immutable, visible):
   """Choose original available values, rejecting any alias dependency cycle."""
-  from ...ir.traversal import walk_unique
-
   representatives = []
   for component in classes:
     candidates = []

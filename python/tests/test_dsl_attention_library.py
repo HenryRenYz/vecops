@@ -104,6 +104,11 @@ def test_masked_softmax_row_predicate(compiler):
 
 @pytest.mark.parametrize("keys,causal", [(0, False), (13, False), (13, True)])
 def test_online_attention_masks_epilogue(compiler, keys, causal):
+  @T.func
+  def affine(value, operands):
+    scale, offset = operands
+    return value * scale + offset
+
   @T.template
   def kernel(
     Q: T.Tensor((3, 8), dtype=T.float32),
@@ -114,12 +119,11 @@ def test_online_attention_masks_epilogue(compiler, keys, causal):
     KM: T.Tensor((keys,), dtype=T.int32),
     C: T.Tensor((3, 5), dtype=T.float32, access="output"),
   ):
-    scratch = T.alloc((3, 5), dtype=T.float32)
-    result = T.library.scaled_dot_product_attention(
+    T.library.scaled_dot_product_attention(
       Q,
       K,
       V,
-      scratch,
+      C,
       bias=Bias,
       query_mask=QM,
       key_mask=KM,
@@ -128,8 +132,9 @@ def test_online_attention_masks_epilogue(compiler, keys, causal):
       block_k=4,
       accuracy="strict",
       implementation="vector",
+      epilogue=affine,
+      epilogue_operands=(0.5, 1),
     )
-    T.store(C, result * 0.5 + 1)
 
   rng = np.random.default_rng(13)
   q = rng.normal(size=(3, 8)).astype(np.float32)
@@ -167,3 +172,38 @@ def test_online_attention_bfloat16(compiler):
   T.compile(kernel, compiler=compiler)(q, k, v, c)
   expected = torch.softmax(q.float() @ k.float().T / 4, dim=-1) @ v.float()
   np.testing.assert_allclose(c.numpy(), expected.numpy(), rtol=5e-6, atol=1e-6)
+
+
+def test_cache_bounded_dense_attention_with_mask_and_key_tail(compiler):
+  torch = pytest.importorskip("torch")
+  rows, keys, width = 16, 69, 32
+
+  @T.template
+  def kernel(
+    Q: T.Tensor((rows, width), dtype=T.bfloat16),
+    K: T.Tensor((keys, width), dtype=T.bfloat16),
+    V: T.Tensor((keys, width), dtype=T.bfloat16),
+    Mask: T.Tensor((keys,), dtype=T.bool_),
+    QueryMask: T.Tensor((rows,), dtype=T.bool_),
+    C: T.Tensor((rows, width), dtype=T.float32, access="output"),
+  ):
+    T.library.scaled_dot_product_attention(
+      Q, K, V, C, block_k=32, accuracy="estimate", key_mask=Mask, query_mask=QueryMask,
+    )
+
+  random = torch.Generator().manual_seed(25)
+  q = torch.randn((rows, width), generator=random).bfloat16()
+  k = torch.randn((keys, width), generator=random).bfloat16()
+  v = torch.randn((keys, width), generator=random).bfloat16()
+  key_mask = torch.arange(keys) % 4 != 0
+  query_mask = torch.arange(rows) % 3 != 0
+  output = torch.empty((rows, width))
+  function = T.compile(kernel, compiler=compiler)
+  function(q, k, v, key_mask, query_mask, output)
+  scores = (q.float() @ k.float().T) / width ** 0.5
+  scores[:, ~key_mask] = -torch.inf
+  expected = torch.softmax(scores, dim=-1) @ v.float()
+  expected[~query_mask] = 0
+  torch.testing.assert_close(output, expected, atol=3e-3, rtol=1e-2)
+  function(q, k, v, torch.zeros_like(key_mask), query_mask, output)
+  assert torch.count_nonzero(output) == 0

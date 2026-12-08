@@ -15,7 +15,7 @@ def _bound(value):
     spelling = str(value)
   elif math.isinf(value):
     prefix = "-" if value < 0 else ""
-    spelling = prefix + "std::numeric_limits<double>::infinity()"
+    spelling = prefix + "vecops_dsl::infinity<double>"
   else:
     spelling = value.hex()
   return f"vecops::vec::fp::Bound{{{spelling}}}"

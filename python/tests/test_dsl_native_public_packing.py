@@ -142,7 +142,7 @@ def test_amx_packed_capture_across_team_preserves_read_version(guarded, tmp_path
     if guarded:
       assert T.view_disjoint(B, C)
     captured = T.as_value(T.packed_view(B, (63, 16), side="B", format="amx"))
-    scratch = T.workspace((16, 16), dtype=T.float32)
+    scratch = T.alloc((16, 16), dtype=T.float32)
     with T.team(workers=1):
       total = T.reduce_add(T.load(A[0, :], dtype=T.float32))
       T.store(C, total)
@@ -168,6 +168,23 @@ def test_amx_public_packing_uses_native_panel_schedule(side):
   source = CPUBackend().lower(template("uint8", side, "amx").ir, (), target=matrix_test_target("AVX512")).source
   assert "pack_offset" not in source.partition("void __kernel__")[2]
   assert "packed output buffer too small" in source
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_amx_converting_pack_preserves_captured_reads(historical):
+  s, k, capacity, stride = (T.dynamic(lower=0) for _ in range(4))
+
+  @T.template
+  def kernel(X: T.Tensor((k, s), (1, stride), T.float32, access="inout"),
+             P: T.Tensor((capacity,), dtype=T.bfloat16, access="output")):
+    assert T.view_disjoint(X, P)
+    value = T.load(X)
+    if historical:
+      T.store(X, 0)
+    T.pack(value, P, side="B", format="amx", dtype=T.bfloat16)
+
+  source = CPUBackend().lower(kernel.ir, (1,), target=matrix_test_target("AVX512")).source
+  assert ("logical tile index out of bounds" in source) == historical
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "bfloat16"])

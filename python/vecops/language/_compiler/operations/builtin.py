@@ -269,6 +269,11 @@ for name in ("add", "min", "max"):
     keywords=("axis", "unroll", "mask"),
     reduction=name,
   )
+define(
+  "reduce_sum_squares", "reduction",
+  T.SCALAR_REDUCTION | T.REDUCTION | T.RUNTIME_SHAPE | T.CAPTURE_SCALAR | T.UNSTABLE_EXTENT,
+  arity=1, keywords=("axis", "unroll", "mask"), reduction="sum_squares",
+)
 define("axis_reduce map_rows", "reduction", T.REDUCTION | T.VECTOR_BOUNDARY)
 define("region_argument", "structural", T.NONE)
 define("register_input", "structural", T.VECTOR_BOUNDARY)
@@ -306,7 +311,6 @@ define("mwhilelt mwhilele mwhilege mwhilegt", "lane_sequence", T.CSE | T.VECTOR_
 define("element_at", "index", T.VECTOR_BOUNDARY | T.CAPTURE_SCALAR)
 define("expand_dims squeeze", "transform", T.NONE, keywords=("axis",))
 define("indices", "index", T.NONE, keywords=("axis",))
-define("workspace", "allocation", T.NONE, keywords=("dtype",))
 define("worker_capacity", "execution", T.CSE)
 define("view_nonoverlap packed_storage_valid", "memory_proof", T.NONE)
 define(

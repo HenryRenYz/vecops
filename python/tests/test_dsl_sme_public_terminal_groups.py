@@ -14,7 +14,7 @@ from vecops.language._compiler.backends.cpu.hardware import preflight
 from vecops.language._compiler.frontend.helpers import expand_helper
 from vecops.language._compiler.operations import snapshot
 from vecops.language._debug.interpreter import Interpreter
-from vecops.language._library.packing import _pack_sme_view
+from vecops.language._library.sme_packing import pack_grouped_view
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "int8", "uint8"])
@@ -33,7 +33,8 @@ def test_public_terminal_group_preflight_preserves_correlated_bounds(dtype):
         return replace(view, region=I.ViewRegion(view.shape, view.strides,
           (I.literal(0),) * rank, view.shape, (1,) * rank, tuple(range(rank)), (False,) * rank))
       dense, panels = rooted(dense), rooted(panels)
-      _, body = expand_helper(_pack_sme_view, (dense, panels, "uint32", group), catalog=snapshot(), prefix="public_tail")
+      _, body = expand_helper(pack_grouped_view, (dense, panels, T.uint32, group),
+                              catalog=snapshot(), prefix="public_tail")
       reference = Interpreter(I.KernelIR(I.Block([]), {}, {}), {})
       scalar = reference.value
       reference.value = lambda value, scalar=scalar: 64 // T.DType(value.data).itemsize if isinstance(value, I.Expr) and value.op == "streaming_lanes" else scalar(value)
@@ -41,8 +42,8 @@ def test_public_terminal_group_preflight_preserves_correlated_bounds(dtype):
         if isinstance(statement, I.Assign):
           reference.environment[statement.target] = reference.value(statement.value)
         elif isinstance(statement, I.HardwareRegion):
-          for condition, message in preflight(statement).checks:
-            assert reference.value(condition), (dtype, m, k, message)
+          for active, condition, message in preflight(statement).checks:
+            assert not reference.value(active) or reference.value(condition), (dtype, m, k, message)
         else:
           raise TypeError(type(statement))
 
