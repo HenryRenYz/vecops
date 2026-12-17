@@ -20,7 +20,8 @@ from dsl_test_utils import (
   assert_source_algorithms_lowered,
   make_compiler,
 )
-from test_dsl_store_snapshot_regions import scope
+from dsl_test_utils import cpp_block as scope
+from pointwise_layout_test_utils import MARKER, library_template, linear_pointwise_loops, restore_ordered_options
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cost import CPUTarget
@@ -28,8 +29,6 @@ from vecops.language._compiler.backends.cpu.cpp.vectors import VectorsEmitter
 from vecops.language._compiler.backends.cpu.planning import prepare
 from vecops.language._compiler.backends.cpu.register_layout import PointwiseRegisterLayout
 from vecops.language._compiler.ir.vector import VectorGroup
-
-MARKER = "private pointwise register layout: paired native 16->32 conversions"
 
 
 @pytest.mark.parametrize("target", ("SVE", "SME"))
@@ -93,7 +92,7 @@ def pointwise_template(
       for iteration in T.serial(2, unroll=1):
         value = value + 1
     if mode == "fma":
-      result = T.fma(value - 0.25, T.load(G, dtype=T.float32), T.load(B, dtype=T.float32))
+      result = T.fmadd(value - 0.25, T.load(G, dtype=T.float32), T.load(B, dtype=T.float32))
     else:
       result = ((value - 0.25) * 0.5) * T.load(G, dtype=T.float32) + T.load(B, dtype=T.float32)
     T.store(C, result)
@@ -259,15 +258,9 @@ def test_actual_library_affine_is_selected_without_changing_statistics_or_fma():
   # their captures/guards, not just a count of unchanged reduction tokens.
   prefix = artifact.source.split(f"/* {MARKER} */", 1)[0]
   assert original.source.startswith(prefix)
-  assert "vecops::vec::fma(" not in artifact.source
+  assert "vecops::vec::fmadd" not in artifact.source
   assert restore_ordered_options(artifact.source) == original.source
   assert_no_vec_mask_arrays(artifact.source)
-
-
-def restore_ordered_options(source):
-  """The physical plan may change only conversion options and its marker."""
-  result = re.sub(rf"^\s*/\* {re.escape(MARKER)} \*/\n", "", source, flags=re.MULTILINE)
-  return result.replace(", vecops::vec::cvt::unordered", "")
 
 
 def test_uniform_loop_scalars_keep_evaluation_inside_the_original_iteration():
@@ -285,28 +278,6 @@ def test_uniform_loop_scalars_keep_evaluation_inside_the_original_iteration():
   assert MARKER in artifact.source
   assert restore_ordered_options(artifact.source) == original.source
   assert_no_vec_mask_arrays(artifact.source)
-
-
-def library_template(storage, operation, affine):
-  N = T.dynamic(lower=0)
-
-  @T.template
-  def kernel(
-    A: T.Tensor((3, N), (T.dynamic(), 1), storage),
-    G: T.Tensor((N,), dtype=storage),
-    B: T.Tensor((N,), dtype=storage),
-    C: T.Tensor((3, N), (T.dynamic(), 1), storage, access="output"),
-  ):
-    value = T.load(A, dtype=T.float32)
-    if operation == "softmax":
-      result = T.library.softmax(value, accuracy="strict")
-    else:
-      result = T.library.layernorm(value, variance=operation)
-    if affine:
-      result = result * T.load(G, dtype=T.float32) + T.load(B, dtype=T.float32)
-    T.store(C, result)
-
-  return kernel
 
 
 @pytest.mark.parametrize("storage", ("float16", "bfloat16"))
@@ -348,32 +319,6 @@ def cross_wrapper(source, source_dtype, coefficient_dtype, output_dtype):
     )
   definitions.extend(("__kernel__(A,G,B,C);", "}"))
   return "\n".join(definitions)
-
-
-def linear_pointwise_loops(assembly):
-  """Identify innermost full converting loops, not cold snapshot gathers.
-
-  The retained alias branch may legitimately call native mask-tuple helpers.
-  A straight-line complete loop contains direct half-memory inputs/output,
-  arithmetic, and just its final conditional back edge.
-  """
-  lines = assembly.splitlines()
-  labels = {line.split(":", 1)[0]: index for index, line in enumerate(lines) if line.startswith(".LBB")}
-  loops = []
-  for end, line in enumerate(lines):
-    match = re.search(r"^\s*b\.[a-z]+\s+(\.LBB\w+)", line)
-    if not match or match[1] not in labels or labels[match[1]] >= end:
-      continue
-    start = labels[match[1]]
-    block = "\n".join(lines[start : end + 1])
-    if (
-      re.search(r"\bld1h\b", block)
-      and re.search(r"\bst1h\b", block)
-      and re.search(r"\bfmul\b", block)
-      and not any(item.startswith(".LBB") for item in lines[start + 1 : end])
-    ):
-      loops.append(block)
-  return loops
 
 
 @pytest.mark.parametrize("vl,svl", ((16, 64), (32, 16), (64, 32)))

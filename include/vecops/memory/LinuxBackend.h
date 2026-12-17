@@ -65,8 +65,6 @@ public:
   /** The caller must hold the runtime's proven quiescence lease over range. */
   Result<void> replace_quiescent(MappedRange&, std::shared_ptr<SharedBacking>, const MapRequest&,
                                  std::span<const AccessMode> = {}) const;
-  static Result<std::string> physical_identity(const SharedBacking&);
-  static Result<std::uint64_t> physical_offset(const SharedBacking&);
   /** Reserved address only; this does not grant permission to dereference. */
   static Result<void*> address(VirtualReservation&);
   static Result<MemoryDescriptor> describe_external(const ExternalMemoryView&, const std::string& symbol,

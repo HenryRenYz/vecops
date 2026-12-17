@@ -725,9 +725,8 @@ VECOPS_ALWAYS_INLINE Vec<Tag> x86_load_indexed_native(
 template <VectorTag Tag>
 struct NativeImpl<X86Backend, LoadOp, Tag> {
   template <VectorValue Indices, int Scale, typename Temporality>
-    // TODO(perf): x86 has no i64-offset subword gather. Those combinations
-    // deliberately fall through to GenericImpl's lane-by-lane byte addressing;
-    // a future path may range-check and narrow indices to i32 first.
+    // x86 has no i64-offset subword gather. Use lane-by-lane byte addressing
+    // to preserve full-width indices and avoid overreading a subword.
     requires (!(sizeof(ElementOf<Tag>) < 4 &&
                 sizeof(ElementOf<VecToTag<Indices>>) == 8))
   static VECOPS_ALWAYS_INLINE Vec<Tag> call(

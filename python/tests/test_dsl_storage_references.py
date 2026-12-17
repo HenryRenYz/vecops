@@ -86,7 +86,7 @@ def test_shared_value_metadata_is_walked_once_across_all_statements(monkeypatch)
 
 
 def test_planned_storage_is_verified_and_the_printer_never_rewalks_allocations(monkeypatch):
-  from test_dsl_branch_local_buffers import template
+  from workspace_test_utils import branch_local_buffer_template as template
 
   def forbidden(*args):
     raise AssertionError("source emission rewalked allocation uses")

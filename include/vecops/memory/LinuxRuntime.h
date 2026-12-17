@@ -40,18 +40,27 @@ struct LinuxRuntimeOptions {
   RuntimeCounts runtime_counts; // explicit template runtime counts; local roots default to one
   std::shared_ptr<const Calibration> calibration; // compiled against the complete physical template
   CalibrationControls calibration_controls; // actual workload controls, never inferred from grants
+  // Rank's ordinary Linux memory target and its ordered host region. CPU
+  // execution grants are discovered independently. Borrowing outside that
+  // region requires both an explicit node and a template-eligible pool.
+  // Optional launcher memory authorization. Discovery always intersects this
+  // with the actual kernel grant. Present but empty authorizes no Linux pools.
+  std::optional<std::vector<unsigned>> allowed_numa;
+  std::optional<unsigned> home_numa;
+  std::vector<unsigned> region_numa;
+  std::vector<unsigned> borrow_numa;
 };
 /** Opens a CPU runtime from already certified discovery metadata. All direct
  * allocation, arenas and plan leases share one physical-capacity ledger.
  */
 Result<std::unique_ptr<MemoryRuntime>> make_linux_runtime(LinuxDiscovery, LinuxRuntimeOptions = {});
 /** No hardware file: use generic Linux CPU discovery (unknown rates stay unknown).
- * Supply a template + explicit profile for LX2. Policy installs domain caps and
+ * Supply a template for machine-specific topology. Policy installs domain caps and
  * arenas before the caller can allocate. Files are read locally on this host.
  */
 Result<std::unique_ptr<MemoryRuntime>>
 discover_linux_runtime(const std::optional<std::string>& hardware_file = std::nullopt,
-                       LinuxCpuProfile profile = LinuxCpuProfile::generic_cpu, LinuxRuntimeOptions = {});
+                       LinuxRuntimeOptions = {});
 /** Hardware + application policy with explicit launch-time coordination.
  * Optional calibration is a strict supported memory-calibration/0.4 overlay,
  * expanded before discovery/scope projection. Unsupported profile semantics

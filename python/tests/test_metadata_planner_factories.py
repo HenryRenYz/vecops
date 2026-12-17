@@ -4,11 +4,10 @@
 
 import pytest
 import torch
+from graph_test_utils import graph_resource_runtime as resource_runtime  # noqa: F401 - shared pytest fixture
 from torch._subclasses.fake_tensor import is_fake
-
 from vecops.graph import GraphCapture
 from vecops.graph._metadata import bind_metadata, metadata_mode
-from test_graph_resource_program import runtime as resource_runtime
 
 
 @pytest.mark.parametrize('like', [False, True])

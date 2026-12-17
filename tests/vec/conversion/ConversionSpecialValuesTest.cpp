@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -205,6 +206,33 @@ TEST(VecConversionPolicyTest, MaskedConversionHonorsPopulationAndWrap) {
               vec::get(ToTag{}, wrapped, lane));
     EXPECT_EQ(saturated, vec::get(ToTag{}, explicitly_unmasked, lane));
   }
+}
+
+VECOPS_NOINLINE void convert_active_float(const float* input, int32_t* output) {
+  const vec::ScalableTag<float, 0> from;
+  const vec::ScalableTag<int32_t, 0> to;
+  const auto source = vec::load(from, input, vec::opt::unmasked);
+  const auto mask = vec::mwhilelt(to, 0, 1);
+  const auto converted = vec::convert(
+      to, from, source, vec::opt::masked(mask),
+      vec::opt::assume(vec::cvt::fits_destination));
+  vec::store(to, output, converted, vec::opt::unmasked);
+}
+
+TEST(VecConversionPolicyTest, MaskedRangeFactIgnoresInactiveNaNs) {
+  const auto count = vec::size(vec::ScalableTag<float, 0>{});
+  std::vector<float> input(count, std::numeric_limits<float>::quiet_NaN());
+  std::vector<int32_t> output(count, -1);
+  input[0] = 3;
+  std::fenv_t environment;
+  ASSERT_EQ(std::feholdexcept(&environment), 0);
+  convert_active_float(input.data(), output.data());
+  const int exceptions = std::fetestexcept(FE_INVALID);
+  ASSERT_EQ(std::fesetenv(&environment), 0);
+  EXPECT_EQ(exceptions, 0);
+  EXPECT_EQ(output[0], 3);
+  EXPECT_TRUE(std::all_of(output.begin() + 1, output.end(),
+                          [](int32_t value) { return value == 0; }));
 }
 
 } // namespace

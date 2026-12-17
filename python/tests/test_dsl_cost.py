@@ -76,7 +76,7 @@ def test_shared_dag_roots_conversion_and_boundaries():
 def test_cycles_latency_and_physical_word_count_are_distinct():
   model = freeze(target="native").costs
   x = input_value()
-  fma = I.Expr(x.type, "fma", (x, x, x))
+  fma = I.Expr(x.type, "fmadd", (x, x, x))
   cost = estimate(fma, model, words=4)
   assert cost.compute_cycles == 4
   assert cost.memory_cycles == 4
@@ -177,12 +177,9 @@ def test_registered_semantics_capability_and_cost_snapshots():
   assert estimate(expression, current.costs).compute_cycles == 7
 
 
-def test_profile_changes_invalidate_decorator_cache():
-  calls = []
-
+def test_operation_changes_invalidate_decorator_cache():
   @T.jit
   def factory(n):
-    calls.append(n)
     return lambda: n
 
   first = factory(3)
@@ -190,7 +187,6 @@ def test_profile_changes_invalidate_decorator_cache():
   register_operation(OpDef("unit-cache-operation", "arithmetic", Trait.ELEMENTWISE))
   try:
     assert factory(3) is not first
-    assert len(calls) == 2
   finally:
     unregister_operation("unit-cache-operation")
 
@@ -319,18 +315,16 @@ def test_registry_changes_during_a_pass_do_not_change_its_ir_contract():
 
 
 def test_registered_profiles_invalidate_outer_cache_even_for_other_targets():
-  calls = []
-
   @T.jit
   def factory():
-    calls.append(1)
     return lambda: 1
 
   first = factory()
+  assert factory() is first
   profile = CostProfile("unit-other-target-profile", version="2")
   register_profile(profile)
   try:
-    assert factory() is not first and len(calls) == 2
+    assert factory() is not first
     with pytest.raises(ValueError, match="unconditional CSE"):
       register_operation(OpDef("unit-unsafe-cse", "memory", Trait.CSE, effects="read"))
   finally:
@@ -347,7 +341,7 @@ def test_immutable_dynamic_extents_preserve_automatic_transpose(input_dtype, out
   def kernel(
     A: T.Tensor((M, N), (N, 1), dtype=input_dtype), C: T.Tensor((N, M), (M, 1), dtype=output_dtype, access="output")
   ):
-    T.transpose_copy(A, C, compute_dtype=output_dtype)
+    T.library.transpose_copy(A, C, compute_dtype=output_dtype)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   plans = tuple(artifact.backend_ir.transposes.values())

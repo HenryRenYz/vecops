@@ -70,7 +70,7 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
   bool covers(size_t required,const std::vector<size_t>& needed) const {
     const auto own=peers[rank].header;
     const size_t capacity=load(&own.publication().capacity);
-    if(!capacity || required>capacity)return false;
+    if(required>capacity)return false;
     for(size_t source=0;source<needed.size();++source)
       if(needed[source]>payloads(own)[source+1].bytes)return false;
     return true;
@@ -85,7 +85,8 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
       const auto pages=required/payload->page+(required%payload->page!=0);
       next=std::max(next,mul(pages,payload->page));
     } else {
-      while(next<required)next=mul(next,2);
+      const auto minimum=cap?required:std::max(required,options.initial_capacity);
+      while(next<minimum)next=mul(next,2);
     }
     std::vector<PayloadWire> descriptors(size+1);
     std::copy_n(payloads(own.header),size+1,descriptors.begin());
@@ -109,7 +110,7 @@ struct [[gnu::visibility("hidden")]] Communicator::State {
     }
     for(size_t index=0;index<replacements.size();++index) {
       if(!replacements[index].allocation)continue;
-      if(eager.roots[index].backing)
+      if(!eager.roots[index].backing.empty())
         eager.retired_roots.emplace_back(std::max<uint64_t>(1,collective.epoch),std::move(eager.roots[index]));
       eager.roots[index]=std::move(replacements[index]);
     }

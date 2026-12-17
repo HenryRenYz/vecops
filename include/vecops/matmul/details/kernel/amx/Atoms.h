@@ -23,8 +23,7 @@
 #include <concepts>
 #include <type_traits>
 
-#include "vecops/execution/details/ResourceSet.h"
-#include "vecops/execution/details/x86/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/Atom.h"
 
 namespace vecops::matmul::details::amx {
@@ -39,8 +38,7 @@ namespace vecops::matmul {
 /// Kernel-kind marker: an AMX leaf needs the x86 tile resources held for
 /// the whole traversal (one TILECFG image + tile registers).
 struct AMXKernelKind {
-  using ResourceRequirements = execution::details::ResourceSet<
-      execution::details::x86::Tiles>;
+  using ResourceRequirements = execution::amx::Region::ResourceRequirements;
 };
 
 /// Extents and packing hook shared by every AMX Atom.

@@ -17,8 +17,8 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import compile_arm_assembly
 from dsl_test_utils import assert_full_sve_memory_words, assert_no_vec_mask_arrays, make_compiler
-from test_dsl_matmul_sve_optimized import _cross
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -926,7 +926,7 @@ def test_captured_cast_real_arm_cross_keeps_rounding_without_extra_input_reads(t
     target="SVE2",
     options={"_vector_state": VectorState(vl, svl), "cpu_math_chunk_pow": 0},
   )
-  assembly = _cross(tmp_path, artifact.source, _rounding_wrapper, vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, artifact.source, _rounding_wrapper, vl=vl, svl=svl)
   # Inspect the actual converting hot loop, not the wrapper (which can call
   # __kernel__) or the allocation/copy path of the conservative alias guard.
   # Its two-word group has two F32 words when shared, or four physical F32

@@ -2,20 +2,19 @@
 # SPDX-License-Identifier: MIT
 """Reuse never follows an execution ID without source and ABI evidence."""
 
-import importlib.util
 import io
 import json
-import sys
 import tarfile
 from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
 
 BENCH = Path(__file__).resolve().parents[2] / "benchmarks"
-sys.path.insert(0, str(BENCH))
-spec = importlib.util.spec_from_file_location("repair_test", BENCH / "dsl_matmul_repair_suite.py")
-repair = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(repair)
+repair = load_benchmark("dsl_matmul_repair_suite")
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_only_leading_compiler_environment_comment_is_normalized():
@@ -323,6 +322,7 @@ def test_batch_policies_share_only_real_full_identity_and_guard_latches_failure(
 
   native_calls = []
   monkeypatch.setattr(identity, "compiler_identity", attest)
+  monkeypatch.setattr(vecops.Compiler, "native", property(lambda _: None))
   monkeypatch.setattr(vecops._C, "Operator", lambda *args: native_calls.append(args) or "native")
   batch = repair.BatchInputAttestation(work)
   first = batch.operator(source, definition, compiler, recipe_id="exact recipe")

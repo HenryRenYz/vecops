@@ -9,12 +9,16 @@ entry metadata. Query caches belong to this prepared kernel and retain their
 expression keys, including transient views created during emission.
 """
 
+import re
 from dataclasses import replace
+from functools import cached_property
 from types import MappingProxyType
 
 from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
+from ...analysis.effects import ValueEffects
+from ...ir.traversal import walk_unique
 from ...operations import Trait
 from ...passes.manager import register_pass
 
@@ -78,6 +82,50 @@ class EntryGeometry:
     active.remove(value)
     self.memo[value] = bool(result)
     return self.memo[value]
+
+  @cached_property
+  def metadata_effects(self):
+    return ValueEffects(self.catalog)
+
+  def metadata(self, value, *, scalar_arguments=False, stable_load=None, stable_capture=None):
+    """Admit scalar metadata for workspace and resident Grid descriptors."""
+    for expression in walk_unique(value):
+      kind = expression.type
+      if not isinstance(kind, I.ScalarType) or (not kind.dtype.is_integer and kind.dtype != DT.bool_):
+        return False
+      if expression.op in {"literal", "worker_capacity", "lanes", "streaming_lanes", "cache_bytes"}:
+        continue
+      if expression.op == "load" and stable_load is not None and stable_load(expression):
+        continue
+      if expression.op in {"local", "frozen"}:
+        if stable_capture is not None and stable_capture(expression):
+          continue
+        return False
+      if expression.op == "symbol":
+        binding = self.bindings.get(expression.data)
+        if binding is None or binding.op != "raw" or not self.metadata(binding):
+          return False
+        continue
+      if expression.op == "raw":
+        if scalar_arguments and self.parameters.get(expression.data) == kind.dtype:
+          continue
+        match = isinstance(expression.data, str) and re.fullmatch(
+          r"([A-Za-z_]\w*)\.(size|stride)\((\d+)\)", expression.data
+        )
+        annotation = self.parameters.get(match[1]) if match else None
+        if not (hasattr(annotation, "shape") and int(match[3]) < len(annotation.shape)):
+          return False
+        continue
+      if (
+        not expression.args
+        or self.catalog.get(expression).effects != "none"
+        or self.catalog.has(
+          expression, Trait.MEMORY_READ | Trait.REDUCTION | Trait.STATE_REFERENCE | Trait.UNSTABLE_EXTENT
+        )
+        or self.metadata_effects.owned_expressions(expression) != ()
+      ):
+        return False
+    return True
 
   def view(self, view):
     return (

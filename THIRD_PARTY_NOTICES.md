@@ -35,6 +35,37 @@ coherent rank owners, and cancellable epoch waits. The original file
 copyright and MIT notices are retained. The original license is in
 [`LICENSES/VecOpsParallelTest-MIT.txt`](LICENSES/VecOpsParallelTest-MIT.txt).
 
+## Prepared graph tests from AF3-TorchNeo
+
+These tests retain the original `2026 HenryRenYz and af3-torchneo contributors`
+notice. The AF3 working-tree source was frozen on top of commit
+`021fe775f1ff298c77597dc1eeb9ce0f2383e26b` from the repository listed below.
+The fingerprints identify the frozen source file bytes, including changes
+outside that commit.
+
+| AF3 source under `tests/` | VecOps test scope under `python/tests/` | License | Frozen SHA-256 |
+|---|---|---|---|
+| `test_distributed_prepared_cache.py` | `test_graph_distributed_templates.py` | CC-BY-NC-SA-4.0 | `08b70155219c3a4b2db5de8a8f2f93b926dcdc0331843d89e95b24aa03df54c9` |
+| `test_prepared_template_cache.py` | Capture serialization, input aliases and pointwise recipes in `test_graph_af3_template_contract.py` | CC-BY-NC-SA-4.0 | `d94152db56f357bdf6df4950e8b7159a63d4d3d66860a602868a0e10aee34117` |
+| `test_metadata_preparation.py` | Cold workspace schemas and communication placement after rebind in `test_graph_af3_template_contract.py` | CC-BY-NC-SA-4.0 | `0b05bcda54200eb6418a433a2ea154fe5da2bce048bada10b19c585cde1935ab` |
+| `test_framework_native_admission_order.py` | Framework admission cases in `test_graph_framework_budget.py` | MIT | `a66ff53908cc87ce58c8fdc368653d18b5a10649b48c3ac977b2b324d0a3fc28` |
+| `test_eager_memory_preparation.py` | Hidden C++ storage alias receipt in `test_graph_framework_budget.py` | MIT | `f5059eda97d83e4643919b9051e9946dfab24da91a80b8f4d135ae323e344e97` |
+| `test_memory_phase_contract.py` | Workspace phase spans in `test_graph_metadata.py` | MIT | `8d2ebd12e7598306471f56b869563586e2b57e40052be5bd41199bbbebc7d950` |
+| `test_memory_state_resources.py` | Replica prefix capacity in `test_graph_resource_program.py` | MIT | `9bf18db59cc18f233d89d7d02cffa0ad8e070bd8903cf450204e67d4b635342c` |
+
+The group identity and cohort restore tests in the first row also appear
+in AF3 commit `170b32b424a3959b06643c4b882793a565a81041` under the same
+CC-BY-NC-SA-4.0 license. The adaptations replace AF3 graph sessions and
+caches with VecOps sessions and template stores, bind new rank-local handles
+and runtime authority on restore, and retain the original failure and
+lifetime checks. The distributed tests use the existing VecOps MIT fixture
+`python/tests/ResidentPeerPack.cpp`, introduced in VecOps commit
+`b1fba4d7b2f921db4671d071a8439831bd28cd2b`.
+
+The applicable full texts are
+[AF3-torchneo-CC-BY-NC-SA-4.0.txt](LICENSES/AF3-torchneo-CC-BY-NC-SA-4.0.txt)
+and [AF3-torchneo-Project-MIT.txt](LICENSES/AF3-torchneo-Project-MIT.txt).
+
 ## Half-precision conversion: PyTorch and FP16
 
 - Local material: `include/vecops/util/Float16.h`, the fallback
@@ -341,3 +372,22 @@ modules retain the upstream license reproduced in
 [LICENSES/AF3-torchneo-CC-BY-NC-SA-4.0.txt](LICENSES/AF3-torchneo-CC-BY-NC-SA-4.0.txt).
 The upstream source is the AF3-torchneo repository at
 `ssh://git@gitlab.creatio.vip:10019/HenryRenYz/af3-torch.git`.
+
+## AF3-torchneo attention packing
+
+The shared K/V allocation, fill and view helpers in
+`python/vecops/language/_library/attention.py` adapt
+`_pack_shared_kv`, `_shared_kv_views` and `_pack_projected_kv` from
+`src/alphafold3/torch/acceleration/vecops/kernels/dsl_diffusion_attention.py`
+in that AF3-torchneo repository. The source tree is based on commit
+`cbfc6806d69f85a7df392a97ff5a6d8005f69144` and includes working-tree
+changes. The source file from the frozen B0 tree has SHA-256
+`caf76e8a0b24f50c8393eb9a19821072adca2dd8ce4e208c6e90411fd7b3f6b5`.
+
+The source declares `2026 HenryRenYz and af3-torchneo contributors` and
+`MIT`, both retained in the VecOps file. The full original permission,
+copyright notices and disclaimer appear in
+[LICENSES/AF3-torchneo-Project-MIT.txt](LICENSES/AF3-torchneo-Project-MIT.txt).
+The local adaptation accepts separate K/V shapes, preserves direct
+tile output with explicit alignment and tail checks, and shares the
+backing across a kernel's query tiles.

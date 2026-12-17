@@ -4,19 +4,20 @@
 
 from .... import _dtype as DT
 from ... import ir as I
+from ...ir.attention import AttentionSchedule
 
 
-def source_schedule_policies(target):
+def attention_schedule(target):
   """Static schedules available to source-parsed library helpers."""
   amx_bf16 = "HAS_AMX_BF16" in target.matrix_features
   sme_fa64 = "HAS_SME_FA64" in target.matrix_features
-  return {
-    "attention_blocked_rescale": target.isa in {"sve", "sme"},
-    "attention_materialize_dense": amx_bf16 or sme_fa64,
-    "attention_assemble_sparse": amx_bf16,
-    "attention_assemble_packed": sme_fa64,
-    "attention_widen_reused_key_mask": sme_fa64,
-  }
+  return AttentionSchedule(
+    blocked_rescale=target.isa in {"sve", "sme"},
+    materialize_dense=amx_bf16 or sme_fa64,
+    assemble_sparse=amx_bf16,
+    assemble_packed=sme_fa64,
+    widen_reused_key_mask=sme_fa64,
+  )
 
 
 def prefer_amx_stream_b(product, environment):

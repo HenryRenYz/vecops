@@ -16,8 +16,8 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import compile_arm_assembly
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
-from test_dsl_matmul_sve_optimized import _cross
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
@@ -194,7 +194,7 @@ def _cross_wrapper(source, source_dtype):
 def test_ordered_composed_conversions_real_arm_cross(tmp_path, source_dtype, intermediate_dtype, unroll, vl, svl):
   artifact = _lower(source_dtype, intermediate_dtype, unroll, True, vl=vl, svl=svl)
   _assert_ordered_source(artifact.source, source_dtype, intermediate_dtype)
-  assembly = _cross(tmp_path, artifact.source, lambda source: _cross_wrapper(source, source_dtype), vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, artifact.source, lambda source: _cross_wrapper(source, source_dtype), vl=vl, svl=svl)
   # The wrapper has runtime data, not a compile-time known input array. The
   # narrowing must survive compilation, and neither path enters streaming SM.
   instruction = "bfcvt" if intermediate_dtype == "bfloat16" else "fcvt"

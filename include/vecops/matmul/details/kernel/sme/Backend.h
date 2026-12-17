@@ -71,7 +71,7 @@
 
 #include "vecops/matmul/Workspace.h"
 #include "vecops/Assertion.h"
-#include "vecops/execution/details/arm/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/Packing.h"
 #include "vecops/matmul/details/kernel/RuntimeDispatch.h"
 #include "vecops/matmul/details/kernel/sme/Atoms.h"
@@ -274,7 +274,6 @@ struct KernelPlan : std::bool_constant<FastPacked> {
 template <::vecops::matmul::Atom Atom,
           meta::ValueType M, meta::ValueType N, meta::ValueType K>
 inline constexpr bool large_packed_prefetch_v = [] {
-#if !defined(VECOPS_DISABLE_SME_LARGE_PACKED_PREFETCH)
   using MV = std::remove_cvref_t<M>;
   using NV = std::remove_cvref_t<N>;
   using KV = std::remove_cvref_t<K>;
@@ -294,7 +293,6 @@ inline constexpr bool large_packed_prefetch_v = [] {
         static_cast<uint64_t>(LogicalK);
     return BytesPerK >= MinBytesPerK;
   }
-#endif
   return false;
 }();
 
@@ -556,14 +554,10 @@ VECOPS_ALWAYS_INLINE auto packed_block_pointer(
   return reinterpret_cast<const T*>(source.raw_data()) + offset;
 }
 
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
-/// Widen-only helper for the skinny kernels: identity when tags already
-/// match, otherwise a plain convert (never narrowing).
-// TODO: Generalize after the FP16
-// FMLAL path has passed all performance and numerical gates.
 /// fp16 widening multiply-add for the skinny kernels: prefers the SVE
 /// FMLALB/FMLALT pair (widening fma on half-lane halves, no separate
 /// convert) when the architecture has it, otherwise converts then fma.
+/// Each half contributes to its matching ordered FP32 accumulator word.
 template <typename InputTag>
 VECOPS_ALWAYS_INLINE auto skinny_widening_fmadd(
     InputTag, vec::Vec<vec::Rebind<float32_t, InputTag>> acc,
@@ -787,7 +781,7 @@ inline constexpr bool sve_skinny_candidate_v =
      (std::is_integral_v<typename Atom::TA> &&
       std::same_as<typename Atom::TAcc, int32_t>));
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 /// Mixed-sign int8 GEMV leaves (s8 x u8 / u8 x s8, SUMOPA-style algebra),
 /// implemented out of line in the backend TU.
 bool try_raw_mixed_sign_skinny_s8u8(
@@ -859,7 +853,6 @@ try_mixed_sign_sve_skinny(
 }
 #endif
 
-#if !defined(VECOPS_DISABLE_SME_FUSED_SKINNY)
 #if defined(HAS_SME_F64F64)
 /// fp64 fused-skinny compute cores (out of line): the ZA-less fp64 dot
 /// products for the column- and row-varying orientations.
@@ -1202,7 +1195,7 @@ inline constexpr bool sve_skinny_fused_output_supported_v =
  * Direct row-major A/B with either a non-zero C prologue or a transformed C
  * output, and the same type constraints as the raw skinny candidate.  This
  * includes split-K middle/last phases whose C input is the running
- * accumulator.  See the in-place TODO below for the FP64 gating.
+ * accumulator. The FP64 form requires the SME F64F64 target contract.
  */
 template <::vecops::matmul::Atom Atom,
           typename A, typename B, typename CInput, typename COutput>
@@ -1220,17 +1213,13 @@ inline constexpr bool sve_skinny_fused_candidate_v =
     (sizeof(typename Atom::TAcc) <= sizeof(float32_t) ||
      std::same_as<typename Atom::TAcc, float64_t>) &&
 #else
-    // TODO: Re-evaluate FP64 after its fused wrappers can live in a separate
-    // cold TU. The leaf itself is faster, but adding it to the current header
-    // perturbs unchanged FP64 fusion paths beyond the production regression
-    // gate.
+    // This target keeps the FP64 fusion on the established path.
+    // The optional F64F64 leaf is selected only for a qualified target.
     sizeof(typename Atom::TAcc) <= sizeof(float32_t) &&
 #endif
     (std::is_floating_point_v<typename Atom::TAcc> ||
      (std::is_integral_v<typename Atom::TA> &&
       std::same_as<typename Atom::TAcc, int32_t>));
-#endif
-#endif
 
 #if defined(CPU_CAPABILITY_SVE)
 /**
@@ -1251,7 +1240,7 @@ inline constexpr bool sve_skinny_fused_candidate_v =
 template <typename Atom>
 struct PackedDotTraits;
 
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
 /// bf16 x bf16 -> fp32 (svbfmmla_f32) traits.
 template <>
 struct PackedDotTraits<::vecops::matmul::SME_BF16F32> {
@@ -1313,7 +1302,7 @@ struct PackedDotTraits<::vecops::matmul::SME_BF16F32> {
 };
 #endif
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 /// int8 x int8 -> int32 (svmmla_s32) traits.
 template <>
 struct PackedDotTraits<::vecops::matmul::SME_I8I32<int8_t, int8_t>> {
@@ -1431,21 +1420,21 @@ struct PackedDotTraits<::vecops::matmul::SME_I8I32<uint8_t, uint8_t>> {
 /// feature macros that provide the underlying MMLA instructions).
 template <::vecops::matmul::Atom Atom>
 inline constexpr bool packed_dot_supported_atom_v =
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
     std::same_as<Atom, ::vecops::matmul::SME_BF16F32> ||
 #endif
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     std::same_as<Atom, ::vecops::matmul::SME_I8I32<int8_t, int8_t>> ||
     std::same_as<Atom, ::vecops::matmul::SME_I8I32<uint8_t, uint8_t>> ||
 #endif
     false;
 
-// TODO: Keep this ordinary-SVE MMLA operation SME-backend-local until the
-// segment layout, mixed-sign behavior, and VL/SVL contract have another user.
-// It intentionally consumes the existing MOPA PackedAB ABI by joining two
-// adjacent 32-bit K groups; no second public packing format is introduced.
 /**
  * @brief Ordinary-SVE MMLA microkernel over MOPA-packed A and B operands.
+ *
+ * The backend joins two packed 32-bit K groups per segment. Ordinary SVE VL
+ * controls the MMLA segment count, while the input panel geometry comes from
+ * the SME packing contract. Each atom declares its supported signedness.
  *
  * Walks K in pairs of groups. Per pair, `zip_groups` joins the two adjacent
  * K-group vectors of each operand into the MMLA segment layout -- each
@@ -1919,8 +1908,8 @@ consteval DispatchOwner select_automatic_dispatch_owner() {
   using NV = std::remove_cvref_t<N>;
   using KV = std::remove_cvref_t<K>;
   if constexpr (!execution::has_resource_v<
-                    execution::details::arm::StreamingZA, Scope>) {
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+                    execution::sme::StreamingZA, Scope>) {
+#if defined(HAS_SVE_MATMUL_INT8)
     if constexpr (mixed_sign_sve_skinny_candidate_v<
                       Atom, A, B, CInput, COutput> &&
                   meta::lower_bound_at_least_v<KV, 0> &&
@@ -1935,7 +1924,6 @@ consteval DispatchOwner select_automatic_dispatch_owner() {
       return DispatchOwner::MixedSignSkinnyColumn;
     }
 #endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
     if constexpr (sve_skinny_candidate_v<
                       Atom, A, B, CInput, COutput>) {
       constexpr nint_t MaxOutputs =
@@ -1950,9 +1938,6 @@ consteval DispatchOwner select_automatic_dispatch_owner() {
         return DispatchOwner::RawSkinnyColumn;
       }
     }
-#endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY) && \
-    !defined(VECOPS_DISABLE_SME_FUSED_SKINNY)
     if constexpr (sve_skinny_fused_candidate_v<
                       Atom, A, B, CInput, COutput>) {
       constexpr nint_t MaxOutputs =
@@ -1967,8 +1952,7 @@ consteval DispatchOwner select_automatic_dispatch_owner() {
         return DispatchOwner::FusedSkinnyColumn;
       }
     }
-#endif
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     if constexpr (fused_runtime_quant_int8_candidate_v<
                       Atom, A, B, CInput, COutput> &&
                   meta::lower_bound_at_least_v<MV, 1> &&
@@ -2045,26 +2029,17 @@ consteval ::vecops::matmul::details::Applicability
 family_applicability() {
   using Applicability = ::vecops::matmul::details::Applicability;
   constexpr bool MixedSignCandidate =
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
       mixed_sign_sve_skinny_candidate_v<Atom, A, B, CInput, COutput>;
 #else
       false;
 #endif
   constexpr bool RawCandidate =
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
       sve_skinny_candidate_v<Atom, A, B, CInput, COutput>;
-#else
-      false;
-#endif
   constexpr bool FusedCandidate =
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY) && \
-    !defined(VECOPS_DISABLE_SME_FUSED_SKINNY)
       sve_skinny_fused_candidate_v<Atom, A, B, CInput, COutput>;
-#else
-      false;
-#endif
   constexpr bool RuntimeQuantCandidate =
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
       fused_runtime_quant_int8_candidate_v<
           Atom, A, B, CInput, COutput>;
 #else
@@ -2082,7 +2057,7 @@ family_applicability() {
                     Family, ::vecops::matmul::kernel_family::WholeProblem>) {
     return Applicability::always;
   } else if constexpr (!execution::has_resource_v<
-                           execution::details::arm::StreamingZA, Scope> &&
+                           execution::sme::StreamingZA, Scope> &&
                        std::same_as<
                            Family,
                            ::vecops::matmul::kernel_family::SmallVector> &&
@@ -2090,14 +2065,14 @@ family_applicability() {
                         FusedCandidate)) {
     return small_vector_shape_applicability<Atom, M, N, K>();
   } else if constexpr (!execution::has_resource_v<
-                           execution::details::arm::StreamingZA, Scope> &&
+                           execution::sme::StreamingZA, Scope> &&
                        std::same_as<
                            Family,
                            ::vecops::matmul::kernel_family::RuntimeQuantInt8> &&
                        RuntimeQuantCandidate) {
     return runtime_quant_shape_applicability<M, N, K>();
   } else if constexpr (!execution::has_resource_v<
-                           execution::details::arm::StreamingZA, Scope> &&
+                           execution::sme::StreamingZA, Scope> &&
                        std::same_as<
                            Family,
                            ::vecops::matmul::kernel_family::PackedDot> &&
@@ -2224,7 +2199,6 @@ VECOPS_ALWAYS_INLINE void compute_packed_pointer_groups(
     }
   } else {
     static_assert(NM == 2 && NN == 2);
-#if !defined(VECOPS_DISABLE_SME_LARGE_PACKED_PREFETCH)
       constexpr nint_t PrefetchDistance = 48;
       nint_t kg = 0;
       if constexpr (PrefetchLargeWorkingSet) {
@@ -2264,9 +2238,6 @@ VECOPS_ALWAYS_INLINE void compute_packed_pointer_groups(
         }
       }
       VECOPS_LOOP_ALIGN(64) for (; kg < groups; ++kg) {
-#else
-      VECOPS_LOOP_ALIGN(64) for (nint_t kg = 0; kg < groups; ++kg) {
-#endif
         const auto av0 = vec::load(ATag{}, a0 + kg * a_step);
         const auto av1 = vec::load(ATag{}, a1 + kg * a_step);
         const auto bv0 = vec::load(BTag{}, b0 + kg * b_step);
@@ -3460,7 +3431,7 @@ struct Backend<matmul_implementation::SME> {
       if (runtime_sme_small_vector_profitable(
               sme::small_vector_shape_v<Atom>,
               logical_m, logical_n, logical_k)) {
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
         if constexpr (sme::mixed_sign_sve_skinny_candidate_v<
                           Atom, A, B, CInput, COutput>) {
           const bool handled = sme::try_mixed_sign_sve_skinny<Atom>(
@@ -3470,7 +3441,6 @@ struct Backend<matmul_implementation::SME> {
           return;
         }
 #endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
         if constexpr (sme::sve_skinny_candidate_v<
                           Atom, A, B, CInput, COutput>) {
           if (logical_m == 1)
@@ -3481,9 +3451,6 @@ struct Backend<matmul_implementation::SME> {
                 a, b, c_output, logical_m, logical_k);
           return;
         }
-#endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY) && \
-    !defined(VECOPS_DISABLE_SME_FUSED_SKINNY)
         if constexpr (sme::sve_skinny_fused_candidate_v<
                           Atom, A, B, CInput, COutput>) {
           const bool vary_rows = logical_m != 1;
@@ -3515,7 +3482,6 @@ struct Backend<matmul_implementation::SME> {
           }
           return;
         }
-#endif
       }
       if constexpr (FamilyDispatch::required &&
                     std::same_as<
@@ -3525,7 +3491,7 @@ struct Backend<matmul_implementation::SME> {
       }
     }
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     constexpr bool RuntimeQuant = [] {
       constexpr bool Requested = std::same_as<
           RequestedFamily,
@@ -3588,7 +3554,7 @@ struct Backend<matmul_implementation::SME> {
       }
     }
 #endif
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     if constexpr (Owner == sme::DispatchOwner::MixedSignSkinnyRow ||
                   Owner == sme::DispatchOwner::MixedSignSkinnyColumn) {
       const bool handled = sme::try_mixed_sign_sve_skinny<Atom>(
@@ -3598,7 +3564,6 @@ struct Backend<matmul_implementation::SME> {
       return;
     }
 #endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY)
     if constexpr (Owner == sme::DispatchOwner::RawSkinnyRow) {
       sme::sve_skinny_matmul<false>(
           a, b, c_output, static_cast<nint_t>(n), static_cast<nint_t>(k));
@@ -3608,9 +3573,6 @@ struct Backend<matmul_implementation::SME> {
           a, b, c_output, static_cast<nint_t>(m), static_cast<nint_t>(k));
       return;
     }
-#endif
-#if !defined(VECOPS_DISABLE_SME_SVE_SKINNY) && \
-    !defined(VECOPS_DISABLE_SME_FUSED_SKINNY)
     if constexpr (Owner == sme::DispatchOwner::FusedSkinnyRow) {
 #if defined(HAS_SME_F64F64)
       if constexpr (std::same_as<Atom, ::vecops::matmul::SME_F64F64>) {
@@ -3652,8 +3614,7 @@ struct Backend<matmul_implementation::SME> {
       }
       return;
     }
-#endif
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     if constexpr (Owner == sme::DispatchOwner::RuntimeQuantINT8) {
       const bool handled =
           sme::try_fused_runtime_quant_int8_packed_b_gemv<Atom>(
@@ -3688,7 +3649,7 @@ struct Backend<matmul_implementation::SME> {
     }
 #endif
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           // Packed operands skip the rebind: packed access is statically
           // direct and untransformed and consumed through raw pointers, so
@@ -3758,7 +3719,7 @@ struct Backend<matmul_implementation::SME> {
     static_assert(std::same_as<typename Atom::KernelKind,
                                ::vecops::matmul::SMEKernelKind>);
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           // Packed operands skip the rebind: packed access is statically
           // direct and untransformed and consumed through raw pointers, so
@@ -3800,7 +3761,7 @@ struct Backend<matmul_implementation::SME> {
       const A& a, const B& b, const CInput& c_input, COutput& c_output,
       void* scratch) {
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           if constexpr (
               sme::is_packed_access_v<Atom, ::vecops::matmul::Operand::A, A> &&
@@ -3840,7 +3801,7 @@ struct Backend<matmul_implementation::SME> {
     static_assert(std::same_as<typename Atom::KernelKind,
                                ::vecops::matmul::SMEKernelKind>);
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           if constexpr (
               sme::is_packed_access_v<Atom, ::vecops::matmul::Operand::A, A> &&
@@ -3882,7 +3843,7 @@ struct Backend<matmul_implementation::SME> {
       const AccInput& acc_input, AccOutput& acc_output,
       Route route, void* scratch) {
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           if constexpr (
               sme::is_packed_access_v<Atom, ::vecops::matmul::Operand::A, A> &&

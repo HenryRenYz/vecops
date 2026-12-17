@@ -202,7 +202,7 @@ public:
   const VecopsExecutionContext& context() const { return context_; }
   CallGuard guard;
   VecopsPreparedKernelV1 abi() {
-    return {
+    VecopsPreparedKernelV1 result{
       sizeof(VecopsPreparedKernelV1),
       1,
       this,
@@ -251,6 +251,13 @@ public:
       },
       static_cast<uint32_t>(plan_.grid_count() != 0),
       nullptr};
+    if (plan_.synchronous_only()) {
+      result.enter = nullptr;
+      result.run_lane = nullptr;
+      result.leave = nullptr;
+      result.ends_with_team_join = 0;
+    }
+    return result;
   }
 
 private:

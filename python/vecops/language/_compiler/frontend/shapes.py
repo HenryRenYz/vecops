@@ -50,6 +50,21 @@ class ShapesFrontend:
     return I.Expr(typ, "fill", (value,))
 
   def shape_operation(self, operation, args, kwargs, node):
+    if operation == "shape_product":
+      if len(args) != 1 or not isinstance(args[0], tuple):
+        self.error(node, "shape_product expects one tuple of integer extents")
+      dims = self.shape(args[0], node)
+      if any(not isinstance(dim.type, I.ScalarType) or not dim.type.dtype.is_signed_integer for dim in dims):
+        self.error(node, "shape_product extents must be signed scalar integers")
+      if all(I.constant(dim) is not None for dim in dims):
+        count = 1
+        for dim in dims:
+          extent = I.constant(dim)
+          count *= extent
+          if not 0 <= extent <= DT.int64.integer_max or count > DT.int64.integer_max:
+            self.error(node, "shape_product extents and product must fit in signed int64")
+        return I.literal(count, DT.int64)
+      return I.Expr(I.ScalarType(DT.int64), "checked_shape", dims)
     if operation in {"as_vector", "as_mask"}:
       if len(args) != 2 or not isinstance(args[1], Vector):
         self.error(node, f"{operation} expects a rank-one value and Vector descriptor")

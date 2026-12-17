@@ -23,7 +23,7 @@ def pack_graph(graph):
   """Store shared geometry once and omit repeated record field names."""
   if (any(identity != tensor.id for identity, tensor in graph.tensors.items())
       or any(identity != storage.id for identity, storage in graph.storages.items())):
-    return graph.to_dict()
+    raise ValueError('replay graph table keys must match record identities')
   metadata, scopes = {}, {}
 
   def row(record, **encoded):
@@ -63,39 +63,44 @@ def _by_id(records):
 
 
 def _python_rows(packet, metadata, scopes):
+  def row_fields(row, cls):
+    if type(row) not in (tuple, list) or len(row) != len(_field_names(cls)):
+      raise ValueError(f'invalid packed replay {cls.__name__} row')
+    return row
+
   def tensor(row):
-    identity, meta, storage, name, kind, *rest = row
+    identity, meta, storage, name, kind, *rest = row_fields(row, TensorValue)
     return TensorValue(identity, TensorMetadata(*_table_entry(metadata, meta)), storage, name,
                        _table_entry(_KINDS, kind), *rest)
 
   def event(row):
-    identity, index, kind, name, scope, uses, outputs, attributes = row
+    identity, index, kind, name, scope, uses, outputs, attributes = row_fields(row, Event)
     return Event(identity, index, kind, name, _table_entry(scopes, scope),
                  [TensorUse(tensor_id, _table_entry(_ACCESS, access), *rest)
-                  for tensor_id, access, *rest in uses], outputs, attributes)
+                  for tensor_id, access, *rest in (row_fields(use, TensorUse) for use in uses)],
+                 outputs, attributes)
 
   return ([event(row) for row in packet['events']], _by_id(map(tensor, packet['tensors'])),
-          _by_id(StorageValue(*row) for row in packet['storages']))
+          _by_id(StorageValue(*row_fields(row, StorageValue)) for row in packet['storages']))
 
 
 def load_graph(packet):
-  """Reconstruct an independent, validated graph from compact or legacy rows."""
-  if 'template_rows' not in packet:
-    return ExecutionGraph.from_dict(packet)
-  if packet['template_rows'] != _FORMAT:
+  """Reconstruct an independent, validated graph from compact rows."""
+  if type(packet) is not dict or type(packet.get('template_rows')) is not int or packet['template_rows'] != _FORMAT:
     raise ValueError('unsupported replay graph template format')
-  metadata = [(tuple(shape), tuple(strides), *rest) for shape, strides, *rest in packet['metadata']]
+  def geometry(row):
+    if type(row) not in (list, tuple) or len(row) != len(_field_names(TensorMetadata)):
+      raise ValueError('invalid packed replay geometry row')
+    shape, strides, *rest = row
+    return tuple(shape), tuple(strides), *rest
+
+  metadata = [geometry(row) for row in packet['metadata']]
   scopes = [tuple(scope) for scope in packet['scopes']]
-  rows = None
-  if _native_rows is not None:
-    try:
-      rows = _native_rows(packet, metadata, scopes, _KINDS, _ACCESS, TensorMetadata,
-                          TensorValue, TensorUse, Event, StorageValue)
-    except (TypeError, ValueError):
-      # Older or nonstandard row containers keep the Python decoder and its
-      # diagnostics. Both loaders are followed by the complete graph check.
-      pass
-  events, tensors, storages = _python_rows(packet, metadata, scopes) if rows is None else rows
+  if _native_rows is None:
+    events, tensors, storages = _python_rows(packet, metadata, scopes)
+  else:
+    events, tensors, storages = _native_rows(packet, metadata, scopes, _KINDS, _ACCESS, TensorMetadata,
+                                            TensorValue, TensorUse, Event, StorageValue)
   loops = [Loop(**dict(row, scope=tuple(row['scope']),
                        samples=[LoopSample(**sample) for sample in row['samples']]))
            for row in packet['loops']]

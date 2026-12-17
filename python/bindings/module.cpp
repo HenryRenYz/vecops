@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -169,7 +170,6 @@ public:
   explicit PyTensorView(py::object array, bool writable)
     : owner_(std::move(array)) {
     if (!py::isinstance<py::array>(owner_)) {
-      // TODO: Add device-aware adapters when vecops supports non-CPU tensors.
       throw py::type_error("expected a NumPy ndarray backed by CPU memory");
     }
 
@@ -720,6 +720,15 @@ public:
     register_handle();
   }
 
+  PyOperator(KernelDef definition, std::map<std::string, std::filesystem::path, std::less<>> installed_libraries)
+    : definition_(std::make_shared<KernelDef>(std::move(definition))) {
+    if (installed_libraries.empty())
+      throw py::value_error("an installed kernel requires at least one executable");
+    add_operator("<installed>", definition_, nullptr, vecops::runtime::ArtifactCacheMode::CacheOnly,
+                 {}, {}, "installed-kernel", "installed-kernel", {}, {}, {}, {}, std::move(installed_libraries));
+    register_handle();
+  }
+
   ~PyOperator() {
     std::lock_guard lock(operator_registry_mutex);
     operator_registry.erase(handle_);
@@ -752,17 +761,15 @@ public:
 
   [[nodiscard]] vecops::runtime::Result<std::shared_ptr<Executable>> resolve(
       const PyKernelCall& call, std::uint32_t execution_parallelism = 0) const {
-    VecopsExecutionContext context{};
-    context.struct_size = sizeof(context);
-    context.thread_pool = vecops_cpu_thread_pool_v1();
-    context.requested_threads = execution_parallelism;
     Status last(StatusCode::NotApplicable, "no registered recipe accepted the specialization");
     for (std::size_t index = 0; index < state_->operator_instances.size(); ++index) {
       auto values = state_->default_values[index];
       for (const auto& [name, value] : call.call().values())
         values.insert_or_assign(name, value);
-      auto result = state_->operator_instances[index]->resolve(
-        KernelCall(call.call().arguments(), std::move(values)), execution_parallelism ? &context : nullptr);
+      const auto& operation = *state_->operator_instances[index];
+      KernelCall request(call.call().arguments(), std::move(values));
+      auto result = execution_parallelism ? operation.resolve_artifact(request, execution_parallelism)
+                                          : operation.resolve(request);
       if (result)
         return std::move(result).value();
       if (result.status().code() != StatusCode::InvalidArgument &&
@@ -779,6 +786,14 @@ public:
   }
   [[nodiscard]] std::uint64_t handle() const {
     return handle_;
+  }
+
+  // Keep the Torch dispatch handle when a later preparation needs a new
+  // workload's provider. In-flight lookups retain their previous State.
+  void set_dispatch_target(const PyOperator& target) {
+    std::lock_guard lock(operator_registry_mutex);
+    dispatch_target_ = target.state_;
+    operator_registry.at(handle_) = dispatch_target_;
   }
 
   /** Prepare each unique artifact once per compiler, adopting it into every provider. */
@@ -896,7 +911,8 @@ private:
                     std::string namespace_key, std::string recipe_id, std::string source_fingerprint,
                     vecops::runtime::SpecializationValues default_values, std::function<bool()> validate_inputs = {},
                     std::vector<std::filesystem::path> translation_units = {},
-                    std::filesystem::path generated_source_root = {}) {
+                    std::filesystem::path generated_source_root = {},
+                    std::map<std::string, std::filesystem::path, std::less<>> installed_libraries = {}) {
     if (state_ == nullptr)
       state_ = std::make_shared<State>();
     auto recipe = std::make_shared<vecops::runtime::SourceKernelRecipe>(std::move(recipe_id), std::move(kernel_file),
@@ -908,6 +924,7 @@ private:
     provider_config.mode = cache_mode;
     provider_config.cache_directory = std::move(cache_directory);
     provider_config.namespace_key = std::move(namespace_key);
+    provider_config.installed_libraries = std::move(installed_libraries);
     if (cache_mode != vecops::runtime::ArtifactCacheMode::CacheOnly) {
       if (compiler_instance == nullptr)
         throw py::value_error("ReadWrite and CompileOnly operators require a Compiler");
@@ -947,6 +964,7 @@ private:
                                            const VecopsSpecializationArgument*);
   std::shared_ptr<const KernelDef> definition_;
   std::shared_ptr<State> state_;
+  std::shared_ptr<State> dispatch_target_;
   std::uint64_t handle_ = 0;
 };
 
@@ -1399,6 +1417,7 @@ Status invoke(const Executable& executable, const PyArgumentMetadata& arguments)
   VecopsExecutionContext context{};
   context.struct_size=sizeof(context);
   context.workspace_provider=current_workspace_abi();
+  context.enable_workspace_replay = 1;
   const auto required = executable.workspace_requirement(arguments.metadata(), &context);
   if (!required)
     return required.status();
@@ -1410,8 +1429,8 @@ Status invoke(const Executable& executable, const PyArgumentMetadata& arguments)
   vecops::kernel::Workspace storage(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
   auto view = storage.view();
   void* workspace = view.allocate(static_cast<vecops::nint_t>(bytes), static_cast<vecops::nint_t>(alignment));
-  context.enable_workspace_replay = 1;
-  return executable.invoke(arguments.metadata(), workspace, bytes, &context);
+  vecops::runtime::CallFrame frame(arguments.metadata(), workspace, bytes, &context);
+  return executable.invoke_prevalidated(frame.abi());
 }
 
 /** Joins the configure and build logs while preserving their stage labels. */
@@ -1632,12 +1651,19 @@ Most applications should use :mod:`vecops`, whose Python wrappers normalize
 dtypes, derive schemas, and own framework integration. This module mirrors C++
 value types for diagnostics, explicit build control, and wrapper implementation;
 its constructor-level interfaces intentionally expose native concepts.)doc";
-  module.attr("build_api_version") = 13;
+  module.attr("build_api_version") = 17;
+  module.def("_worker_buffer_alignment", [](vecops::nint_t access_alignment) {
+    if (access_alignment <= 0 ||
+        !std::has_single_bit(static_cast<std::uint64_t>(access_alignment)))
+      throw py::value_error("access_alignment must be a positive power of two");
+    return vecops::execution::worker_buffer_alignment(access_alignment);
+  });
   module.def("_begin_artifact_read_only", &vecops::runtime::begin_artifact_read_only);
   module.def("_end_artifact_read_only", &vecops::runtime::end_artifact_read_only);
   module.def("_artifact_read_only", &vecops::runtime::artifact_read_only);
   py::class_<vecops::runtime::PreparedKernelLease, std::shared_ptr<vecops::runtime::PreparedKernelLease>>(
       module, "PreparedKernelLease")
+    .def_property_readonly("artifact_path", &vecops::runtime::PreparedKernelLease::artifact_path)
     .def_property_readonly("abi_address", [](const vecops::runtime::PreparedKernelLease& self) {
       return reinterpret_cast<std::uintptr_t>(&self.abi());
     })
@@ -1819,6 +1845,13 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
   module.def("set_current_thread_flush_subnormals", &vecops::execution::set_current_thread_flush_subnormals,
              py::arg("enabled"), "Set the calling thread's hardware subnormal flush mode.");
   module.def(
+    "current_thread_vector_lengths",
+    [] {
+      const auto lengths = vecops::execution::current_thread_vector_lengths();
+      return py::make_tuple(lengths.sve_bytes, lengths.sme_bytes);
+    },
+    "Return the calling thread's (SVE VL, SME SVL) in bytes, with zero for unavailable extensions.");
+  module.def(
     "native_thread_pool_address",
     [](std::uint32_t threads) { return reinterpret_cast<std::uintptr_t>(vecops_native_thread_pool_v1(threads)); },
     py::arg("threads"), "Return the process-local persistent thread-pool ABI address.");
@@ -1934,6 +1967,9 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
                 [](DimensionExpr left, DimensionExpr right) {
                   return DimensionExpr::binary(DimensionExpr::Op::FloorDiv, std::move(left), std::move(right));
                 })
+    .def_static("ceildiv", [](DimensionExpr left, DimensionExpr right) {
+      return DimensionExpr::binary(DimensionExpr::Op::CeilDiv, std::move(left), std::move(right));
+    })
     .def_static("mod",
                 [](DimensionExpr left, DimensionExpr right) {
                   return DimensionExpr::binary(DimensionExpr::Op::Mod, std::move(left), std::move(right));
@@ -2026,20 +2062,15 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
   py::class_<vecops::runtime::TensorDef>(module, "TensorDef",
                                          "Raw tensor declaration; prefer vecops.TensorDef or typing annotations.")
     .def(py::init([](std::string name, py::iterable shape, py::iterable strides, py::object dtype, bool optional,
-                     vecops::runtime::TensorAccess access, bool output, std::uint32_t device_type,
+                     vecops::runtime::TensorAccess access, std::uint32_t device_type,
                      std::int32_t device_index) {
-           if (output) {
-             if (access != vecops::runtime::TensorAccess::Input)
-               throw py::value_error("TensorDef cannot specify both output=True and a non-input access");
-             access = vecops::runtime::TensorAccess::Output;
-           }
            return vecops::runtime::TensorDef{std::move(name),     dimensions(shape), dimensions(strides),
                                              tensor_dtype(dtype), optional,          access,
                                              device_type,         device_index};
          }),
          py::arg("name"), py::arg("shape"), py::arg("strides"), py::arg("dtype") = py::none(),
          py::arg("optional") = false, py::arg("access") = vecops::runtime::TensorAccess::Input,
-         py::arg("output") = false, py::arg("device_type") = static_cast<std::uint32_t>(VECOPS_DEVICE_CPU),
+         py::arg("device_type") = static_cast<std::uint32_t>(VECOPS_DEVICE_CPU),
          py::arg("device_index") = -1)
     .def_readwrite("name", &vecops::runtime::TensorDef::name)
     .def_readwrite("shape", &vecops::runtime::TensorDef::shape)
@@ -2047,11 +2078,6 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("dtype", &vecops::runtime::TensorDef::dtype)
     .def_readwrite("optional", &vecops::runtime::TensorDef::optional)
     .def_readwrite("access", &vecops::runtime::TensorDef::access)
-    .def_property(
-      "output", [](const vecops::runtime::TensorDef& self) { return self.writable(); },
-      [](vecops::runtime::TensorDef& self, bool value) {
-        self.access = value ? vecops::runtime::TensorAccess::Output : vecops::runtime::TensorAccess::Input;
-      })
     .def_readwrite("device_type", &vecops::runtime::TensorDef::device_type)
     .def_readwrite("device_index", &vecops::runtime::TensorDef::device_index);
 
@@ -2082,6 +2108,8 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
                                                                                      self.parameters().end());
                            })
     .def_property_readonly("values", &KernelDef::values)
+    .def("canonical", &KernelDef::canonical,
+         "Return the complete schema identity used by the native artifact cache.")
     .def("validate", [](const KernelDef& self) {
       auto status = self.validate();
       if (!status.ok())
@@ -2191,6 +2219,9 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("cxx_compiler", &compiler::ToolchainSpec::cxx_compiler)
     .def_readwrite("toolchain_file", &compiler::ToolchainSpec::toolchain_file)
     .def_readwrite("generator", &compiler::ToolchainSpec::generator)
+    .def_readwrite("configuration_cache", &compiler::ToolchainSpec::configuration_cache)
+    .def_readwrite("installed_configuration_cache", &compiler::ToolchainSpec::installed_configuration_cache)
+    .def_readwrite("configuration_identity", &compiler::ToolchainSpec::configuration_identity)
     .def_readwrite("build_type", &compiler::ToolchainSpec::build_type)
     .def_readwrite("parallel_jobs", &compiler::ToolchainSpec::parallel_jobs)
     .def_readwrite("environment", &compiler::ToolchainSpec::environment)
@@ -2207,6 +2238,7 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("include_directories", &compiler::KernelCompilerConfig::include_directories)
     .def_readwrite("compile_definitions", &compiler::KernelCompilerConfig::compile_definitions)
     .def_readwrite("compile_options", &compiler::KernelCompilerConfig::compile_options)
+    .def_readwrite("translation_unit_options", &compiler::KernelCompilerConfig::translation_unit_options)
     .def_readwrite("link_directories", &compiler::KernelCompilerConfig::link_directories)
     .def_readwrite("link_libraries", &compiler::KernelCompilerConfig::link_libraries)
     .def_readwrite("link_options", &compiler::KernelCompilerConfig::link_options);
@@ -2226,18 +2258,14 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("link_directories", &compiler::KernelBuildRequest::link_directories)
     .def_readwrite("link_libraries", &compiler::KernelBuildRequest::link_libraries)
     .def_readwrite("link_options", &compiler::KernelBuildRequest::link_options)
-    .def_readwrite("generated_source_directory", &compiler::KernelBuildRequest::generated_source_directory)
     .def_readwrite("build_directory", &compiler::KernelBuildRequest::build_directory)
     .def_readwrite("artifact_directory", &compiler::KernelBuildRequest::artifact_directory)
-    .def_readwrite("cmake_cache_variables", &compiler::KernelBuildRequest::cmake_cache_variables)
-    .def_readwrite("reuse_build_directory", &compiler::KernelBuildRequest::reuse_build_directory)
-    .def_readwrite("reuse_generated_source_directory", &compiler::KernelBuildRequest::reuse_generated_source_directory);
+    .def_readwrite("cmake_cache_variables", &compiler::KernelBuildRequest::cmake_cache_variables);
 
   py::class_<compiler::KernelBuildBatchRequest>(module, "KernelBuildBatchRequest",
                                                 "Targets compiled by one generated CMake project.")
     .def(py::init<>())
     .def_readwrite("tasks", &compiler::KernelBuildBatchRequest::tasks)
-    .def_readwrite("generated_source_directory", &compiler::KernelBuildBatchRequest::generated_source_directory)
     .def_readwrite("build_directory", &compiler::KernelBuildBatchRequest::build_directory);
 
   py::class_<compiler::CommandResult>(module, "CommandResult", "Captured result of one native build command.")
@@ -2270,6 +2298,8 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     module, "Compiler", "C++ kernel compiler without Python subprocess callbacks.")
     .def(py::init<>())
     .def(py::init<compiler::KernelCompilerConfig>(), py::arg("config"))
+    .def("prepare", &compiler::Compiler::prepare, py::arg("common_headers") = false,
+         py::call_guard<py::gil_scoped_release>())
     .def(
       "compile",
       [](const compiler::Compiler& self, const compiler::KernelBuildRequest& request) {
@@ -2310,6 +2340,11 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
          py::arg("validate_inputs") = std::function<bool()>{},
          py::arg("translation_units") = std::vector<std::filesystem::path>{},
          py::arg("generated_source_root") = std::filesystem::path{})
+    .def_static("_from_installed", [](KernelDef definition,
+                    std::map<std::string, std::filesystem::path, std::less<>> libraries) {
+      return std::make_unique<PyOperator>(std::move(definition), std::move(libraries));
+    }, py::arg("kernel_def"), py::arg("libraries"))
+    .def("_set_dispatch_target", &PyOperator::set_dispatch_target, py::arg("operator"))
     .def_property_readonly("_handle", &PyOperator::handle)
     .def(
       "_resolve_artifact",

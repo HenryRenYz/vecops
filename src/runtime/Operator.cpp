@@ -309,8 +309,18 @@ Result<std::shared_ptr<Executable>> Operator::resolve(const KernelCall& call,
   return resolve_normalized(normalized.value(), context);
 }
 
+Result<std::shared_ptr<Executable>> Operator::resolve_artifact(const KernelCall& call, nint_t parallelism) const {
+  if (parallelism <= 0)
+    return Status(StatusCode::InvalidArgument, "artifact parallelism must be positive");
+  auto normalized = normalize(call);
+  if (!normalized)
+    return normalized.status();
+  return resolve_normalized(normalized.value(), nullptr, parallelism);
+}
+
 Result<std::shared_ptr<Executable>> Operator::resolve_normalized(const KernelCall& call,
-                                                                 const VecopsExecutionContext* context) const {
+                                                                 const VecopsExecutionContext* context,
+                                                                 nint_t target_width) const {
   if (dispatch_policy_ == nullptr || provider_ == nullptr)
     return Status(StatusCode::InternalError, "operator has no dispatch policy or executable provider");
   auto candidates = dispatch_policy_->candidates(call, recipes_);
@@ -333,8 +343,9 @@ Result<std::shared_ptr<Executable>> Operator::resolve_normalized(const KernelCal
       bound.value().recipe_id = std::string(recipe->id());
     const bool dynamic_workers = bound.value().source && bound.value().source->definition &&
                                  bound.value().source->definition->runtime_parallelism();
-    bound.value() =
-      specialize_parallelism(std::move(bound).value(), dynamic_workers ? 1 : effective_parallelism(context));
+    if (!dynamic_workers && !target_width)
+      target_width = effective_parallelism(context);
+    bound.value() = specialize_parallelism(std::move(bound).value(), dynamic_workers ? 1 : target_width);
     auto executable = provider_->resolve(bound.value());
     if (executable) {
       if (executable.value() == nullptr)

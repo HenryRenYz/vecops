@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..._dtype import bfloat16, normalize_dtype
+from ..._schema import TensorAccess
 from .resources import execution_environment
 
 
@@ -116,7 +117,7 @@ def profile(owner, args, *, warmup=10, repeat=100, mode="python", kernel_kwargs=
       mode = "native-bridge"
     else:
       values = [
-        _C.TensorView(value, writable=parameter.output)
+        _C.TensorView(value, writable=parameter.access != TensorAccess.input)
         if isinstance(parameter, TensorDef) and value is not None
         else value
         for value, parameter in zip(ordered, parameters)

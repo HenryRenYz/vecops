@@ -129,7 +129,7 @@ def templates(row):
           destination=D[0] if batched else D
           T.store(destination,T.broadcast_to(T.load(sidecar),destination.shape))
         else:
-          T.pack(input_b(raw_b),BP,side='B',format=format_,dtype=nb)
+          T.pack_into(input_b(raw_b),BP,side='B',format=format_,dtype=nb)
       for call in T.serial(calls,unroll=1):
         a=input_a(A)
         b=T.packed_view(BP,(raw_b.shape[0],raw_b.shape[1]),side='B',format=format_) if packed else input_b(raw_b)

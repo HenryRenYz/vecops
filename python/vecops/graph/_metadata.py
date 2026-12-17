@@ -44,7 +44,7 @@ def is_template_prototype(tensor):
   return getattr(tensor.untyped_storage(), '_vecops_template_prototype', False)
 
 
-def capture_metadata(capture, function, args, kwargs):
+def capture_metadata(capture, function, args, kwargs, *, state_owner=None):
   from torch._guards import detect_fake_mode
   from .torch import record_torch, register_inputs, register_module_state, mark_graph_outputs
   from ._replay import _reject_tensor_data_escapes
@@ -54,7 +54,7 @@ def capture_metadata(capture, function, args, kwargs):
   if capture.events or capture._finished:
     raise RuntimeError('metadata capture requires a fresh graph')
   owner = function if hasattr(function, 'named_parameters') else getattr(function, '__self__', None)
-  owner = getattr(owner, 'owner', owner)
+  owner = getattr(owner, 'owner', owner) if state_owner is None else state_owner
   capture._metadata_sources = {}
   # Fake conversion caches are weak. Keep these metadata-only owners alive:
   # otherwise StorageImpl addresses can be recycled during this loop, and a
@@ -138,20 +138,17 @@ def bind_metadata(capture, args, kwargs=None):
     previous = roots.setdefault(info.storage_id,root)
     if previous != root:
       raise ValueError('metadata input/state storage alias contract changed')
-  for storage_id, (_base, _delta, capacity) in roots.items():
-    execution.storages[storage_id].bytes = capacity
-  for identity, info in execution.tensors.items():
-    root = roots.get(info.storage_id)
-    if root is None:
-      continue
-    base, delta, _capacity = root
-    # Relocation usually changes only the address, so retain the same view
-    # metadata unless the logical offset moved as well.
-    if delta:
-      info.metadata = replace(info.metadata, storage_offset=info.metadata.storage_offset+delta)
-    begin, end = tape.tensor_spans.get(identity, (0, 0))
-    start = base+info.metadata.storage_offset*info.metadata.element_size
-    tape.tensor_spans[identity] = (start,start+end-begin)
+  for storage_id, (base, delta, capacity) in roots.items():
+    storage = execution.storages[storage_id]
+    storage.bytes = capacity
+    # Only storage groups that acquired real addresses need rebasing.
+    for identity in storage.tensors:
+      info = execution.tensors[identity]
+      if delta:
+        info.metadata = replace(info.metadata, storage_offset=info.metadata.storage_offset+delta)
+      begin, end = tape.tensor_spans.get(identity, (0, 0))
+      start = base+info.metadata.storage_offset*info.metadata.element_size
+      tape.tensor_spans[identity] = (start,start+end-begin)
   tape.input_leaves = leaves
   tape.tensors = bindings
   tape.storage_bindings = {key:value.detach() for key,value in bindings.items()}
@@ -171,7 +168,7 @@ def output_prototypes(execution, tape, values, graph, examples):
   input_positions = {value:i for i,value in enumerate(graph.inputs())}
   roots = {}
   for identity, value in values.items():
-    if value in input_positions:
+    if identity in execution.tensors and value in input_positions:
       real = examples[input_positions[value]]
       info = execution.tensors[identity]
       roots.setdefault(info.storage_id, (real.untyped_storage(), real.storage_offset()-info.metadata.storage_offset))
@@ -225,17 +222,14 @@ class MetadataRegionProjection:
     from types import SimpleNamespace
     from .. import _schema_bridge
     signature = _schema_bridge._torch_schema(
-        registration.name, registration.kernel_def, return_outputs=registration.return_outputs,
+        registration.name, registration.kernel_def,
         spec_order=registration.spec_order)
     schema = torch._C.parse_schema(f'{registration.library}::{signature}')
     function = SimpleNamespace(_schema=schema, tags=(), _region_unresolved=True)
     event = self.parent.events[-1]
     if event.kind != 'operator' or event.name != schema.name:
       raise ValueError('source observer is not attached to its semantic event')
-    outputs = [value for parameter, value in zip(registration.kernel_def.inputs, arguments)
-               if getattr(parameter, 'output', False)]
-    result = (outputs[0] if len(outputs)==1 else tuple(outputs)) if registration.return_outputs else None
-    self.tape.record(function, tuple(arguments), {}, result, event)
+    self.tape.record(function, tuple(arguments), {}, None, event)
 
   def record_call(self, invoke, *, cache_invariants=None):
     """Observe one call and optionally extract its invariant cache producers.
@@ -451,12 +445,27 @@ class MetadataRegionProjection:
       if instruction.event_id in body:
         body_inputs.update(set(references(instruction.arguments)) - available)
         available.update(outputs_by_event[instruction.event_id])
+    region = parent.events[self.start:]
+    positions = {event.id: index for index, event in enumerate(region)}
+    row_writes = set()
+    for loop in parent.loops:
+      if not loop.attributes.get('scan_body') or loop.begin_event not in positions or loop.end_event not in positions:
+        continue
+      interval = region[positions[loop.begin_event]:positions[loop.end_event]]
+      loop_ops = {event.id for event in interval if event.id in instructions}
+      if not loop_ops & body:
+        continue
+      if not loop_ops <= body:
+        return None
+      body_inputs.update(ref for column in loop.attributes['scan_rows'] for ref in column)
+      row_writes.update(storage(use.tensor_id) for event in interval if event.kind == 'loop_write'
+                        for use in event.uses)
     body_inputs.update(region_outputs - available)
     crossing = {ref for ref in body_inputs
                 if producers.get(ref) in selected or parent.storages[storage(ref)].allocation_event in selected}
     if not crossing or not crossing <= outputs.keys():
       return None
-    body_writes = set().union(*(writes_by_event[event] for event in body))
+    body_writes = row_writes.union(*(writes_by_event[event] for event in body))
     if body_writes.intersection(incoming | {storage(ref) for ref in crossing}):
       return None
 
@@ -475,6 +484,8 @@ class MetadataRegionProjection:
     return slots, init, steady
 
   def _project_events(self, event_ids, args, result, suffix):
+    from ._template import TemplateUnsupported
+
     projection = MetadataRegionProjection(self.parent, self.owner, args,
                                           name=self.name + suffix)
     projection.start = self.start
@@ -498,7 +509,7 @@ class MetadataRegionProjection:
     # A cache producer outside a scan can be extracted without losing the
     # boundaries of the replay body. Restore those markers only when this
     # partition owns the entire recorded loop and its carry references.
-    loops = [loop for loop in self.parent.loops if loop.attributes.get('structured_replay')]
+    loops = [loop for loop in self.parent.loops if loop.attributes.get('scan_body')]
     if loops:
       events = self.parent.events[self.start:]
       positions = {event.id: index for index, event in enumerate(events)}
@@ -509,10 +520,15 @@ class MetadataRegionProjection:
           continue
         begin, end = positions[loop.begin_event], positions[loop.end_event]
         operations = {event.id for event in events[begin:end] if event.id in instructions}
-        if (not operations or not operations <= event_ids
-            or any(ref not in involved and ref not in new.tensors for sample in loop.samples
-                   for ref in (*sample.input_tensors, *sample.output_tensors))):
+        if not operations & event_ids:
           continue
+        carry = {ref for sample in loop.samples for ref in (*sample.input_tensors, *sample.output_tensors)}
+        if not operations <= event_ids:
+          projection.abort()
+          raise TemplateUnsupported('cache partition splits a structured scan body')
+        involved.update(carry)
+        involved.update(ref for column in loop.attributes['scan_rows'] for ref in column)
+        markers.update(event.id for event in events[begin:end] if event.kind == 'loop_write')
         markers.update((loop.begin_event, loop.end_event))
         for sample in loop.samples:
           markers.update((sample.begin_event, sample.end_event))

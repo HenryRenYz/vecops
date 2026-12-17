@@ -33,15 +33,7 @@ namespace vecops::vec::details {
  */
 template <VectorTag Tag, Element IndexElement = int32_t>
 consteval bool strided_indices_supported() {
-#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
-  if constexpr (is_fixed_tag_v<Tag>) {
-    return fixed_lanes_v<Tag> * sizeof(IndexElement) <= 16;
-  } else {
-    return scale_power_v<Rebind<IndexElement, Tag>> <= VEC_MAX_POW;
-  }
-#else
-  return true;
-#endif
+  return !requires_vla_split_v<Rebind<IndexElement, Tag>>;
 }
 
 /** Architectural upper bound, not the currently selected VL or SVL.

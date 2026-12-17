@@ -120,6 +120,8 @@ class VectorRegion:
   groupings: dict[int, tuple[VectorGroup, ...]] = field(default_factory=dict)
   rebind_headroom: int = 0
   full_chunks: bool = False
+  # Validated invariant extent available to vector traversal and scheduling.
+  extent_fact: object | None = None
   pass_trace: list[str] = field(default_factory=list)
   cost: object | None = None
   single_chunk: bool = False

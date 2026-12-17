@@ -81,23 +81,29 @@ and without eager binding. Eager binding adds preparation cost, not graph work.
 
 ## Cache and failure boundaries
 
-Layout is `ROOT/v1/HOST/GROUP/SOURCE-VERSION/root/absolute/source/path`.
+Layout is `ROOT/v2/HOST/GROUP/SOURCE-VERSION/root/absolute/source/path`.
 The host key hashes machine-id and hostname; the normalized group is stable
 across ordering/duplicates. A source version includes device/inode, size,
-mtime/ctime with nanoseconds, and full SHA-256. Copy and source hashes must agree;
-the source must remain unchanged during copying. Different versions publish
-new files, preserving existing mapped versions. A stable association is retained
-in the audit namespace for loaded object paths and their original directories.
+and mtime/ctime with nanoseconds. Copy and source SHA-256 hashes must agree
+when publishing or repairing a copy, and the source must remain unchanged while
+it is copied. Different versions publish new files, preserving existing mapped
+versions. A stable association is retained in the audit namespace for loaded
+object paths and their original directories.
 
 A 30-second bounded `flock` serializes publication for each version. Copying is
 performed synchronously by the requesting process, using its affinity/policy;
 there is no copy daemon or fork helper. Same-directory `mkostemp`, full digest
-verification, fsync and atomic rename prevent loading partial copies. Cache hits
-are also byte-verified before initial use. Private directories are checked for
-ownership/mode and symlink substitution; copied files are independent, single-link
-read/execute files. The root must allow executable mappings; no `/tmp` default
-or shared cache is used. Failures fall back to the loader's original candidate,
-never `NULL`. Warnings are deduplicated per reason class.
+verification, fsync and atomic rename prevent loading partial copies. A private
+receipt records the verified digest and the placed inode's version after rename.
+A hit checks the current source version, the receipt, and the independent,
+single-link read/execute copy, without taking the publication lock or hashing
+either file again. A missing or stale receipt triggers full verification under
+the lock. This relies on filesystems reporting inode changes through mtime/ctime
+and on the copies being immutable between publications. Private directories
+are checked for ownership/mode and symlink substitution. The root must allow
+executable mappings; no `/tmp` default or shared cache is used. Failures fall
+back to the loader's original candidate, never `NULL`. Warnings are deduplicated
+per reason class.
 
 Integrity hashing and copying necessarily read/write complete file contents,
 including non-executable sections; these pages can remain in the reclaimable

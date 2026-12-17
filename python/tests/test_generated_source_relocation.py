@@ -86,7 +86,8 @@ import vecops
 from vecops import language as T
 from vecops._prepare_cache import export_requests, restore_requests
 from vecops._precompile import CompileRequestCollector, _load_cached_requests
-from vecops._schema_bridge import compile_pending_torch_bridges
+from vecops._schema_bridge import compile_pending_torch_bridges, prepare_replay_plan
+from vecops.graph.torch import tensor_metadata
 from vecops.language._compiler import _worker
 
 cache = Path(os.environ["VECOPS_CACHE_DIR"])
@@ -106,7 +107,7 @@ if os.environ["MULTI"] == "1":
 
 @T.jit(compiler=compiler, out_idx=[1])
 def copy():
-    @T.template
+    @T.template(inplace=(("x", "y"),))
     def kernel(x: T.Tensor((4,), dtype=T.float32), y: T.Tensor((4,), dtype=T.float32)):
         T.store(y, T.load(x))
     return kernel
@@ -114,6 +115,10 @@ def copy():
 def values(operation):
     np.testing.assert_array_equal(operation(baseline.numpy()), baseline.numpy())
     torch.testing.assert_close(operation(baseline), baseline, rtol=0, atol=0)
+    function, specializations = operation.explicit_torch_binding()
+    lease, _, _, _ = prepare_replay_plan(function, (baseline, torch.empty_like(baseline), *specializations),
+                                          tensor_metadata, describe_only=True)
+    assert lease.inplace_contracts == [(0, 1)]
 
 requests = cache / "requests.json"
 if os.environ["WARM"] == "0":

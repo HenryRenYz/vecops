@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from enum import IntFlag, auto
 from types import MappingProxyType
 
+from ...._build_session import invalidate_kernel_bindings
 from .pointwise import Pointwise
 
 
@@ -148,6 +149,7 @@ def register_operation(definition):
       raise ValueError(f"operation {definition.name!r} is already registered")
     _definitions[definition.name] = definition
     _snapshot = None
+    invalidate_kernel_bindings()
   return definition
 
 
@@ -156,6 +158,7 @@ def unregister_operation(name):
   with _lock:
     del _definitions[name]
     _snapshot = None
+    invalidate_kernel_bindings()
 
 
 def snapshot():

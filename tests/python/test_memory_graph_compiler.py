@@ -1,59 +1,14 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Resource compiler tests, runnable with the standalone native runtime module."""
+"""Resource compiler tests using the installed VecOps runtime and planner."""
 import gc
-import importlib
-import importlib.util
-import os
-from pathlib import Path
-import sys
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import fcntl
 from types import SimpleNamespace
 
 import pytest
 
-native = importlib.import_module(os.environ.get('VECOPS_MEMORY_TEST_MODULE', 'vecops._C.memory'))
-path = Path(__file__).resolve().parents[2] / 'python/vecops/planner/compiler.py'
-spec = importlib.util.spec_from_file_location('_vecops_resource_graph_compiler', path)
-compiler = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = compiler
-spec.loader.exec_module(compiler)
-Buffer = compiler.BufferRequirement
-Q = 4096
-
-
-def obj(name, **fields):
-    value = getattr(native, name)()
-    for key, item in fields.items():
-        setattr(value, key, item)
-    return value
-
-
-def packing_runtime(*, page_bytes=(Q,Q), capacity_bytes=8*Q, read_rates=(100.0, 20.0),
-                    pools=('uma', 'cowos_superdie')):
-    """Logical Linux pools; compilation tests never acquire their large backing."""
-    pools = list(pools)
-    graph = obj('ResourceGraph', agents=[obj('Agent', id='compute', capabilities=['host_load_store'], address_space='host')])
-    graph.capacity_groups = [obj('CapacityGroup', id=f'capacity:{pool}', capacity_bytes=capacity_bytes) for pool in pools]
-    graph.pools = [obj('MemoryPool', id=pool, capacity_bytes=capacity_bytes, address_space='host',
-                      granularity_bytes=quantum, page_sizes_bytes=[quantum], capacity_group=f'capacity:{pool}',
-                      read_service=f'infinity_fabric:{pool}', write_service=f'infinity_fabric:{pool}')
-                   for pool,quantum in zip(pools,page_bytes)]
-    graph.resources = [obj('Resource', id=f'infinity_fabric:{pool}', rule='custom-service',
-                          read=read_rates[index], write=50.0,
-                          sharing=native.SharingMode.read_write, kind=native.ResourceKind.bandwidth)
-                       for index, pool in enumerate(pools)]
-    graph.access = [obj('AccessConnection', id=f'direct:{pool}', rule='opaque', agent='compute', pool=pool,
-                        access=[native.AccessMode.read, native.AccessMode.write], mapping=native.MappingMode.direct)
-                    for pool in pools]
-    discovery = obj('LinuxDiscovery', graph=graph,
-                    scope=obj('Scope', executable_agents=['compute'], allocatable_pools=pools,
-                              accessible_pools=pools, execution_slots={'compute':1}),
-                    pool_bindings=[obj('LinuxPoolBinding', pool=pool, numa_nodes=[], address_space='host') for pool in pools],
-                    pool_available_bytes={pool:capacity_bytes for pool in pools})
-    options = obj('LinuxRuntimeOptions', participant='p0')
-    value = native.make_linux_runtime(discovery, options)
-    view = value.view(value.current_scope())
-    return value, view
+from memory_planner_fixtures import Buffer, Q, compiler, native, obj, packing_runtime
 
 
 @pytest.fixture
@@ -66,9 +21,255 @@ def compile_buffers(runtime, requirements):
     return compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native).compile(requirements)
 
 
+def test_region_attempt_precedes_faster_borrow_pool():
+    local, borrowed = 'uma', 'cowos_superdie'
+    runtime = packing_runtime(read_rates=(2.0, 900.0), tiers={local: 0, borrowed: 1})
+    request = Buffer('graph', 5*Q, preferred_pools=(borrowed,), consumers=('compute',), read_bytes=5*Q)
+    fits = compile_buffers(runtime, [request])
+    assert {root.pool for root in fits.memory.backings} == {local}
+    second = Buffer('other', 5*Q, allowed_pools=(local,))
+    expanded = compile_buffers(runtime, [request, second])
+    assert {root.pool for root in expanded.memory.backings} == {local, borrowed}
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_reuse_borrowed_storage_bypasses_host_admission(tmp_path, split):
+    local, borrowed = 'local', 'borrowed'
+    base, view = packing_runtime(pools=(local, borrowed), tiers={local:0, borrowed:1},
+                                 capacity_directory=tmp_path)
+    from vecops.memory._resource import Pool, Runtime
+    arena = Pool.create(Runtime(base), '', view=view, allowed_pools=(local, borrowed),
+                        grow_by_bytes=Q, retain_idle_bytes=8*Q)
+    warmed = arena.allocate(Q, allowed_pools=(borrowed,))
+    del warmed
+    block = arena.allocate(Q, preferred_pool=local, allow_split=split)
+    assert block.info.segments[0].pool == local
+    del block
+    busy = arena.allocate(8*Q, allowed_pools=(local,))
+    assert arena.native.cached_intervals()[borrowed] == Q
+    lease, recipe = compiler.reserve_budget_latest(base, view, Q, (borrowed,), arena=arena.native)
+    base.activate_arena_budget(arena.native, recipe, lease)
+
+    def reuse():
+        for _ in range(8):
+            block = arena.allocate(Q, preferred_pool=local, allow_split=split)
+            assert block.info.segments[0].pool == borrowed
+            del block
+
+    with ((tmp_path/'admission').open('rb') as admission,
+          (tmp_path/'lock').open('rb') as ledger,
+          ThreadPoolExecutor(max_workers=1) as worker):
+        for file in (admission, ledger):
+            fcntl.flock(file, fcntl.LOCK_EX)
+        try:
+            task = worker.submit(reuse)
+            task.result(timeout=1)
+        except TimeoutError:
+            pytest.fail('already backed storage entered host capacity admission')
+        finally:
+            for file in (ledger, admission):
+                fcntl.flock(file, fcntl.LOCK_UN)
+    assert busy.info.segments[0].pool == local
+    assert arena.native.finish_budget() == 0
+
+
+def test_empty_arena_budget_reuses_local_backing_and_keeps_tier_fallback(tmp_path):
+    local, borrowed = 'local', 'borrowed'
+    base, view = packing_runtime(pools=(local, borrowed), tiers={local: 0, borrowed: 1},
+                                 capacity_directory=tmp_path)
+    from vecops.memory._resource import Pool, Runtime
+    arena = Pool.create(Runtime(base), '', view=view, allowed_pools=(local, borrowed),
+                        grow_by_bytes=0, retain_idle_bytes=0)
+    recipe = obj('MemoryRecipe', participant=base.participant, layout_generation=1)
+    base.activate_arena_budget(arena.native, recipe, base.reserve(view, recipe, None))
+    assert all(group.unbacked_reserved_bytes == 0 for group in base.snapshot(view).groups)
+
+    block = arena.allocate(8*Q, preferred_pool=local, allow_split=True)
+    del block
+    assert arena.native.cached_intervals()[local] == 8*Q
+    block = arena.allocate(8*Q, preferred_pool=local, allow_split=True)
+    assert block.info.segments[0].pool == local
+    spill = arena.allocate(Q, preferred_pool=local, allow_split=True)
+    assert spill.info.segments[0].pool == borrowed
+    del block, spill
+    assert arena.native.finish_budget() == 0
+    assert all(group.committed_bytes == group.unbacked_reserved_bytes == 0
+               for group in base.snapshot(view).groups)
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_demand_window_reuses_home_tier_after_growth_rejection(tmp_path, split):
+    from vecops.memory._resource import Pool, Runtime
+    local, peer = 'local', 'peer'
+    base, view = packing_runtime(pools=(local, peer), tiers={local: 0, peer: 1},
+                                 capacity_directory=tmp_path)
+    arena = Pool.create(Runtime(base), '', view=view, allowed_pools=(local, peer),
+                        grow_by_bytes=0, retain_idle_bytes=0)
+    recipe = obj('MemoryRecipe', participant=base.participant, layout_generation=1)
+    base.activate_arena_budget(arena.native, recipe, base.reserve(view, recipe, None))
+    busy = arena.allocate(8*Q, allowed_pools=(local,))
+
+    def reuse():
+        block = arena.allocate(2*Q, preferred_pool=local, allow_split=split)
+        assert block.info.segments[0].pool == peer
+
+    reuse()
+    with ((tmp_path/'lock').open('rb') as ledger, ThreadPoolExecutor(max_workers=1) as worker):
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        try:
+            worker.submit(reuse).result(timeout=2)
+        finally:
+            fcntl.flock(ledger, fcntl.LOCK_UN)
+    # A miss must still try fresh growth, and a local hit always wins.
+    larger = arena.allocate(3*Q, preferred_pool=local, allow_split=split)
+    assert larger.info.segments[0].pool == peer
+    del larger, busy
+    again = arena.allocate(2*Q, preferred_pool=local, allow_split=split)
+    assert again.info.segments[0].pool == local
+    del again
+    assert arena.native.finish_budget() == 0
+
+
+@pytest.mark.parametrize(('borrow', 'size', 'expected'), [
+    (True, 2*Q, 'local'), (False, Q, 'local'), (False, 2*Q, 'peer'),
+])
+def test_demand_pressure_respects_borrow_boundary_and_size(tmp_path, borrow, size, expected):
+    from vecops.memory._resource import Pool, Runtime
+    base, view = packing_runtime(pools=('local', 'peer'), tiers={'local': 0, 'peer': 1},
+                                 borrow_pools=('peer',) if borrow else (), capacity_directory=tmp_path)
+    assert set(view.borrow_pools) == ({'peer'} if borrow else set())
+    runtime = Runtime(base)
+    other = Pool.create(runtime, '', view=view, allowed_pools=('local',),
+                        grow_by_bytes=0, retain_idle_bytes=0)
+    busy = other.allocate(8*Q)
+    arena = Pool.create(runtime, '', view=view, allowed_pools=('local', 'peer'),
+                        grow_by_bytes=0, retain_idle_bytes=0)
+    recipe = obj('MemoryRecipe', participant=base.participant, layout_generation=1)
+    base.activate_arena_budget(arena.native, recipe, base.reserve(view, recipe, None))
+    first = arena.allocate(2*Q, preferred_pool='local', allow_split=True)
+    assert first.info.segments[0].pool == 'peer'
+    del first, busy
+    next_block = arena.allocate(size, preferred_pool='local', allow_split=True)
+    assert next_block.info.segments[0].pool == expected
+    del next_block
+    assert arena.native.finish_budget() == 0
+
+
+def test_automatic_graph_stripe_only_borrows_after_local_is_used():
+    local, borrowed = 'local', 'borrowed'
+    runtime = packing_runtime(capacity_bytes=1<<20, pools=(local, borrowed),
+                              tiers={local:0, borrowed:1})
+    request = Buffer('producer', 3<<19, allowed_pools=(local, borrowed),
+                     independent_mapping=True, backing=native.BackingMode.shareable_remappable)
+    program = compile_buffers(runtime, [request])
+    assert sum(r.bytes for r in program.memory.backings if r.pool == local) == 1<<20
+    assert sum(r.bytes for r in program.memory.backings if r.pool == borrowed) == 1<<19
+
+
+def test_graph_producer_can_map_two_small_pools_before_borrowing():
+    home, peer, borrowed = 'home', 'peer', 'borrowed'
+    runtime = packing_runtime(capacity_bytes=1 << 20, pools=(home, peer, borrowed),
+        page_bytes=(Q, Q, Q), read_rates=(90., 85., 10.), tiers={home: 0, peer: 0, borrowed: 1})
+    request = Buffer('producer', 3 << 19, allowed_pools=(home, peer, borrowed),
+        independent_mapping=True, backing=native.BackingMode.shareable_remappable)
+    program = compile_buffers(runtime, [request])
+    assert {root.pool for root in program.memory.backings} == {home, peer}
+
+
+def test_region_retries_local_compact_layout_before_borrow(monkeypatch):
+    local, borrowed = 'uma', 'cowos_superdie'
+    runtime, view = packing_runtime(tiers={local: 0, borrowed: 1})
+    engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=native)
+    request = Buffer('graph', 1 << 20)
+    expected = object()
+    attempts = []
+
+    def placement(requests, *, prefer_page_alignment):
+        assert requests == (request,)
+        attempts.append((engine._packing_tier_limit, prefer_page_alignment))
+        if attempts[-1] == (0, True):
+            raise compiler._PlacementExhausted(request)
+        return expected
+
+    monkeypatch.setattr(engine, '_compile_placement', placement)
+    assert engine.compile((request,)) is expected
+    assert attempts == [(0, True), (0, False)]
+
+
+def test_split_graph_storage_reuses_its_admitted_weighted_layout():
+    local, peer = 'uma', 'cowos_superdie'
+    mib = 1 << 20
+    runtime = packing_runtime(capacity_bytes=768*mib)
+    keep = Buffer('keep', 384*mib, allowed_pools=(peer,), retained=True,
+                  consumers=('compute',), read_bytes=2 << 30)
+    first = Buffer('first', 1 << 30, lifetimes=((0,1),))
+    second = Buffer('second', 1 << 30, lifetimes=((1,2),))
+    layout = compile_buffers(runtime, [keep, first, second])
+    assert layout.bindings['first'].slot == layout.bindings['second'].slot
+    assert layout.bindings['first'].view_offset_bytes == layout.bindings['second'].view_offset_bytes
+    assert {root.pool for root in layout.memory.backings} == {local, peer}
+
+
+def test_split_graph_storage_can_use_substripe_headroom_in_authorized_pools():
+    mib = 1 << 20
+    pools = ('near', 'peer', 'borrowed')
+    runtime = packing_runtime(capacity_bytes=352*mib, pools=pools, page_bytes=(Q,Q,Q),
+                              read_rates=(200.,100.,20.), tiers=dict(zip(pools,(0,0,1))))
+    layout = compile_buffers(runtime, [Buffer('large', 1 << 30)])
+    assert {root.pool for root in layout.memory.backings} == set(pools)
+    assert all(size <= 352*mib for size in layout.peak_bytes_by_capacity_group.values())
+
+
 def committed(runtime):
     value, view = runtime
     return sum(group.committed_bytes for group in value.snapshot(view).groups)
+
+
+@pytest.mark.parametrize('borrowing', [False, True])
+def test_capacity_alternative_replans_before_rejecting_the_first_proposal(borrowing):
+    pools = ('uma', 'borrowed') if borrowing else ('uma',)
+    target = packing_runtime(pools=pools, capacity_bytes=Q,
+                             tiers={'uma': 0, 'borrowed': 1} if borrowing else None)
+    runtime, view = target
+    engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=native)
+    owner = Buffer('owner', Q, allowed_pools=('uma',))
+    copied = Buffer('copied', Q, allowed_pools=pools)
+    programs = {'collective': (owner, copied)}
+    calls = (compiler.ProgramCall('site', 'collective'),)
+    terminal_errors = []
+    if borrowing:
+        expanded = engine.prepare_model(programs, calls, serialized=True, admission_attempts=1,
+                                       capacity_failure=terminal_errors.append)
+        assert {root.pool for root in expanded.recipe.backings} == set(pools)
+        expanded.close()
+        assert not terminal_errors
+    else:
+        with pytest.raises(MemoryError) as original:
+            engine.prepare_model(programs, calls, serialized=True, admission_attempts=1,
+                                 capacity_failure=terminal_errors.append)
+        assert terminal_errors == [original.value]
+
+    rewrites = {}
+    def configure(view, allocation_round, bindings, describe):
+        assert view.allocatable_pools == ['uma'] and allocation_round == 0
+        assert committed(target) == 0
+        for local in ('owner', 'copied'):
+            endpoint = describe(bindings['site'][local], byte_offset=64, size_bytes=Q-64)
+            assert [(s.pool, s.offset_bytes, s.size_bytes) for s in endpoint.segments] == [('uma', 0, Q-64)]
+        rewrites['site', 'owner'] = compiler.replace(owner, independent_mapping=True,
+            backing=native.BackingMode.shareable_remappable)
+        rewrites['site', 'copied'] = None
+
+    prepared = engine.prepare_model(programs, calls, serialized=True, admission_attempts=1,
+                                    configure_capacity_alternative=configure,
+                                    resource_rewrites=lambda: rewrites)
+    try:
+        assert dict(prepared.program.peak_bytes_by_capacity_group) == {'capacity:uma': Q}
+        assert 'site/copied' not in prepared.program.bindings
+        assert prepared.program.call_bindings['site']['copied'] == 'site/copied'
+        assert committed(target) == 0
+    finally:
+        prepared.close()
 
 
 def test_subpage_slabs_reuse_only_nonoverlapping_lifetimes(runtime):
@@ -777,16 +978,24 @@ class _ReserveRacer:
         return self.runtime.reserve(*args)
 
 
-def test_materialize_retries_only_stale_admission_with_fresh_snapshots(runtime, monkeypatch):
-    monkeypatch.setattr(compiler.time, 'sleep', lambda _seconds: None)
+def test_materialize_admits_fixed_recipe_after_unrelated_reservation(runtime):
     value, view = runtime
-    racer = _ReserveRacer(value, ['invalid_argument: stale budget snapshot',
-        'shared_capacity.stale: stale shared capacity snapshot'])
+    peer = compile_buffers(runtime, [Buffer('peer', Q, allowed_pools=('uma',))]).prepare(value,view)
+    class Racing(_ReserveRacer):
+        def reserve(self, *args):
+            peer.admit()
+            return super().reserve(*args)
+
+    racer = Racing(value, [])
     program = compile_buffers(runtime, [Buffer('buffer',64,allowed_pools=('uma',))])
-    prepared = program.prepare(racer,view).materialize()
-    assert racer.snapshots == racer.reservations == 3
-    assert committed(runtime) == Q
-    prepared.close()
+    prepared = program.prepare(racer,view)
+    try:
+        prepared.materialize()
+        assert (racer.snapshots, racer.reservations) == (0, 1)
+        assert committed(runtime) == Q
+    finally:
+        prepared.close()
+        peer.close()
     assert committed(runtime) == 0
 
 
@@ -796,25 +1005,14 @@ def test_materialize_retries_only_stale_admission_with_fresh_snapshots(runtime, 
     'invalid_argument: invalid recipe: stale budget snapshot',
     'shared_capacity.stale: invalid recipe',
 ])
-def test_nonstale_reservation_errors_are_never_retried(runtime, error):
+def test_fixed_recipe_reservation_errors_are_never_retried(runtime, error):
     value, view = runtime
     racer = _ReserveRacer(value,[error])
     recipe = compile_buffers(runtime,[Buffer('buffer',64)]).memory
     with pytest.raises(RuntimeError) as failure:
         compiler.reserve_recipe_latest(racer,view,recipe)
     assert str(failure.value) == error
-    assert racer.snapshots == racer.reservations == 1
-    assert committed(runtime) == 0
-
-
-def test_stale_reservation_retry_is_bounded(runtime, monkeypatch):
-    monkeypatch.setattr(compiler.time, 'sleep', lambda _seconds: None)
-    value, view = runtime
-    racer = _ReserveRacer(value,['invalid_argument: stale budget snapshot'] * 65)
-    recipe = compile_buffers(runtime,[Buffer('buffer',64)]).memory
-    with pytest.raises(RuntimeError,match='^invalid_argument: stale budget snapshot$'):
-        compiler.reserve_recipe_latest(racer,view,recipe)
-    assert racer.snapshots == racer.reservations == 64
+    assert (racer.snapshots, racer.reservations) == (0, 1)
     assert committed(runtime) == 0
 
 
@@ -1299,11 +1497,11 @@ def test_failed_cached_admission_replans_even_if_snapshot_is_unchanged(runtime,m
     admit = compiler.PreparedProgram.admit
     attempts = []
 
-    def reserve(prepared):
+    def reserve(prepared, **kwargs):
         attempts.append(dict(engine.query_counts))
         if len(attempts) == 1:
             raise RuntimeError('capacity_exhausted: pool capacity exhausted')
-        return admit(prepared)
+        return admit(prepared, **kwargs)
 
     monkeypatch.setattr(compiler.PreparedProgram,'admit',reserve)
     restored = engine.prepare_model(programs,calls,serialized=True,layout_cache=cache)
@@ -1327,6 +1525,154 @@ def test_explicit_admission_reserves_capacity_without_backing_and_releases_on_cl
     after = value.snapshot(view)
     assert sum(group.unbacked_reserved_bytes for group in after.groups) == 0
     assert [(p.pool,p.allocatable_bytes) for p in after.pools] == [(p.pool,p.allocatable_bytes) for p in before.pools]
+
+
+def test_cached_admission_rejection_refunds_peers_before_replanning(runtime, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    value, view = runtime
+    cache = _TestLayoutCache()
+    programs = {'region': (Buffer('buf', Q, allowed_pools=('uma',)),)}
+    calls = (compiler.ProgramCall('run', 'region'),)
+    def engine():
+        return compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+
+    guard = (engine().compile([Buffer('published', Q, allowed_pools=('cowos_superdie',))])
+             .prepare(value, view).materialize())
+    engine().compile_model(programs, calls, serialized=True, _layout_cache=cache)
+    engines = [engine(), engine()]
+    barrier = threading.Barrier(2, timeout=10)
+    thread_rank = threading.local()
+    votes, attempts = [None, None], [[], []]
+    results = [None, None]
+    admit = compiler.PreparedProgram.admit
+
+    def reserve(prepared, **options):
+        rank = thread_rank.value
+        attempts[rank].append(prepared)
+        if rank == 1 and len(attempts[rank]) == 1:
+            raise RuntimeError('capacity_exhausted: pool capacity exhausted')
+        return admit(prepared, **options)
+
+    def worker(rank):
+        thread_rank.value = rank
+        def consensus(ready):
+            votes[rank] = ready
+            barrier.wait()
+            agreed = all(votes)
+            barrier.wait()
+            return agreed
+        def inspect(proposal):
+            if attempts[rank]:
+                previous = attempts[rank][0]
+                assert previous is not proposal and previous._closed and previous.addresses is None
+                assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups) == 0
+                assert guard.binding is not None and committed(runtime) == Q
+                barrier.wait()
+        try:
+            results[rank] = engines[rank].prepare_model(programs, calls, serialized=True,
+                layout_cache=cache, configure_resources=inspect, preparation_consensus=consensus)
+        except BaseException:
+            barrier.abort()
+            raise
+
+    monkeypatch.setattr(compiler.PreparedProgram, 'admit', reserve)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as cohort:
+            for future in [cohort.submit(worker, rank) for rank in range(2)]:
+                future.result(timeout=15)
+        assert [len(items) for items in attempts] == [2, 2]
+        assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups) == 2 * Q
+    finally:
+        for prepared in results:
+            if prepared is not None:
+                prepared.close()
+        guard.close()
+    assert committed(runtime) == 0
+
+
+def test_export_retains_page_aligned_subranges_across_backings(runtime):
+    torch = pytest.importorskip('torch')
+    value, view = runtime
+    placement = obj('PlacementPlan', address_space='host', stripe_bytes=Q,
+                    weights={'uma': 1, 'cowos_superdie': 1}, cycle=['uma', 'cowos_superdie'])
+    requirement = Buffer('striped', 6 * Q, alignment=Q, placement=placement,
+        retained=True, independent_mapping=True, backing=native.BackingMode.shareable_remappable)
+    prepared = compile_buffers(runtime, [requirement]).prepare(value, view).materialize()
+    try:
+        source = prepared.tensor('striped', (6, Q), torch.uint8)
+        source.copy_(torch.arange(6, dtype=torch.uint8)[:, None].expand_as(source))
+        del source
+        slices = prepared.export_backing_range('striped', byte_offset=2 * Q, size_bytes=2 * Q)
+        assert [(offset, count) for _, offset, count in slices] == [(Q, Q), (Q, Q)]
+        assert slices[0][0].physical_identity != slices[1][0].physical_identity
+        with pytest.raises(ValueError, match='page-aligned'):
+            prepared.export_backing_range('striped', size_bytes=2 * Q + 1)
+        with pytest.raises(ValueError, match='logical buffer'):
+            prepared.export_backing_range('striped', byte_offset=6 * Q, size_bytes=Q)
+        original = prepared.recipe
+        try:
+            prepared.recipe = prepared.program.memory
+            mappings = prepared.recipe.mappings
+            prepared.recipe.mappings = mappings[:2] + mappings[3:]
+            with pytest.raises(ValueError, match='overlap or leave a gap'):
+                prepared.export_backing_range('striped')
+            prepared.recipe = prepared.program.memory
+            repeated = sorted(prepared.recipe.mappings, key=lambda row: row.virtual_offset_bytes)
+            repeated[2].backing, repeated[2].backing_offset_bytes = repeated[0].backing, 0
+            prepared.recipe.mappings = repeated
+            with pytest.raises(ValueError, match='repeats physical pages'):
+                prepared.export_backing_range('striped')
+        finally:
+            prepared.recipe = original
+    finally:
+        prepared.close()
+    assert committed(runtime) == 6 * Q
+    handles = [native._describe_shared_backing(backing) for backing, _, _ in slices]
+    spans = [(index, offset, count) for index, (_, offset, count) in enumerate(slices)]
+    imported = native._map_shared_tensor_window(value, handles, spans, 2 * Q, Q)
+    rows = torch.frombuffer(imported, dtype=torch.uint8).reshape(2, Q)
+    assert torch.equal(rows, torch.tensor([2, 3], dtype=torch.uint8)[:, None].expand_as(rows))
+    assert committed(runtime) == 6 * Q
+    del rows, imported, slices
+    assert committed(runtime) == 0
+
+
+def test_linked_views_share_one_capacity_charge_while_copy_has_its_own(runtime):
+    torch = pytest.importorskip('torch')
+    value, view = runtime
+    programs = {
+        'producer': (Buffer('source', 2 * Q, boundary='external', external_role='output',
+                            write_bytes=2 * Q),),
+        'consumer': (Buffer('view', 2 * Q, boundary='external', external_role='input',
+                            ownership='borrowed', read_only=True, read_bytes=2 * Q),
+                     Buffer('copy', 2 * Q, write_bytes=2 * Q)),
+    }
+    calls = (
+        compiler.ProgramCall('produce', 'producer', bindings={'source': 'root'}),
+        compiler.ProgramCall('consume', 'consumer', bindings={'view': 'root'}),
+    )
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    prepared = engine.prepare_model(programs, calls, serialized=True).materialize()
+    try:
+        bindings = prepared.program.call_bindings
+        root = bindings['produce']['source']
+        assert root == bindings['consume']['view']
+        alias = prepared.tensor(root, (Q,), torch.uint8, byte_offset=Q)
+        source = prepared.tensor(root, (2 * Q,), torch.uint8)
+        copy = prepared.tensor(bindings['consume']['copy'], (2 * Q,), torch.uint8)
+        source.fill_(27)
+        copy.copy_(source)
+        copy.fill_(8)
+        assert alias.tolist() == [27] * Q
+        assert source.untyped_storage()._cdata != copy.untyped_storage()._cdata
+        assert sum(prepared.program.peak_bytes_by_capacity_group.values()) == 4 * Q
+        assert committed(runtime) == 4 * Q
+        del alias, source, copy
+    finally:
+        prepared.close()
+    assert committed(runtime) == 0
 
 
 @pytest.mark.parametrize('rejection', ['native-stale', 'physical-sample'])
@@ -1360,16 +1706,11 @@ def test_model_admission_replans_after_a_competitor_changes_pool_capacity(runtim
     assert sum(group.unbacked_reserved_bytes for group in value.snapshot(view).groups) == 0
 
 
-@pytest.mark.parametrize('message', [
-    'capacity_exhausted: hard capacity limit exceeded',
-    'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted: '
-    'group=capacity:uma, requested_bytes=4096, sampled_free_bytes=0, pending_bytes=0',
-])
-def test_model_admission_does_not_retry_capacity_failure_without_budget_change(runtime, message):
+def test_model_admission_does_not_retry_hard_limit_without_budget_change(runtime):
     value, view = runtime
-    racer = _ReserveRacer(value, [message])
+    racer = _ReserveRacer(value, ['capacity_exhausted: hard capacity limit exceeded'])
     planner = compiler.GraphMemoryCompiler(racer, view, value.snapshot(view), native_module=native)
-    with pytest.raises(RuntimeError, match='hard capacity limit exceeded|physical_free'):
+    with pytest.raises(RuntimeError, match='hard capacity limit exceeded'):
         planner.prepare_model({'region':[Buffer('tensor', Q)]}, [compiler.ProgramCall('call','region')], serialized=True)
     assert racer.reservations == 1
     assert sum(group.unbacked_reserved_bytes for group in value.snapshot(view).groups) == 0
@@ -1502,7 +1843,7 @@ def test_peer_admission_retry_retains_proposal_and_withdraws_before_finalizer(ru
     value,view=runtime
     # The first local grant succeeds while a peer needs to replan. Keep the
     # local proposal, withdrawing its grant only at the finalization barrier.
-    outcomes=iter([True,True,True,True,False,True,False,True,True,True,True,True])
+    outcomes=iter([True,True,True,True,False,True,True,False,True,True,True,True,True])
     calls=[]
     def consensus(local):
         result=next(outcomes);assert local or not result
@@ -1516,7 +1857,7 @@ def test_peer_admission_retry_retains_proposal_and_withdraws_before_finalizer(ru
         serialized=True,finalize_resources=finalize,preparation_consensus=consensus)
     try:
         assert len(finalized)==2 and finalized[0] is finalized[1] and not finalized[1]._closed
-        assert len(calls)==12
+        assert len(calls)==13
         assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups)==Q
     finally:prepared.close()
     assert sum(g.unbacked_reserved_bytes for g in value.snapshot(view).groups)==0
@@ -1661,15 +2002,12 @@ def test_pending_budget_charges_every_overlapping_constraint():
             ['one','two','three'],native_module=native)
 
 
-def test_pending_budget_ordered_failure_is_not_global_infeasibility():
+def test_pending_budget_reorders_intersecting_constraints_after_greedy_failure():
     view,snapshot=_budget_domain([(g,4*Q,0,0,4*Q,None)for g in ('a','b','c')],
         [('one','a',4*Q,Q),('two','b',4*Q,Q),('three','c',4*Q,Q)],
         [('ab',['a','b'],4*Q),('ac',['a','c'],4*Q)])
     value=_BudgetRuntime([snapshot])
-    with pytest.raises(MemoryError,match='ordered pending budget'):
-        compiler.reserve_budget_latest(value,view,8*Q,['one','two','three'],native_module=native)
-    assert not value.recipes
-    _lease,recipe=compiler.reserve_budget_latest(value,view,8*Q,['two','three','one'],native_module=native)
+    _lease,recipe=compiler.reserve_budget_latest(value,view,8*Q,['one','two','three'],native_module=native)
     assert [(b.pool,b.bytes)for b in recipe.backings]==[('two',4*Q),('three',4*Q)]
 
 
@@ -1687,6 +2025,19 @@ def test_pending_budget_rebuilds_distribution_after_rejected_sample(error,monkey
     assert [(b.pool,b.bytes)for b in value.recipes[0].backings]==[('first',3*Q)]
     assert [(b.pool,b.bytes)for b in recipe.backings]==[('first',Q),('next',2*Q)]
     assert value.snapshots==len(value.recipes)==2
+
+
+def test_pending_budget_replans_when_fresh_snapshots_repeat_the_rejected_allowance():
+    view, snapshot = _budget_domain(
+        [(g, 4*Q, 0, 0, 4*Q, None) for g in ('a', 'b')],
+        [('first', 'a', 4*Q, Q), ('next', 'b', 4*Q, Q)])
+    rejection = ('shared_capacity.physical_free: physical free sample minus pending reservations is exhausted: '
+                 f'group=a, requested_bytes={3*Q}, sampled_free_bytes={4*Q}, pending_bytes={2*Q}')
+    value = _BudgetRuntime([snapshot, snapshot], [rejection])
+    _lease, recipe = compiler.reserve_budget_latest(value, view, 3*Q, ('first', 'next'), native_module=native)
+    assert [(b.pool, b.bytes) for b in value.recipes[0].backings] == [('first', 3*Q)]
+    assert [(b.pool, b.bytes) for b in recipe.backings] == [('first', 2*Q), ('next', Q)]
+    assert value.snapshots == len(value.recipes) == 2
 
 
 @pytest.mark.parametrize('error',[
@@ -2021,7 +2372,7 @@ def test_model_headroom_fatal_finalizer_restores_policy_and_refunds_retained_gra
     value,view=runtime
     engine=compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
     previous=object();engine._cold_physical_headroom=previous
-    decisions=iter([True,True,True,True,False,True,False,True,True,False])
+    decisions=iter([True,True,True,True,False,True,True,False,True,True,False])
     def consensus(ok):
         result=next(decisions)
         assert not result or ok
@@ -2150,13 +2501,13 @@ def test_compact_drops_preferred_metadata_before_second_compile_without_gc(runti
     failure=PermissionError('compact provider failure remains original')
     result=object()
     class Engine(compiler.GraphMemoryCompiler):
-        def _compile(self,requirements,*,prefer_page_alignment):
+        def _compile_placement(self,requirements,*,prefer_page_alignment):
             if prefer_page_alignment:
                 owner=MetadataOwner();self.failed_metadata=weakref.ref(owner)
                 self.query_counts=Counter(preferred_marker=3)
                 raise compiler._PlanningCapacityError('force compact trial')
             # No gc.collect here: merely leaving the old handler must drop its
-            # exception/traceback, including the first _compile frame's owner.
+            # exception/traceback, including the first placement frame's owner.
             assert self.failed_metadata()is None
             self.query_counts=Counter(compact_marker=2)
             if compact_failure:raise failure
@@ -2267,6 +2618,34 @@ def test_model_reserve_physical_message_with_new_peer_grant_is_not_extra_headroo
     assert all(g.unbacked_reserved_bytes==g.committed_bytes==0 for g in value.snapshot(view).groups)
 
 
+def test_model_replans_empty_bank_when_planning_samples_match(runtime):
+    value, view = runtime
+
+    class EmptyDuringReserve:
+        def __getattr__(self, name):
+            return getattr(value, name)
+
+        def reserve(self, view, recipe, epoch, caches):
+            for backing in recipe.backings:
+                if backing.pool == 'uma':
+                    raise RuntimeError(
+                        'shared_capacity.physical_free: physical free sample minus pending '
+                        'reservations is exhausted: group=capacity:uma, '
+                        f'requested_bytes={backing.bytes}, sampled_free_bytes=0, pending_bytes=0')
+            return value.reserve(view, recipe, epoch, caches)
+
+    engine = compiler.GraphMemoryCompiler(
+        EmptyDuringReserve(), view, value.snapshot(view), native_module=native)
+    prepared = engine.prepare_model(
+        {'region': [Buffer('page', Q, read_bytes=8 * Q, preferred_pools=('uma',))]},
+        [compiler.ProgramCall('call', 'region')], serialized=True, admission_attempts=2,
+    )
+    try:
+        assert dict(prepared.program.peak_bytes_by_capacity_group) == {'capacity:cowos_superdie': Q}
+    finally:
+        prepared.close()
+
+
 @pytest.mark.parametrize('boundary',['same_epoch','peer','quota','overlap','idle'])
 def test_model_reserve_headroom_requires_complete_rollback_accounting(boundary):
     H=compiler._ColdPhysicalHeadroom;policy=H()
@@ -2293,19 +2672,22 @@ def test_model_reserve_headroom_requires_complete_rollback_accounting(boundary):
     assert available=={'a':(idle+6*Q,idle),'b':(idle+8*Q,idle)}
 
 
-def test_reserve_physical_proof_uses_last_actual_snapshot_and_no_exception_context():
+def test_reserve_physical_proof_uses_the_planning_snapshot_and_no_exception_context():
     class Runtime:
         count=0
         def snapshot(self,*args):
             self.count+=1
             return _all_group_headroom_snapshot({'a':8*Q},epoch=self.count)
         def reserve(self,*args):
-            if self.count==1:raise RuntimeError('shared_capacity.stale: stale shared capacity snapshot')
+            assert args[2] is None
             raise RuntimeError('shared_capacity.physical_free: physical free sample minus pending reservations is exhausted: '
                 f'group=a, requested_bytes={8*Q}, sampled_free_bytes={7*Q}, pending_bytes=0')
-    with pytest.raises(compiler._ReservePhysicalCapacityError)as got:
-        compiler.reserve_recipe_latest(Runtime(),None,None)
-    assert got.value.evidence[0][0]==2 and got.value.__context__ is None
+    runtime = Runtime()
+    planning_snapshot = runtime.snapshot()
+    with pytest.raises(compiler._ReservePhysicalCapacityError) as got:
+        compiler.reserve_recipe_latest(runtime, None, None, planning_snapshot=planning_snapshot)
+    assert got.value.evidence[0][0]==1 and got.value.__context__ is None
+    assert runtime.count == 1
     def primitive(value):
         return type(value)in(str,int,bool,type(None))or type(value)is tuple and all(primitive(v)for v in value)
     assert primitive(got.value.evidence)

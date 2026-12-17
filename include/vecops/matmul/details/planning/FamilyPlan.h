@@ -125,11 +125,6 @@ struct FamilyPlan<::vecops::matmul::kernel_family::GenericTiled, Config> {
   }
 };
 
-/// The plan for a Config: resolve the family first (FamilySelector.h), then
-/// pick the matching adapter.  This is the only spelling external code uses.
-template <typename Config>
-using SelectedFamilyPlan = FamilyPlan<::vecops::matmul::details::selected_family_t<Config>, Config>;
-
 } // namespace vecops::matmul::details
 
 #endif // VECOPS_MATMUL_DETAILS_FAMILY_PLAN_H

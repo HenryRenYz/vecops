@@ -127,6 +127,7 @@ def plan_register_programs(prepared, context):
       prefix = True
     if (
       not candidate
+      or not isinstance(value.type, I.TileType)
       or store
       and (statement.mask is not None or len(statement.destination.shape) != 1)
       or catalog.get(value).family not in {"register_geometry", "register_update"}

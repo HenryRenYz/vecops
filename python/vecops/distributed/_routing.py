@@ -43,6 +43,12 @@ def install_profiles(backend,routes):
     planner._cache.clear()
 
 
+def has_shared_routes():
+  """Cheap capture prefilter. Selection still checks the site's actual group."""
+  return any(p.lifetime.alive and (p.shared_audit or p.shared_profile)
+             for p in list(_registry.values()))
+
+
 def for_backend(backend):
   # c10d may reconstruct the Python wrapper around its intrusive C++ Backend.
   # Neither Python object identity nor wrapper attributes are lifetime receipts.

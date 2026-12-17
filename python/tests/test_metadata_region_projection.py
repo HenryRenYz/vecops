@@ -3,13 +3,13 @@
 """A regional executable is a view of the first semantic trace, not a rerun."""
 import copy
 from contextlib import nullcontext
+
 import pytest
 import torch
+from graph_test_utils import graph_resource_runtime as resource_runtime  # noqa: F401 - shared pytest fixture
 from vecops.graph import GraphCapture
-from vecops.graph.torch import register_inputs, register_module_state, record_torch
-from vecops.graph._metadata import (metadata_mode, MetadataRegionProjection,
-                                   bind_projected_sources, bind_metadata)
-from test_graph_resource_program import runtime as resource_runtime
+from vecops.graph._metadata import MetadataRegionProjection, bind_metadata, bind_projected_sources, metadata_mode
+from vecops.graph.torch import record_torch, register_inputs, register_module_state
 
 
 @pytest.mark.parametrize('inference', [False, True])
@@ -108,6 +108,7 @@ def test_projection_rejects_overlapping_capture_and_changed_state():
 @pytest.mark.parametrize('repeat', [False, True])
 def test_projected_partition_reindexes_deferred_collective_recipe(repeat):
   from types import SimpleNamespace
+
   from vecops.graph._metadata_repeat import MetadataInvocation
 
   owner = torch.nn.Identity()
@@ -230,8 +231,9 @@ def test_projection_preserves_region_owned_routed_output_storage(resource_runtim
 
 def test_projection_records_unpublished_native_source_schema(monkeypatch):
   from types import SimpleNamespace
+
   import vecops
-  from vecops import _precompile,_schema_bridge
+  from vecops import _precompile, _schema_bridge
   from vecops.graph import current_capture
   from vecops.graph._metadata import resolve_projected_functions
   from vecops.graph._replay import _reject_tensor_data_escapes
@@ -240,7 +242,7 @@ def test_projection_records_unpublished_native_source_schema(monkeypatch):
       vecops.TensorDef('C',[4],[1],dtype=vecops.float32,access=vecops.TensorAccess.output),
   ])._native()
   registration=SimpleNamespace(library='projection_pending',name='source',source=None,
-      kernel_def=definition,spec_order=None,return_outputs=False)
+      kernel_def=definition,spec_order=None)
   wrapper=_schema_bridge._public_wrapper('projection_pending','source',definition,
       SimpleNamespace(_handle=123),None,registration,[False],[None])
   monkeypatch.setattr(_precompile,'compile_batch',lambda requests,**kwargs:
@@ -270,16 +272,17 @@ def test_projection_records_unpublished_native_source_schema(monkeypatch):
 
 def test_projection_records_router_outer_operator_once(monkeypatch):
   from types import SimpleNamespace
+
   import vecops
-  from vecops import _precompile,_schema_bridge
-  from vecops.graph import current_capture
   from torch.utils._python_dispatch import TorchDispatchMode
+  from vecops import _precompile, _schema_bridge
+  from vecops.graph import current_capture
   definition=vecops.KernelDef('route',[
       vecops.TensorDef('A',[4],[1],dtype=vecops.float32),
       vecops.TensorDef('C',[4],[1],dtype=vecops.float32,access=vecops.TensorAccess.output),
   ])._native()
   reg=SimpleNamespace(library='projection_route',name='route',source=None,
-      kernel_def=definition,spec_order=None,return_outputs=False)
+      kernel_def=definition,spec_order=None)
   wrapper=_schema_bridge._public_wrapper('projection_route','route',definition,
       SimpleNamespace(_handle=124),None,reg,[False],[None])
   monkeypatch.setattr(_precompile,'compile_batch',lambda requests,**kwargs:
@@ -309,3 +312,60 @@ def test_projection_records_router_outer_operator_once(monkeypatch):
     bind_metadata(capture,(value,))
     executable=capture.compile_torch()
     torch.testing.assert_close(executable(value),-value,rtol=0,atol=0)
+
+
+@pytest.mark.parametrize('samples', [1, 2, 3])
+def test_discovery_charges_live_views_without_pinning_prior_samples(samples):
+  import weakref
+  from vecops.graph.metadata_regions import MetadataRegions
+
+  class Owner(torch.nn.Module):
+    def initialize(self, x, alias):
+      return ()
+
+    def forward(self, x, alias, *, cache_values):
+      return x.sin() + alias
+
+  owner = Owner()
+  capture = GraphCapture('sample-lifetime')
+  regions = MetadataRegions()
+  previous = None
+  with torch.inference_mode(), metadata_mode(), regions.scope():
+    with capture, record_torch(capture):
+      for sample in range(samples):
+        pair = torch.empty(16, 8)
+        view = pair[1::2].T
+        if previous:
+          assert previous() is None
+        previous = weakref.ref(view)
+        result = regions.call(
+            'sample', owner, owner.forward, None, (view, pair[1::2].T),
+            dict(initializer='initialize', native_pointwise=False, repeat_metadata=True))
+        assert tuple(result.shape) == (8, 8)
+        del pair, view, result
+      regions.finish_discovery()
+    capture.finish()
+    assert previous() is None
+    receipts = regions.workspaces.framework.export()
+    roots = [row for row in receipts['records'] if row['bytes'] == 16 * 8 * 4]
+    assert len(roots) == samples
+    assert all(a['end'] <= b['begin'] for a, b in zip(roots, roots[1:]))
+
+  class Consumer:
+    def _adopt_metadata_region(self, region):
+      for projection in region.projections:
+        inputs = projection._torch_replay_tape.input_leaves
+        x, alias = inputs[:2]
+        assert x is not alias
+        assert x.untyped_storage() is alias.untyped_storage()
+        for tensor in (x, alias):
+          assert tensor.storage_offset() == 8
+          assert tensor.stride() == (1, 16)
+          assert tuple(tensor.shape) == (8, 8)
+          assert tensor.untyped_storage().nbytes() == 512
+      adopted.append(region.name)
+
+  adopted = []
+  with torch.inference_mode(), metadata_mode():
+    regions.prepare(Consumer())
+  assert adopted == ['sample']

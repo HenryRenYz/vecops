@@ -101,9 +101,16 @@ def _compile_objects(tasks, directory, *, jobs, launcher, environment):
 @functools.cache
 def load():
   import torch
+
+  library, key = _communication_artifact(torch)
+  return _load_library(library, key)
+
+
+def _communication_artifact(torch):
+  """Locate or build the CPU communication extension without loading it."""
   from vecops._installed_torch import installed_extension
 
-  if installed := installed_extension('_vecops_comm.so', torch):
+  if installed := installed_extension('libvecops_torch_comm.so', torch):
     library, config = installed
     if wrapper := os.environ.get('VECOPS_COMM_MPI_CXX'):
       requested = shutil.which(wrapper)
@@ -111,7 +118,8 @@ def load():
       if not requested or not built or Path(requested).resolve() != Path(built).resolve():
         raise RuntimeError('The installed VecOps communication extension does not match '
                            'VECOPS_COMM_MPI_CXX. Rebuild it with the selected MPI toolchain.')
-    return _load_library(library, hashlib.sha256(library.read_bytes()).hexdigest())
+    from vecops._identity import file_identity
+    return library, file_identity(library)[1]
 
   from torch.utils.cpp_extension import include_paths, library_paths
   from vecops._compiler import _sdk, default_cache_dir
@@ -119,7 +127,7 @@ def load():
   if _C._artifact_read_only():
     raise ImportError("cache-only execution requires the prepared communication extension")
   from vecops._build_session import build_parallelism, current_build_session
-  from vecops._cache_lock import file_lock
+  from vecops._cache_lock import library_writer
   sdk, _ = _sdk()
   checkout = Path(__file__).resolve().parents[3]
   source_root = checkout if (checkout/'src/comm/Sources.json').is_file() else sdk/'comm-native'
@@ -160,7 +168,8 @@ def load():
   core_archive = core_library.read_bytes()
   compile_flags = shlex.split(os.environ.get('VECOPS_COMM_CXXFLAGS', os.environ.get('CXXFLAGS', '')))
   link_flags = shlex.split(os.environ.get('VECOPS_COMM_LDFLAGS', os.environ.get('LDFLAGS', '')))
-  identity = (manifest, source_files, headers, torch.__version__, torch.version.git_version,
+  from vecops._identity import file_identity
+  identity = (file_identity(Path(compiler[0])), manifest, source_files, headers, torch.__version__, torch.version.git_version,
               torch.compiled_with_cxx11_abi(), sysconfig.get_config_var('SOABI'),
               compiler, subprocess.check_output(compiler + ['--version']), variants, compile_flags, link_flags,
               mpi_wrapper, mpi_flags,
@@ -168,10 +177,9 @@ def load():
   key = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
   directory = default_cache_dir() / 'communication' / key
   directory.mkdir(parents=True, exist_ok=True)
-  library = directory / '_vecops_comm.so'
-  with file_lock(directory / 'build.lock'):
-    if not library.exists():
-      temporary = directory / f'comm-{os.getpid()}.so'
+  library = directory / 'libvecops_torch_comm.so'
+  with library_writer(library) as temporary:
+    if temporary is not None:
       frozen = directory/'include/vecops'
       for relative, contents in source_files:
         target = directory/relative
@@ -221,14 +229,12 @@ def load():
         (directory/'build-command.txt').write_text(shlex.join(command)+'\n')
         subprocess.run(launcher + command, env=environment, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        temporary.replace(library)
       except subprocess.CalledProcessError as error:
         raise RuntimeError('vecops communication build failed:\n'+error.stdout) from error
       finally:
-        temporary.unlink(missing_ok=True)
         for output in (*objects, *copies):
           Path(output).unlink(missing_ok=True)
-  return _load_library(library, key)
+  return library, key
 
 
 def _load_library(library, key):

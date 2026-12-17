@@ -2,31 +2,26 @@
 # SPDX-License-Identifier: MIT
 """Strict optional calibration through the public runtime factory, without payload allocation."""
 
-import importlib
-import os
-
 import pytest
 
-
-@pytest.fixture(scope="module")
-def native():
-    name = os.environ.get("VECOPS_MEMORY_TEST_MODULE", "vecops._C.memory")
-    return importlib.import_module(name)
+from memory_runtime_fixtures import m as native
 
 
-def _hardware(native):
-    groups = len(native.discover_linux_runtime().physical_graph.agents)
-    assert groups
-    return f"""schema='memory-model/0.3'
+def _hardware():
+    runtime = native.discover_linux_runtime()
+    cpu_numa_ids = [int(binding.labels['os_numa']) for binding in runtime.describe_bindings()
+                    if binding.backend == 'linux_cpu']
+    assert cpu_numa_ids
+    return f"""schema='memory-model/0.4'
 name='public runtime calibration test'
 [units]
 bandwidth='GiB/s'
 [groups]
 coherent_region={{count='runtime'}}
 [agents]
-compute={{per='coherent_region',count={groups},bind='cpu-group',capabilities=['host_load_store']}}
+compute={{per='coherent_region',count={len(cpu_numa_ids)},bind='cpu-numa',physical_ids={cpu_numa_ids},capabilities=['host_load_store']}}
 [pools]
-storage={{per='compute',capacity='discover',bind='local-ddr',service='controller'}}
+storage={{per='compute',capacity='discover',bind='cpu-attached',owner='compute',service='controller'}}
 [resources]
 controller={{per='compute',read=1000,write=1000,sharing='read_write'}}
 [paths]
@@ -46,8 +41,8 @@ provenance={quality='reference',source='synthetic regression',implementation='te
 """
 
 
-def _open(native, tmp_path, *, controls):
-    hardware = _hardware(native)
+def _open(tmp_path, *, controls):
+    hardware = _hardware()
     hardware_path, calibration_path = tmp_path / "hardware.toml", tmp_path / "calibration.toml"
     hardware_path.write_text(hardware)
     calibration_path.write_text(OVERLAY)
@@ -61,7 +56,7 @@ def _open(native, tmp_path, *, controls):
     return native.open_runtime(str(hardware_path), calibration_file=str(calibration_path), options=options)
 
 
-def _query(native, runtime):
+def _query(runtime):
     view = runtime.view(runtime.current_scope())
     query = native.AccessQuery()
     query.agent = view.executable_agents[0]
@@ -81,9 +76,9 @@ def _query(native, runtime):
     return view, query, context
 
 
-def test_explicit_controls_and_detached_performance_database(native, tmp_path):
-    runtime = _open(native, tmp_path, controls=True)
-    view, query, context = _query(native, runtime)
+def test_explicit_controls_and_detached_performance_database(tmp_path):
+    runtime = _open(tmp_path, controls=True)
+    view, query, context = _query(runtime)
     cost = runtime.costs.estimate_access(view, query, context)
     assert cost.total_us == pytest.approx(4096 * 1e6 / (40 * 2**30))
     assert cost.quality == native.CostQuality.reference
@@ -96,22 +91,22 @@ def test_explicit_controls_and_detached_performance_database(native, tmp_path):
     assert runtime.physical_graph.access[0].bandwidth["read"] == 80
 
 
-def test_slots_do_not_supply_missing_implementation_or_thread_control(native, tmp_path):
-    runtime = _open(native, tmp_path, controls=False)
-    view, query, context = _query(native, runtime)
+def test_slots_do_not_supply_missing_implementation_or_thread_control(tmp_path):
+    runtime = _open(tmp_path, controls=False)
+    view, query, context = _query(runtime)
     assert runtime.costs.estimate_access(view, query, context).total_us == pytest.approx(4096 * 1e6 / (80 * 2**30))
 
 
-def test_unsupported_semantics_fail_instead_of_partial_overlay(native, tmp_path):
+def test_unsupported_semantics_fail_instead_of_partial_overlay(tmp_path):
     hardware = tmp_path / "hardware.toml"
     calibration = tmp_path / "calibration.toml"
-    hardware.write_text(_hardware(native))
+    hardware.write_text(_hardware())
     calibration.write_text(OVERLAY + "\n[methods]\nread={profile='reference_stream',extra_write='256 KiB'}\n")
     with pytest.raises(RuntimeError, match="calibration.unsupported"):
         native.open_runtime(str(hardware), calibration_file=str(calibration))
 
 
-def test_sdma_shared_channel_is_explicit_optional_control(native):
+def test_sdma_shared_channel_is_explicit_optional_control():
     options = native.LinuxSdmaOptions()
     assert options.shared_channel == 0
     options.shared_channel = None

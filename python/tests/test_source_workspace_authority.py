@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Generated non-recordable kernels still use the embedding resource authority."""
 import gc
+
 import pytest
 import torch
-import vecops
 import vecops.language as T
-from test_graph_replay import _resource_runtime, _committed
+from graph_test_utils import committed_bytes, resource_runtime
 
 
 @pytest.fixture(scope='module',params=['context','owner'])
@@ -42,8 +42,8 @@ void __kernel__('''+signature+''') {
 
 
 def test_dynamic_and_owning_source_workspaces_respect_one_budget_and_release(source_workspace_call):
-  from vecops.memory import Runtime,Pool,use_runtime
-  runtime=_resource_runtime()
+  from vecops.memory import Pool, Runtime, use_runtime
+  runtime=resource_runtime()
   arena=Runtime(runtime).create_arena('eager',allowed_pools=['uma'],hard_limit=1<<20,
       grow_by_bytes=4096,retain_idle_bytes=0,page_bytes=4096)
   held=Pool(arena).empty((32,),dtype=torch.float32).fill_(19)
@@ -52,12 +52,12 @@ def test_dynamic_and_owning_source_workspaces_respect_one_budget_and_release(sou
     for _ in range(2):
       source_workspace_call(x,y)
       torch.testing.assert_close(y,(x+1)*2,rtol=0,atol=0)
-      assert _committed(runtime)==4096
+      assert committed_bytes(runtime)==4096
     x,y=torch.ones((1<<20)//4+1),torch.full(((1<<20)//4+1,),-17.)
     with pytest.raises(RuntimeError,match='capacity|workspace|allocation|fit|budget'):
       source_workspace_call(x,y)
     torch.testing.assert_close(y,torch.full_like(y,-17),rtol=0,atol=0)
-    assert _committed(runtime)==4096
+    assert committed_bytes(runtime)==4096
     torch.testing.assert_close(held,torch.full_like(held,19),rtol=0,atol=0)
   del held;gc.collect();arena.trim(0)
-  assert _committed(runtime)==0
+  assert committed_bytes(runtime)==0

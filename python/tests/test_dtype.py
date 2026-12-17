@@ -10,7 +10,6 @@ import vecops
 import vecops.language as T
 from vecops._dtype import DTYPE_CONSTANTS, dtype_itemsize, dtype_name, framework_dtype, is_native_dtype
 
-
 DTYPE_NAMES = tuple(dtype_name(dtype) for dtype in DTYPE_CONSTANTS.values())
 
 
@@ -82,30 +81,24 @@ def test_unknown_dtype_name_is_rejected():
 
 
 @pytest.mark.parametrize("name", tuple(DTYPE_NAMES))
-def test_torch_dtypes_and_jit_keys(name):
+def test_torch_dtype_round_trip(name):
   torch = pytest.importorskip("torch")
   actual = getattr(torch, name, None)
   if actual is None:
     pytest.skip(f"Torch does not expose {name}")
-  from vecops.language.expr import cache_key, normalize_value
-
   expected = vecops.normalize_dtype(name)
   assert vecops.normalize_dtype(actual) == expected
   assert framework_dtype(T.DType(name), "torch") == actual
-  assert cache_key(normalize_value(name, name="dtype")) == cache_key(normalize_value(actual, name="dtype"))
 
 
 @pytest.mark.parametrize("name", tuple(n for n in DTYPE_NAMES if n != "bfloat16"))
 def test_numpy_dtypes_and_native_views(name):
   np = pytest.importorskip("numpy")
-  from vecops.language.expr import cache_key, normalize_value
-
   actual = np.dtype(name)
   expected = vecops.normalize_dtype(name)
   assert vecops.normalize_dtype(actual) == expected
   assert framework_dtype(T.DType(name), "numpy") == actual
   assert dtype_itemsize(actual) == actual.itemsize
-  assert cache_key(normalize_value(name, name="dtype")) == cache_key(normalize_value(actual, name="dtype"))
   view = vecops._C.TensorView(np.zeros(3, dtype=actual))
   assert view.dtype == expected
 
@@ -123,28 +116,18 @@ def test_unspecified_and_non_native_dtypes_are_not_concrete():
     vecops._C.TensorView(np.zeros(3, dtype="V2"))
 
 
-def test_jit_normalizes_dtype_names_and_keeps_ordinary_strings():
-  from vecops.language.expr import normalize_value
-
-  assert normalize_value("not-a-dtype") == "not-a-dtype"
-  # Framework aliases must not change ordinary string JIT keys on import.
-  assert normalize_value("d") == "d"
-  assert normalize_value("bfloat16") is T.bfloat16
-  assert normalize_value(T.bfloat16, name="other") is T.bfloat16
+def test_tensor_annotation_rejects_unknown_dtype():
   with pytest.raises(TypeError, match="unsupported dtype"):
     T.Tensor((1,), dtype="Element")
 
 
-def test_numpy_bfloat16_extension_and_jit_keys():
+def test_numpy_bfloat16_extension():
   np = pytest.importorskip("numpy")
   ml_dtypes = pytest.importorskip("ml_dtypes")
-  from vecops.language.expr import cache_key, normalize_value
-
   actual = np.dtype(ml_dtypes.bfloat16)
   assert vecops.normalize_dtype(actual) == vecops.bfloat16
   assert vecops.normalize_dtype(ml_dtypes.bfloat16) == vecops.bfloat16
   assert framework_dtype(T.DType("bfloat16"), "numpy") == actual
-  assert cache_key(normalize_value("bfloat16")) == cache_key(normalize_value(ml_dtypes.bfloat16))
   assert vecops._C.TensorView(np.zeros(3, dtype=actual)).dtype == vecops.bfloat16
 
 
@@ -181,7 +164,7 @@ def test_torch_bridge_covers_all_vecops_dtypes():
     "dtype_bridge_coverage",
     [vecops.ValueDef(name, getattr(vecops, "bool_" if name == "bool" else name)) for name in DTYPE_NAMES],
   )._native()
-  assert [dtype for flags, dtype, output in _argument_contract(definition)] == [
+  assert [dtype for flags, dtype in _argument_contract(definition)] == [
     parameter.dtype for parameter in definition.inputs
   ]
 

@@ -18,6 +18,9 @@ from .ir import Event, TensorKind, TensorUse
 from .torch import _storage_identity
 
 
+_VERSIONED_EVENTS = {'operator', 'loop_write'}
+
+
 class MetadataRepeatUnsupported(ValueError):
   """The current invocation cannot use the recorded storage and effect contract."""
 
@@ -47,7 +50,7 @@ class MetadataInvocation:
     self.scope = scope if scope is not None else commonprefix([e.scope for e in self.events])
     self.versions = {}
     for event in self.events:
-      if event.kind != 'operator':
+      if event.kind not in _VERSIONED_EVENTS:
         continue
       for use in event.uses:
         storage = tensors[use.tensor_id].storage_id
@@ -150,7 +153,7 @@ class MetadataInvocation:
     if not shifted_storages:
       return {}
     if any(use.access.writes and self.tensors[use.tensor_id].storage_id in shifted_storages
-           for event in self.events if event.kind == 'operator' for use in event.uses):
+           for event in self.events if event.kind in _VERSIONED_EVENTS for use in event.uses):
       raise MetadataRepeatUnsupported('metadata invocation writes relocated layer state')
     producers = {instruction.event_id: instruction.function._schema
                  for instruction in self.instructions}
@@ -282,7 +285,7 @@ class MetadataInvocation:
     parent_scope = parent.scope
     scope_depth = len(self.scope)
     for offset, event in enumerate(self.events, 1):
-      if event.kind == 'operator':
+      if event.kind in _VERSIONED_EVENTS:
         uses = []
         for use in event.uses:
           key = self.tensors[use.tensor_id].storage_id
@@ -301,10 +304,19 @@ class MetadataInvocation:
       events.append(Event(event_ids[event.id], event_index + offset, event.kind, event.name,
                           (*parent_scope, *event.scope[scope_depth:]), uses,
                           [tensor_ids[key] for key in event.outputs], attributes))
+    def loop_attributes(loop):
+      if not loop.attributes.get('scan_body'):
+        return loop.attributes
+      return {**loop.attributes,
+              'scan_selects': [tensor_ids[key] for key in loop.attributes.get('scan_selects', ())],
+              'scan_packed_selects': [tensor_ids[key] for key in loop.attributes.get('scan_packed_selects', ())],
+              'scan_rows': [[tensor_ids[key] for key in column] for column in loop.attributes['scan_rows']]}
+
     loops = [
         replace(loop, id=loop_ids[loop.id], begin_event=event_ids[loop.begin_event],
                 end_event=event_ids[loop.end_event],
                 scope=(*parent_scope, *loop.scope[scope_depth:]),
+                attributes=loop_attributes(loop),
                 samples=[replace(sample, begin_event=event_ids[sample.begin_event],
                                  end_event=event_ids[sample.end_event],
                                  input_tensors=[tensor_ids[key] for key in sample.input_tensors],

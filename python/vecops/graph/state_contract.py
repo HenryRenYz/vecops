@@ -2,64 +2,118 @@
 # SPDX-License-Identifier: CC-BY-NC-SA-4.0
 """Address-free state identities for prepared graph templates."""
 import torch
+from itertools import chain
 
 
 class UnsupportedState(ValueError):
   pass
 
 
-def state_alias_contract(model, args=()):
+def named_tensor_state(module):
+  """Yield each parameter, buffer and direct Tensor attribute by binding path."""
+  # Preserve custom enumeration. Standard nn.Module uses the same ordered
+  # registration tree for all three inventories, including shared children.
+  standard = all(
+      getattr(getattr(module, name, None), '__func__', None) is getattr(torch.nn.Module, name)
+      for name in ('named_parameters', 'named_buffers', 'named_modules', '_named_members')
+  )
+  if standard:
+    modules = tuple((f'{name}.' if name else '', child)
+                    for name, child in module.named_modules(remove_duplicate=False))
+    for kind, registrations in (('parameter', '_parameters'), ('buffer', '_buffers')):
+      for prefix, child in modules:
+        for name, value in getattr(child, registrations).items():
+          if value is not None:
+            yield kind, prefix + name, value
+  else:
+    yield from (('parameter', name, value) for name, value in module.named_parameters(remove_duplicate=False))
+    yield from (('buffer', name, value) for name, value in module.named_buffers(remove_duplicate=False))
+    modules = ((f'{name}.' if name else '', child)
+               for name, child in module.named_modules(remove_duplicate=False))
+  for prefix, child in modules:
+    for attribute, value in vars(child).items():
+      if isinstance(value, torch.Tensor):
+        yield 'attribute', prefix + attribute, value
+
+
+def state_alias_contract(model, args=(), *, inventory=None):
   """Logical state/input aliases, stable across disjoint arena relocation.
 
   Neither absolute addresses nor a shared arena's StorageImpl identity belong
   in a persistent model key. Only object sharing and overlapping logical byte
   spans matter; offsets are relative to each connected overlap component.
   """
-  from torch.utils._pytree import tree_flatten
-  tensors={**{'parameter:'+k:v for k,v in model.named_parameters(remove_duplicate=False)},
-           **{'buffer:'+k:v for k,v in model.named_buffers(remove_duplicate=False)}}
-  tensors.update({'input:'+str(i):v for i,v in enumerate(tree_flatten(args)[0])
-                  if isinstance(v,torch.Tensor)})
-  objects={};groups={}
-  for name,tensor in tensors.items():
-    objects.setdefault(id(tensor),[]).append(name)
-    if tensor.layout != torch.strided:
-      raise UnsupportedState('state alias contract requires strided tensors')
-    elements = tensor.numel()
-    if not elements:
-      continue
-    storage = tensor.untyped_storage()
-    item_size = tensor.element_size()
-    offset = tensor.storage_offset() * item_size
-    # Standard contiguous tensors span exactly numel elements, even if a
-    # size-one dimension has an unusual stride. Read explicit strides for
-    # tensor subclasses and non-contiguous views.
-    if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.is_contiguous():
-      span = elements * item_size
-    else:
-      span = (1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))) * item_size
-    device = tensor.device
-    if device.type == 'meta':
-      key = str(device), storage._cdata
-      low = offset
-    else:
-      key = str(device), None
-      low = storage.data_ptr() + offset
-    high = low + span
-    groups.setdefault(key,[]).append((low,high,name))
-  overlaps=[]
-  for rows in groups.values():
-    component=[];begin=end=0
-    def flush():
-      if len(component)>1:
-        overlaps.append(sorted((name,low-begin,high-begin)for low,high,name in component))
-    for low,high,name in sorted(rows):
-      if component and low>=end:flush();component=[]
-      if not component:begin=low
-      component.append((low,high,name));end=max(end,high)
-    flush()
-  return dict(objects=sorted(sorted(names)for names in objects.values()if len(names)>1),
-              overlaps=sorted(overlaps))
+  if inventory is None:
+    tensors = (('parameter:'+k, v) for k,v in model.named_parameters(remove_duplicate=False))
+    buffers = (('buffer:'+k, v) for k,v in model.named_buffers(remove_duplicate=False))
+    tensors = chain(tensors, buffers)
+  else:
+    tensors = ((kind+':'+name, value) for kind,name,value in inventory if kind != 'attribute')
+  return StateAliasObservation(tensors).contract(args)
+
+
+class StateAliasObservation:
+  """Observe model tensors once for model-only and model-plus-input contracts."""
+
+  def __init__(self, tensors):
+    self.objects, self.groups = self._observe(tensors)
+
+  @staticmethod
+  def _observe(tensors):
+    objects={};groups={}
+    for name,tensor in tensors:
+      objects.setdefault(id(tensor),[]).append(name)
+      if tensor.layout != torch.strided:
+        raise UnsupportedState('state alias contract requires strided tensors')
+      elements = tensor.numel()
+      if not elements:
+        continue
+      storage = tensor.untyped_storage()
+      item_size = tensor.element_size()
+      offset = tensor.storage_offset() * item_size
+      # Read explicit strides for tensor subclasses and non-contiguous views.
+      if type(tensor) in (torch.Tensor, torch.nn.Parameter) and tensor.is_contiguous():
+        span = elements * item_size
+      else:
+        span = (1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))) * item_size
+      device = tensor.device
+      if device.type == 'meta':
+        key = str(device), storage._cdata
+        low = offset
+      else:
+        key = str(device), None
+        low = storage.data_ptr() + offset
+      groups.setdefault(key,[]).append((low,low+span,name))
+    return objects, groups
+
+  def contract(self, args=()):
+    from torch.utils._pytree import tree_flatten
+    objects, groups = self.objects, self.groups
+    if args:
+      inputs = (('input:'+str(i), v) for i,v in enumerate(tree_flatten(args)[0])
+                if isinstance(v,torch.Tensor))
+      input_objects, input_groups = self._observe(inputs)
+      objects = {key: values + input_objects.pop(key, [])
+                 for key, values in objects.items()} | input_objects
+      groups = {key: values + input_groups.pop(key, [])
+                for key, values in groups.items()} | input_groups
+    return self._contract(objects, groups)
+
+  @staticmethod
+  def _contract(objects, groups):
+    overlaps=[]
+    for rows in groups.values():
+      component=[];begin=end=0
+      def flush():
+        if len(component)>1:
+          overlaps.append(sorted((name,low-begin,high-begin)for low,high,name in component))
+      for low,high,name in sorted(rows):
+        if component and low>=end:flush();component=[]
+        if not component:begin=low
+        component.append((low,high,name));end=max(end,high)
+      flush()
+    return dict(objects=sorted(sorted(names)for names in objects.values()if len(names)>1),
+                overlaps=sorted(overlaps))
 
 
 def memory_resource_contract(runtime=None):

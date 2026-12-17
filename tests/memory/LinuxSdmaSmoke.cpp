@@ -27,9 +27,8 @@ int main(int argc,char**argv) {
  try {
   if(argc!=4 && argc!=7 && argc!=8) throw std::runtime_error(
     "usage: LinuxSdmaSmoke hardware.toml root-group --list | hardware.toml root-group method route '64 MiB' rounds [shareable_remappable|private_movable]");
-  std::ifstream input(argv[1]); std::stringstream text; text<<input.rdbuf();
-  auto expansion=get(expand_hardware_template(text.str(),{{argv[2],1}}));
-  auto discovery=get(discover_linux_cpu(get(probe_linux_topology()),&expansion,LinuxCpuProfile::lx2_flat));
+  auto expansion=get(expand_hardware_template(get(read_hardware_template(argv[1])),{{argv[2],1}}));
+  auto discovery=get(discover_linux_cpu(get(probe_linux_topology()),&expansion));
   if(argc==4) {
     if(std::string(argv[3])!="--list") throw std::runtime_error("expected --list");
     for(const auto&m:discovery.graph.methods) for(const auto&r:m.routes)

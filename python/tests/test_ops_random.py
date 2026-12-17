@@ -37,12 +37,10 @@ def test_slice_metadata_and_large_dynamic_address_space():
   stream = R.key(7)
   part = R.slice_key(stream, (9, 11, 12), (slice(None, None, -1), ..., slice(1, 9, 3)))
   assert part.shape == (9, 11, 3)
-  assert (part.key, part._origin, part._width, part._step, part._axes) == (
-    stream, (8 * 11) * 12 + 1, 3, 3, ((11, 12), (9, -132)),
-  )
+  assert part.descriptor == R.StreamDescriptor(stream, (8 * 11) * 12 + 1, 3, 3, ((11, 12), (9, -132)))
   large = R.slice_key(stream, (2**30, 2**30), (slice(-2, None), slice(-1, None)))
   assert large.shape == (2, 1)
-  assert (large._origin, large._width, large._step, large._axes) == (2**60 - 2**30 - 1, 2, 2**30, ())
+  assert large.descriptor == R.StreamDescriptor(stream, 2**60 - 2**30 - 1, 2, 2**30, ())
   with pytest.raises(ValueError, match="more than"):
     R.slice_key(stream, (2**32, 2**32))
   with pytest.raises(TypeError, match="rank-preserving"):
@@ -188,25 +186,21 @@ Path(sys.argv[4]).write_bytes(out.numpy().tobytes())
     assert output.read_bytes() == reference[:, lo:hi].contiguous().numpy().tobytes()
 
 
-def test_worker_count_and_grid_tile_boundaries(torch):
+def test_worker_count_and_grid_tile_boundaries(torch, torch_threads):
   k = R.key(143)
   shape = (11, 32_771)
   selected = (Ellipsis, slice(3, 27_679))
   tile = R.slice_key(k, shape, selected)
-  original = torch.get_num_threads()
-  try:
-    torch.set_num_threads(1)
-    full = R.randn(shape, key=k)
-    bits = R.random_bits(shape, key=k)
-    torch.set_num_threads(4)
-    _assert_same_bits(torch, R.randn(shape, key=k), full)
-    _assert_same_bits(torch, R.randn(key=tile), full[selected])
-    _assert_same_bits(torch, R.random_bits(shape, key=k), bits)
-    for start, stop in [(32_767, 32_769), (32_766, 32_801), (65_533, 65_541)]:
-      shard = R.slice_key(k, (full.numel(),), slice(start, stop))
-      _assert_same_bits(torch, R.randn(key=shard), full.reshape(-1)[start:stop])
-  finally:
-    torch.set_num_threads(original)
+  torch_threads(1)
+  full = R.randn(shape, key=k)
+  bits = R.random_bits(shape, key=k)
+  torch_threads(4)
+  _assert_same_bits(torch, R.randn(shape, key=k), full)
+  _assert_same_bits(torch, R.randn(key=tile), full[selected])
+  _assert_same_bits(torch, R.random_bits(shape, key=k), bits)
+  for start, stop in [(32_767, 32_769), (32_766, 32_801), (65_533, 65_541)]:
+    shard = R.slice_key(k, (full.numel(),), slice(start, stop))
+    _assert_same_bits(torch, R.randn(key=shard), full.reshape(-1)[start:stop])
 
 
 def test_dynamic_shapes_and_axis_counts_share_kernel_identity(torch):
@@ -268,6 +262,20 @@ def test_prepared_random_words_keep_stream_and_origin_dynamic(torch):
     replay = capture.compile_torch()
     for key in keys[::-1]:
       _assert_same_bits(torch, replay(torch.tensor(R.key_words(key))), R.randn(key=key))
+
+
+def test_runtime_key_words_reject_overflow_and_overlap_before_writing(torch):
+  result = torch.full((5,), -9.0)
+  for origin in (-1, torch.iinfo(torch.int64).max - 3):
+    words = torch.tensor([origin, 0, 0], dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="random stream origin out of range"):
+      R.randn_from_key_words(words, out=result)
+    assert result.tolist() == [-9.0] * 5
+
+  words = torch.tensor([0, 7, 2], dtype=torch.int64)
+  with pytest.raises(RuntimeError, match="random output overlaps the key words"):
+    R.randn_from_key_words(words, out=words.view(torch.float64))
+  assert words.tolist() == [0, 7, 2]
 
 
 @pytest.mark.parametrize("kind", ["rand", "randn", "random_bits"])

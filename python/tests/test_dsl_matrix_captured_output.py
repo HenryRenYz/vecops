@@ -173,7 +173,7 @@ def test_sme_whole_capture_removes_result_partial_only_on_safe_branch(panel, see
 
 
 def test_dynamic_whole_capture_keeps_branch_private_views_out_of_scalar_joins():
-  from test_dsl_matrix_captured_output_native import template as native_template
+  from sme_matmul_test_utils import captured_output_template as native_template
   from vecops.language._compiler.ir.traversal import nodes
 
   program = lower(native_template("bfloat16", "bfloat16", "float32").ir)

@@ -3,23 +3,57 @@
 """Communication policy; hardware and process grants belong to MemoryRuntime."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+from types import MappingProxyType
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
   from ..memory import PlacementHint
 
 
+_SCHEMA = 'communication-policy/0.1'
+_PROFILE_FIELDS = frozenset({'calibration', 'shared_page_profile'})
+
+
+def _plain(value):
+  if isinstance(value, Mapping):
+    return {key: _plain(item) for key, item in value.items()}
+  if isinstance(value, (list, tuple)):
+    return [_plain(item) for item in value]
+  return value
+
+
+def _freeze(value):
+  if isinstance(value, Mapping):
+    return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+  if isinstance(value, (tuple, list)):
+    return tuple(map(_freeze, value))
+  return value
+
+
 @dataclass(frozen=True)
 class Policy:
   path: str | None = None
-  communication: dict = field(default_factory=dict)
-  fingerprint: str = 'automatic'
+  communication: Mapping = field(default_factory=dict)
+  fingerprint: str = field(init=False)
+
+  def __post_init__(self):
+    if not isinstance(self.communication, Mapping):
+      raise ValueError('communication must be a mapping')
+    comm = _plain(self.communication)
+    self._validate(comm)
+    workload = {key: value for key, value in comm.items() if key not in _PROFILE_FIELDS}
+    identity = {'schema': _SCHEMA, 'communication': workload}
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest() if workload else 'automatic'
+    object.__setattr__(self, 'communication', _freeze(comm))
+    object.__setattr__(self, 'fingerprint', fingerprint)
 
   @classmethod
   def load(cls, path=None):
@@ -35,13 +69,14 @@ class Policy:
       data = tomllib.load(stream)
     if unknown := set(data) - {'schema', 'communication'}:
       raise ValueError(f'unknown communication policy sections: {sorted(unknown)}; hardware belongs to MemoryRuntime')
-    if data.get('schema', 'communication-policy/0.1') != 'communication-policy/0.1':
+    if data.get('schema', _SCHEMA) != _SCHEMA:
       raise ValueError('unsupported communication policy schema')
-    comm = data.get('communication', {})
-    if not isinstance(comm, dict):
-      raise ValueError('communication must be a TOML table')
+    return cls(str(path), data.get('communication', {}))
+
+  @staticmethod
+  def _validate(comm):
     supported = {'algorithm', 'initial_capacity_bytes', 'relay_threshold_bytes', 'chunk_bytes', 'small_copy',
-                 'timeout_ms', 'calibration', 'copy_schedule', 'early_snapshot', 'minimum_gain',
+                 'timeout_ms', 'calibration', 'shared_page_profile', 'copy_schedule', 'early_snapshot', 'minimum_gain',
                  'stage_us', 'sync_warmup', 'sync_rounds', 'sdma_min_bytes', 'sdma_min_strided_run_bytes',
                  'sdma_cross_engine_only', 'sdma_numa_nodes',
                  'all_to_all'}
@@ -79,8 +114,9 @@ class Policy:
     gain = comm.get('minimum_gain', .05)
     if type(gain) not in (float, int) or not math.isfinite(gain) or not 0 <= gain < 1:
       raise ValueError('minimum_gain must be in [0,1)')
-    if 'calibration' in comm and (not isinstance(comm['calibration'], str) or not comm['calibration']):
-      raise ValueError('calibration must name a profile file')
+    for key in _PROFILE_FIELDS:
+      if key in comm and (not isinstance(comm[key], str) or not comm[key].strip()):
+        raise ValueError(f'{key} must name a profile file')
     if 'all_to_all' in comm:
       tuning = comm['all_to_all']
       numeric = {'partition', 'min_remote_peers', 'min_lane_pressure', 'push_min_bytes',
@@ -102,12 +138,15 @@ class Policy:
         raise ValueError('invalid AllToAll push byte range')
       if tuning.get('pull_lane_numerator', 1) < tuning.get('pull_lane_denominator', 1) and not tuning.get('pull_min_bytes'):
         raise ValueError('AllToAll pull tuning requires a positive byte floor')
-    identity = {**data, 'communication': {key: value for key, value in comm.items() if key != 'calibration'}}
-    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return cls(str(path), comm, fingerprint)
+
+  def profile_path(self, key):
+    if not (name := self.communication.get(key)):
+      return None
+    path = Path(name).expanduser()
+    return path if path.is_absolute() or self.path is None else Path(self.path).parent / path
 
   def describe(self):
-    return {'path': self.path, 'fingerprint': self.fingerprint, 'communication': self.communication}
+    return {'path': self.path, 'fingerprint': self.fingerprint, 'communication': _plain(self.communication)}
 
 
 @dataclass(frozen=True)
@@ -129,6 +168,19 @@ class Options:
   timeout_ms: int | None = None
   comm_cpu: int | None = None
   payload_placement: PlacementHint | None = None
+
+  def operation_timeout_ms(self, policy, *, default=120_000):
+    timeout = self.timeout_ms
+    if timeout is None:
+      timeout = policy.communication.get('timeout_ms', default)
+    if type(timeout) is not int or timeout <= 0:
+      raise ValueError('VecOps communication timeout must be a positive integer')
+    return timeout
+
+  def for_world_group(self):
+    # The native deadline should surface its error before c10d's outer wait.
+    timeout = self.operation_timeout_ms(Policy.load(self.config))
+    return replace(self, timeout_ms=timeout), timedelta(milliseconds=timeout, seconds=60)
 
   @classmethod
   def from_file(cls, path, **kwargs):

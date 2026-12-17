@@ -5,7 +5,6 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._compiler.ir.traversal import children
@@ -56,12 +55,6 @@ def test_dense_b_pack_is_outside_m_loop_and_a_remains_inside(packing):
   for side, loops, _ in packs:
     assert len(loops) == (2 if side == "B" else 3)
     assert all("mi" not in name for name in loops) if side == "B" else "mi" in loops[-1]
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("matrix-b-panel-reuse")
-  return make_compiler(jobs=2, cache_dir=root / "cache", build_dir=root / "build")
 
 
 @pytest.mark.parametrize("packing", ("B", "AB"))

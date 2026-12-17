@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_sme_asm_utils import assembly_body as _body
 from dsl_test_utils import (
   arm_cross_cxx_include_flags,
   assert_full_sve_memory_words,
@@ -256,12 +257,6 @@ def _cross(tmp_path, source, *, bits="scalable", arch="armv9-a+sve2+bf16"):
   cpp.with_suffix(".diagnostics").write_text(result.stdout + result.stderr, encoding="utf-8")
   assert result.returncode == 0, result.stderr[-8000:]
   return assembly.read_text(encoding="utf-8")
-
-
-def _body(assembly, symbol):
-  match = re.search(rf"^{symbol}:.*?^\s*\.size\s+{symbol}\b", assembly, re.MULTILINE | re.DOTALL)
-  assert match, f"missing complete assembly body for {symbol}"
-  return match.group()
 
 
 @pytest.mark.parametrize("bits", ("scalable", "128", "256", "512"))

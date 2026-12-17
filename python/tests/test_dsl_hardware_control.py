@@ -7,7 +7,7 @@ import re
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import amx_tile_available_for_test, make_compiler
+from dsl_test_utils import amx_tile_available_for_test, assert_hardware_preflight, make_compiler
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import (
@@ -60,7 +60,7 @@ def test_hardware_loop_preflight_source():
   assert "#pragma clang loop unroll_count(2)" in owner
   assert "vecops::vec::amx::load<0>" in owner
   assert "vecops::vec::amx::store<0>" in owner
-  assert source.index("hardware view index is outside") < source.index(".with_resources(")
+  assert "hardware view index is outside" not in source
   assert "VECOPS_INLINE_LAMBDA_NOEXCEPT" in owner
 
 
@@ -497,6 +497,25 @@ def test_streaming_mask_rejects_wrong_width_and_cross_owner_reuse(other_region):
     CPUBackend().lower(kernel.ir, (), target="SME")
 
 
+@pytest.mark.parametrize("divisor", [3, 0])
+def test_hardware_ceildiv_requires_positive_divisor(divisor):
+  @T.template
+  def kernel(count: T.int64):
+    with T.sme.region():
+      if T.ceildiv(count, divisor) > 0:
+        T.sme.zero_za()
+
+  if divisor == 0:
+    with pytest.raises(TypeError, match="pure integer/boolean metadata"):
+      CPUBackend().lower(kernel.ir, (), target="SME")
+    return
+
+  source = CPUBackend().lower(kernel.ir, (), target="SME").source
+  owner = source[source.index("void __kernel__("):]
+  assert not any(helper in owner for helper in ("vecops_dsl::ceildiv(", "vecops_dsl::ceildiv_positive<"))
+  assert "% (std::int64_t{3})" in owner and "> 0" in owner
+
+
 def test_sme_full_word_packing_is_source_parsed_and_operation_ordered():
   from vecops.language._compiler.frontend.helpers import expand_helper
   from vecops.language._compiler.ir.traversal import nodes
@@ -557,7 +576,7 @@ def test_sme_packing_stages_executable_library_before_emission(monkeypatch):
 
   @T.template
   def kernel(A: T.Tensor((37, 129), dtype=T.float16), O: T.Tensor((capacity,), dtype=T.float16, access="output")):
-    T.pack(A, O, side="A", format="sme")
+    T.pack_into(A, O, side="A", format="sme")
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   assert "staged 1 packed-layout recipe" in "\n".join(artifact.kernel.diagnostics)
@@ -580,7 +599,7 @@ def test_sme_packing_stages_executable_library_before_emission(monkeypatch):
 def test_sme_packing_uses_all_external_packed_dimensions():
   @T.template
   def kernel(A: T.Tensor((37, 129), dtype=T.uint8), O: T.Tensor((2, 33, 32, 4), dtype=T.uint8, access="output")):
-    T.pack(A, O, side="A", format="sme")
+    T.pack_into(A, O, side="A", format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   actual = "std::int64_t{2}, std::int64_t{33}, std::int64_t{32}, std::int64_t{4}"
@@ -606,7 +625,7 @@ def test_two_sme_library_programs_keep_separate_lexical_names():
   assert source.count("/* library instruction program */ {") == 2
 
 
-def test_hardware_prefetch_is_checked_before_ownership():
+def test_proven_hardware_prefetch_needs_no_preflight_check():
   extent = T.dynamic(lower=0)
 
   @T.template
@@ -616,7 +635,7 @@ def test_hardware_prefetch_is_checked_before_ownership():
         T.prefetch(A[i])
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
-  assert source.index("hardware view index is outside") < source.index(".with_resources(")
+  assert "hardware view index is outside" not in source
   owner = source.split("VECOPS_INLINE_LAMBDA_NOEXCEPT", 1)[1].split("#else", 1)[0]
   assert "vecops::vec::prefetch" in owner
   assert "throw" not in owner
@@ -633,7 +652,8 @@ def test_hardware_prefetch_retains_scalar_index_bounds():
   plans = tuple(artifact.backend_ir.hardware.values())
   assert len(plans) == 1
   reference = Interpreter(artifact.lowered.kernel, {"A": np.empty(8, dtype=np.float32)})
-  assert any(reference.value(active) and not reference.value(condition) for active, condition, _ in plans[0].checks)
+  with pytest.raises(AssertionError, match="hardware view index is outside"):
+    assert_hardware_preflight(reference, plans[0])
 
 
 @pytest.mark.parametrize("extra", [0, 1])
@@ -648,8 +668,11 @@ def test_hardware_preflight_correlated_empty_tail(extra):
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   plan, = artifact.backend_ir.hardware.values()
   reference = Interpreter(artifact.lowered.kernel, {"A": np.empty(48, dtype=np.float32)})
-  assert any(reference.value(active) and not reference.value(condition)
-             for active, condition, _ in plan.checks) == bool(extra)
+  if extra:
+    with pytest.raises(AssertionError, match="hardware view index is outside"):
+      assert_hardware_preflight(reference, plan)
+  else:
+    assert_hardware_preflight(reference, plan)
 
 
 def test_hardware_preflight_uses_enclosing_runtime_step_bounds():
@@ -686,7 +709,7 @@ def test_native_sme_dsl_full_word_packing(dtype, side, tmp_path, matrix_recipe=F
       packed = T.reshape(O, ((spatial + panel - 1) // panel, (k + quantum - 1) // quantum, panel * quantum))
       _pack_dense(T.load(A), side, packed, dtype, quantum)
     else:
-      T.pack(A, O, side=side, format="sme")
+      T.pack_into(A, O, side=side, format="sme")
 
   compiler = make_compiler(target="Native", jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -783,12 +806,7 @@ def test_sme_matrix_preflight_accepts_empty_and_clipped_tiles(dtype, compute, st
       artifact.lowered.kernel,
       {"A": np.empty((rows, columns), dtype=dtype), "C": np.empty((columns, rows), dtype=compute)},
     )
-    for active, condition, message in plan.checks:
-
-      def describe(value):
-        return f"{value.op}({', '.join(describe(a) for a in value.args)})" if value.args else str(value.data)
-
-      assert not reference.value(active) or reference.value(condition), (rows, columns, message, describe(condition))
+    assert_hardware_preflight(reference, plan)
 
 
 def test_automatic_transpose_stages_dsl_before_cpp_emission(monkeypatch):
@@ -799,7 +817,7 @@ def test_automatic_transpose_stages_dsl_before_cpp_emission(monkeypatch):
 
   @T.template
   def kernel(A: T.Tensor((m, n), dtype=T.float16), C: T.Tensor((n, m), dtype=T.float32, access="output")):
-    T.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
+    T.library.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME")
   plans = tuple(artifact.backend_ir.transposes.values())
@@ -833,7 +851,7 @@ def test_automatic_sme_dsl_preserves_pair_and_static_schedules(size, input_dtype
   def kernel(
     A: T.Tensor((size, size), dtype=input_dtype), C: T.Tensor((size, size), dtype=output_dtype, access="output")
   ):
-    T.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
+    T.library.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
 
   artifact = CPUBackend().lower(
     kernel.ir,

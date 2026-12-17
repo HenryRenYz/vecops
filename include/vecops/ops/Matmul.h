@@ -53,8 +53,7 @@
 
 #include "vecops/execution/ExecutionSession.h"
 #include "vecops/execution/Parallel.h"
-#include "vecops/matmul/Config.h"
-#include "vecops/matmul/details/planning/FamilyPlan.h"
+#include "vecops/matmul/Plan.h"
 #include "vecops/platform/CacheInfo.h"
 
 namespace vecops::ops {
@@ -148,12 +147,14 @@ using MatmulSchedulerConfig = MatmulConfig<AtomT, ::vecops::matmul::family_selec
  */
 template <typename Config>
 class Matmul {
+  using ConfiguredPlan = ::vecops::matmul::ConfiguredPlan<Config>;
+
 public:
   using Atom = typename Config::Atom;
-  using Implementation = ::vecops::matmul::details::SelectedImplementation<Atom>;
-  using ResourceRequirements = kernel::matmul_implementation::resource_requirements_t<Implementation>;
-  using KernelFamily = ::vecops::matmul::details::selected_family_t<Config>;
-  using Plan = ::vecops::matmul::details::SelectedFamilyPlan<Config>;
+  using Implementation = typename ConfiguredPlan::Implementation;
+  using ResourceRequirements = typename ConfiguredPlan::ResourceRequirements;
+  using KernelFamily = typename ConfiguredPlan::Family;
+  using Plan = typename ConfiguredPlan::Adapter;
 
   /// Stable name of the selected kernel family (diagnostics/tests).
   static constexpr std::string_view kernel_family_name() {

@@ -43,7 +43,7 @@ namespace vecops::comm::detail::portable { const CopyBackend& backend() noexcept
 namespace vecops::comm::detail::avx2 { const CopyBackend& backend() noexcept; }
 #endif
 namespace {
-constexpr int ranks=3, phases=160;
+constexpr int ranks=3, phases=192;
 struct Bootstrap {
   struct Record {std::atomic<int> ready{0};size_t bytes=0;char value[4096]{};} values[ranks][phases];
   std::atomic<int> cold_provision_entered{0},cold_reader_stopped{0};
@@ -486,7 +486,7 @@ Options test_options(int rank,size_t page,const std::string& directory,bool with
   if(with_fallback) {
     constexpr auto fallback="alternate-payload";
     discovery.graph.pools.front().capacity_bytes=page*16;
-    discovery.graph.pools.push_back({fallback,64ULL<<20,"host",page,{page},{},{},"physical"});
+    discovery.graph.pools.push_back({fallback,page*24,"host",page,{page},{},{},"physical"});
     auto access=discovery.graph.access.front();
     access.id="alternate-direct";
     access.pool=fallback;
@@ -510,15 +510,24 @@ void local_payload_pool_fallback(const Options& options,size_t page) {
   shm::PayloadWire wire;
   auto primary=store.allocate(page,wire);
   check(shm::wire_text(wire.pool,sizeof(wire.pool))==options.payload_pool);
+  auto spilled=store.allocate(page*32,wire,0,options.payload_pool);
+  check(wire.parts==2);
+  auto imported=store.import(wire);
+  check(imported.size()==2);
+  check(imported.front().backing->info().segments.front().pool==options.payload_pool);
+  check(imported.back().backing->info().segments.front().pool==options.payload_fallback_pools.front());
+  shm::PayloadWindow alias;
+  alias.reserve(store,wire.bytes);
+  alias.map(store,0,wire.bytes,imported,0,true);
+  auto* owner=static_cast<char*>(take(spilled.allocation->data()));
+  std::fill_n(owner,wire.bytes,char{0x5a});
+  check(std::equal(owner,owner+wire.bytes,alias.address));
+  alias.address[imported.front().size_bytes]=char{0x2b};
+  check(owner[imported.front().size_bytes]==char{0x2b});
   try {
-    (void)store.allocate_bound(page*32,wire,options.payload_pool);
+    (void)store.allocate(64ULL<<20,wire,0,options.payload_pool);
     check(false);
   } catch(const shm::MemoryFailure& failure) {check(failure.capacity_exhausted());}
-  auto spilled=store.allocate(page*32,wire);
-  const auto pool=options.payload_fallback_pools.front();
-  check(shm::wire_text(wire.pool,sizeof(wire.pool))==pool);
-  auto imported=store.import(wire);
-  check(imported->info().segments.front().pool==pool);
 }
 
 void with_local_ranks(const Options& options,const auto& work) {
@@ -538,6 +547,20 @@ void with_local_ranks(const Options& options,const auto& work) {
   });
   for (auto& worker:workers) worker.join();
   for (const auto& failure:failures) if (failure) std::rethrow_exception(failure);
+}
+
+void producer_pool_candidates(const Options& options,size_t page) {
+  const std::vector<LocalTransfer> transfers{{0,1,0,page},{0,2,0,page},{1,0,0,page},{2,0,0,page}};
+  const std::vector<size_t> slots{0,1,2,3};
+  const auto& primary=options.payload_pool;
+  const auto& alternate=options.payload_fallback_pools.front();
+  with_local_ranks(options,[&](int rank,Communicator& comm,const Exchange&) {
+    auto schedule=comm.prepare_local_transfers(transfers);
+    const auto choices=rank==0 ? std::vector<std::string>{primary,alternate}
+                              : std::vector<std::string>{alternate,primary};
+    check(schedule->producer_pools(slots,choices)==choices);
+    schedule->close();
+  });
 }
 
 void producer_physical_ranges(const Options& options,size_t page) {
@@ -568,7 +591,7 @@ void producer_physical_ranges(const Options& options,size_t page) {
       check(static_cast<const void*>(data)!=static_cast<const void*>(root+offset));
       std::shared_ptr<const LocalTransferSchedule::ProducerBindings> bindings;
       try {
-        bindings=schedule->bind_producers(attempt.slots,{backing,offset},data,bytes);
+        bindings=schedule->bind_producers(attempt.slots,{{backing,offset,bytes}},data,bytes);
       } catch (const std::runtime_error& failure) {
         if (attempt.error.empty()) throw;
         check(std::string_view(failure.what()).find(attempt.error)!=std::string_view::npos);
@@ -890,7 +913,7 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     Specification deferred;deferred.operation=Operation::AllToAll;
     deferred.inputs.assign(ranks,Layout{{static_cast<int64_t>(exchange_bytes)},{1},1});
     deferred.outputs=deferred.inputs;
-    auto deferred_plan=cold->prepare(deferred, /*defer_capacity=*/true);
+    auto deferred_plan=cold->prepare(deferred,Communicator::CollectiveBacking::deferred);
     check(cold->statistics().capacity_growths==before_consensus.capacity_growths);
     Specification barrier;barrier.operation=Operation::Barrier;
     auto control=cold->prepare(barrier);control->execute(nullptr,nullptr);
@@ -1000,10 +1023,10 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   // discovery must leave SDMA disabled without a bound device.
   check(comm->statistics().sdma_device==-1);
   exchange("initial-source-roots");
-  // Bootstrap allocates one real source root/rank. Potential relay address
-  // space is sparse until a registered route actually requires its segment.
+  // Bootstrap opens control pages only. A payload or relay root needs a
+  // registered demand or an actual eager call.
   const auto initial_charge=charged();exchange("initial-source-roots-observed");
-  check(initial_charge==ranks*options.initial_capacity);
+  check(initial_charge==0);
   {
     const std::vector<LocalTransfer> declarations{{0,1,4,24},{0,2,4,24},{0,1,13,51},{1,2,11,73}};
     std::vector<LocalTransfer> incident;
@@ -1154,8 +1177,9 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     auto source=take(runtime.allocate(view,request));
     auto foreign=take(runtime.allocate(view,request));
     auto* address=static_cast<unsigned char*>(take(source.data()));
-    SharedWorkspaceRange range{take(source.export_backing()),0};
-    check(schedule->accepts_producer_pool(slots,options.payload_pool));
+    auto range=take(source.export_range());
+    check(schedule->producer_pools(slots,std::vector<std::string>{"unavailable",options.payload_pool}) ==
+          std::vector<std::string>{options.payload_pool});
     try {
       schedule->bind_producers(slots,range,rank==0 ? take(foreign.data()) : address,page);
       check(false);
@@ -1427,6 +1451,35 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
   check(charged()==0);
   try{comm->prepare(spec);check(false);}catch(const std::runtime_error&){}
   {
+    bool reject_mapping=rank==1;
+    Exchange edge_exchange=[&](const std::string& local) {
+      auto rows=exchange(local);
+      if(reject_mapping && local.size()==sizeof(shm::PayloadWire)) {
+        shm::PayloadWire publication;
+        std::memcpy(&publication,rows[0].data(),sizeof(publication));
+        publication.page=0;
+        std::memcpy(rows[0].data(),&publication,sizeof(publication));
+        reject_mapping=false;
+      }
+      return rows;
+    };
+    auto edges=Communicator::create(rank,ranks,options,edge_exchange,&executor);
+    try {
+      edges->prepare_point_to_point_edges({{0,1,7,64,1}},true);
+      check(false);
+    } catch(const std::runtime_error& error) {
+      check(std::string_view(error.what()).find("edge mapping failed")!=std::string_view::npos);
+    }
+    exchange("failed-edge-fully-discarded");
+    check(charged()==0);
+    exchange("failed-edge-charge-checked");
+    edges->prepare_point_to_point_edges({{0,1,7,64,1}},true);
+    if(rank!=2)check(edges->bind_point_to_point(1-rank,7,rank==0,64,1).data!=nullptr);
+    edges->close();
+  }
+  exchange("retried-edge-fully-discarded");
+  check(charged()==0);
+  {
     // A graph-resident reducer keeps result shards separate from the peer
     // input publications. It must preserve each rank's FP32 add order.
     auto graph_comm=Communicator::create(rank,ranks,options,exchange,&executor);
@@ -1436,18 +1489,26 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
     sum.sum_publication_tasks=1;
     sum.inputs={Layout{{static_cast<int64_t>(count)},{1},sizeof(float)}};
     sum.outputs=sum.inputs;
-    auto plan=graph_comm->prepare(sum,true);
+    auto plan=graph_comm->prepare(sum,Communicator::CollectiveBacking::graph);
+    check(!graph_comm->provision_registered_capacity(false));
     const auto sizes=plan->workspace_sizes();
     check(sizes.size()==ranks+1 && sizes.front() && sizes[rank+1]);
     check(std::ranges::count_if(sizes,[](size_t size){return size!=0;})==2);
     auto view=take(options.memory_runtime->view(take(options.memory_runtime->current_scope())));
-    CollectiveWorkspaceSite site{plan,89,std::vector<SharedWorkspaceRange>(sizes.size())};
+    CollectiveWorkspaceSite site{plan,89,std::vector<mm::BackingRange>(sizes.size()),rank==0};
     for(size_t segment=0;segment<sizes.size();++segment) {
       if(!sizes[segment])continue;
-      auto block=take(options.memory_runtime->allocate(view,mm::BackingRequest{
-          "sum-graph-"+std::to_string(segment),options.memory_runtime->participant(),options.payload_pool,
-          sizes[segment],page,mm::BackingMode::shareable_remappable,{}}));
-      site.ranges[segment].backing=take(block.export_backing());
+      size_t remaining=sizes[segment];
+      while (remaining) {
+        const size_t piece=remaining>page && remaining==sizes[segment] ? page : remaining;
+        auto block=take(options.memory_runtime->allocate(view,mm::BackingRequest{
+            "sum-graph-"+std::to_string(segment)+"-"+std::to_string(remaining),
+            options.memory_runtime->participant(),options.payload_pool,
+            piece,page,mm::BackingMode::shareable_remappable,{}}));
+        auto range=take(block.export_range());
+        site.ranges[segment].insert(site.ranges[segment].end(),range.begin(),range.end());
+        remaining-=piece;
+      }
     }
     auto workspace=graph_comm->bind_graph_workspace({site});
     site.ranges.clear();
@@ -1465,7 +1526,9 @@ void worker(int rank,Bootstrap* store,const std::string& directory) {
       check(target.front()==-5.0f && target.back()==-5.0f);
     }
     check(graph_comm->statistics().copy_bytes==5*2*count*sizeof(float));
-    workspace->close();
+    if(rank==0)workspace->close();
+    exchange("one-rank-retired-graph-workspace");
+    if(rank!=0)workspace->close();
     graph_comm->close();
   }
   exchange("sum-graph-workspace-roots-refunded");
@@ -1523,7 +1586,10 @@ int main(int argc,char** argv) {
         const auto options=test_options(0,page,directory,selector=="--local-payload-pool-fallback");
         if (selector=="--producer-physical-ranges") producer_physical_ranges(options,page);
         else if (selector=="--local-publication-receipts") local_publication_receipts(options);
-        else local_payload_pool_fallback(options,page);
+        else {
+          local_payload_pool_fallback(options,page);
+          producer_pool_candidates(options,page);
+        }
       }
       mm::LinuxPageStore::poll_retired_publications();
       {
@@ -1536,10 +1602,11 @@ int main(int argc,char** argv) {
       const std::filesystem::path path(directory);
       for (const auto& entry:std::filesystem::directory_iterator(path)) {
         const auto name=entry.path().filename();
-        if (name!="capacity.toml" && name!="lock")
+        if (name!="capacity.toml" && name!="lock" && name!="admission")
           throw std::runtime_error("unexpected communication test ledger entry "+name.string());
       }
       check(std::filesystem::remove(path/"capacity.toml"));
+      check(std::filesystem::remove(path/"admission"));
       check(std::filesystem::remove(path/"lock"));
       check(std::filesystem::remove(path));
       return 0;

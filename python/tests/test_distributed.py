@@ -89,6 +89,120 @@ def test_real_collectives(tmp_path, size):
   mp.spawn(_worker, args=(size, str(tmp_path/'store')), nprocs=size, join=True)
 
 
+def _provider_cohort_worker(rank, rendezvous):
+  from datetime import timedelta
+  import torch
+  import torch.distributed as dist
+  from vecops import distributed as vd
+  from vecops.distributed._workspace import run_provider_stages
+
+  torch.set_num_threads(2)
+  vd.register_backend()
+  timeout = timedelta(seconds=30)
+  dist.init_process_group('vecops', init_method='file://' + rendezvous, world_size=4, rank=rank,
+                          timeout=timeout, pg_options=vd.Options(threads=2, timeout_ms=15000))
+  try:
+    specs = ((0, 1), (1, 2), (2, 3))
+    groups = {members: dist.new_group(list(members), timeout=timeout,
+              pg_options=vd.Options(threads=2, timeout_ms=15000)) for members in specs}
+    local = [(groups[members], members, list(members)) for members in reversed(specs) if rank in members]
+    calls = []
+
+    def bind(members, *, fail):
+      assert vd.backend(groups[members]).preparation_consensus(True)
+      calls.append(members)
+      if fail and rank == 1 and members == (1, 2):
+        raise RuntimeError('injected provider bind failure')
+      return members
+
+    with pytest.raises(RuntimeError, match='injected provider bind failure|peer rejected'):
+      run_provider_stages(local, dist.group.WORLD, 'failed-bind', lambda group: bind(group, fail=True))
+    assert calls == [group for group in specs[:2] if rank in group]
+    calls.clear()
+    result = run_provider_stages(local, dist.group.WORLD, 'retry-bind', lambda group: bind(group, fail=False))
+    assert calls == result == [group for group in specs if rank in group]
+    value = torch.tensor([rank + 1.0])
+    dist.all_reduce(value)
+    assert value.item() == 10
+  finally:
+    dist.destroy_process_group()
+
+
+def test_provider_cohort_stops_before_later_groups_after_one_rank_failure(tmp_path):
+  import torch.multiprocessing as mp
+  from vecops.distributed._build import load
+
+  load()
+  mp.spawn(_provider_cohort_worker, args=(str(tmp_path / 'provider-store'),), nprocs=4, join=True)
+
+
+def _capacity_failure_worker(rank, rendezvous):
+  from datetime import timedelta
+  import torch
+  import torch.distributed as dist
+  from vecops import distributed, memory
+  from vecops.graph._preparation import GraphPreparation
+  from vecops.graph._resources import GraphMemoryPreparation
+  from vecops.graph.prepared import _admit_framework_budget
+  from vecops.planner import BufferRequirement, GraphMemoryCompiler, ProgramCall
+
+  torch.set_num_threads(1)
+  options = memory.native.LinuxRuntimeOptions()
+  options.participant = f'capacity-test-{rank}'
+  options.capacity_directory = rendezvous + '.capacity'
+  runtime = memory.Runtime.discover(options=options)
+  distributed.register_backend()
+  timeout = timedelta(seconds=120)
+  options = distributed.Options(threads=1, timeout_ms=90000)
+  with memory.use_runtime(runtime):
+    dist.init_process_group('vecops', init_method='file://' + rendezvous, rank=rank, world_size=3,
+                            timeout=timeout, pg_options=options)
+    try:
+      framework_group = dist.new_group(
+          [1, 2], timeout=timeout, pg_options=distributed.Options(threads=1, timeout_ms=90000))
+      value = torch.tensor([rank + 1.0])
+      dist.all_reduce(value)
+      assert value.item() == 6
+      view = runtime.view()
+      for rejecting in ({2}, {1, 2}):
+        compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view))
+        requirements = ([BufferRequirement(f'oversized-rank-{rank}', 1 << 55)]
+                        if rank in rejecting else [])
+        preparation = GraphMemoryPreparation(
+            compiler, (), {'model': requirements}, (ProgramCall('model', 'model'),),
+            cohort=dist.group.WORLD)
+        origin = min(rejecting)
+        with pytest.raises(MemoryError,
+                           match=f'model capacity admission failed on global rank {origin}: .*oversized-rank-{origin}'):
+          preparation.admit()
+      def reserve():
+        if rank == 2:
+          raise MemoryError('requested 9 bytes from a pool with 8 bytes left')
+        return object(), object()
+
+      if rank in {1, 2}:
+        cohort = GraphPreparation(framework_group, 'framework-capacity-test')
+        consensus = distributed.backend(framework_group).preparation_consensus
+        assert _admit_framework_budget(reserve, fallback_available=True, consensus=consensus,
+                                       capacity_failure=cohort.capacity_failure) is None
+        with pytest.raises(MemoryError, match='framework checkpoint failed on global rank 2: requested 9 bytes'):
+          _admit_framework_budget(reserve, fallback_available=False, consensus=consensus,
+                                  capacity_failure=cohort.capacity_failure, stage='framework checkpoint')
+      value.fill_(rank + 1.0)
+      dist.all_reduce(value)
+      assert value.item() == 6
+    finally:
+      dist.destroy_process_group()
+
+
+def test_model_capacity_failure_keeps_original_rank_and_request(tmp_path):
+  import torch.multiprocessing as mp
+  from vecops.distributed._build import load
+
+  load()
+  (tmp_path / 'capacity-store.capacity').mkdir(mode=0o700)
+  mp.spawn(_capacity_failure_worker, args=(str(tmp_path / 'capacity-store'),), nprocs=3, join=True)
+
 
 def test_single_rank_all_to_all_respects_alias_and_layout(tmp_path):
   import torch
@@ -128,7 +242,7 @@ def test_native_template_context_invalidates_when_reassigned(tmp_path):
   import json
   import torch.distributed as dist
   from vecops import distributed
-  from vecops.distributed._template import group_contract
+  from vecops.distributed import group_contract
 
   distributed.register_backend()
   dist.init_process_group('vecops', init_method='file://'+str(tmp_path/'store'),
@@ -145,6 +259,11 @@ def test_native_template_context_invalidates_when_reassigned(tmp_path):
     native._remember_template_context(revision, digest)
     next_revision, digest, raw = native._template_context_snapshot()
     assert next_revision != revision and digest is None and raw == native.tuning_context
+    # Literal host labels are portable across boots. A changed effective team
+    # alters routing and therefore must change the logical preparation key.
+    assert group_contract()['context'] == contract['context']
+    context['threads'][0] += 1
+    native.tuning_context = json.dumps(context)
     assert group_contract()['context'] != contract['context']
   finally:
     dist.destroy_process_group()
@@ -184,3 +303,25 @@ def test_policy_fingerprints_small_copy_calibration(tmp_path):
   calibrated = Policy.load(path)
   assert calibrated.communication['small_copy'] == {'max_bytes': 1024, 'chunk_bytes': 64}
   assert calibrated.fingerprint != default.fingerprint
+
+
+def test_policy_freezes_nested_inputs_and_recomputes_workload_identity(tmp_path):
+  from dataclasses import replace
+  from vecops.distributed import Policy
+
+  source = {'small_copy': {'max_bytes': 1024, 'chunk_bytes': 64},
+            'sdma_numa_nodes': [0, 3], 'shared_page_profile': 'first.json'}
+  policy = Policy(str(tmp_path / 'policy.toml'), source)
+  source['small_copy']['chunk_bytes'] = 512
+  source['sdma_numa_nodes'].append(7)
+  assert policy.communication['small_copy']['chunk_bytes'] == 64
+  assert policy.communication['sdma_numa_nodes'] == (0, 3)
+  with pytest.raises(TypeError):
+    policy.communication['small_copy']['chunk_bytes'] = 512
+  described = policy.describe()['communication']
+  described['shared_page_profile'] = 'second.json'
+  new_profile = replace(policy, communication=described)
+  assert new_profile.fingerprint == policy.fingerprint
+  assert new_profile.profile_path('shared_page_profile') == tmp_path / 'second.json'
+  described['small_copy']['chunk_bytes'] = 512
+  assert replace(policy, communication=described).fingerprint != policy.fingerprint

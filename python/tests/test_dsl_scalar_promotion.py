@@ -19,9 +19,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
-from test_dsl_matmul_sve_optimized import _cross
-from test_dsl_sme_family_owners import _assert_inlined_owners, _owners
+from arm_sme_asm_utils import assert_inlined_matrix_owners, matrix_owner_bodies
+from arm_test_utils import compile_arm_assembly
+from dsl_test_utils import assert_no_vec_mask_arrays
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -129,7 +129,7 @@ def _pointwise(dtype="int32"):
     x = T.load(A)
     T.store(C[0, :], x * 0.5 + 0.125)
     T.store(C[1, :], T.where(x > 0.5, x * 0.5 + 0.125, -0.25))
-    T.store(C[2, :], T.fma(x, 0.5, 0.125))
+    T.store(C[2, :], T.fmadd(x, 0.5, 0.125))
     T.store(C[3, :], T.where(x >= 0.5, 0.25, 0.5))
     T.store(C[4, :], T.max(x * 0.5 + 0.125, 0))
 
@@ -141,7 +141,7 @@ def _scalar_precision():
   def kernel(A: T.Tensor((1,), dtype=T.float32), C: T.Tensor((5,), dtype=T.float32, access="output")):
     x = T.load(A[0])
     T.store(C[0], x * 0.1 + 0.2)
-    T.store(C[1], T.fma(x, 0.1, 0.2))
+    T.store(C[1], T.fmadd(x, 0.1, 0.2))
     T.store(C[2], T.where(x > 0, x * 0.1 + 0.2, x * 0.3 + 0.4))
     a = T.cast(16777216.0, T.float32)
     T.store(C[3], -(a + 1.0))
@@ -156,13 +156,13 @@ def test_frontend_where_fma_and_mask_basis_use_promoted_dtype():
   assert len(stores) == 5
   for store in stores:
     for value in walk_unique(store.value):
-      if value.op in {"mul", "add", "fma", "where", "max"}:
+      if value.op in {"mul", "add", "fmadd", "where", "max"}:
         assert value.type.dtype == T.float32
       if value.op in {"gt", "ge"}:
         assert value.type.mask and value.type.dtype == T.float32
   source = CPUBackend().lower(_pointwise().ir, (), target="AVX512").source
   assert "ScalableTag<float, 0>" in source
-  assert "vecops::vec::fmadd(" in source
+  assert "vecops::vec::fmadd" in source
   assert "static_cast<vecops::vec::ElementOf<" in source
   assert_no_vec_mask_arrays(source)
 
@@ -207,12 +207,6 @@ def _pointwise_expected(a, dtype):
   return np.stack(
     (arithmetic, np.where(x > 0.5, arithmetic, -0.25), fused, np.where(x >= 0.5, 0.25, 0.5), np.maximum(arithmetic, 0))
   )
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("weak-scalar-native")
-  return make_compiler(jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 @pytest.mark.parametrize("dtype", ("int32", "float16", "bfloat16", "float32", "float64"))
@@ -264,7 +258,7 @@ def test_native_strong_runtime_scalar_selects_compute_width_for_vector_where_fma
     x = T.load(A)
     T.store(C[0, :], x * scale + 0.2)
     T.store(C[1, :], T.where(x > scale, x * scale + 0.2, x * scale - 0.2))
-    T.store(C[2, :], T.fma(x, scale, 0.2))
+    T.store(C[2, :], T.fmadd(x, scale, 0.2))
 
   compiled = T.compile(kernel, compiler=compiler)
   computation = np.dtype(dtype)
@@ -481,11 +475,11 @@ def test_real_cross_promoted_integer_epilogue_inline_owners_no_register_arrays(v
   )
   assert "vecops::vec::convert(" in source
   assert_no_vec_mask_arrays(source)
-  assembly = _cross(tmp_path, source, lambda text: _wrapper(text, strong), vl=vl, svl=svl)
-  owners = _owners(assembly, vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, source, lambda text: _wrapper(text, strong), vl=vl, svl=svl)
+  owners = matrix_owner_bodies(assembly, vl=vl, svl=svl)
   assert owners
   # Raw input packing and matrix compute own separate streaming regions.
   # Validate both roles, keeping a nonempty MOPA family and no Z/P stack
   # spill or outlined call in any owner.
-  _assert_inlined_owners(assembly, len(owners), vl=vl, svl=svl, allow_packing=True)
+  assert_inlined_matrix_owners(assembly, len(owners), vl=vl, svl=svl, allow_packing=True)
   assert not any(re.search(r"^\s*(?:str|ldr|stp|ldp)\s+z\d", owner, re.MULTILINE) for owner in owners)

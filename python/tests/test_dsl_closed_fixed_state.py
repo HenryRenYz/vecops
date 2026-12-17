@@ -19,6 +19,9 @@ from vecops.language._compiler.ir.vector import RegisterProgram
 from vecops.language._compiler.operations import snapshot
 
 
+pytestmark = pytest.mark.usefixtures("benchmark_path")
+
+
 def fixture(*, budget=12, target="avx512", bits=512, update=True, outlined=False):
   value = register_transpose(2, 2, 8, dtype="float64").outputs[0]
   state = I.TileState("closed", value.type)
@@ -125,7 +128,6 @@ def transpose_template(shape):
   import sys
   from pathlib import Path
 
-  sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
   from dsl_transpose import templates
 
   return templates(*shape, "Const", "float64", "float64", "float64")[0]

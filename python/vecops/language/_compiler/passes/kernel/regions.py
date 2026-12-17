@@ -11,9 +11,9 @@ from dataclasses import fields, replace
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.loops import nonoverlap_proven
+from ...analysis.effects import ValueEffects
 from ...analysis.projection import broadcast_coordinate
-from ...analysis.scoped_geometry import ScopedGeometry
+from ...analysis.scoped_geometry import ScopedGeometry, prove_writable_layout
 from ...analysis.view_footprints import select_view_axis
 from ...ir.traversal import children, map_expression_arguments, nodes, walk_unique
 from ...operations import Trait
@@ -150,6 +150,7 @@ def stream_row_maps(ir, context):
   if not consumers:
     return ir
   geometry = ScopedGeometry(ir)
+  effects = ValueEffects(catalog)
 
   def visit(block):
     nonlocal serial
@@ -183,7 +184,11 @@ def stream_row_maps(ir, context):
       if any(
         not isinstance(previous, I.BindTile)
         and not (isinstance(previous, I.Assert) and I.boolean_literal(previous.condition) is True)
-        and not (isinstance(previous, I.Assign) and previous.target in scope.definitions)
+        and not (
+          isinstance(previous, I.Assign) and previous.declare
+          and isinstance(previous.value.type, I.ScalarType)
+          and (previous.target in scope.definitions or effects.discardable(previous.value))
+        )
         for previous in block.statements[first:index]
       ):
         # Lazy captures and immutable metadata declarations keep their
@@ -222,13 +227,16 @@ def stream_row_maps(ir, context):
       body.append(sink)
       # Per-row writable checks cannot prove that distinct output rows do
       # not overlap. Invalid full layouts must take the original diagnostic.
-      layout = replace(
-        destination,
-        shape=tuple(scope.normalized(v) for v in destination.shape),
-        strides=tuple(scope.normalized(v) for v in destination.strides),
+      layout_proven = all(scope.total(v, effects) for v in (*destination.shape, *destination.strides)) and (
+        prove_writable_layout(
+          tuple(scope.normalized(v) for v in destination.shape),
+          tuple(scope.normalized(v) for v in destination.strides),
+          scope.value_facts(geometry.bindings),
+          total=lambda value: scope.total(value, effects),
+        )
       )
       guard = (
-        I.literal(True) if nonoverlap_proven(layout)
+        I.literal(True) if layout_proven
         else I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=destination)
       )
       views = set()
@@ -238,14 +246,14 @@ def stream_row_maps(ir, context):
           continue
         views.add(repr(view))
         guard = I.binary("and", guard, I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(view, destination)))
-      fused = I.Block([*invariant, I.For(row.data, I.literal(0), shape[0], I.literal(1), I.Block(body), unroll=1)])
+      fused = I.Block([*invariant, I.For(row.data, I.literal(0), shape[0], I.literal(1), I.Block(body))])
       guarded = I.boolean_literal(guard) is not True
       replacement = (I.If(guard, fused, I.Block([statement])),) if guarded else tuple(fused.statements)
       candidates[id(statement)] = normalization, replacement
       if all(read_consumers.get(id(load)) == {id(statement)} for load in loads):
         # Only this sink consumes these reads, and the interval from their
-        # earliest local capture contains no writes, scalar assignments or
-        # other effects. The guard can therefore dominate their preservation:
+        # earliest local capture has no writes or other effects. Immutable
+        # scalar declarations stay in place. The guard can therefore dominate their preservation:
         # disjoint rows need no snapshots, while the original fallback store
         # still snapshots overlapping/shifted operands before its writes.
         # Do not release captures observed by another statement or scope.
@@ -266,6 +274,11 @@ def stream_row_maps(ir, context):
             safe = True
             for value in walk_unique(previous.value):
               if value is normalization or id(value) in private_reads:
+                continue
+              if (
+                value.op in {"local", "frozen"} and isinstance(value.type, I.ScalarType)
+                and value.data in scope.names and not value.args
+              ):
                 continue
               if (
                 catalog.get(value).effects != "none"

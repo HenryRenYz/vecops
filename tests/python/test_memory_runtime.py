@@ -7,57 +7,12 @@ placement is qualified separately by LinuxRuntimeSmoke on the actual host.
 """
 import ctypes
 import gc
-import importlib
-import os
 import threading
 import weakref
 
 import pytest
 
-m = importlib.import_module(os.environ.get("VECOPS_MEMORY_TEST_MODULE", "vecops._C.memory"))
-Q = os.sysconf("SC_PAGESIZE")
-
-
-def make(name, **fields):
-    value = getattr(m, name)()
-    for name, item in fields.items():
-        setattr(value, name, item)
-    return value
-
-
-@pytest.fixture
-def runtime():
-    pools = [make("MemoryPool", id=p, capacity_bytes=32 * Q, address_space="host",
-                  granularity_bytes=Q, page_sizes_bytes=[Q], capacity_group=f"cap-{p}")
-             for p in ("a", "b")]
-    graph = make("ResourceGraph", agents=[make("Agent", id="executor", capabilities=["host_load_store"],
-                                             address_space="host")], pools=pools,
-                 capacity_groups=[make("CapacityGroup", id=f"cap-{p}", capacity_bytes=32 * Q)
-                                  for p in ("a", "b")],
-                 domains=[make("AllocationDomain", id="domain", rule="opaque", members=["a", "b"])],
-                 access=[make("AccessConnection", id=f"direct-{p}", rule="opaque", agent="executor",
-                              pool=p, access=[m.AccessMode.read, m.AccessMode.write], mapping=m.MappingMode.direct)
-                         for p in ("a", "b")],
-                 methods=[make("Method", id="copy", request_executor=True, bandwidth=10.0, startup_us=0.0,
-                               routes=[make("Route", id=a+b, source=a, target=b) for a in ("a", "b")
-                                       for b in ("a", "b")])])
-    scope = make("Scope", executable_agents=["executor"], allocatable_pools=["a", "b"],
-                 accessible_pools=["a", "b"], execution_slots={"executor": 1})
-    discovery = make("LinuxDiscovery", graph=graph, scope=scope,
-                     pool_bindings=[make("LinuxPoolBinding", pool=p, numa_nodes=[]) for p in ("a", "b")],
-                     pool_available_bytes={"a": 32 * Q, "b": 32 * Q})
-    options = make("LinuxRuntimeOptions", participant="p0", cpu_queues={"main": "executor"},
-                   cpu_copy_methods=["copy"])
-    return m.make_linux_runtime(discovery, options)
-
-
-def view(runtime):
-    return runtime.view(runtime.current_scope())
-
-
-def committed(runtime):
-    gc.collect()
-    return sum(group.committed_bytes for group in runtime.snapshot(view(runtime)).groups)
+from memory_runtime_fixtures import Q, arena, committed, m, make, runtime, view
 
 
 def test_residency_query_ignores_pool_claim_and_preserves_capacity(runtime):
@@ -81,6 +36,27 @@ def backing(bytes=Q, name="root"):
                 mode=m.BackingMode.shareable_remappable)
 
 
+@pytest.mark.parametrize("runtime", [True], indirect=True)
+def test_current_exact_reservation_checks_capacity_and_preserves_strict_epochs(runtime):
+    scope = view(runtime)
+
+    def plan(size):
+        return make("MemoryRecipe", participant="p0", layout_generation=1,
+                    addresses=make("AddressLayout"), backings=[backing(size)])
+
+    epoch = runtime.snapshot(scope).epoch
+    first = runtime.reserve(scope, plan(2 * Q), epoch)
+    with pytest.raises(RuntimeError, match="stale budget snapshot"):
+        runtime.reserve(scope, plan(Q), epoch)
+    with pytest.raises(RuntimeError, match="capacity exhausted"):
+        runtime.reserve(scope, plan(31 * Q), None)
+    second = runtime.reserve(scope, plan(30 * Q), None)
+    snapshot = runtime.snapshot(scope)
+    assert sum(group.unbacked_reserved_bytes for group in snapshot.groups) == 32 * Q
+    del second, first
+    assert all(group.unbacked_reserved_bytes == 0 for group in runtime.snapshot(scope).groups)
+
+
 def recipe(runtime):
     placement = runtime.resolve_placement(view(runtime), make("PlacementPlan", address_space="host",
         stripe_bytes=Q, weights={"a": 1}), Q, m.BackingMode.shareable_remappable,
@@ -98,14 +74,6 @@ def bind(runtime, plan, prepared):
     lease = runtime.reserve(v, plan, runtime.snapshot(v).epoch)
     roots = runtime.acquire_backing(v, plan, lease)
     return runtime.bind(v, plan, prepared, roots)
-
-
-def arena(runtime, pages=4):
-    return runtime.create_arena(view(runtime), make("ArenaOptions", domain="domain",
-        hard_limit=make("Limit", bytes_or_capacity_fraction=pages * Q),
-        initial=make("Preallocate", bytes_or_limit_fraction=pages * Q), grow_by_bytes=pages * Q,
-        retain_idle_bytes=pages * Q, page_bytes=Q, backing=m.BackingMode.shareable_remappable,
-        allow_growth=True))
 
 
 @pytest.mark.parametrize("fallback", [False, True])
@@ -133,11 +101,11 @@ def test_native_arena_split_respects_domain_policy_and_export_lifetime(runtime, 
         ("a", 0, 32 * Q), ("b", 32 * Q, 4 * Q)]
     ctypes.memset(allocation.address + 32 * Q - 2, 0x83, 4)
     assert ctypes.string_at(allocation.address + 32 * Q - 2, 4) == b"\x83" * 4
-    roots = allocation.export_backings()
+    roots = allocation.export_range()
     del allocation
     assert committed(runtime) == 36 * Q
     request.bytes = Q
-    with pytest.raises(RuntimeError, match="capacity_exhausted.*hard limit"):
+    with pytest.raises(RuntimeError, match="capacity_exhausted"):
         pool.allocate(request)
     del roots
     assert committed(runtime) == 0
@@ -175,10 +143,12 @@ def test_exported_slice_retains_root_after_arena_allocation_dies(runtime):
     assert ctypes.c_ubyte.from_address(mapped.address).value == 29
     del a, b, root
     gc.collect()
-    assert pool.trim() == 0
+    unused = pool.trim()
+    assert committed(runtime) >= Q
+    assert ctypes.c_ubyte.from_address(mapped.address).value == 29
     del mapped
     gc.collect()
-    assert pool.trim() == 4 * Q
+    assert unused + pool.trim() == 4 * Q
     assert committed(runtime) == 0
 
 

@@ -5,22 +5,24 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 from dataclasses import replace
 from types import ModuleType
 
-from ... import _dtype as DT
+from ... import _dtype as DT, fp
 from ...dsl import DSLFunction, ExecutionLayout, Intrinsic, Vector
 from ...expr import Dynamic
 from ...types import TensorType
 from .. import ir as I
 from ..analysis.view_footprints import permute_view, reindex_bounded_view
+from ..ir.attention import AttentionBlocks, AttentionSchedule
 from ..ir.promotion import cast_operands, floating_dtype
 from ..operations import Trait, use_catalog
 from ..operations import current as operation_snapshot
 from .capture import DSL_MODULES, Body, SelfCall, capture, symbol
 from .allocation import AllocationFrontend
 from .collectives import CollectiveFrontend
-from .conversion import access_hints, apply_conversion, lane_conversion, numeric_conversion, widening_dot
+from .conversion import access_hints, apply_conversion, cast_value, numeric_conversion, widening_dot
 from .diagnostics import DSLError
 from .hardware import HardwareFrontend
 from .helpers import HelperFrontend
@@ -51,9 +53,10 @@ class Frontend(
   AllocationFrontend,
   PrintFrontend,
 ):
-  def __init__(self, ir, *, catalog=None, schedule_policies=None):
+  def __init__(self, ir, *, catalog=None, attention_schedule=None, streaming_bytes=None):
     self.operations = catalog or operation_snapshot()
-    self.schedule_policies = schedule_policies or {}
+    self.attention_schedule = attention_schedule or AttentionSchedule()
+    self.streaming_bytes = streaming_bytes
     self.body = ir.body
     self.name = ir.name
     self.parameters = {}
@@ -65,14 +68,18 @@ class Frontend(
     self.helper_depth = 0
     self.helper_scopes = []
     self.control_depth = 0
+    self.expression_scopes = []
     self.static_loop_body = None
     self.mutable_names = set()
     self.promoted = {}
     self.diagnostics = []
     self.hardware_regions = []
+    self.exp_preserve_subnormals = False
     self.positive_scalars = set()
+    self.loop_abi_facts = None
     self.helper_exits = []
     self.teams = []
+    self.grid_owners = []
     self.origins = {}
     for name, parameter in ir.signature.parameters.items():
       annotation = ir.annotations[name]
@@ -100,6 +107,7 @@ class Frontend(
             tuple(range(len(shape))),
             (False,) * len(shape),
             root_offset=I.literal(0),
+            abi_root=True,
           ),
         )
         for axis, value in enumerate(annotation.shape):
@@ -139,17 +147,124 @@ class Frontend(
   def shape(self, obj, node):
     return tuple(self.value(v, node) for v in (obj if isinstance(obj, tuple) else (obj,)))
 
-  def expression(self, node):
+  def expression(self, node, *, scalar_condition=False):
     # Every scalar expression has the same IR representation, whether it came
     # from an AST literal, a captured Python value, tuple indexing, or a helper
     # default. Keep immutable host captures intact for their capture identity;
     # normalize them at the single expression-consumption boundary instead.
-    value = symbol(self._expression(node))
+    value = symbol(self._expression(node, scalar_condition=scalar_condition))
     if isinstance(value, I.Node):
       self.origins.setdefault(id(value), (self.body.filename, self.body.first_line + node.lineno - 1, node.col_offset))
     return value
 
-  def _expression(self, node):
+  @contextmanager
+  def expression_prelude(self, *, conditional):
+    """Capture statements in the scope which evaluates the expression."""
+    parent = self.block
+    self.block = I.Block()
+    self.expression_scopes.append((parent, self.promoted.copy()))
+    self.control_depth += conditional
+    try:
+      yield self.block
+    finally:
+      self.control_depth -= conditional
+      self.expression_scopes.pop()
+      self.block = parent
+
+  @staticmethod
+  def scalar_predicate(value):
+    if value.type.dtype == DT.bool_:
+      return value
+    if value.op == "literal":
+      return I.literal(bool(value.data))
+    return I.Expr(I.ScalarType(DT.bool_), "cast", (value,))
+
+  def logical_rhs(self, operation, left, evaluate, *, scalar_condition):
+    conjunction = operation == "and"
+    left_scalar = isinstance(left.type, I.ScalarType)
+    if left_scalar:
+      left = self.scalar_predicate(left)
+    known = I.boolean_literal(left)
+    if scalar_condition and known is not None and known != conjunction:
+      return left
+    before_positive = self.positive_scalars.copy() if left_scalar else None
+    with self.expression_prelude(conditional=left_scalar and known is not conjunction) as rhs:
+      right = evaluate()
+    if isinstance(right.type, I.ScalarType):
+      right = self.scalar_predicate(right)
+    if not rhs.statements or not left_scalar or isinstance(right.type, I.TileType) or known is conjunction:
+      self.block.statements.extend(rhs.statements)
+      return I.binary(operation, left, right)
+    if known is not None:
+      self.positive_scalars = before_positive
+      return left
+    self.positive_scalars.intersection_update(before_positive)
+    slot = self.unique(operation)
+    self.block.statements.append(I.Assign(slot, left))
+    result = I.Expr(I.ScalarType(DT.bool_), "local", data=slot)
+    rhs.statements.append(I.Assign(slot, right, False))
+    condition = result if conjunction else I.Expr(result.type, "not", (result,))
+    self.block.statements.append(I.If(condition, rhs, I.Block()))
+    return result
+
+  def boolean_expression(self, node, *, scalar_condition):
+    operation = "and" if isinstance(node.op, ast.And) else "or"
+    result = self.value(self.expression(node.values[0], scalar_condition=scalar_condition), node.values[0])
+    for operand in node.values[1:]:
+      result = self.logical_rhs(
+        operation, result, lambda: self.value(self.expression(operand, scalar_condition=scalar_condition), operand),
+        scalar_condition=scalar_condition,
+      )
+    return result
+
+  def comparison(self, left, right, operation, node):
+    if isinstance(operation, (ast.Is, ast.IsNot)):
+      if right is not None and left is not None:
+        self.error(node, "identity comparisons are only supported for None")
+      return I.literal((left is right) == isinstance(operation, ast.Is))
+    if (isinstance(left, DT.DType) or isinstance(right, DT.DType)) and not (
+      isinstance(left, DT.DType) and isinstance(right, DT.DType)
+    ):
+      self.error(node, "dtype comparisons require two dtype objects")
+    if isinstance(left, (str, DT.DType, DT.DTypeKind)) and type(right) is type(left):
+      if not isinstance(operation, (ast.Eq, ast.NotEq)):
+        self.error(node, "compile-time strings and dtypes only support equality")
+      return I.literal((left == right) == isinstance(operation, ast.Eq))
+    name = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}.get(type(operation))
+    if name is None:
+      self.error(node, "unsupported comparison")
+    return I.binary(name, self.value(left, node), self.value(right, node))
+
+  def chained_comparison(self, node, left, index, *, scalar_condition):
+    first_statement = len(self.block.statements)
+    right = self.expression(node.comparators[index])
+    if (
+      len(self.block.statements) > first_statement and isinstance(left, I.Expr)
+      and isinstance(left.type, I.ScalarType) and left.op not in {"literal", "frozen"}
+    ):
+      left = self.capture_comparator(left, first_statement)
+    last = index == len(node.ops) - 1
+    if not last and isinstance(right, I.Expr) and isinstance(right.type, I.ScalarType):
+      from ..ir.traversal import walk_unique
+
+      if any(self.operations.get(value).effects != "none" for value in walk_unique(right)):
+        # A shared comparator denotes one evaluated scalar, including loads
+        # or floating-environment-sensitive CPOs.
+        right = self.capture_comparator(right, len(self.block.statements))
+    result = self.comparison(left, right, node.ops[index], node)
+    if last:
+      return result
+    return self.logical_rhs(
+      "and", result, lambda: self.chained_comparison(node, right, index + 1, scalar_condition=scalar_condition),
+      scalar_condition=scalar_condition,
+    )
+
+  def capture_comparator(self, value, index):
+    name = self.unique("comparison")
+    self.block.statements.insert(index, I.Assign(name, value))
+    return I.Expr(I.ScalarType(value.type.dtype), "frozen", data=name)
+
+  def _expression(self, node, *, scalar_condition=False):
     if isinstance(node, ast.JoinedStr):
       return self.joined_string(node)
     if isinstance(node, ast.Constant):
@@ -192,6 +307,8 @@ class Frontend(
         return self.primitive("transpose", [obj], {}, node)
       if isinstance(obj, ModuleType):
         value = getattr(obj, node.attr, None)
+        if obj is fp and node.attr in fp.__all__:
+          return value
         if isinstance(value, ModuleType) and value.__name__ in DSL_MODULES:
           return value
         if isinstance(value, DSLFunction):
@@ -207,6 +324,8 @@ class Frontend(
       if obj is DT.DTypeKind and node.attr in DT.DTypeKind.__members__:
         return DT.DTypeKind[node.attr]
       if isinstance(obj, DT.DType) and node.attr in DT.DType.__dataclass_fields__ and node.attr != "abi":
+        return getattr(obj, node.attr)
+      if isinstance(obj, (AttentionBlocks, AttentionSchedule)) and node.attr in type(obj).__dataclass_fields__:
         return getattr(obj, node.attr)
       if node.attr in {"shape", "strides"} and isinstance(obj, I.View):
         return getattr(obj, node.attr)
@@ -257,7 +376,8 @@ class Frontend(
           op = {ast.BitAnd: "bit_and", ast.BitOr: "bit_or", ast.BitXor: "bit_xor"}[type(node.op)]
       return I.binary(op, left, right)
     if isinstance(node, ast.UnaryOp):
-      value = self.value(self.expression(node.operand), node)
+      operand_condition = scalar_condition and isinstance(node.op, ast.Not)
+      value = self.value(self.expression(node.operand, scalar_condition=operand_condition), node)
       op = {ast.USub: "neg", ast.UAdd: "identity", ast.Not: "not", ast.Invert: "not"}.get(type(node.op))
       if op is None:
         self.error(node, "unsupported unary operation")
@@ -287,45 +407,34 @@ class Frontend(
       typ = I.ScalarType(DT.bool_) if op == "not" and isinstance(value.type, I.ScalarType) else value.type
       return I.Expr(typ, op, (value,))
     if isinstance(node, ast.Compare):
-      left = self.expression(node.left)
-      result = I.literal(True)
-      for op, rhs in zip(node.ops, node.comparators):
-        right = self.expression(rhs)
-        if isinstance(op, (ast.Is, ast.IsNot)):
-          if right is not None and left is not None:
-            self.error(node, "identity comparisons are only supported for None")
-          comparison = I.literal((left is right) if isinstance(op, ast.Is) else (left is not right))
-          result = I.binary("and", result, comparison)
-          left = right
-          continue
-        if isinstance(left, DT.DType) or isinstance(right, DT.DType):
-          if not isinstance(left, DT.DType) or not isinstance(right, DT.DType):
-            self.error(node, "dtype comparisons require two dtype objects")
-        if isinstance(left, (str, DT.DType, DT.DTypeKind)) and type(right) is type(left):
-          if not isinstance(op, (ast.Eq, ast.NotEq)):
-            self.error(node, "compile-time strings and dtypes only support equality")
-          result = I.binary("and", result, I.literal((left == right) if isinstance(op, ast.Eq) else (left != right)))
-          left = right
-          continue
-        left, right = self.value(left, node), self.value(right, node)
-        name = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}.get(type(op))
-        if name is None:
-          self.error(node, "unsupported comparison")
-        result = I.binary("and", result, I.binary(name, left, right))
-        left = right
-      return result
+      return self.chained_comparison(node, self.expression(node.left), 0, scalar_condition=scalar_condition)
     if isinstance(node, ast.BoolOp):
-      values = [self.value(self.expression(v), node) for v in node.values]
-      result = values[0]
-      for value in values[1:]:
-        result = I.binary("and" if isinstance(node.op, ast.And) else "or", result, value)
-      return result
+      return self.boolean_expression(node, scalar_condition=scalar_condition)
     if isinstance(node, ast.IfExp):
       condition = self.value(self.expression(node.test), node)
       if condition.op == "literal":
         return self.expression(node.body if condition.data else node.orelse)
-      a, b = self.value(self.expression(node.body), node), self.value(self.expression(node.orelse), node)
-      return self.select(condition, a, b)
+      before_positive = self.positive_scalars.copy()
+      with self.expression_prelude(conditional=True) as body:
+        a = self.value(self.expression(node.body), node)
+      after_body = self.positive_scalars
+      self.positive_scalars = before_positive & after_body
+      with self.expression_prelude(conditional=True) as otherwise:
+        b = self.value(self.expression(node.orelse), node)
+      self.positive_scalars.intersection_update(after_body)
+      selected = self.select(condition, a, b)
+      if isinstance(selected.type, I.ScalarType) and (body.statements or otherwise.statements):
+        condition, first, second = selected.args
+        first, second = (
+          value if value.type.dtype == selected.type.dtype else I.Expr(selected.type, "cast", (value,))
+          for value in (first, second)
+        )
+        result = self.join_branch_values(first, second, body, otherwise, self.env, node)
+        self.block.statements.append(I.If(condition, body, otherwise))
+        return result
+      self.block.statements.extend(body.statements)
+      self.block.statements.extend(otherwise.statements)
+      return selected
     if isinstance(node, ast.Subscript):
       return self.index(node)
     if isinstance(node, ast.Call):
@@ -373,7 +482,7 @@ class Frontend(
           return DT.DType(self.expression(node.args[0]))
         except TypeError as error:
           self.error(node, str(error))
-      if function in (Vector, ExecutionLayout):
+      if function in (Vector, ExecutionLayout, fp.Interval, fp.Dyadic, fp.OrNaN):
 
         def descriptor_value(value):
           if isinstance(value, I.Expr) and value.op == "literal":
@@ -386,16 +495,37 @@ class Frontend(
         kwargs = {k.arg: self.expression(k.value) for k in node.keywords}
         args = [descriptor_value(v) for v in args]
         kwargs = {k: descriptor_value(v) for k, v in kwargs.items()}
-        return function(*args, **kwargs)
+        try:
+          return function(*args, **kwargs)
+        except (TypeError, ValueError) as error:
+          self.error(node, str(error))
       if not isinstance(function, Intrinsic):
         self.error(node, "arbitrary Python calls are not allowed; use T.func or a DSL intrinsic")
       operation = function.name
+    if operation == "static_assert":
+      if len(node.args) not in {1, 2} or node.keywords:
+        self.error(node, "T.static_assert expects a condition and an optional message")
+      with self.expression_prelude(conditional=True) as prelude:
+        value = self.expression(node.args[0], scalar_condition=True)
+        message = self.expression(node.args[1]) if len(node.args) == 2 else ""
+      if not isinstance(message, str):
+        self.error(node, "T.static_assert message must be a compile-time string")
+      if not isinstance(value, I.Expr) or not isinstance(value.type, I.ScalarType) or value.type.dtype != DT.bool_:
+        self.error(node, "T.static_assert condition must be a scalar boolean")
+      if I.boolean_literal(value) is not True or prelude.statements:
+        detail = f": {message}" if message else ""
+        self.error(node, f"static_assert condition is not proven true{detail}")
+      return None
     args = [self.expression(a) for a in node.args]
     kwargs = {k.arg: self.expression(k.value) for k in node.keywords}
     if any(k.arg is None for k in node.keywords):
       self.error(node, "runtime keyword unpacking is not supported")
     if operation in {"print", "static_print"}:
       return self.print_call(operation, args, kwargs, node)
+    if operation == "assume":
+      from .pointwise import assume_value
+
+      return assume_value(self, args, kwargs, node)
     if operation == "map_rows":
       return self.map_rows(args, kwargs, node)
     if operation == "static_log2":
@@ -405,6 +535,13 @@ class Frontend(
       if type(value) is not int or value <= 0 or value & (value - 1):
         self.error(node, "static_log2 requires a positive compile-time power of two")
       return I.literal(value.bit_length() - 1)
+    if operation == "exp_options":
+      if args or set(kwargs) != {"preserve_subnormals"}:
+        self.error(node, "exp_options expects preserve_subnormals as a keyword")
+      preserve = I.constant(self.value(kwargs["preserve_subnormals"], node))
+      if type(preserve) is not bool:
+        self.error(node, "exp_options requires a compile-time boolean")
+      return ("exp-options", preserve)
     allowed = {
       "load": {"dtype", "vector", "mask", "other", "overflow", "alignment", "temporality"},
       "store": {"mask", "implementation", "overflow", "preserve_subnormals", "alignment", "packing", "temporality"},
@@ -414,14 +551,17 @@ class Frontend(
       "full": {"dtype", "active"},
       "as_vector": set(),
       "as_mask": set(),
-      "cast": {"dtype", "overflow", "fits_destination", "preserve_subnormals", "lane"},
+      "cast": {"dtype", "overflow", "fits_destination", "preserve_subnormals", "lane", "order",
+               "mask", "first", "other", "zero"},
       "transpose": {"axes"},
       "serial": {"unroll"},
       "dot": {"acc", "acc_dtype", "implementation"},
       "matmul": {"acc", "acc_dtype", "implementation", "packing", "BM", "BN", "BK"},
       "pack": {"side", "format", "dtype"},
+      "pack_into": {"side", "format", "dtype"},
       "packed_size": {"side", "format", "dtype"},
       "packed_view": {"side", "format", "streaming_bytes"},
+      "packed_panel_width": {"format"},
     }.get(operation, set(self.operations.get(operation).keywords))
     if set(kwargs) - allowed:
       self.error(node, f"unsupported {operation} keyword(s): {', '.join(sorted(set(kwargs) - allowed))}")
@@ -449,7 +589,10 @@ class Frontend(
     if operation == "sme.streaming_lanes":
       if len(args) != 1:
         self.error(node, "sme.streaming_lanes expects one dtype")
-      return I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=DT.DType(args[0]))
+      dtype = DT.DType(args[0])
+      if self.streaming_bytes is not None:
+        return I.literal(self.streaming_bytes // dtype.itemsize)
+      return I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=dtype)
     if operation.startswith(("sme.", "amx.")):
       kind = operation[:3]
       if not self.hardware_regions or self.hardware_regions[-1][0] != kind:
@@ -546,7 +689,23 @@ class Frontend(
     if operation == "as_value":
       if len(args) != 1:
         self.error(node, "as_value expects one operand")
-      return self.matrix_operand(args[0], node, allow_scalar=True)
+      value = self.matrix_operand(args[0], node, allow_scalar=True)
+      if isinstance(args[0], I.View):
+        value = self.freeze_tile(value)
+        if isinstance(value.type, I.TileType):
+          self.block.statements.append(I.BindTile(value))
+      return value
+    if operation == "as_predicate":
+      if len(args) != 1:
+        self.error(node, "as_predicate expects one boolean or numeric operand")
+      return self.as_predicate(self.matrix_operand(args[0], node, allow_scalar=True))
+    if operation == "canonical_nan":
+      if len(args) != 1:
+        self.error(node, "canonical_nan expects one floating-point dtype")
+      dtype = DT.DType(args[0])
+      if not dtype.is_floating:
+        self.error(node, "canonical_nan expects one floating-point dtype")
+      return I.literal(float("nan"), dtype)
     if operation in {"dot", "matmul"}:
       if len(args) != 2 or any(isinstance(argument, tuple) for argument in args):
         self.error(node, f"T.{operation} expects two matrix operands followed by keyword options")
@@ -592,11 +751,15 @@ class Frontend(
           I.DotOptions(tiled=operation == "matmul", packing=packing, implementation=implementation, **options),
         )
       )
-    if operation in {"pack", "packed_size", "packed_view"}:
+    if operation in {"pack", "pack_into", "packed_size", "packed_view", "packed_panel_width"}:
       side, format_ = kwargs.get("side", "A"), kwargs.get("format", "auto")
       streaming_bytes = None
       if side not in {"A", "B"} or format_ not in {"auto", "amx", "sme", "dense"}:
         self.error(node, "packing requires side A/B and format auto/amx/sme/dense")
+      if operation == "packed_panel_width":
+        if len(args) != 1:
+          self.error(node, "packed_panel_width expects the storage dtype and optional format keyword")
+        return I.Expr(I.ScalarType(DT.int64), "packing_panel_width", data=(DT.DType(args[0]), format_))
       if operation == "packed_size":
         if len(args) != 1 or "dtype" not in kwargs:
           self.error(node, "packed_size expects a logical shape and dtype")
@@ -614,13 +777,15 @@ class Frontend(
         if len(shape) != 2:
           self.error(node, "packed_view logical shape must have rank two")
         view = args[0]
-        if "streaming_bytes" in kwargs:
-          streaming_bytes = self.value(kwargs["streaming_bytes"], node)
+        length = kwargs.get("streaming_bytes")
+        if length is not None:
+          streaming_bytes = self.value(length, node)
           if not isinstance(streaming_bytes.type, I.ScalarType) or not streaming_bytes.type.dtype.is_integer:
             self.error(node, "packed_view streaming_bytes must be an integer")
       else:
-        if len(args) not in (1, 2):
-          self.error(node, "pack expects source and an optional physical output buffer")
+        into = operation == "pack_into"
+        if len(args) != 1 + into:
+          self.error(node, "pack expects one source; pack_into expects a source and a writable buffer")
         source = self.matrix_operand(args[0], node)
         if source.op == "packed_load":
           self.error(node, "pack source must be an unpacked logical matrix")
@@ -630,7 +795,7 @@ class Frontend(
         shape = source.type.shape
         spatial, k = shape if side == "A" else shape[::-1]
         count = I.Expr(I.ScalarType(DT.int64), "packing_size", (spatial, k), (dtype, format_))
-        if len(args) == 2:
+        if into:
           view = args[1]
           if not isinstance(view, I.View) or not view.writable or view.dtype != dtype:
             self.error(node, "pack output requires a writable buffer of the packed dtype")
@@ -638,6 +803,8 @@ class Frontend(
           view = I.View(self.unique("packed"), dtype, (count,), (I.literal(1),), I.literal(0), owned=True)
           self.block.statements.append(I.Allocate(view))
         self.block.statements.append(I.Pack(self.freeze_tile(source), I.PackedView(view, shape, side, format_)))
+        if into:
+          return None
       # Give the physical bytes the same historical-read tracking as other
       # values, including captures made before a resident team writes them.
       if not view.shape:
@@ -659,11 +826,8 @@ class Frontend(
         if isinstance(value.type, I.TileType)
         else I.ScalarType(dtype)
       )
-      policy = numeric_conversion(self, value.type.dtype, dtype, kwargs, node) if operation == "cast" else None
-      if "lane" in kwargs:
-        return lane_conversion(self, value, dtype, kwargs["lane"], policy, node)
-      if policy is not None:
-        return I.Expr(typ, "convert_policy", (value,), policy)
+      if operation == "cast" and set(kwargs) - {"dtype"}:
+        return cast_value(self, value, dtype, kwargs, node)
       if value.op == "arange" and value.type.dtype == DT.int64 and dtype.is_unsigned_integer:
         # Unsigned conversion commutes with the sequence's unit increment:
         # generate modulo-width indices directly instead of building wide
@@ -884,51 +1048,26 @@ class Frontend(
         self.error(node, "sum of squares requires float32 or float64 computation")
       value = self.masked_reduction_input(value, kwargs.get("mask"), reduction, node)
       unroll = self.unroll_count(kwargs.get("unroll", I.literal(2)), node)
-      if not isinstance(value.type, I.TileType):
-        return I.binary("mul", value, value) if reduction == "sum_squares" else value
+      keepdim = self.reduction_keepdim(kwargs, node)
       axis = kwargs.get("axis")
-      if axis is not None:
-        axis = I.constant(self.value(axis, node))
-        if not isinstance(axis, int) or not -len(value.type.shape) <= axis < len(value.type.shape):
+      if not isinstance(value.type, I.TileType):
+        if axis is not None:
           self.error(node, "reduction axis must be an in-range compile-time integer")
-        axis %= len(value.type.shape)
-        shape = value.type.shape[:axis] + value.type.shape[axis + 1 :]
-        if shape:
-          return I.Expr(
-            I.TileType(value.type.dtype, shape),
-            "axis_reduce",
-            (value,),
-            (axis, reduction, unroll),
-          )
-      return I.Expr(I.ScalarType(value.type.dtype), operation, (value,), unroll)
-    if operation in {"min", "max", "ceildiv"}:
+        return I.binary("mul", value, value) if reduction == "sum_squares" else value
+      axis = self.reduction_axis(axis, value.type.shape, node)
+      return self.native_reduction(value, axis, reduction, unroll, keepdim)
+    if operation == "ceildiv" or operation in {"min", "max"} and not kwargs:
       if len(args) != 2:
         self.error(node, f"T.{operation} expects two elementwise operands; use T.reduce_{operation} for a reduction")
       a, b = self.value(args[0], node), self.value(args[1], node)
       if operation == "ceildiv":
         return I.Expr(a.type, "ceildiv", (a, b))
       return I.binary(operation, a, b)
+    if operation == "widening_dot":
+      return widening_dot(self, args, kwargs, node)
     definition = self.operations.get(operation)
     if definition.pointwise is not None:
       return lower_pointwise(self, definition, args, kwargs, node)
-    if definition.traits & Trait.UNARY_MATH:
-      if len(args) != self.operations.get(operation).arity:
-        self.error(node, f"T.{operation} expects one operand")
-      value = self.value(args[0], node)
-      accuracy = kwargs.get("accuracy", "strict")
-      if accuracy not in {"strict", "fast", "estimate"}:
-        self.error(node, "accuracy must be strict, fast or estimate")
-      return I.Expr(value.type, operation, (value,), accuracy)
-    if operation == "widening_dot":
-      return widening_dot(self, args, kwargs, node)
-    if operation == "fma":
-      a, b, c = (self.value(v, node) for v in args)
-      shaped = any(isinstance(value.type, I.TileType) for value in (a, b, c))
-      dtype = floating_dtype((a, b, c), shaped=shaped)
-      if dtype is not None:
-        a, b, c = cast_operands((a, b, c), dtype, I.Expr, I.shaped_type, shaped=shaped)
-      typ = I.binary("add", I.binary("mul", a, b), c).type
-      return I.Expr(typ, "fma", (a, b, c))
     if operation == "where":
       condition, a, b = (self.value(v, node) for v in args)
       return self.select(condition, a, b)
@@ -944,11 +1083,6 @@ class Frontend(
     if operation == "arange":
       start, stop = (I.literal(0), args[0]) if len(args) == 1 else args[:2]
       return I.Expr(I.TileType(DT.int64, (I.binary("sub", stop, start),)), "arange", (start,))
-    if operation == "static_assert":
-      value = self.value(args[0], node)
-      if value.op != "literal" or not value.data:
-        self.error(node, "static_assert condition is not proven true")
-      return None
     if operation == "compiler_fence":
       if args or kwargs:
         self.error(node, "compiler_fence takes no arguments")
@@ -977,11 +1111,13 @@ class Frontend(
       self.error(node, "dot/pack inputs must be rank-two views or tile expressions")
     return value
 
+  def as_predicate(self, value):
+    if value.type.is_predicate:
+      return value
+    return I.binary("ne", value, I.literal(0, value.type.dtype))
+
   def select(self, condition, a, b):
-    if isinstance(condition.type, I.TileType) and not condition.type.mask:
-      condition = I.binary("ne", condition, I.literal(0))
-    elif isinstance(condition.type, I.ScalarType) and condition.type.dtype != DT.bool_:
-      condition = I.Expr(I.ScalarType(DT.bool_), "cast", (condition,))
+    condition = self.as_predicate(condition)
     shaped = any(isinstance(value.type, I.TileType) for value in (condition, a, b))
     dtype = floating_dtype((a, b), shaped=shaped)
     if dtype is not None:
@@ -1006,6 +1142,14 @@ class Frontend(
     from ..analysis.affine import positive_extent
 
     return positive_extent(value, self.operations, self.positive_scalars)
+
+  def bounded_abi_step(self, start, stop, step):
+    from ..analysis.facts import ValueFacts, induction_facts
+
+    if self.loop_abi_facts is None:
+      self.loop_abi_facts = ValueFacts.from_kernel(I.KernelIR(I.Block([]), self.parameters, self.bindings))
+    loop = I.For("", start, stop, step, I.Block([]))
+    return induction_facts(loop, self.loop_abi_facts) is not None
 
   def assign(self, target, value, node):
     if isinstance(target, ast.Tuple):
@@ -1064,13 +1208,21 @@ class Frontend(
       if isinstance(value, I.Expr) and isinstance(value.type, I.TileType):
         value = self.freeze_tile(value)
         value = self.snapshot_state(value)
-        self.block.statements.append(I.BindTile(value))
+        if not self.block.statements or not isinstance(self.block.statements[-1], I.BindTile) or (
+          self.block.statements[-1].value is not value
+        ):
+          self.block.statements.append(I.BindTile(value))
       self.env[target.id] = value
 
   def materialize(self, storage):
     if storage in self.promoted:
-      view, value = self.promoted.pop(storage)
-      self.block.statements.append(I.Store(view, value))
+      forwarded = self.promoted.pop(storage)
+      # Forwarded values from before a conditional already represent a
+      # logically completed store. Materialize them on every path.
+      owner = next(
+        (parent for parent, incoming in self.expression_scopes if incoming.get(storage) is forwarded), self.block
+      )
+      owner.statements.append(I.Store(*forwarded))
 
   def freeze_tile(self, value):
     """Capture mutable coordinates once per assignment, preserving DAG sharing.
@@ -1174,13 +1326,23 @@ class Frontend(
       if len(node.items) != 1:
         self.error(node, "hardware regions cannot bind host context-manager values")
       region = self.expression(node.items[0].context_expr)
+      if isinstance(region, tuple) and region[0] == "exp-options":
+        if node.items[0].optional_vars is not None:
+          self.error(node, "exp_options does not bind a value")
+        previous = self.exp_preserve_subnormals
+        self.exp_preserve_subnormals = region[1]
+        try:
+          self.statements(node.body)
+        finally:
+          self.exp_preserve_subnormals = previous
+        return
       if isinstance(region, tuple) and region[0] == "team-region":
         self.team_region(node, region)
         return
       if node.items[0].optional_vars is not None:
         self.error(node, "hardware regions cannot bind host context-manager values")
       if not isinstance(region, tuple) or len(region) != 3 or region[0] != "hardware-region":
-        self.error(node, "with requires T.sme.region or T.amx.region")
+        self.error(node, "with requires T.exp_options, T.sme.region or T.amx.region")
       _, kind, configuration = region
       if self.hardware_regions:
         self.error(node, "explicit nested hardware regions are not supported; use one encompassing region")
@@ -1256,9 +1418,13 @@ class Frontend(
           extents.append(stop)
 
         self.loop_depth += 1
-        body = self.nested(node.body)
+        self.grid_owners.append(tuple(names))
+        try:
+          body = self.nested(node.body)
+        finally:
+          self.grid_owners.pop()
+          self.loop_depth -= 1
         self.block.statements.append(I.Grid(tuple(names), tuple(extents), body, *unroll))
-        self.loop_depth -= 1
         self.verify_loop_environment(before, node, tuple(t.id for t in targets))
         self.env = before
         return
@@ -1274,8 +1440,10 @@ class Frontend(
         if len(values) == 1
         else (values[0], values[1], values[2] if len(values) == 3 else I.literal(1))
       )
-      if step.op != "literal" and not self.positive_extent(step) or step.op == "literal" and step.data == 0:
-        self.error(node, "loop step must be a nonzero constant or proven positive native extent")
+      valid_step = (step.data != 0 if step.op == "literal" else
+                    self.positive_extent(step) or self.bounded_abi_step(start, stop, step))
+      if not valid_step:
+        self.error(node, "loop step must be a nonzero constant or provably positive with a safe increment")
       if kind == "unroll":
         if any(isinstance(n, (ast.Break, ast.Continue)) for s in node.body for n in ast.walk(s)):
           self.error(node, "break/continue in an unrolled region is not supported; use T.serial")
@@ -1312,7 +1480,7 @@ class Frontend(
         else:
           self.block.statements.append(I.For(name, start, stop, step, body, unroll))
     elif isinstance(node, ast.If):
-      condition = self.value(self.expression(node.test), node)
+      condition = self.value(self.expression(node.test, scalar_condition=True), node)
       if not isinstance(condition.type, I.ScalarType):
         self.error(node, "tile predicates require T.where, not Python if")
       if condition.op == "literal":
@@ -1350,7 +1518,8 @@ class Frontend(
       if node.orelse:
         self.error(node, "while ... else is not supported")
       self.promote_control_state(node.body, node)
-      condition = self.value(self.expression(node.test), node)
+      with self.expression_prelude(conditional=True) as prelude:
+        condition = self.value(self.expression(node.test, scalar_condition=True), node)
       if not isinstance(condition.type, I.ScalarType):
         self.error(node, "while condition must be scalar")
       self.loop_depth += 1
@@ -1359,11 +1528,16 @@ class Frontend(
       self.loop_depth -= 1
       self.verify_loop_environment(before, node)
       self.env = before
+      if prelude.statements:
+        predicate = self.scalar_predicate(condition)
+        stop = I.Expr(predicate.type, "not", (predicate,))
+        body = I.Block([*prelude.statements, I.If(stop, I.Block([I.Control("break")]), I.Block()), *body.statements])
+        condition = I.literal(True)
       self.block.statements.append(I.While(condition, body))
     elif isinstance(node, ast.Assert):
       if node.msg is not None and (not isinstance(node.msg, ast.Constant) or not isinstance(node.msg.value, str)):
         self.error(node, "DSL assertion messages must be constant strings")
-      condition = self.value(self.expression(node.test), node)
+      condition = self.value(self.expression(node.test, scalar_condition=True), node)
       if not isinstance(condition.type, I.ScalarType):
         self.error(node, "assert requires a scalar condition; reduce tile predicates explicitly")
       self.block.statements.append(
@@ -1384,5 +1558,5 @@ class Frontend(
       self.error(node, f"unsupported statement {type(node).__name__}")
 
 
-def lower(ir, *, catalog=None, schedule_policies=None):
-  return Frontend(ir, catalog=catalog, schedule_policies=schedule_policies).compile()
+def lower(ir, *, catalog=None, attention_schedule=None):
+  return Frontend(ir, catalog=catalog, attention_schedule=attention_schedule).compile()

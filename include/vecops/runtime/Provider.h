@@ -85,6 +85,8 @@ struct ArtifactProviderConfig {
   std::string namespace_key;
   /** Required by ReadWrite and CompileOnly; ignored by CacheOnly. */
   KernelBuildCallback build;
+  /** Immutable installation manifest, keyed by native specialization. */
+  std::map<std::string, std::filesystem::path, std::less<>> installed_libraries;
 };
 
 /**

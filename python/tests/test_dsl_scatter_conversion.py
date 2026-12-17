@@ -5,16 +5,9 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("scatter-conversion")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 def guarded_indirect_fill(explicit):

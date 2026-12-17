@@ -212,7 +212,7 @@ TEST(Calibration, StrictSchemaRejectsUnsupportedAmbiguousAndMalformedInputs) {
   EXPECT_FALSE(parse_calibration(good + "\n[profiles.unused]\nsize=['1 GiB']\nbandwidth=[1]", g, {}));
 }
 const std::string topology = R"(
-schema='memory-model/0.3'
+schema='memory-model/0.4'
 name='arbitrary names'
 [units]
 bandwidth='GiB/s'
@@ -346,8 +346,9 @@ TEST(Calibration, PortableDocumentHardwareSupportsQualifiedSubsetAndRejectsBroad
     ASSERT_FALSE(historic);
     EXPECT_EQ(std::get<Error>(historic.state).code, "calibration.unsupported");
   }
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
   const auto compiled = take(expand_calibrated_hardware_template(
-    read_memory_config("hardware/920f-lx.toml"),
+    take(read_hardware_template(root / "configs/memory/hardware/920f-lx-flat.toml")),
     overlay("'access:ddr_local'='p'", "[profiles.p]\nread={cpu_cores=[16],bandwidth=[149.29]}"), {{"node", 1}}));
   EXPECT_EQ(calibration_database(*compiled.calibration).bindings.size(), 16u);
 }
@@ -510,9 +511,8 @@ TEST(Calibration, CopySamplesMatchExactPayloadAndCoreCountTogether) {
         calibration(at_48m_4 + "," + conflicting), {{"uma", 1}}));
 }
 TEST(Calibration, OpenRuntimeLoadsOverlayBeforeDiscoveryAndDoesNotAllocatePayload) {
-  const auto probe = take(probe_linux_topology());
-  const auto groups =
-    std::count_if(probe.nodes.begin(), probe.nodes.end(), [](const auto& n) { return !n.cpus.empty(); });
+  const auto discovery = take(discover_linux_cpu(take(probe_linux_topology())));
+  const auto groups = discovery.graph.agents.size();
   ASSERT_GT(groups, 0);
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "build" /
                     ("calibration-open-" + std::to_string(::getpid()));
@@ -524,12 +524,17 @@ TEST(Calibration, OpenRuntimeLoadsOverlayBeforeDiscoveryAndDoesNotAllocatePayloa
       std::filesystem::remove_all(path, ignored);
     }
   } remove{root};
+  std::ostringstream linux_cpu_ids;
+  for (const auto& binding : discovery.descriptors)
+    if (binding.backend == "linux_cpu")
+      linux_cpu_ids << binding.labels.at("os_numa") << ',';
   const auto text =
-    "schema='memory-model/0.3'\nname='generic live discovery'\n[units]\nbandwidth='GiB/s'\n"
+    "schema='memory-model/0.4'\nname='generic live discovery'\n[units]\nbandwidth='GiB/s'\n"
     "[groups]\numa={count='runtime'}\n[agents]\ncompute={per='uma',count=" +
     std::to_string(groups) +
-    ",bind='cpu-group',capabilities=['host_load_store']}\n[pools]\nbank={per='compute',capacity='discover',bind='local-"
-    "ddr',service='controller'}\n"
+    ",bind='cpu-numa',physical_ids=[" + linux_cpu_ids.str() +
+    "],capabilities=['host_load_store']}\n[pools]\nbank={per='compute',capacity='discover',bind='cpu-attached',"
+    "owner='compute', service='controller'}\n"
     "[resources]\ncontroller={per='compute',read=1000,write=1000,sharing='read_write'}\n"
     "[paths]\nread_path={agent='compute',pool='bank',where='any',bandwidth={read=80,write=80},mapping='direct'}\n";
   const auto calibration = overlay("'access:read_path'='p'", "[profiles.p]\nread={cpu_cores=[16],bandwidth=[40]}");

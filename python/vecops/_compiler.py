@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import _C
 
-_BUILD_API_VERSION = 13
+_BUILD_API_VERSION = 17
 
 
 def require_native_build_api() -> None:
@@ -35,6 +35,7 @@ def require_native_build_api() -> None:
     "cpu_thread_pool_capacity",
     "cpu_thread_limit",
     "memory_event_callback_address",
+    "_worker_buffer_alignment",
     "content_watch_epoch",
     "prepare_operator_plan",
     "_begin_artifact_read_only",
@@ -44,6 +45,10 @@ def require_native_build_api() -> None:
   missing = [name for name in required_symbols if not hasattr(_C, name)]
   if not hasattr(getattr(_C, "KernelDef", None), "runtime_parallelism"):
     missing.append("KernelDef.runtime_parallelism")
+  if not hasattr(getattr(_C, "ToolchainSpec", None), "installed_configuration_cache"):
+    missing.append("ToolchainSpec.installed_configuration_cache")
+  if not hasattr(getattr(_C, "Operator", None), "_from_installed"):
+    missing.append("Operator._from_installed")
   if actual == _BUILD_API_VERSION and not missing:
     return
   package = Path(__file__).resolve().parent
@@ -87,16 +92,19 @@ def cached_artifact_execution():
     _C._end_artifact_read_only()
 
 
-def _tool(explicit: str | os.PathLike[str] | None, environment: str, candidates: tuple[str, ...]) -> Path:
+def _tool(explicit: str | os.PathLike[str] | None, environment: str, candidates: tuple[str, ...],
+          *, environ=None) -> Path:
   """Locate one executable without dereferencing its driver-name symlink.
 
   Compiler drivers use ``argv[0]`` semantics: resolving ``clang++`` to the
   underlying ``clang`` binary can suppress automatic C++ runtime linkage.
   Return an absolute path, but deliberately preserve the selected basename.
   """
-  requested = str(explicit) if explicit is not None else os.environ.get(environment)
+  environ = os.environ if environ is None else environ
+  search = environ.get("PATH", os.defpath)
+  requested = str(explicit) if explicit is not None else environ.get(environment)
   if requested:
-    resolved = shutil.which(requested)
+    resolved = shutil.which(requested, path=search)
     if resolved:
       return Path(resolved).absolute()
     path = Path(requested).expanduser()
@@ -104,7 +112,7 @@ def _tool(explicit: str | os.PathLike[str] | None, environment: str, candidates:
       return path.absolute()
     raise FileNotFoundError(f"cannot find {environment} compiler {requested!r}")
   for candidate in candidates:
-    if resolved := shutil.which(candidate):
+    if resolved := shutil.which(candidate, path=search):
       return Path(resolved).absolute()
   raise FileNotFoundError(f"cannot find any of {', '.join(candidates)}; pass {environment.lower()}= explicitly")
 
@@ -129,6 +137,34 @@ _CACHE_MODES = {
 
 _INCLUDE_PATH_ENV = ("CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH")
 _INCLUDE_PATH_FLAGS = {"-I", "-iquote", "-isystem", "-idirafter"}
+
+_TOOLCHAIN_ENV = frozenset({
+  "PATH", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", *_INCLUDE_PATH_ENV,
+  "LIBRARY_PATH", "LD_LIBRARY_PATH", "SDKROOT", "CONDA_BUILD_SYSROOT", "OpenMP_ROOT",
+  "GCC_EXEC_PREFIX", "COMPILER_PATH", "MACOSX_DEPLOYMENT_TARGET", "PKG_CONFIG",
+  "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR",
+})
+_NON_BUILD_CMAKE_ENV = frozenset({
+  "CMAKE_BUILD_PARALLEL_LEVEL", "CMAKE_MESSAGE_LOG_LEVEL", "CMAKE_COLOR_DIAGNOSTICS",
+})
+
+
+def _toolchain_environment(environment, base, ambient_base):
+  merged = {**os.environ, **environment}
+  if "PATH" in merged:
+    merged["PATH"] = os.pathsep.join(dict.fromkeys(merged["PATH"].split(os.pathsep)))
+  if path := merged.get("CMAKE_TOOLCHAIN_FILE"):
+    path_base = base if "CMAKE_TOOLCHAIN_FILE" in environment else ambient_base
+    merged["CMAKE_TOOLCHAIN_FILE"] = _absolute_include_path(path, path_base)
+  return merged
+
+
+def _toolchain_environment_key(environment, explicit=()):
+  return tuple(sorted((name, value) for name, value in environment.items()
+    if (name in _TOOLCHAIN_ENV or name.startswith("CMAKE_") or name in explicit)
+    and name not in _NON_BUILD_CMAKE_ENV
+    and not (name.startswith("CMAKE_") and name.endswith("_LAUNCHER"))
+    and name not in {"CC", "CXX", "CMAKE", "VECOPS_CACHE_DIR", "VECOPS_BUILD_CPU_LIST"}))
 
 
 def _absolute_include_path(value: str, base: Path) -> str:
@@ -155,17 +191,18 @@ def _normalize_include_flags(flags, base: Path):
   return tuple(normalized)
 
 
-def _normalize_include_environment(environment, process_environment, base: Path):
+def _normalize_include_environment(environment, process_environment, base: Path, ambient_base: Path):
   from shlex import join, split
 
   result = dict(environment)
   for variable in (*_INCLUDE_PATH_ENV, "CXXFLAGS"):
     value = result.get(variable, process_environment.get(variable, ""))
+    path_base = base if variable in environment else ambient_base
     if variable == "CXXFLAGS":
-      result[variable] = join(_normalize_include_flags(split(value), base))
+      result[variable] = join(_normalize_include_flags(split(value), path_base))
     else:
       result[variable] = (
-        os.pathsep.join(_absolute_include_path(entry, base) for entry in value.split(os.pathsep)) if value else ""
+        os.pathsep.join(_absolute_include_path(entry, path_base) for entry in value.split(os.pathsep)) if value else ""
       )
   return result
 
@@ -236,6 +273,12 @@ class Compiler:
       raise ValueError(f"unknown cache mode {cache_mode!r}") from error
     self.cache_dir = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir() / "artifacts"
     self.definition_cwd = Path.cwd().resolve()
+    self._ambient_toolchain_base = self.definition_cwd
+    if toolchain_base := os.environ.get("VECOPS_TOOLCHAIN_BASE"):
+      base = Path(toolchain_base).expanduser()
+      if not base.is_absolute() or not base.is_dir():
+        raise ValueError("VECOPS_TOOLCHAIN_BASE must name an existing absolute directory")
+      self._ambient_toolchain_base = base.resolve()
     default_build = Path(os.environ.get("VECOPS_BUILD_DIR", default_cache_dir() / "builds"))
     self.build_dir = Path(build_dir).expanduser() if build_dir is not None else default_build
     target_override = os.environ.get("VECOPS_TARGET_ARCH")
@@ -252,7 +295,8 @@ class Compiler:
     self.output = "verbose" if verbose else output
     self.build_events = []
     supplied_environment = dict(environment or {})
-    self.environment = _normalize_include_environment(supplied_environment, os.environ, self.definition_cwd)
+    self.environment = _normalize_include_environment(
+      supplied_environment, os.environ, self.definition_cwd, self._ambient_toolchain_base)
     # Retain the legacy namespace as a user-visible population label. Artifact
     # compatibility is now governed by full content/build identities, not bumps.
     self.cache_namespace = cache_namespace or f"python-sdk-v13;target={self.target}"
@@ -264,23 +308,23 @@ class Compiler:
     )
     self.include_dirs = tuple(path.resolve() for path in self.include_dirs)
     self.cflags = _normalize_include_flags(tuple(cflags), self.definition_cwd)
+    self._translation_unit_cflags = ()
     explicit_include_roots = set(self.include_dirs)
     explicit_include_roots.update(_include_flag_paths(self.cflags, self.definition_cwd))
     explicit_include_roots.update(_include_flag_paths(split(self.environment["CXXFLAGS"]), self.definition_cwd))
-    implicit_cwd_include = False
+    implicit_include_roots = set()
     effective_environment = {**os.environ, **supplied_environment}
     for variable in _INCLUDE_PATH_ENV:
       value = effective_environment.get(variable, "")
       if not value:
         continue
+      base = self.definition_cwd if variable in supplied_environment else self._ambient_toolchain_base
       for entry in value.split(os.pathsep):
         if entry:
-          explicit_include_roots.add(Path(_absolute_include_path(entry, self.definition_cwd)))
+          explicit_include_roots.add(Path(_absolute_include_path(entry, base)))
         else:
-          implicit_cwd_include = True
-    self._source_include_inventory_excludes = (
-      (self.definition_cwd,) if implicit_cwd_include and self.definition_cwd not in explicit_include_roots else ()
-    )
+          implicit_include_roots.add(base)
+    self._source_include_inventory_excludes = tuple(sorted(implicit_include_roots - explicit_include_roots))
     self.library_dirs = tuple(Path(path).expanduser().resolve() for path in library_dirs)
     self.libraries = tuple(libraries)
     self.ldflags = tuple(ldflags)
@@ -291,9 +335,11 @@ class Compiler:
   @property
   def vector_state(self):
     """Current calling-thread lengths, or the immutable elaboration snapshot."""
+    if self._vector_state is not None:
+      return self._vector_state
     from ._arm_vector_state import get_vector_state
 
-    return self._vector_state if self._vector_state is not None else get_vector_state()
+    return get_vector_state()
 
   def snapshot(self):
     """Freeze per-thread ISA state without changing the user's compiler object.
@@ -335,6 +381,21 @@ class Compiler:
 
     return get_vector_state() == self._vector_state
 
+  def _configuration_policy(self):
+    """Project policy before translation-unit-only overrides are applied."""
+    options = self._translation_unit_cflags
+    if not options:
+      return self
+    from copy import copy
+
+    if self.cflags[-len(options):] != options:
+      raise ValueError("translation-unit options must follow the configured flags")
+    result = copy(self)
+    result.cflags = self.cflags[:-len(options)]
+    result._translation_unit_cflags = ()
+    result._native_compiler = None
+    return result
+
   def _kernel_target_options(self):
     """Effective target, flags, and definitions for a generated translation unit."""
     target, options, definitions = self.target, self.cflags, ()
@@ -352,21 +413,47 @@ class Compiler:
         target = "Native"
     return target, options, definitions
 
-  def _cmake_generator(self):
-    generator = self.generator or os.environ.get("CMAKE_GENERATOR")
-    return generator or ("Ninja" if shutil.which("ninja") else None)
+  def _effective_environment(self):
+    return _toolchain_environment(self.environment, self.definition_cwd, self._ambient_toolchain_base)
+
+  def _cmake_generator(self, environment=None):
+    environment = self._effective_environment() if environment is None else environment
+    generator = self.generator or environment.get("CMAKE_GENERATOR")
+    return generator or "Ninja"
+
+  def _build_tools(self, environment):
+    return tuple(
+      _tool(getattr(self, attribute), variable, choices, environ=environment)
+      for attribute, variable, choices in (
+        ("cc", "CC", ("clang", "gcc")), ("cxx", "CXX", ("clang++", "g++")),
+        ("cmake", "CMAKE", ("cmake",)),
+      )
+    )
 
   def _native_config(self) -> _C.KernelCompilerConfig:
     """Resolve and return the native build policy shared by all task kinds."""
+    from ._identity import compiler_identity
+
     sdk_path, sdk_layout = _sdk()
     sdk = _C.SdkSpec()
     sdk.path = sdk_path
     sdk.layout = sdk_layout
     toolchain = _C.ToolchainSpec()
-    toolchain.c_compiler = _tool(self.cc, "CC", ("clang", "gcc"))
-    toolchain.cxx_compiler = _tool(self.cxx, "CXX", ("clang++", "g++"))
-    toolchain.cmake_program = _tool(self.cmake, "CMAKE", ("cmake",))
-    toolchain.generator = self._cmake_generator()
+    environment = self._effective_environment()
+    toolchain.c_compiler, toolchain.cxx_compiler, toolchain.cmake_program = self._build_tools(environment)
+    toolchain.generator = self._cmake_generator(environment)
+    if path := environment.get("CMAKE_TOOLCHAIN_FILE"):
+      toolchain.toolchain_file = Path(path)
+    from ._installation import configuration_caches
+    writable, installed = configuration_caches(
+      default_cache_dir().absolute() / "kernel-toolchains-v1", self.vector_state.env_token)
+    toolchain.configuration_cache = writable
+    if installed is not None:
+      toolchain.installed_configuration_cache = installed
+    # BuildSession may return an attestation computed by another equivalent
+    # Compiler. Read the returned value instead of per-instance state.
+    project_policy = self._configuration_policy()
+    toolchain.configuration_identity = compiler_identity(project_policy)
     from ._build_session import build_parallelism, current_build_session
     session = current_build_session()
     # A compiler's setting is a maximum. A build session can grant a smaller
@@ -375,7 +462,8 @@ class Compiler:
     toolchain.parallel_jobs = build_parallelism(jobs or None)
     from ._build_session import compiler_launcher_environment
     scheduling = session.compiler_environment(self.environment) if session else compiler_launcher_environment(self.environment)
-    toolchain.environment = {**self.environment, **scheduling}
+    toolchain.environment = {"VECOPS_CACHE_DIR": str(default_cache_dir().absolute()),
+                             **self.environment, **scheduling}
     toolchain.output_mode = self.output
     import weakref
 
@@ -391,7 +479,8 @@ class Compiler:
     config.sdk = sdk
     config.toolchain = toolchain
     config.work_directory = self.build_dir
-    config.target_arch, config.compile_options, config.compile_definitions = self._kernel_target_options()
+    config.target_arch, config.compile_options, config.compile_definitions = project_policy._kernel_target_options()
+    config.translation_unit_options = self._translation_unit_cflags
     config.include_directories = self.include_dirs
     config.link_directories = self.library_dirs
     config.link_libraries = self.libraries
@@ -402,12 +491,21 @@ class Compiler:
       config.sdk = prepared_sdk(self, config.sdk, toolchain)
     return config
 
+  def prepare(self, *, common_headers=False):
+    """Configure this toolchain once for later kernel builds."""
+    from ._build_session import build_frontier
+
+    with build_frontier("kernel-toolchain", validate=False):
+      self.snapshot().build_backend.prepare(common_headers)
+
   def _observe_build(self, event):
     import time
 
     from ._build_session import current_build_session
 
     session = current_build_session()
+    if session is not None and event.state == 'started':
+      session._unseal()
     if session is not None and event.state == 'finished':
       # Observers must not throw. The next provider input validator performs
       # the byte check before publishing, once for the whole native frontier.

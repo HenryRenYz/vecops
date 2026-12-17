@@ -74,6 +74,7 @@ def initialize_mpi(*, rank=None, world_size=None, options=None):
   from . import register_backend
   from ._build import load
   from ._progress import communication_cpu, progress_context
+  from .config import Options
 
   global _session, _rank_hosts
   if dist.is_initialized() or _session is not None:
@@ -92,11 +93,14 @@ def initialize_mpi(*, rank=None, world_size=None, options=None):
     host = _boot_id()
     if hosts[session.rank] != host:
       raise ValueError('launcher rank identity disagrees with this physical host')
+    options, timeout = (options if options is not None else Options()).for_world_group()
     store = dist.HashStore() if session.size == 1 else _file_store(dist, hosts.count(host))
+    store.set_timeout(timeout)
     session.bind_rank_hosts(hosts)
     _session, _rank_hosts = session, hosts
     register_backend()
-    dist.init_process_group('vecops', store=store, rank=session.rank, world_size=session.size, pg_options=options)
+    dist.init_process_group('vecops', store=store, rank=session.rank, world_size=session.size,
+                            pg_options=options, timeout=timeout)
   except BaseException:
     import traceback
     traceback.print_exc()
@@ -105,14 +109,17 @@ def initialize_mpi(*, rank=None, world_size=None, options=None):
   return session
 
 
-def _context(group_id):
-  # Standard c10d group creation assigns a unique numeric ID in common
-  # creation order. Use it directly so overlapping groups cannot collide.
+def _context_tags(group_id):
+  # Reserve two MPI creation tags per c10d group. Early host-local participants
+  # can enter data-group creation before the remote metadata exchange retires.
   name = str(group_id)
-  if (not name.isascii() or not name.isdecimal() or str(int(name)) != name
-      or int(name) > _session.context_limit):
-    raise ValueError('mixed VecOps groups require ordered c10d creation and a group ID within MPI_TAG_UB')
-  return int(name)
+  if not name.isascii() or not name.isdecimal() or str(int(name)) != name:
+    raise ValueError('mixed VecOps groups require ordered c10d creation with numeric group IDs')
+  metadata = 2 * int(name)
+  data = metadata + 1
+  if data > _session.context_limit:
+    raise ValueError(f'VecOps group {name} requires two creation tags within MPI_TAG_UB')
+  return metadata, data
 
 
 def _member_ranks(options):
@@ -125,7 +132,26 @@ def _member_ranks(options):
   return members
 
 
-def collect_group_members(options, local):
+def _host_indices(members):
+  groups = {}
+  for index, world_rank in enumerate(members):
+    groups.setdefault(_rank_hosts[world_rank], []).append(index)
+  return groups
+
+
+def host_groups(ranks):
+  """Use the MPI session's attested world mapping, including noncontiguous ranks."""
+  if _session is None:
+    raise RuntimeError('multi-host membership requires a live MPI session')
+  return tuple(tuple(ranks[i] for i in indices) for indices in _host_indices(ranks).values())
+
+
+def is_host_local_group(options):
+  """Whether the validated MPI roster proves that this group is local."""
+  return _session is not None and len({_rank_hosts[rank] for rank in _member_ranks(options)}) == 1
+
+
+def collect_group_members(options, local, timeout_ms):
   """Return agreed rank facts, the local Store, and the remote peer adapter.
 
   Only representatives exchange metadata across hosts. Each rank reads and
@@ -142,9 +168,7 @@ def collect_group_members(options, local):
             store, None)
 
   members = _member_ranks(options)
-  host_members = {}
-  for index, world_rank in enumerate(members):
-    host_members.setdefault(_rank_hosts[world_rank], []).append(index)
+  host_members = _host_indices(members)
   local_indices = host_members[local['host']]
   if rank not in local_indices:
     raise ValueError('VecOps topology differs from the launcher host roster')
@@ -154,14 +178,11 @@ def collect_group_members(options, local):
       raise ValueError('inconsistent host-local VecOps record')
     return records, store, None
 
-  representatives = [indices[0] for indices in host_members.values()]
-  context = _context(options.group_id)
-  timeout_ms = max(1, int(options.timeout.total_seconds() * 1000))
+  _, data_tag = _context_tags(options.group_id)
   if rank == local_indices[0]:
     block = [json.loads(store.get(f'{prefix}{index}')) for index in local_indices]
-    blocks = _session.exchange_host_records(
-        [members[index] for index in representatives], representatives.index(rank),
-        context, json.dumps(block), timeout_ms)
+    exchange = metadata_exchange(options, [_rank_hosts[r] for r in members], timeout_ms)
+    blocks = exchange(json.dumps(block))
     records = [None] * size
     for (host, indices), record_block in zip(host_members.items(), blocks, strict=True):
       rows = json.loads(record_block)
@@ -172,5 +193,17 @@ def collect_group_members(options, local):
     store.set(prefix + 'agreed', json.dumps(records))
   else:
     records = json.loads(store.get(prefix + 'agreed'))
-  remote = _session.group(members, rank, context, timeout_ms)
+  remote = _session.group(members, rank, data_tag, timeout_ms)
   return records, store, remote
+
+
+def metadata_exchange(options, hosts, timeout_ms):
+  """Reuse the group's ordered metadata context, separate from the data group."""
+  if _session is None or len(set(hosts)) == 1:
+    return None
+  members = _member_ranks(options)
+  tag, _ = _context_tags(options.group_id)
+  leaders = [members[hosts.index(host)] for host in dict.fromkeys(hosts)]
+  rank = list(dict.fromkeys(hosts)).index(hosts[options.group_rank])
+  session = _session
+  return lambda record: session.exchange_host_records(leaders, rank, tag, record, timeout_ms)

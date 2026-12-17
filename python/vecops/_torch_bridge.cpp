@@ -5,6 +5,7 @@
 #include <ATen/Parallel.h>
 #include <c10/util/ParallelGuard.h>
 #include <c10/util/SmallVector.h>
+#include <torch/csrc/utils/pybind.h>
 #include <torch/library.h>
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "vecops/runtime/OperatorBridgeAbi.h"
 namespace {
@@ -29,7 +31,6 @@ using OmpInt = int (*)();
 struct Argument {
   uint32_t dtype;
   uint32_t flags;
-  uint32_t output;
   bool operator==(const Argument&) const = default;
 };
 struct BorrowedSpecialization { const char* name; uint32_t kind; };
@@ -50,7 +51,6 @@ struct Registration {
   uint32_t argument_count;
   const BorrowedSpecialization* specs;
   uint32_t spec_count;
-  uint32_t return_outputs;
   const VecopsThreadPoolV1* pool;
   GompParallel gomp;
   OmpInt get_max, get_num, get_id, is_nested;
@@ -72,7 +72,6 @@ struct State {
   std::string schema;
   std::vector<Argument> arguments;
   std::vector<Specialization> specs;
-  std::vector<uint32_t> outputs;
   const VecopsThreadPoolV1* pool;
   GompParallel gomp;
   OmpInt get_max, get_num, get_id, is_nested;
@@ -169,11 +168,8 @@ State::State(const Registration& registration)
                nullptr,
                nullptr,
                0} {
-  for (uint32_t i = 0; i < registration.argument_count; ++i) {
+  for (uint32_t i = 0; i < registration.argument_count; ++i)
     arguments.push_back(registration.arguments[i]);
-    if (arguments.back().output && registration.return_outputs)
-      outputs.push_back(i);
-  }
   for (uint32_t i = 0; i < registration.spec_count; ++i) {
     const auto& spec = registration.specs[i];
     TORCH_CHECK(spec.name, "missing specialization name");
@@ -316,42 +312,34 @@ void invoke_operator(const State& state, c10::ArrayRef<VecopsValue> values,
 
 struct Boxed : c10::OperatorKernel {
   std::shared_ptr<const State> state;
-  bool execute;
-  Boxed(std::shared_ptr<const State> s, bool run) : state(std::move(s)), execute(run) {}
+  explicit Boxed(std::shared_ptr<const State> s) : state(std::move(s)) {}
 
   void operator()(const c10::OperatorHandle&, c10::DispatchKeySet, c10::Stack* stack) {
     const auto argument_count = state->arguments.size();
     const auto spec_count = state->specs.size();
     TORCH_CHECK(stack->size() >= argument_count + spec_count, "Torch bridge stack underflow");
     const auto base = stack->size() - argument_count - spec_count;
-    if (execute) {
-      c10::SmallVector<VecopsValue, 12> values;
-      for (size_t i = 0; i < argument_count; ++i)
-        values.push_back(boxed_value(state->arguments[i], (*stack)[base + i]));
-      c10::SmallVector<VecopsSpecializationArgument, 8> specs;
-      for (size_t i = 0; i < spec_count; ++i) {
-        const auto& value = (*stack)[base + argument_count + i];
-        const auto& spec = state->specs[i];
-        if (!value.isNone())
-          specs.push_back(spec.kind == VECOPS_SPECIALIZATION_CONST_INT
-              ? int_spec(spec.name.c_str(), value.toInt())
-              : dtype_spec(spec.name.c_str(), dtype_to_abi(value.toScalarType())));
-      }
-      invoke_operator(*state, values, specs);
+    c10::SmallVector<VecopsValue, 12> values;
+    for (size_t i = 0; i < argument_count; ++i)
+      values.push_back(boxed_value(state->arguments[i], (*stack)[base + i]));
+    c10::SmallVector<VecopsSpecializationArgument, 8> specs;
+    for (size_t i = 0; i < spec_count; ++i) {
+      const auto& value = (*stack)[base + argument_count + i];
+      const auto& spec = state->specs[i];
+      if (!value.isNone())
+        specs.push_back(spec.kind == VECOPS_SPECIALIZATION_CONST_INT
+            ? int_spec(spec.name.c_str(), value.toInt())
+            : dtype_spec(spec.name.c_str(), dtype_to_abi(value.toScalarType())));
     }
-    c10::SmallVector<c10::IValue, 4> outputs;
-    for (auto i : state->outputs)
-      outputs.push_back(std::move((*stack)[base + i]));
+    invoke_operator(*state, values, specs);
     stack->resize(base);
-    for (auto& output : outputs)
-      stack->push_back(std::move(output));
   }
 };
 
 struct Entry {
   std::shared_ptr<State> state;
-  // Registration handles keep the dispatcher entries and their functors alive.
-  std::array<std::unique_ptr<torch::Library>, 3> libraries;
+  // The Python bridge already owns the schema and metadata implementation.
+  std::unique_ptr<torch::Library> cpu;
 };
 
 std::mutex registry_mutex;
@@ -359,14 +347,14 @@ std::unordered_map<std::string, Entry> registrations;
 
 void check_repeat(const State& old, const State& current) {
   TORCH_CHECK(old.handle == current.handle && old.invoke == current.invoke && old.schema == current.schema &&
-              old.arguments == current.arguments && old.specs == current.specs && old.outputs == current.outputs &&
+              old.arguments == current.arguments && old.specs == current.specs &&
               old.pool == current.pool && old.gomp == current.gomp && old.get_max == current.get_max &&
               old.get_num == current.get_num && old.get_id == current.get_id && old.is_nested == current.is_nested,
               "registration key already owns a different operator handle or bridge context");
 }
 } // namespace
 
-extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_torch_bridge_register_v3(
+extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_torch_bridge_register_v5(
     const Registration* registration, const VecopsThreadPoolV1** pool_out, char* message, size_t capacity) {
   try {
     TORCH_CHECK(registration && registration->struct_size == sizeof(Registration) && pool_out,
@@ -385,16 +373,11 @@ extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_torch_bridge_register_v3(
       return VECOPS_STATUS_OK;
     }
 
-    auto definition = std::make_unique<torch::Library>(
-        torch::Library::Kind::FRAGMENT, r.library, std::nullopt, __FILE__, __LINE__);
-    definition->def(r.schema);
+    c10::Dispatcher::singleton().findSchemaOrThrow(key.c_str(), "");
     auto cpu = std::make_unique<torch::Library>(
         torch::Library::Kind::IMPL, r.library, c10::DispatchKey::CPU, __FILE__, __LINE__);
-    cpu->impl(r.name, torch::CppFunction::makeFromBoxedFunctor(std::make_unique<Boxed>(state, true)));
-    auto meta = std::make_unique<torch::Library>(
-        torch::Library::Kind::IMPL, r.library, c10::DispatchKey::Meta, __FILE__, __LINE__);
-    meta->impl(r.name, torch::CppFunction::makeFromBoxedFunctor(std::make_unique<Boxed>(state, false)));
-    registrations.emplace(key, Entry{state, {std::move(definition), std::move(cpu), std::move(meta)}});
+    cpu->impl(r.name, torch::CppFunction::makeFromBoxedFunctor(std::make_unique<Boxed>(state)));
+    registrations.emplace(key, Entry{state, std::move(cpu)});
     *pool_out = state->execution_pool();
     return VECOPS_STATUS_OK;
   } catch (const std::exception& error) {
@@ -412,4 +395,71 @@ extern "C" VECOPS_RUNTIME_EXPORT int32_t vecops_torch_bridge_register_v3(
 extern "C" VECOPS_RUNTIME_EXPORT void vecops_torch_bridge_set_allocation_observer_v1(
     const VecopsAllocationObserverV1* observer) {
   allocation_observer.store(observer, std::memory_order_release);
+}
+
+extern "C" VECOPS_RUNTIME_EXPORT void vecops_torch_bridge_unregister_v5(
+    const char* library, const char* name, uint64_t handle) {
+  const auto key = std::string(library) + "::" + name;
+  std::lock_guard lock(registry_mutex);
+  const auto found = registrations.find(key);
+  if (found != registrations.end() && found->second.state->handle == handle)
+    registrations.erase(found);
+}
+
+
+namespace {
+namespace py = pybind11;
+
+struct TensorMetadata {
+  explicit TensorMetadata(const at::Tensor& tensor)
+      : dtype(tensor.scalar_type()), device(tensor.device()), gradient(tensor.requires_grad()),
+        inference(tensor.is_inference()), shape(tensor.sizes().vec()), strides(tensor.strides().vec()) {}
+
+  bool matches(const at::Tensor& tensor) const {
+    return tensor.layout() == at::kStrided && !tensor.is_nested() && tensor.device() == device &&
+           tensor.scalar_type() == dtype && tensor.requires_grad() == gradient &&
+           tensor.is_inference() == inference && tensor.sizes().equals(shape) &&
+           tensor.strides().equals(strides);
+  }
+
+  at::ScalarType dtype;
+  at::Device device;
+  bool gradient;
+  bool inference;
+  std::vector<std::int64_t> shape;
+  std::vector<std::int64_t> strides;
+};
+
+bool exact_type(py::handle value, const py::type& expected) {
+  return Py_TYPE(value.ptr()) == reinterpret_cast<PyTypeObject*>(expected.ptr());
+}
+
+py::object tensor_metadata_guard(py::type type, const py::tuple& arguments) {
+  if (arguments.empty()) return py::none();
+  std::vector<TensorMetadata> metadata;
+  metadata.reserve(arguments.size());
+  for (auto argument : arguments) {
+    if (!exact_type(argument, type)) return py::none();
+    const auto tensor = argument.cast<at::Tensor>();
+    if (!tensor.device().is_cpu() || tensor.layout() != at::kStrided || tensor.is_nested())
+      return py::none();
+    metadata.emplace_back(tensor);
+  }
+  return py::cpp_function(
+      [type = std::move(type), metadata = std::move(metadata)](const py::tuple& values) {
+        if (values.size() != metadata.size()) return false;
+        for (std::size_t i = 0; i != metadata.size(); ++i) {
+          const auto value = values[i];
+          if (!exact_type(value, type) || !metadata[i].matches(value.cast<at::Tensor>()))
+            return false;
+        }
+        return true;
+      });
+}
+} // namespace
+
+// The loaded dispatcher library also exports this optional-to-load Python
+// entry point. It remains independent of the SDK's native allocator module.
+PYBIND11_MODULE(_tensor_metadata_adapter, module) {
+  module.def("tensor_metadata_guard", tensor_metadata_guard);
 }

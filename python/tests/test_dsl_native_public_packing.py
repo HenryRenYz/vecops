@@ -19,7 +19,7 @@ def template(dtype, side, format_):
   @T.template
   def kernel(X: T.Tensor(shape, strides, dtype),
              P: T.Tensor((capacity,), dtype=dtype, access="output")):
-    T.pack(X, P, side=side, format=format_)
+    T.pack_into(X, P, side=side, format=format_)
 
   return kernel
 
@@ -32,7 +32,7 @@ def historical_template(dtype, format_):
              P: T.Tensor((capacity,), dtype=dtype, access="output")):
     old = T.load(X)
     T.store(X, T.full(X.shape, 7, dtype=dtype))
-    T.pack(old, P, side="A", format=format_)
+    T.pack_into(old, P, side="A", format=format_)
 
   return kernel
 
@@ -181,7 +181,7 @@ def test_amx_converting_pack_preserves_captured_reads(historical):
     value = T.load(X)
     if historical:
       T.store(X, 0)
-    T.pack(value, P, side="B", format="amx", dtype=T.bfloat16)
+    T.pack_into(value, P, side="B", format="amx", dtype=T.bfloat16)
 
   source = CPUBackend().lower(kernel.ir, (1,), target=matrix_test_target("AVX512")).source
   assert ("logical tile index out of bounds" in source) == historical

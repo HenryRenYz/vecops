@@ -31,6 +31,12 @@ LinuxTopologySnapshot lx2() {
     for (unsigned j = 0; j < 38; ++j)
       cpus.push_back(38 * i + j);
     s.nodes.push_back({i, cpus, 32 * GiB, 16 * GiB});
+    s.nodes.back().package = i / 8;
+    for (unsigned peer = 0; peer < 16; ++peer) {
+      const unsigned hop = i == peer ? 0 : i / 4 == peer / 4 ? 1 : i / 8 == peer / 8 ? 2 : 3;
+      s.nodes.back().distances.emplace(peer, 10 + 10 * hop);
+      s.nodes.back().distances.emplace(16 + peer, 61 + 10 * hop);
+    }
     s.nodes.push_back({16 + i, {}, 4 * GiB, 3 * GiB});
     s.allowed_memory_nodes.push_back(i);
     s.allowed_memory_nodes.push_back(16 + i);
@@ -44,12 +50,10 @@ LinuxTopologySnapshot lx2() {
 }
 HardwareExpansion lx2_template(std::filesystem::path source = {}) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  if (source.empty()) source = root / "configs/memory/hardware/920f-lx.toml";
-  std::ifstream file(source);
-  if (!file.good()) throw std::runtime_error("Missing LX2 test template: " + source.string());
-  std::ostringstream text;
-  text << file.rdbuf();
-  auto result = expand_hardware_template(text.str(), {{"node", 1}});
+  if (source.empty()) source = "920f-lx-flat.toml";
+  auto text = read_hardware_template(root / "configs/memory/hardware" / source);
+  if (!text) throw std::runtime_error(std::get<Error>(text.state).message);
+  auto result = expand_hardware_template(std::move(text).value(), {{"node", 1}});
   if (!result) throw std::runtime_error("Invalid LX2 test template: " + std::get<Error>(result.state).message);
   return std::move(result).value();
 }
@@ -185,6 +189,9 @@ TEST(LinuxDiscovery, PhysicalOrderAndMemoryGrantsAreIndependentOfCpuAffinity) {
   EXPECT_EQ(d.scope.accessible_pools.size(), 3u);
   EXPECT_EQ(d.pool_bindings[0].numa_nodes, (std::vector<unsigned>{2}));
   EXPECT_EQ(d.pool_available_bytes.at("linux/pool[0]"), 8 * GiB);
+  EXPECT_TRUE(d.placements.at("linux/pool[0]").ordinary);
+  EXPECT_EQ(d.placements.at("linux/pool[0]").cpu_numa, 2u);
+  EXPECT_FALSE(d.placements.at("linux/pool[2]").cpu_numa);
   EXPECT_EQ(d.graph.access.size(), 6u);
   EXPECT_EQ(d.graph.methods[0].routes.size(), 9u);
   for (const auto& r : d.graph.resources) {
@@ -210,7 +217,7 @@ TEST(LinuxDiscovery, MissingTemplateFixtureStopsBeforeUsingSyntheticTopology) {
 TEST(LinuxDiscovery, Lx2FlatWholePhysicalGraphAndPartialCpuScope) {
   const auto hardware = lx2_template();
   auto s = lx2();
-  auto result = discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat);
+  auto result = discover_linux_cpu(s, &hardware);
   ASSERT_TRUE(result) << std::get<Error>(result.state).message;
   const auto& d = result.value();
   EXPECT_EQ(d.graph.agents.size(), 20u);
@@ -229,10 +236,19 @@ TEST(LinuxDiscovery, Lx2FlatWholePhysicalGraphAndPartialCpuScope) {
   EXPECT_TRUE(contains(d.scope.executable_agents, "node[0]/dma[2]"));
   EXPECT_FALSE(contains(d.scope.executable_agents, "node[0]/dma[3]"));
   EXPECT_TRUE(d.scope.execution_slots.empty());
-  for (const auto& descriptor : d.descriptors)
-    EXPECT_EQ(descriptor.labels.at("layout_profile"), "lx2_flat");
+  EXPECT_TRUE(d.placements.at(ddr7).ordinary);
+  EXPECT_TRUE(d.placements.at(ddr7).borrowable);
+  EXPECT_FALSE(d.placements.at(hbm7).ordinary);
+  EXPECT_FALSE(d.placements.at(hbm7).borrowable);
+  EXPECT_EQ(d.placements.at(hbm7).cpu_numa, 7u);
+  EXPECT_EQ(d.placements.at(hbm7).locality_group, "node[0]/socket[0]");
   const auto& engine = *descriptor(d, "node[0]/dma[2]");
   EXPECT_EQ(engine.labels.at("collective_min_bytes"), "8388608");
+  const auto& port = *descriptor(d, "node[0]/socket[0]/die[0]/roce_port[0]");
+  EXPECT_EQ(port.backend, "linux_network_template");
+  EXPECT_EQ(port.labels.at("topology_package"), descriptor(d, "node[0]/socket[0]/die[0]/cpu[0]")->labels.at("topology_package"));
+  EXPECT_EQ(port.labels.at("topology_die"), descriptor(d, "node[0]/socket[0]/die[0]/cpu[0]")->labels.at("topology_die"));
+  EXPECT_EQ(std::stod(port.labels.at("rx")), 23.283064365386963);
   auto sdma_nodes = parse_linux_id_list(engine.labels.at("collective_numa_nodes"));
   ASSERT_TRUE(sdma_nodes);
   EXPECT_EQ(sdma_nodes.value().size(), 16u);
@@ -240,7 +256,7 @@ TEST(LinuxDiscovery, Lx2FlatWholePhysicalGraphAndPartialCpuScope) {
   EXPECT_EQ(sdma_nodes.value().back(), 31u);
   EXPECT_EQ(descriptor(d, cpu7)->labels.at("raw_cpu_model"), s.raw_cpu_model);
   EXPECT_EQ(d.inventory.bindings.size(), hardware.binding_requests.size());
-  EXPECT_EQ(d.inventory.facts.at("cpu_model"), HardwareFact{std::string("LX2")});
+  EXPECT_EQ(d.inventory.facts.at("cpu_model"), HardwareFact{s.raw_cpu_model});
   EXPECT_EQ(d.pool_available_bytes.at(hbm7), 3 * GiB);
   ResourceModel model(d.graph);
   auto view = model.view(d.scope);
@@ -248,44 +264,111 @@ TEST(LinuxDiscovery, Lx2FlatWholePhysicalGraphAndPartialCpuScope) {
   EXPECT_EQ(view.value().allocatable_pools.size(), 32u);
   // Restrict allocation policy independently: host-addressable imports stay visible.
   s.allowed_memory_nodes = {0, 1, 2, 3, 16, 17, 18, 19};
-  result = discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat);
+  result = discover_linux_cpu(s, &hardware);
   ASSERT_TRUE(result);
   EXPECT_EQ(result.value().scope.allocatable_pools.size(), 8u);
   EXPECT_EQ(result.value().scope.accessible_pools.size(), 32u);
 }
-TEST(LinuxDiscovery, CpuGroupsUseLowestCpuRatherThanNumaOrLexicalId) {
+TEST(LinuxDiscovery, ExplicitNodeMappingsAreIndependentOfCpuNumberAndProbeOrder) {
   auto s = lx2();
   const auto hardware = lx2_template();
   auto n2 = std::find_if(s.nodes.begin(), s.nodes.end(), [](const auto& n) { return n.os_numa == 2; });
   auto n10 = std::find_if(s.nodes.begin(), s.nodes.end(), [](const auto& n) { return n.os_numa == 10; });
   std::swap(n2->cpus, n10->cpus);
-  auto result = discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat);
+  auto result = discover_linux_cpu(s, &hardware);
   ASSERT_TRUE(result);
   const auto& d = result.value();
   const std::string logical2 = "node[0]/socket[0]/die[0]/cpu[2]";
-  EXPECT_EQ(descriptor(d, logical2)->labels.at("os_numa"), "10");
-  EXPECT_EQ(descriptor(d, logical2 + "/hbm[0]")->labels.at("os_numa"), "26");
+  EXPECT_EQ(descriptor(d, logical2)->labels.at("os_numa"), "2");
+  EXPECT_EQ(descriptor(d, logical2 + "/hbm[0]")->labels.at("os_numa"), "18");
 }
-TEST(LinuxDiscovery, Lx2CacheModeMissingHbmAndRoleMismatchAreErrors) {
+TEST(LinuxDiscovery, CacheKeepsOnlinePlaceholdersWithoutChargingTheirCapacity) {
+  const auto flat = lx2_template();
+  const auto cache = lx2_template("920f-lx-cache.toml");
+  auto s = lx2();
+  for (auto& node : s.nodes)
+    if (node.os_numa >= 16)
+      node.capacity_bytes = node.available_bytes = 0;
+  std::erase_if(s.allowed_memory_nodes, [](unsigned id) { return id >= 16; });
+  EXPECT_FALSE(discover_linux_cpu(s, &flat));
+  EXPECT_FALSE(discover_linux_cpu(lx2(), &cache));
+  auto result = discover_linux_cpu(s, &cache);
+  ASSERT_TRUE(result) << std::get<Error>(result.state).message;
+  const auto& discovery = result.value();
+  EXPECT_EQ(discovery.graph.pools.size(), 16u);
+  EXPECT_EQ(discovery.graph.agents.size(), 16u);
+  EXPECT_EQ(discovery.scope.allocatable_pools.size(), 16u);
+  EXPECT_EQ(discovery.inventory.facts.at("memory_only_nodes"), HardwareFact{std::uint64_t{0}});
+  for (const auto& edge : discovery.graph.access)
+    EXPECT_FALSE(edge.bandwidth);
+}
+TEST(LinuxDiscovery, FlatRejectsInconsistentPhysicalFactsAndTemplateBindings) {
   const auto hardware = lx2_template();
   auto s = lx2();
-  std::erase_if(s.nodes, [](const auto& n) { return n.os_numa >= 16; });
-  std::erase_if(s.allowed_memory_nodes, [](unsigned id) { return id >= 16; });
-  EXPECT_FALSE(discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat));
-  s = lx2();
   s.nodes[0].capacity_bytes = 3 * GiB;
-  EXPECT_FALSE(discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat));
+  EXPECT_FALSE(discover_linux_cpu(s, &hardware));
   s = lx2();
-  s.nodes[0].cpus = {9999};
-  EXPECT_FALSE(discover_linux_cpu(s, &hardware, LinuxCpuProfile::lx2_flat));
-  EXPECT_FALSE(discover_linux_cpu(lx2(), &hardware));
+  s.nodes.back().cpus = {9999};
+  EXPECT_FALSE(discover_linux_cpu(s, &hardware));
+  s = lx2();
+  s.nodes.back().package = 1;
+  EXPECT_FALSE(discover_linux_cpu(s, &hardware));
   auto bad = hardware;
   bad.binding_requests.begin()->second = "unknown";
-  EXPECT_FALSE(discover_linux_cpu(lx2(), &bad, LinuxCpuProfile::lx2_flat));
+  EXPECT_FALSE(discover_linux_cpu(lx2(), &bad));
   bad = hardware;
   bad.graph.agents.pop_back();
-  EXPECT_FALSE(discover_linux_cpu(lx2(), &bad, LinuxCpuProfile::lx2_flat));
-  EXPECT_FALSE(discover_linux_cpu(lx2(), nullptr, LinuxCpuProfile::lx2_flat));
+  EXPECT_FALSE(discover_linux_cpu(lx2(), &bad));
+  bad = hardware;
+  bad.binding_rules.at("node[0]/socket[0]/die[0]/cpu[0]/hbm[0]").owner_to_instance.at(0) = 17;
+  EXPECT_FALSE(discover_linux_cpu(lx2(), &bad));
+}
+TEST(LinuxDiscovery, CustomSparseBindingsDoNotWidenTheAllocationScope) {
+  auto hardware = expand_hardware_template(R"toml(
+schema='memory-model/0.4'
+name='sparse inventory'
+[units]
+bandwidth='GiB/s'
+[groups]
+sled={count=1,bind='linux-package'}
+[agents]
+runner={per='sled',count=2,bind='cpu-numa',physical_ids=[4096,7]}
+[pools]
+bank={per='runner',bind='cpu-attached',owner='runner',capacity='discover',ordinary=true,borrowable=true}
+[pools.tile]
+per='runner'
+bind='memory-near-cpu'
+type='arbitrary technology'
+owner='runner'
+locality_group='sled'
+owner_to_instance=[[4096,452],[7,68]]
+capacity='discover'
+priority=2
+)toml");
+  ASSERT_TRUE(hardware) << std::get<Error>(hardware.state).message;
+  LinuxTopologySnapshot snapshot = {{{68, {}, 4 * GiB, 3 * GiB}, {7, {9}, 16 * GiB, 8 * GiB},
+                                     {4096, {99}, 16 * GiB, 8 * GiB}, {452, {}, 4 * GiB, 3 * GiB},
+                                     {999, {}, 8 * GiB, 4 * GiB}, {1234, {}, 0, 0, false}},
+                                    {9}, {7, 452, 999}, 4096, "unrecognized", {}};
+  snapshot.nodes[1].package = snapshot.nodes[2].package = 20;
+  snapshot.nodes[1].distances = {{68, 30}, {452, 40}, {999, 25}};
+  snapshot.nodes[2].distances = {{68, 40}, {452, 30}, {999, 25}};
+  auto result = discover_linux_cpu(snapshot, &hardware.value());
+  ASSERT_TRUE(result) << std::get<Error>(result.state).message;
+  const auto& discovery = result.value();
+  const std::string from = "sled[0]/runner[0]", to = "sled[0]/runner[1]";
+  EXPECT_EQ(discovery.scope.executable_agents, (std::vector<std::string>{to}));
+  EXPECT_EQ(discovery.scope.allocatable_pools, (std::vector<std::string>{to + "/bank[0]", from + "/tile[0]"}));
+  EXPECT_EQ(discovery.scope.accessible_pools.size(), 4u);
+  const auto& placement = discovery.placements.at(from + "/tile[0]");
+  EXPECT_EQ(placement.os_numa, 452u);
+  EXPECT_EQ(placement.cpu_numa, 4096u);
+  EXPECT_EQ(placement.locality_group, "sled[0]");
+  EXPECT_EQ(placement.priority, 2u);
+  EXPECT_FALSE(placement.borrowable);
+  EXPECT_TRUE(discovery.placements.at(to + "/bank[0]").ordinary);
+  snapshot.nodes[2].distances[68] = 20;
+  EXPECT_FALSE(discover_linux_cpu(snapshot, &hardware.value()));
 }
 TEST(LinuxDiscovery, SyntheticInvalidProbeDataRejected) {
   auto s = generic_topology();

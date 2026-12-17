@@ -29,8 +29,9 @@ def _mock_state(monkeypatch, state):
 def test_native_config_uses_frozen_sve_and_sme_widths_without_fixed_vector_flags(monkeypatch, tmp_path, first, second):
   _mock_state(monkeypatch, first)
   monkeypatch.setattr(compiler_module, "_sdk", lambda: (tmp_path, vecops._C.SdkLayout.package))
-  monkeypatch.setattr(compiler_module, "_tool", lambda *_args: Path(sys.executable))
+  monkeypatch.setattr(compiler_module, "_tool", lambda *_args, **_kwargs: Path(sys.executable))
 
+  monkeypatch.setattr(identity_module, "compiler_identity", lambda _: "mock-build")
   compiler = vecops.Compiler(target="NativeFixedStreamingSVE", cache_mode="cache-only")
   frozen = compiler.snapshot()
   _mock_state(monkeypatch, second)
@@ -70,44 +71,45 @@ def test_compile_cache_key_freezes_state_and_distinguishes_reversed_widths(monke
 def test_jit_factory_cache_key_tracks_current_vector_state(monkeypatch):
   states = iter((VectorState(32, 64), VectorState(32, 64), VectorState(64, 32)))
   monkeypatch.setattr("vecops._arm_vector_state.get_vector_state", lambda: next(states))
-  calls = []
 
   @vecops.language.jit
   def make_value():
-    calls.append(len(calls))
     return object()
 
   first = make_value()
   assert make_value() is first
   second = make_value()
   assert second is not first
-  assert len(calls) == 2
 
 
-def test_driver_passes_compiler_vector_snapshot_into_environment(monkeypatch):
-  from vecops.language._compiler import driver
-  from vecops.language._debug import report
+def test_driver_passes_compiler_vector_snapshot_into_environment(monkeypatch, tmp_path):
+  import vecops.language as T
+  from vecops.language._compiler import _worker, driver
+  from vecops.language._compiler.backends.cpu import target as target_module
+  from vecops.language._compiler.backends.cpu.cost import resolve_target
 
   state = VectorState(32, 64)
   _mock_state(monkeypatch, state)
-  captured = {}
+  monkeypatch.setattr(driver, "compiler_identity", lambda _: "mock-build")
+  monkeypatch.setattr(target_module, "compiler_target", lambda *_: resolve_target("Scalar"))
 
   class StopAfterLower(Exception):
     pass
 
-  def capture_lower(*_args, **kwargs):
-    captured.update(kwargs)
+  def capture_lower(inputs):
+    assert inputs[4]["_vector_state"] == state
     raise StopAfterLower
 
-  monkeypatch.setattr(report, "lower", capture_lower)
+  monkeypatch.setattr(_worker, "lower", capture_lower)
 
-  @vecops.language.template
-  def template_function():
+  @T.template
+  def kernel():
     pass
 
+  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build").snapshot()
+  _mock_state(monkeypatch, VectorState(64, 32))
   with pytest.raises(StopAfterLower):
-    driver.compile(template_function, compiler=vecops.Compiler(target="Native"))
-  assert captured["pass_options"]["_vector_state"] == state
+    T.compile(kernel, compiler=compiler)
 
 
 def test_build_identity_includes_vector_state_without_running_a_compiler(monkeypatch, tmp_path):
@@ -119,7 +121,7 @@ def test_build_identity_includes_vector_state_without_running_a_compiler(monkeyp
   compiler_b._vector_state = compiler_b_state
 
   monkeypatch.setattr(identity_module, "implementation_identity", lambda: "mock-sdk")
-  monkeypatch.setattr(compiler_module, "_tool", lambda *_args: Path(sys.executable))
+  monkeypatch.setattr(compiler_module, "_tool", lambda *_args, **_kwargs: Path(sys.executable))
 
   def fake_run(command, **_kwargs):
     if "-print-file-name=" in command[-1]:
@@ -139,7 +141,8 @@ def test_operator_retains_compiler_vector_snapshot(monkeypatch, tmp_path):
   monkeypatch.setattr(identity_module, "source_inputs", lambda *_args, **_kwargs: ())
   monkeypatch.setattr(identity_module, "include_roots", lambda _compiler: ())
   monkeypatch.setattr(identity_module, "compiler_identity", lambda _compiler: "mock-build")
-  monkeypatch.setattr(vecops._C, "Operator", lambda *_args: object())
+  monkeypatch.setattr(compiler_module, "_tool", lambda *_args, **_kwargs: Path(sys.executable))
+  monkeypatch.setattr(vecops._C, "Operator", lambda *_args: SimpleNamespace(_handle=object()))
 
   class FakeDefinition:
     name = "snapshot_test"
@@ -163,7 +166,7 @@ def test_operator_retains_compiler_vector_snapshot(monkeypatch, tmp_path):
 
 def test_private_stdlib_flags_attest_actual_header_and_runtime_search(monkeypatch, tmp_path):
   monkeypatch.setattr(identity_module, "implementation_identity", lambda: "mock-sdk")
-  monkeypatch.setattr(compiler_module, "_tool", lambda *_args: Path(sys.executable))
+  monkeypatch.setattr(compiler_module, "_tool", lambda *_args, **_kwargs: Path(sys.executable))
   monkeypatch.setenv("CXXFLAGS", "--gcc-install-dir=/ignored-global-prefix")
   compiler = vecops.Compiler(
     cache_dir=tmp_path / "cache",
@@ -181,7 +184,10 @@ def test_private_stdlib_flags_attest_actual_header_and_runtime_search(monkeypatc
 
   monkeypatch.setattr(subprocess, "run", fake_run)
   identity_module.compiler_identity(compiler)
-  assert len(commands) == 4
+  assert [command[-1] for command in commands] == [
+    "-", "-print-file-name=libstdc++.so", "-print-file-name=libgcc_s.so", "-print-file-name=libc.so",
+    "-print-prog-name=ld", "-print-prog-name=as",
+  ]
   for command in commands:
     assert command[1:4] == [
       "--gcc-install-dir=/project/private/gcc/14",

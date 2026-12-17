@@ -101,6 +101,7 @@ public:
   [[nodiscard]] Status bind(const VecopsCall& call);
   [[nodiscard]] Status replay();
   [[nodiscard]] const VecopsPreparedKernelV1& abi() const noexcept { return abi_; }
+  [[nodiscard]] const std::filesystem::path& artifact_path() const { return module_->path(); }
   /** Export a refcounted C ABI lease independently retained by graph code. */
   [[nodiscard]] std::shared_ptr<PreparedKernelLease> export_abi();
 private:
@@ -113,6 +114,8 @@ class PreparedKernelLease {
 public:
   explicit PreparedKernelLease(std::shared_ptr<PreparedKernel> kernel);
   ~PreparedKernelLease();
+  /** The executable behind the retained callbacks, independent of the ABI wrapper. */
+  [[nodiscard]] const std::filesystem::path& artifact_path() const;
   PreparedKernelLease(const PreparedKernelLease&) = delete;
   PreparedKernelLease& operator=(const PreparedKernelLease&) = delete;
   [[nodiscard]] const VecopsPreparedKernelV1& abi() const noexcept;

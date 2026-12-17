@@ -5,9 +5,8 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
-from test_dsl_matmul_sve_optimized import _strided_output
-from test_dsl_sve_packed_mmla import _sme_available
+from arm_test_utils import sme_available
+from dsl_test_utils import make_compiler, strided_matrix_output
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -65,7 +64,7 @@ def _wrapper(source, *, dtype="bfloat16"):
   return "\n".join(definitions)
 
 
-@pytest.mark.skipif(not _sme_available(), reason="actual ARM SME required")
+@pytest.mark.skipif(not sme_available(), reason="actual ARM SME required")
 @pytest.mark.parametrize("blocked", (False, True))
 def test_native_a_arm_native_profit_and_fallback_alias_strides(blocked, tmp_path):
   pytest.importorskip("ml_dtypes")
@@ -81,7 +80,7 @@ def test_native_a_arm_native_profit_and_fallback_alias_strides(blocked, tmp_path
     for negative_a in (False, True):
       av = a[::-1] if negative_a else a
       for layout in ("row", "column", "negative"):
-        c = _strided_output(m, n, np.float32, layout)
+        c = strided_matrix_output(m, n, np.float32, layout)
         c[:] = rng.integers(-2, 3, size=(m, n))
         for broadcast in (False, True):
           d = np.broadcast_to(c[:1], (m, n)) if broadcast else c

@@ -167,6 +167,8 @@ if(VECOPS_BUILD_PYTHON)
     install(
         FILES
             cmake/VecopsKernelTargets.cmake
+            cmake/VecopsScalableSinkProbe.cmake
+            cmake/VecopsScalableSinkProbe.cpp
             cmake/VecopsTargetArch.cmake
             cmake/VecopsSMEMatmulLeaves.cmake
             cmake/VecopsSMELeafCache.py
@@ -285,6 +287,8 @@ install(
     FILES
         cmake/VecopsKernelTargets.cmake
         cmake/VecopsTargetArch.cmake
+        cmake/VecopsScalableSinkProbe.cmake
+        cmake/VecopsScalableSinkProbe.cpp
         cmake/VecopsSMEMatmulLeaves.cmake
         cmake/VecopsSMELeafCache.py
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Vecops"
@@ -326,6 +330,8 @@ configure_file(
     "${CMAKE_CURRENT_BINARY_DIR}/VecopsTargetArch.cmake"
     COPYONLY
 )
+configure_file(cmake/VecopsScalableSinkProbe.cmake "${CMAKE_CURRENT_BINARY_DIR}/VecopsScalableSinkProbe.cmake" COPYONLY)
+configure_file(cmake/VecopsScalableSinkProbe.cpp "${CMAKE_CURRENT_BINARY_DIR}/VecopsScalableSinkProbe.cpp" COPYONLY)
 configure_file(
     cmake/VecopsSMEMatmulLeaves.cmake
     "${CMAKE_CURRENT_BINARY_DIR}/VecopsSMEMatmulLeaves.cmake"

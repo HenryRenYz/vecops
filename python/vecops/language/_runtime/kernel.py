@@ -8,15 +8,124 @@ import inspect
 from dataclasses import dataclass
 from typing import Any
 
+from ... import _build_session
 from ..._dtype import DType as SchemaDType
 from ..._dtype import framework_dtype
 from ..._operator import DeferredOperator, Operator
 from ..._schema import KernelDef
 from .._debug.report import InspectionMixin
+from ..expr import _TorchTensorSpecialization
 from ..template import TemplateFunction
 from ..types import TensorType
 from .allocation import _allocate
 from .binding import _AUTO, _bind_runtime_symbol, _metadata
+
+
+def _guard_torch_bindings(factory):
+  # PyTorch 2.9 guards are evaluated in the calling thread before reusing a
+  # captured graph. ContextVar.get cannot itself be traced by Dynamo.
+  try:
+    from torch._dynamo.guards import install_guard
+    from torch._dynamo.source import GlobalSource
+    from torch._guards import TracingContext
+  except ImportError as error:
+    raise RuntimeError("VecOps Torch capture requires Dynamo binding-guard support") from error
+
+  from ..._arm_vector_state import get_vector_state
+
+  context = TracingContext.get()
+  snapshots = getattr(context, "_vecops_binding_snapshots", None)
+  if snapshots is None:
+    snapshots = context._vecops_binding_snapshots = {}
+    scope = _build_session.kernel_binding_scope()
+    vectors = get_vector_state()
+
+    def install(builder, guard):
+      def check(_):
+        return (_build_session.kernel_binding_scope() == scope and get_vector_state() == vectors
+                and all(probe() == observed for probe, observed in snapshots.items()))
+
+      try:
+        add_guard = builder.guard_manager.root.add_lambda_guard
+      except AttributeError as error:
+        raise RuntimeError("VecOps Torch capture requires Dynamo binding-guard support") from error
+      label = ["VecOps JIT binding scope, vector state and factories"]
+      try:
+        add_guard(check, label)
+      except TypeError:
+        try:
+          add_guard(check, label, None)
+        except TypeError as error:
+          raise RuntimeError("VecOps Torch capture requires Dynamo binding-guard support") from error
+
+    install_guard(GlobalSource("__name__").make_guard(install))
+  probe = getattr(factory, "_binding_snapshot", None)
+  if probe is not None and probe not in snapshots:
+    snapshots[probe] = probe()
+
+
+def _trace_torch_binding(factory, specializations):
+  _guard_torch_bindings(factory)
+  operation, bound = factory(*specializations).explicit_torch_binding()
+  namespace, name = operation._schema.name.split("::", 1)
+  return namespace, name, bound
+
+
+_trace_torch_binding._dynamo_marked_constant = True
+
+
+def torch_tensor_specializations(arguments):
+  """Return tensor shape, element strides and dtype for explicit Torch binding.
+
+  Scalar positions yield ``None``. During Torch tracing and for tensor
+  subclasses, use normal JIT specialization checks on the metadata.
+  """
+  import torch
+
+  compiling = torch.compiler.is_compiling()
+  specs = []
+  for argument in arguments:
+    if type(argument) is torch.Tensor and not compiling and argument.device.type == 'cpu':
+      specs.append(_TorchTensorSpecialization((tuple(argument.shape), argument.stride(), argument.dtype)))
+    elif isinstance(argument, torch.Tensor):
+      specs.append((tuple(argument.shape), argument.stride(), argument.dtype))
+    else:
+      specs.append(None)
+  return tuple(specs)
+
+
+def _eager_tensor_guard(arguments):
+  """Match ordinary CPU tensor metadata without retaining any input storage."""
+  import torch
+
+  from ..._schema_bridge import _tensor_metadata_guard
+
+  return _tensor_metadata_guard(torch, arguments)
+
+
+def invoke_torch(factory, specializations, arguments, *, tensor_specializations=False):
+  """Call an explicit-output Torch kernel, optionally prepending operand metadata.
+
+  With ``tensor_specializations=True``, the factory receives a tuple of operand
+  metadata followed by ``specializations``. Eager JIT calls can reuse the exact
+  layout binding without reconstructing the tuple. Tracing retains its guarded
+  binding path, and tensor subclasses and other layouts use normal lookup.
+  """
+  import torch
+
+  compiling = torch.compiler.is_compiling()
+  if tensor_specializations:
+    arguments = tuple(arguments)
+    if not compiling and (prepared := getattr(factory, "_explicit_tensor_binding", None)) is not None:
+      return prepared(specializations, arguments)(*arguments)
+    specializations = (torch_tensor_specializations(arguments), *specializations)
+  if compiling:
+    namespace, name, bound = _trace_torch_binding(factory, specializations)
+    operation = getattr(getattr(torch.ops, namespace), name).default
+    return operation(*arguments, *bound)
+  binding = getattr(factory, "_explicit_binding", None)
+  function = binding(specializations) if binding is not None else factory(*specializations).explicit_torch_function()
+  return function(*arguments)
 
 
 @dataclass

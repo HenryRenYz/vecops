@@ -102,7 +102,7 @@ class TorchAdapter:
         return result
 
     def runtime_images(self):
-        return loaded_runtime_images("_vecops_comm", "libvecops", "libmpi", "executor.so")
+        return loaded_runtime_images("libvecops", "libmpi")
 
     def unsupported(self, case):
         op = case.operation

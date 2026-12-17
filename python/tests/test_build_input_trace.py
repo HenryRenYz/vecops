@@ -90,6 +90,7 @@ def test_source_mismatch_trace_preserves_compiler_identity_short_circuit(tmp_pat
   monkeypatch.setattr(_identity, "compiler_identity", lambda _compiler: calls.append("identity") or "id")
 
   class FakeNativeOperator:
+    _from_installed = _operator._C.Operator._from_installed
     _handle = 0
 
     def __init__(self, *args):
@@ -100,6 +101,8 @@ def test_source_mismatch_trace_preserves_compiler_identity_short_circuit(tmp_pat
   monkeypatch.setenv("VECOPS_BUILD_INPUT_TRACE", str(trace))
   _operator.Operator(source, kernel_def, compiler, build_identity="expected")
 
+  # Toolchain construction resolves its own identity before validation.
+  calls.clear()
   current["inputs"] = new
   assert native_operator_args["validate"]() is False
   assert calls == []
@@ -135,7 +138,7 @@ def test_compiler_trace_preserves_identity_and_enriches_legacy_attestation(tmp_p
   monkeypatch.setattr(_identity, "implementation_identity", lambda: "sdk-id")
   monkeypatch.setattr(_identity, "file_identity", lambda path: (str(path), "file-id"))
   monkeypatch.setattr(_identity, "tree_identity", lambda _path: ())
-  monkeypatch.setattr("vecops._compiler._tool", lambda configured, _var, _choices: Path(configured or "/mock/tool"))
+  monkeypatch.setattr("vecops._compiler._tool", lambda configured, _var, _choices, *, environ: Path(configured or "/mock/tool"))
   monkeypatch.setattr(
     subprocess,
     "run",
@@ -144,7 +147,7 @@ def test_compiler_trace_preserves_identity_and_enriches_legacy_attestation(tmp_p
       stdout="/missing/runtime.so" if "-print-file-name=" in command[-1] else "",
     ),
   )
-  monkeypatch.setattr("shutil.which", lambda _name: None)
+  monkeypatch.setattr("shutil.which", lambda _name, *, path: None)
 
   trace = tmp_path / "trace.jsonl"
   monkeypatch.delenv("VECOPS_BUILD_INPUT_TRACE", raising=False)
@@ -193,10 +196,12 @@ def test_complete_attestation_skips_lock_and_miss_rechecks_peer_write(tmp_path, 
                {"identity": "compiler-b", "tools": [], "components": {}}]
 
   @contextmanager
-  def peer_publish(lock):
+  def peer_publish(lock, *, ready):
+    assert not ready()
     assert lock == path.with_suffix(".lock")
     path.write_text(json.dumps(published, indent=2))
-    yield
+    assert ready()
+    yield False
 
   monkeypatch.setattr(_cache_lock, "file_lock", peer_publish)
   _identity._publish_compiler_attestation(path, identity, [], components)

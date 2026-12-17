@@ -114,6 +114,28 @@ def _worker(rank, directory):
         assert torch.equal(shared(),expected)
         assert vd.statistics()['copy_bytes'] == before
       if kind == 'all_gather':
+        from vecops.planner.compiler import GraphMemoryCompiler, _PlanningCapacityError
+
+        pack = GraphMemoryCompiler._compile_linked_model
+        pressure = []
+
+        def pack_with_copy_pressure(compiler, linked, *args, **kwargs):
+          requirements, bindings, _ = linked
+          bound = {key for row in bindings.values() for key in row.values()}
+          if not bound.difference(req.id for req in requirements):
+            pressure.append(rank)
+            if rank == 1:
+              raise _PlanningCapacityError('rank has room for only the shared backing')
+          return pack(compiler, linked, *args, **kwargs)
+
+        with patch.object(GraphMemoryCompiler, '_compile_linked_model', pack_with_copy_pressure):
+          under_pressure = compile_graph()
+        assert pressure == [rank]
+        assert under_pressure.allocator_policy['shared_page_collectives'][0]['route'] == 'source'
+        before = vd.statistics()['copy_bytes']
+        assert torch.equal(under_pressure(), expected)
+        assert vd.statistics()['copy_bytes'] == before
+        under_pressure.close()
         for route in ('copy','source'):
           planner.shared_measure = route
           progress = Mock(dedicated=True)
@@ -122,11 +144,41 @@ def _worker(rank, directory):
             measured = compile_graph()
             assert torch.equal(measured(),expected)
           progress.replay_hooks.assert_called_once_with(True)
-          samples = [json.loads(line) for line in
-              Path(f'{directory}/audit.samples.{os.getpid()}.jsonl').read_text().splitlines()]
-          assert samples[-1]['route'] == route
-          assert samples[-1]['case'] == row['case']
-          assert samples[-1]['elapsed_us'] > 0
+          sample_path = Path(f'{directory}/audit.samples.{os.getpid()}.jsonl')
+          samples = [json.loads(line) for line in sample_path.read_text().splitlines()]
+          frame = samples[-1]
+          assert frame['complete'] is True
+          (ordinal, case, measured_route, measured_rank, size, executions), = frame['sites']
+          assert (case, measured_route, measured_rank, size, executions) == (row['case'], route, rank, 2, 1)
+          (site, elapsed), = frame['samples']
+          assert site == ordinal and elapsed > 0
+
+          from vecops.graph import scan
+          from vecops.graph._structured_loop import compile_structured_loop
+
+          def step_fragment(carry):
+            program()
+            return carry
+
+          initial = torch.tensor(3)
+          fragment = GraphCapture('scan-' + kind)
+          fragment.capture_torch(step_fragment, initial)
+          scanned = fragment.compile_torch(borrow_outputs=True, native_operators=vd.native_operators())
+
+          def build(builder, initial):
+            def body(carry):
+              return builder.call(scanned, carry)[0]
+            return (scan(body, initial, length=3),)
+
+          replay = compile_structured_loop(build, inputs=(initial,))
+          assert torch.equal(replay(initial)[0], initial)
+          repeated, = [json.loads(line) for line in sample_path.read_text().splitlines()[len(samples):]]
+          assert repeated['graph'] == scanned.graph.name and repeated['complete'] is True
+          (ordinal, _, measured_route, measured_rank, size, executions), = repeated['sites']
+          assert (measured_route, measured_rank, size, executions) == (route, rank, 2, 3)
+          assert len(repeated['samples']) == 3
+          assert all(site == ordinal and elapsed > 0 for site, elapsed in repeated['samples'])
+          scanned.close()
           measured.close()
         planner.shared_measure = None
       region, = shared.memory_program._derived_bindings

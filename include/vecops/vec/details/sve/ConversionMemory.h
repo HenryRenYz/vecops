@@ -60,8 +60,10 @@ inline constexpr bool sve_has_oversized_contiguous_conversion_lowering_v =
     option_count_v<IsWrapOption, Options...> == 0;
 
 template <VectorTag Tag>
-inline constexpr bool sve_conversion_tag_representable_v = [] {
-  if constexpr (is_fixed_tag_v<Tag>) return true;
+inline constexpr bool sve_conversion_leaf_supported_v = [] {
+  if constexpr (is_fixed_tag_v<Tag>) return !requires_vla_split_v<Tag>;
+  // Keep the bounded leaf for sized SVE as well. Wider logical conversions
+  // split before constructing their memory-side working vector.
   else return scale_power_v<Tag> <= VEC_MAX_POW;
 }();
 
@@ -437,7 +439,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> sve_load_convert_ordered_saturating(
   static_assert(sve_is_conversion_element_v<ElementOf<ToTag>>);
   static_assert(sve_is_conversion_element_v<From>);
   constexpr bool OneWordPair = [] {
-    if constexpr (!sve_conversion_tag_representable_v<FromTag>) return false;
+    if constexpr (!sve_conversion_leaf_supported_v<FromTag>) return false;
     else return num_words(ToTag{}) == 1 && num_words(FromTag{}) == 1;
   }();
   if constexpr (OneWordPair) {
@@ -488,7 +490,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> sve_load_convert_ordered_saturating(
   static_assert(sve_is_conversion_element_v<ElementOf<ToTag>>);
   static_assert(sve_is_conversion_element_v<From>);
   constexpr bool OneWordPair = [] {
-    if constexpr (!sve_conversion_tag_representable_v<FromTag>) return false;
+    if constexpr (!sve_conversion_leaf_supported_v<FromTag>) return false;
     else return num_words(ToTag{}) == 1 && num_words(FromTag{}) == 1;
   }();
   if constexpr (OneWordPair) {
@@ -835,7 +837,7 @@ VECOPS_ALWAYS_INLINE void sve_store_convert_ordered_saturating(
   static_assert(sve_is_conversion_element_v<From>);
   static_assert(sve_is_conversion_element_v<To>);
 
-  if constexpr (!sve_conversion_tag_representable_v<ToTag>) {
+  if constexpr (!sve_conversion_leaf_supported_v<ToTag>) {
     using FromHalf = Half<FromTag>;
     sve_store_convert_ordered_saturating<PackF16Pairs>(
         FromHalf{}, pointer, lower(from, value),
@@ -908,7 +910,7 @@ VECOPS_ALWAYS_INLINE void sve_store_convert_ordered_saturating(
   static_assert(sve_is_conversion_element_v<From>);
   static_assert(sve_is_conversion_element_v<To>);
 
-  if constexpr (!sve_conversion_tag_representable_v<ToTag>) {
+  if constexpr (!sve_conversion_leaf_supported_v<ToTag>) {
     using FromHalf = Half<FromTag>;
     sve_store_convert_ordered_saturating<PackF16Pairs>(
         FromHalf{}, pointer, lower(from, value));

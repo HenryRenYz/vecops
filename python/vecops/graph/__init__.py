@@ -9,6 +9,7 @@ Use :class:`GraphCapture` directly from framework adapters, or pass
 from ._discovery import discover_pointwise_requests
 from ._execution_weights import event_execution_weights
 from ._resident_state import ResidentStateFacts
+from ._resources import GraphMemoryPreparation
 from ._scan import ScanRows, scan
 from ._structured_loop import StructuredLoopReplay, compile_structured_loop
 from .capture import (
@@ -50,6 +51,7 @@ __all__ = [
   "Event",
   "ExecutionGraph",
   "GraphCapture",
+  "GraphMemoryPreparation",
   "cache_scope",
   "cacheable",
   "CacheBindings",

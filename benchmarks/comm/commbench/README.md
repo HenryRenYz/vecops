@@ -77,7 +77,7 @@ source ~/.bashrc
 python3 benchmarks/comm/launch/lx2.py submit \
     --nodes cn11225,cn11229 --topology '2x{0,4,8,12}' \
     --suite benchmarks/comm/commbench/fixtures/suite.toml --profile pair \
-    --machine configs/memory/hardware/920f-lx.toml \
+    --machine configs/memory/hardware/920f-lx-flat.toml \
     --payload-memory ddr --output "$PWD/lx2-results" \
     -- --case 'gather-4m.*' --rounds 30 --timing phases
 ```

@@ -65,11 +65,33 @@ def kernels(compiler, size, kind):
   ):
     N, Kind  # noqa: B018 -- explicit C++ specialization captures
 
-  return (
-    T.compile(dsl, compiler=compiler),
-    T.compile(dsl, compiler=compiler, pass_options={"loop_fusion": False, "max_fused_reductions": 1}),
-    T.compile(cpp, compiler=compiler),
-  )
+  return {
+    "dsl": T.compile(dsl, compiler=compiler),
+    "without_loop_fusion": T.compile(dsl, compiler=compiler, pass_options={"loop_fusion": False}),
+    "one_fused_reduction": T.compile(dsl, compiler=compiler, pass_options={"max_fused_reductions": 1}),
+    "cpp": T.compile(cpp, compiler=compiler),
+  }
+
+
+def validate_variant(kind, kernel, a, b, c, reductions):
+  for output in (b, c, reductions):
+    output.fill(np.nan)
+  # Match compile_batch(execution_parallelism=1) and single-CPU timing.
+  with vecops.cpu_thread_limit(1):
+    kernel(a, b, c, reductions, 1)
+  if kind == 0:
+    affine = a * 2 + 1
+    np.testing.assert_allclose(b, affine, rtol=1e-5, atol=3e-6)
+    np.testing.assert_allclose(c, affine * 3 - 1, rtol=1e-5, atol=3e-6)
+    np.testing.assert_array_equal(np.isnan(reductions), True)
+  elif kind == 1:
+    np.testing.assert_allclose(reductions, [a.sum(), np.square(a).sum()], rtol=2e-5, atol=3e-4)
+    np.testing.assert_array_equal(np.isnan(b), True)
+    np.testing.assert_array_equal(np.isnan(c), True)
+  else:
+    np.testing.assert_allclose(c, np.cumsum(a * 2) * 3 + 1, rtol=1e-5, atol=3e-3)
+    np.testing.assert_array_equal(np.isnan(b), True)
+    np.testing.assert_array_equal(np.isnan(reductions), True)
 
 
 def main():
@@ -103,7 +125,7 @@ def main():
       for size in args.size:
         variants = kernels(compiler, size, kind)
         meta = tuple(vecops.TensorMeta((n,), dtype=vecops.float32) for n in (size, size, size, 2))
-        for kernel in variants:
+        for kernel in variants.values():
           kernel.operator(*meta, args.repeat, **kernel._core.specialization_values)
         cases.append((kind, size, variants))
   vecops.compile_batch(collector.requests, parallelism=6, execution_parallelism=1)
@@ -114,36 +136,34 @@ def main():
         os.sched_setaffinity(0, build_affinity)
         a, b, c, r = (aligned_empty((n,), "float32") for n in (size, size, size, 2))
         a[:] = np.linspace(-0.25, 0.25, size)
-        for kernel in variants:
-          # Match compile_batch(execution_parallelism=1) and single-CPU
-          # timing instead of building a second C++ reference specialization.
-          with vecops.cpu_thread_limit(1):
-            kernel(a, b, c, r, 1)
-          if kind == 1:
-            np.testing.assert_allclose(r, [a.sum(), np.square(a).sum()], rtol=2e-5, atol=3e-4)
-          else:
-            expected = (a * 2 + 1) * 3 - 1 if kind == 0 else np.cumsum(a * 2) * 3 + 1
-            np.testing.assert_allclose(c, expected, rtol=1e-5, atol=3e-3)
+        for name, kernel in variants.items():
+          try:
+            validate_variant(kind, kernel, a, b, c, r)
+          except AssertionError as error:
+            error.add_note(f"iteration benchmark {name}, kind {kind}, size {size}")
+            raise
         if args.prepare_only:
           results.append({"kind": kind, "size": size, "validated": True, "timed": False})
           continue
         os.sched_setaffinity(0, {args.cpu})
         calls = tuple(
           lambda k=k, a=a, b=b, c=c, r=r: k.operator.native(a, b, c, r, args.repeat, **k._core.specialization_values)
-          for k in variants
+          for k in variants.values()
         )
         warmup = {}
-        times = measure(calls, args.repeat, args.rounds, warmup_record=warmup)
+        times = dict(zip(variants, measure(calls, args.repeat, args.rounds, warmup_record=warmup)))
         row = {
           "kind": ("simd", "moments", "scan")[kind],
           "warmup": warmup,
           "size": size,
-          "dsl_us": times[0],
-          "off_us": times[1],
-          "cpp_us": times[2],
-          "ratio_cpp": times[0] / times[2],
-          "ratio_off": times[0] / times[1],
-          "source": str(variants[0].source.resolve()),
+          "dsl_us": times["dsl"],
+          "without_loop_fusion_us": times["without_loop_fusion"],
+          "one_fused_reduction_us": times["one_fused_reduction"],
+          "cpp_us": times["cpp"],
+          "ratio_cpp": times["dsl"] / times["cpp"],
+          "ratio_without_loop_fusion": times["dsl"] / times["without_loop_fusion"],
+          "ratio_one_fused_reduction": times["dsl"] / times["one_fused_reduction"],
+          "source": str(variants["dsl"].source.resolve()),
         }
         results.append(row)
         print(json.dumps(row), flush=True)

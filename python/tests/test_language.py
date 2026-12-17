@@ -30,46 +30,6 @@ def _compiler(tmp_path: Path) -> vecops.Compiler:
   )
 
 
-def test_jit_ignores_hints_and_normalizes_actual_call_values() -> None:
-  calls = []
-
-  @T.jit
-  def factory(value: T.Any, *extra: object, **options: object):
-    calls.append((value, extra, options))
-    return value, extra, options
-
-  first = factory(3, True, (4, None), dtype="float32")
-  second = factory(3, True, (4, None), dtype=np.float32)
-  assert isinstance(first[0], T.Const)
-  assert isinstance(first[1][0], T.Const)
-  assert isinstance(first[1][1][0], T.Const)
-  assert isinstance(first[2]["dtype"], T.DType)
-  assert second is first
-  assert len(calls) == 1
-
-  with pytest.raises(TypeError, match="mutable argument type list"):
-    factory([1, 2])
-  with pytest.raises(TypeError, match="mutable argument type dict"):
-    factory({"x": 1})
-
-
-def test_jit_forwarding_rebinds_specialization_names_to_the_callee() -> None:
-  seen = []
-
-  @T.jit
-  def inner(callee_name):
-    seen.append(callee_name)
-    return callee_name
-
-  @T.jit
-  def outer(caller_name):
-    return inner(caller_name)
-
-  result = outer(7)
-  assert result.name == "callee_name"
-  assert seen[0] is result
-
-
 def test_dimension_expression_binds_runtime_symbols_without_specializing() -> None:
   m = T.dynamic(lower=0)
   m.bind_name("M")
@@ -175,7 +135,7 @@ def test_dynamic_constraint_captures_const_dependency(tmp_path: Path) -> None:
 
 def _make_scale(compiler: vecops.Compiler):
   @T.jit(out_idx=[-1], compiler=compiler)
-  def scale(B, D, stride_D, ComputeType):
+  def scale(B, D, stride_D, ComputeType: T.DType):
     @T.template(source="../../tests/runtime/TestKernel.cpp")
     def kernel(
       input: T.Tensor((B, D), (stride_D, 1), vecops.float32),
@@ -206,7 +166,7 @@ def test_source_template_allocates_overlapping_numpy_storage(tmp_path: Path) -> 
   compiler = _compiler(tmp_path)
 
   @T.jit(out_idx=[-1], compiler=compiler)
-  def scale(B, D, stride_D, output_stride, ComputeType):
+  def scale(B, D, stride_D, output_stride, ComputeType: T.DType):
     @T.template(source="../../tests/runtime/TestKernel.cpp")
     def kernel(
       input: T.Tensor((B, D), (stride_D, 1), vecops.float32),

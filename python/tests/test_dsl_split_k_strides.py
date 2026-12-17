@@ -12,7 +12,8 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import amx_available_for_test, make_compiler
-from test_dsl_sme_packed_col import _pack_template, _template
+from sme_single_packed_test_utils import pack_b_template as _pack_template
+from sme_single_packed_test_utils import packed_b_template as _template
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 

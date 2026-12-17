@@ -17,18 +17,21 @@ When an SDK uses a Conda-provided compiler with its own sysroot, set
 outside that sysroot. CMake uses that installation's headers and libcrypto
 for the optional native content-hash extension.
 
+The installed Python build API is version 17. It includes the Linux template
+binding and placement inspection interfaces and the native worker alignment
+query. The loader checks this version independently of Torch operator bridge
+version 5. Reinstall the native extension and Python package together after an
+editable or SDK upgrade.
+
 ## Inputs and boundaries
 
 `KernelCompilerConfig` is reusable compiler policy: SDK location, CMake and
 native tools, a disposable work root, target architecture, and user compile/
 link additions. `KernelBuildRequest` describes one independently-addressable
-target. `KernelBuildBatchRequest` combines targets under one top-level CMake
-project while retaining a generated fragment, binary subdirectory, and
-artifact directory per task. The compiler uses no shell and does not mutate
-the parent's environment. Configure/build output is streamed to the caller's
-stderr as it arrives, so Ninja's native `[completed/total]` target progress is
-visible during cold precompilation. The same bytes remain in batch-wide command
-logs and are returned with the ordered per-task `BuildResult` values.
+target. A `KernelBuildBatchRequest` schedules all translation units in one
+Ninja graph and gives each target its own binary and artifact directories.
+The compiler does not mutate the parent's environment. Build output is
+captured in command logs and the ordered per-task `BuildResult` values.
 
 When `VECOPS_BUILD_CPU_LIST` is set to a Linux CPU-list expression, configure
 and build subprocess trees run through `taskset --cpu-list`. This restores the
@@ -37,13 +40,22 @@ to one CPU; it does not alter the caller or model-worker affinity. During an
 active `BuildSession`, the launcher additionally distributes compiler/linker
 slots over that explicit list as described below.
 
-`compile_batch()` validates the common SDK/toolchain contract, imports Vecops
-once, adds every task fragment with `add_subdirectory`, and runs one configure
-and one build command. CMake's generated build system therefore sees all
-translation units and enforces one global parallel-job limit. Outputs are
-written directly to task artifact directories; no shared install step is
-required. `compile()` delegates to a one-task batch, so single and batch builds
-cannot diverge. Both entry points remain deliberately cache-independent.
+`compile_batch()` validates the common SDK/toolchain contract. On a
+configuration miss, it runs CMake and records the configured compiler and
+linker invocations, including the SDK's target properties and transitive
+libraries. A process-shared lock protects preparation and the ready record
+is published only after both commands are available. Subsequent batches
+bind their source and output paths to those rules and invoke Ninja directly.
+Compiler launchers and affinity come from the active build process. Kernel
+artifacts are linked to temporary files and renamed after successful links.
+`compile()` delegates to a one-task batch. Executable artifact lookup belongs
+to the runtime provider.
+
+For generated DSL adapters, Clang precompiles the shared SDK header prefix
+inside the toolchain cache. The prefix and effective compiler options
+identify each PCH entry. The preparation lock covers dependency checks and
+atomic publication, and Ninja tracks transitive headers. Specialization
+declarations and generated kernel bodies are compiled for each adapter.
 
 `compile_kernel(kernel_file, definition, call)` is the source-kernel adapter:
 
@@ -80,6 +92,36 @@ atomic publication allow independent leaves to compile concurrently. The
 launcher still produces each project's compiler depfile. It runs under an
 existing compiler launcher, preserving the JIT CPU budget and placement.
 Debug builds and unsupported command formats pass through to the compiler.
+DSL floating-point contraction flags apply to kernel translation units.
+They stay in the artifact identity and are applied after project flags,
+so source kernels and DSL kernels can share a configured CMake project.
+DSL source bundles can be recovered with the original built-in pass registry
+and the default pipeline. The persisted key records normalized `loop_fusion`
+and `max_fused_reductions` values. Explicit defaults share the default
+bundle. Custom pass registries, other options and debug configurations lower
+in the calling process and cannot be recovered using cache-only mode.
+Explicit DSL fused multiply-add is a typed operation in the lowering cache.
+FP32 and FP64 scalar expressions use `std::fma`. Vector lowering selects the
+matching Vec operation with hardware FMA and evaluates active lanes with
+`std::fma` on other targets. Source kernels can use the existing C++ Vec
+arithmetic contract and its target-specific fallbacks.
+
+DSL floating-point facts and operation options are typed lowering inputs.
+`T.exp_options` resolves lexical defaults before optimization and stores
+the effective subnormal choice with each supported exponential. An explicit
+option wins over the enclosing default. Ordinary division retains its own
+operation identity and is kept distinct from an approximate reciprocal.
+Reduction `keepdim` adds singleton shape axes around the original reduction
+result. It preserves its reduction order and gives broadcasting an explicit
+axis mapping.
+
+An explicit `T.as_value` of a view creates a read at its lexical position.
+`T.pack_into` contributes a write to named backing storage. Packing first
+checks capacity and density, then chooses a direct path using alias proofs
+or stages the producer values to preserve the read version. Attention block
+packs are local to a kernel invocation and carry the original K/V views,
+block size and storage format. The frontend checks the parallel owner of
+lazy state, and panel span uses the same format resolution as packed extents.
 
 ## Kernel source contract
 
@@ -100,6 +142,14 @@ preparation and the graph's metadata-only kernel-plan ABI. The kernel requests
 the same sites from a bound context. Replayed requests cannot spill to a
 different provider. Grid and Team share the captured budget and the context's
 borrowed executor. Each worker indexes its own planned replica.
+Scratch capacity uses the lexical iteration bounds for the allocation site.
+Directional integer proofs retain the relationship between a clipped slice and
+its origin. Capacity can use both the requested span and the backing extent,
+including when the logical length is rounded up for packing. Cache-driven tile
+bounds use the immutable cache geometry of the loaded native image. A tighter
+lexical projection that requires checked arithmetic is evaluated under its
+own validity guard when the descriptor has a total structural fallback.
+Runtime checks still apply at the allocation's original execution point.
 Pair it with `KernelDef.runtime_parallelism=true` for a runtime grid scheduler;
 otherwise execution parallelism retains legacy compile-time specialization.
 
@@ -114,6 +164,18 @@ and accessors between the vector loop and its consumers.
 CPU pipelining means prefetch, explicit double-buffer storage and opt-in
 two-bank scheduling under an invariant-extent/no-alias proof, not arbitrary
 alias-dependent code motion or an asynchronous event model.
+
+Lexical range queries share results within a scope until its facts change.
+Within a fixed-point cleanup group, simplification and private dead-store
+elimination reuse unchanged blocks after checking nested blocks and their
+analysis assumptions. Analyses that depend on cross-block uses retain their
+whole-kernel view.
+
+Matrix recipe expansion shares frozen helper source and dependencies for the
+life of the pass. It still binds each call with fresh lexical names and its
+own operands, epilogue and IR. For recipes with proven static dimensions
+that already specialize against a guarded streaming vector length, the
+frontend can use that length while selecting compile-time branches.
 
 Logical iteration contracts are shared by explicit local loops, folds, axis
 folds, grids and backend ScheduleLoops. Contracts retain domain, carried state,
@@ -194,11 +256,20 @@ messages. `ToolchainSpec::observer` receives `BuildEvent` phase/state/log-path,
 duration and exit status; Python exposes these via `Compiler.build_events` and
 kernel `get_build_report()`.
 
-Native kernel tasks share a CMake configure/build within each compatible
-toolchain group. Torch registrations share one on-demand C++ adapter per
-compatible environment. Its compile, link, load and registration timings
-appear in the build session report. The adapter has its own content identity
-and does not participate in the native kernel CMake build.
+The CMake configuration and reusable actions are stored under
+`kernel-toolchains-v1` in the VecOps cache. `Compiler::prepare()` and the
+Python `prepare_torch_runtime(cmake=True)` entry can populate the cache
+before any specialization is known. Incompatible target options, SDK and
+toolchain identities use separate configurations. Torch registrations and
+graph replay share `libvecops_torch_rt.so` per compatible environment. Its
+compile, link, load and registration timings appear in the build session
+report.
+
+The configured rules and their child processes use the same `PATH`, with
+exact duplicates removed and search order preserved. Keep the installation
+and launch environments aligned. A different search order, compiler, sysroot,
+or include and library flags can select different build inputs and needs a
+separate configuration.
 
 Python source recipes attest source/header inventories, implementation and
 toolchain contents, plus compile/link policy. Before and after a cold build,
@@ -442,7 +513,9 @@ rejected; extraction never follows a link to write runtime contents.
 
 Source this shell before importing NumPy, Torch or vecops: it preloads both
 durable runtimes for future Python processes and selects the same explicit
-Clang drivers for CMake and the Torch bridge. The C++ driver invocation keeps
+Clang drivers for CMake and the Torch bridge. On-demand Torch runtime builds
+use the selected interpreter's Python development headers and record their
+content and SOABI in the cache identity. The C++ driver invocation keeps
 its `clang++` spelling even if it is a symlink to `clang-19`; resolved binary
 contents are attested separately. A successful probe alone does not establish
 JIT correctness, numerical accuracy, performance or editable installation.
@@ -512,6 +585,17 @@ to kernel compilation.
 
 ## Recordable C++ source kernels
 
+A source-parsed DSL template can declare one audited tensor pair through
+`T.template(kernel, inplace=(("source", "destination"),))`. The source is
+read-only, the destination is write-only and both are required tensor
+arguments with the same dtype, shape and strides. Shared dynamic symbols
+may describe their geometry. The implementation must read each former
+element before its first overwrite, including across concurrent grid tiles.
+The generated source artifact carries the call argument indices. Native plan
+preparation verifies their bound geometry and exports its existing inplace
+ABI contract. The graph separately verifies storage ownership and the last
+read of every alias before binding the result to the source allocation.
+
 Define `VECOPS_RECORDABLE_KERNEL` and accept `execution::KernelBuilder&` as
 the leading `__kernel__` parameter. Tensor arguments are symbolic typed
 `TensorArgument`s; runtime scalar arguments are `ScalarArgument`s. The DSL
@@ -519,6 +603,13 @@ the leading `__kernel__` parameter. Tensor arguments are symbolic typed
 `__kernel__` executes only while building a plan. It may inspect metadata and
 declare grids, buffers and prepared operations; data work must be registered
 with `grid`, `worker_grid` or `single`.
+
+A one-lane source plan whose body uses its own thread team can call
+`require_synchronous_replay()` on the builder. The same prepared plan binds
+current inputs and declared scratch, but only exposes synchronous replay to
+the embedding. A graph ends the active VecOps team before this call so the
+external executor can use the caller's granted CPUs. A plan with any
+multilane stage rejects that declaration.
 
 ```cpp
 #define VECOPS_RECORDABLE_KERNEL 1
@@ -584,9 +675,9 @@ The budget is independent of execution threads. Outside a session the default
 uses `VECOPS_BUILD_CPU_LIST` before the calling thread's affinity; close-pinned
 OpenMP workers must not reduce the compiler to one job. Explicit compiler job
 counts may be smaller than the session budget, but cannot exceed it. On Linux,
-ready kernel and Torch adapter work may overlap. The CMake launcher, direct
-Torch adapter build and graph executor share an interprocess compiler and linker
-slot pool. This bounds concurrent tool invocations across build frontiers.
+ready kernel and Torch runtime work may overlap. The CMake launcher and the
+Torch runtime build share an interprocess compiler and linker slot pool. This
+bounds concurrent tool invocations across build frontiers.
 The executor can be submitted while the model trace is collected. Real capture,
 initialization and binding retain their dependencies. `concurrent=False` selects
 serial frontiers. At most one independent session is active per process; worker
@@ -595,6 +686,27 @@ Cached compiler objects use a durable per-process launcher route so they can be
 reused across sessions and outside sessions. The launcher queues commands only;
 it does not participate in artifact identity or alter compiler flags.
 
+`BuildSession.current()` exposes the active preparation owner. Applications
+can submit its graph executor, record timing, and obtain a runtime fingerprint
+with the selected installation generation or attested build dependencies.
+`BuildSession.application_fingerprint()` records source inventories and current
+bytes within that preparation snapshot. JIT bindings owned by a session are
+released on exit. Executable handles already returned to callers retain their
+own specialization and lifetime.
+
+The factory binding observes Python code, defaults, closures, reachable
+function bindings and named globals. Warm calls check the saved references
+without traversing the source dependency graph again. The optional Torch
+tensor specialization path keeps one recent metadata match per binding table
+and checks the same compilation policy and SVE/SME lengths before reuse.
+
+Installation preparation writes every output into a new generation directory.
+The receipt covers the native libraries, source and toolchain artifacts, worker
+coverage, and configured Torch runtime. A validated generation is selected by
+atomically replacing its publication pointer. Readers inside the same session
+continue to use their selected directory during a later publication. A new
+reader checks the receipt and content before choosing an installed artifact.
+
 On Linux, an active session with `VECOPS_BUILD_CPU_LIST` explicitly set binds
 each compiler/linker child to one CPU from that list: CPUs are sorted and slot
 `s` selects `cpus[s % len(cpus)]`. The list accepts comma-separated CPU numbers
@@ -602,8 +714,10 @@ and inclusive ranges. Every listed CPU must already belong to the launcher's
 current OS affinity grant; invalid, empty or ungranted lists fail before the
 compiler starts. The launcher never expands that grant. Without an explicit
 list, or outside an active session, the child retains the inherited mask.
-`VECOPS_PRECOMPILE_CPU_LIST` is forwarded as the explicit build list by the
-session's compiler environment.
+The lowering subprocess pool shares the same slots and verifies its inherited
+affinity before binding. Each process has a private random route directory
+and each session owns a fresh slot directory. Reports collect launch records
+before the session removes the slot directory.
 
 Domain-isolated CPUs may be excluded from scheduler load balancing. A wide
 `taskset` mask alone then permits CPUs without distributing forked compilers
@@ -623,10 +737,12 @@ whether that observation matches; a child which already exited can leave it
 unknown. This is a launch-time observation, not a guarantee that a custom
 compiler wrapper will never change its own affinity.
 
-Request ordering uses cached per-source historical costs (`build-costs-v1.json`),
-falling back to source size. An explicit `VECOPS_BUILD_COST_PROFILE` selects a
-read-only history instead, to start expensive sources first. Costs are scheduling
-hints, never validity evidence. Session reports retain observed source costs,
+Workers claim ready work in their shared artifact filesystem. Ready native
+requests are ordered before claims using per-source Ninja compile timings
+(`build-costs-v1.json`), with source and local include size as the fallback.
+An explicit `VECOPS_BUILD_COST_PROFILE` selects a read-only history. The
+batch publication check re-reads its source and compiler dependency leaves.
+The final session seal still validates the complete input inventory. Session reports retain observed source costs,
 per-command queue/start/end timestamps, per-leaf validation times and graph
 capture versus lowering/binding stages. `VECOPS_PREPARE_PROFILE=<directory>`
 additionally records cProfile data for metadata discovery and lowering/binding,
@@ -638,6 +754,14 @@ The `scalable-sink` toolchain event reports the compiler version subprocess,
 wrapper and installed-driver content identities, opening the lock file,
 waiting in `flock`, reading the policy record, probe compiler subprocesses,
 and publishing a new record as separate elapsed times.
+
+Native CMake targets and Python compilation use the same installed
+`VecopsScalableSinkProbe` source and runner. An ARM target requiring scalable
+SVE first compiles the ordinary probe. The runner applies the sinking option
+only when the compiler emits the matching diagnostic and the retry succeeds.
+An unrelated failure stops configuration. The shared probe files enter the
+toolchain identity, and a cache-only Python process consumes the previously
+verified decision without launching the compiler or CMake.
 
 The session reuses content identities and include-closure structure while
 planning. Include search candidates and resolved paths are checkpoint leaves:
@@ -666,12 +790,18 @@ installations and cache-only kernel providers retain their existing behavior.
 
 ### Shared compilation work and graph preparation diagnostics
 
-Graph discovery records DSL declarations and native requests. Request exchange
-assigns owners using the canonical template, target and ABI identities.
-Preparation first checks the generated-source receipts, then uses a persistent
-subprocess pool within the build session for independent built-in DSL
-lowerings. Generated source files and their hashes are published before the
-native batch planner groups compatible source recipes for CMake/Ninja.
+Graph discovery records DSL declarations and native requests. Missing work can
+be shared by ranks with matching template, target and ABI identities, verified
+visibility of the relevant cache and independent CPU grants. Each participant
+publishes a random witness, tests exclusion and verifies mutual visibility.
+Aliases of the same directory can cooperate across machines. Source claims
+live under the source root and native claims under the artifact root. A
+session token and exclusive file creation separate concurrent jobs and claims.
+These ranks claim work as capacity becomes available. The lowering queue uses
+the build session's subprocess pool. The native queue consumes published source
+receipts as they become ready and groups compatible requests for Ninja.
+Durable source and native provider locks guard concurrent jobs using the same
+cache. Each rank verifies its required artifacts after the build exchange.
 Multiple translation units from one DSL lowering share the kernel's
 specialization. Process-local compiler callbacks use the same lowering
 interface in the parent process.
@@ -707,7 +837,7 @@ separate `graph-capture` and `graph-lower-bind`; captures are not C++ rebuilds.
 during the existing FakeTensor request trace. Discovery and real replay share
 `_pointwise_plan.select_kernel`, including dtype/layout/broadcast guards and
 short reductions. The requests enter the same collector as model native
-kernels, so compatible kernels share one CMake/Ninja batch. Successful bulk
+kernels, so compatible kernels share one Ninja batch. Successful bulk
 preparation marks only artifact readiness; real capture still creates fresh
 buffers, ownership proofs, initializer cache bindings and steady programs.
 AF3 names the complete Evoformer and denoiser boundaries and predeclares the

@@ -17,7 +17,7 @@ struct Queue {
   std::deque<c10::intrusive_ptr<Pending>> works;
   std::shared_ptr<vc::Communicator> communicator;
   const VecopsThreadPoolV1* executor=nullptr;
-  std::string payload_pool;
+  std::vector<std::string> workspace_pools;
   size_t payload_page=0;
   std::atomic<size_t> pending{0};
   const uint64_t capacity_provider_id=next_capacity_provider.fetch_add(1);

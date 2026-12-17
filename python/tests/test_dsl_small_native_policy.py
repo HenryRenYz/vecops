@@ -100,8 +100,8 @@ def test_small_packed_selection_requires_current_physical_capture(fresh):
              C: T.Tensor((1, 8), dtype=T.float32, access="output")):
     AP = T.alloc((1024,), dtype=T.bfloat16)
     BP = T.alloc((1024,), dtype=T.bfloat16)
-    T.pack(A, AP, side="A", format="amx")
-    T.pack(B, BP, side="B", format="amx")
+    T.pack_into(A, AP, side="A", format="amx")
+    T.pack_into(B, BP, side="B", format="amx")
     if not fresh:
       a = T.packed_view(AP, (1, 64), side="A", format="amx")
       b = T.packed_view(BP, (64, 8), side="B", format="amx")

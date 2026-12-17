@@ -65,7 +65,7 @@
 
 #include "vecops/Assertion.h"
 #include "vecops/execution/ExecutionSession.h"
-#include "vecops/execution/details/arm/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/kernel/Loop.h"
 #include "vecops/matmul/Config.h"
 #include "vecops/matmul/Packing.h"
@@ -618,15 +618,11 @@ private:
       std::same_as<Implementation, kernel::matmul_implementation::SME> &&
       BatchRowsFlattenCandidate && AutoPackA && AutoPackB;
   static constexpr bool BatchRowsPackACandidate =
-#if defined(VECOPS_DISABLE_AMX_BATCH_ROWS_PACK_A)
-      false;
-#else
       std::same_as<Implementation, kernel::matmul_implementation::AMX> &&
       AllowsOutsidePacking<::vecops::matmul::Operand::A> &&
       BatchRowsFlattenCandidate && NativeAInput &&
       (std::same_as<typename Atom::TA, bfloat16_t> ||
        std::is_integral_v<typename Atom::TA>);
-#endif
 
   template <::vecops::matmul::Operand Side, typename Spec>
   static constexpr bool StreamingCompatibleAutoPack = [] {
@@ -872,13 +868,9 @@ private:
               Implementation, kernel::matmul_implementation::AMX> &&
           Side == ::vecops::matmul::Operand::B && Rank3SharedB;
       constexpr bool SMERank3QuantizedPair =
-#if defined(VECOPS_DISABLE_SME_RANK3_QUANT_FULL_PACKING)
-          false;
-#else
           std::same_as<
               Implementation, kernel::matmul_implementation::SME> &&
           Rank3SharedB && PackElidesInputWork;
-#endif
       constexpr bool LowWorkTransformPair =
           AMXBPackElidesInputWork || SMERank3QuantizedPair;
       constexpr bool SMEF64ConversionPair =

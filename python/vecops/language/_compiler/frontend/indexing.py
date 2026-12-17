@@ -6,6 +6,7 @@ import ast
 from dataclasses import replace
 
 from .. import ir as I
+from ..analysis.view_footprints import index_in_axis
 
 
 class IndexingFrontend:
@@ -65,6 +66,7 @@ class IndexingFrontend:
       else ([], [], [], [], [])
     )
     exact_starts = list(region.exact_starts or region.starts) if region is not None else []
+    indices = list(region.indices) if region is not None else []
     axis = 0
     for item in items:
       if isinstance(item, ast.Constant) and item.value is Ellipsis:
@@ -139,6 +141,8 @@ class IndexingFrontend:
           index = I.binary("add", extent, index)
         if region is not None:
           root_axis = region.axes[axis]
+          if region_clipped[root_axis]:
+            indices.append((root_axis, index, extent))
           starts[root_axis] = I.binary("add", starts[root_axis], I.binary("mul", index, I.literal(steps[root_axis])))
           exact_starts[root_axis] = I.binary(
             "add", exact_starts[root_axis], I.binary("mul", index, I.literal(steps[root_axis]))
@@ -159,6 +163,7 @@ class IndexingFrontend:
         axes=tuple(axes),
         clipped=tuple(region_clipped),
         exact_starts=tuple(exact_starts),
+        indices=tuple(indices),
       )
     if value_source is not None:
       if not axes:
@@ -168,7 +173,7 @@ class IndexingFrontend:
         if axis not in axes:
           self.block.statements.append(
             I.Assert(
-              I.binary("and", I.binary("ge", index, I.literal(0)), I.binary("lt", index, size)),
+              index_in_axis(index, size),
               "logical tile index out of bounds",
             )
           )

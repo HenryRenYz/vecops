@@ -148,7 +148,7 @@ def vector_tile_dot(inputs, *, acc=None, acc_dtype=T.float32, unroll=2):
     left = T.expand_dims(T.cast(a[:, k], acc_dtype), 1)
     right = T.expand_dims(T.cast(b[k, :], acc_dtype), 0)
     if acc_dtype == T.float32 or acc_dtype == T.float64:
-      result = T.fma(left, right, result)
+      result = T.fmadd(left, right, result)
     elif acc_dtype == T.int32 or acc_dtype == T.int64:
       bits = T.uint64 if acc_dtype == T.int64 else T.uint32
       result = T.bitcast(T.bitcast(result, bits) + T.bitcast(left, bits) * T.bitcast(right, bits), acc_dtype)
@@ -161,7 +161,7 @@ def vector_tile_dot(inputs, *, acc=None, acc_dtype=T.float32, unroll=2):
 def _vector_row_update(value, columns, a, row, k, dtype):
   scalar = T.cast(T.element_at(a, (row, k)), dtype)
   if dtype == T.float32 or dtype == T.float64:
-    return T.fma(scalar, columns, value)
+    return T.fmadd(scalar, columns, value)
   bits = T.uint64 if dtype == T.int64 else T.uint32
   return T.bitcast(T.bitcast(value, bits) + T.bitcast(scalar, bits) * T.bitcast(columns, bits), dtype)
 
@@ -183,9 +183,8 @@ def _vector_dot_core(
 ):
   """Four-row streaming vector family in ordinary DSL, including both tails.
 
-  This experimental leaf has no cache blocking or packing. The caller picks
-  the outer-product family; K-vector GEMV and native matrix instruction
-  families remain separate algorithms. ``epilogue`` is an optional T.func
+  The outer-product plan uses this direct leaf without cache blocking or
+  packing. ``epilogue`` is an optional T.func
   taking (vector, global_row, global_column), not a host Python callable.
   Register values are independent source variables, never native arrays.
   """
@@ -348,9 +347,9 @@ def vector_short_k_into(inputs, output, *, axis, k_extent, short_extent, epilogu
       value = T.zeros((stop - start,), dtype=T.float32)
       for k in T.unroll(k_extent):
         if axis == 0:
-          value = T.fma(a[start:stop, k], T.element_at(b, (k, fixed)), value)
+          value = T.fmadd(a[start:stop, k], T.element_at(b, (k, fixed)), value)
         else:
-          value = T.fma(T.element_at(a, (fixed, k)), b[k, start:stop], value)
+          value = T.fmadd(T.element_at(a, (fixed, k)), b[k, start:stop], value)
       if axis == 0:
         destination = output[start:stop, fixed]
         row, column = start, fixed

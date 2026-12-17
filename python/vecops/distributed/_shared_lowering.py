@@ -27,13 +27,14 @@ def _json(value):
   return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
-def profile_manifest():
+def profile_manifest(path):
   """Read once at group construction, then attest the same bytes on all ranks."""
-  if not (name := os.environ.get('VECOPS_SHARED_PAGE_PROFILE')):
+  if path is None:
     return {}, None
-  data = Path(name).expanduser().read_bytes()
+  from .shared_calibration import PROFILE_SCHEMA
+  data = path.read_bytes()
   obj = json.loads(data)
-  if obj.get('schema') != 'vecops-shared-page/1' or not isinstance(obj.get('cases'), dict):
+  if obj.get('schema') != PROFILE_SCHEMA or not isinstance(obj.get('cases'), dict):
     raise ValueError('invalid shared-page calibration profile')
   return obj['cases'], hashlib.sha256(data).hexdigest()
 
@@ -84,6 +85,18 @@ class _Candidate:
   stripe_layout: tuple[int,bool,bool]
   references: tuple
   contract: dict
+
+
+def _kernel_identity(name, registration):
+  """Identify a DSL entry within its measured image, independent of installation.
+
+  A dispatcher token includes the SDK path. A single native image can also
+  contain many entries. Pair the declared name with the exact image hashes,
+  ABI arguments, workspace and placements recorded by the caller.
+  """
+  if name.startswith('vecops_language::k_'):
+    return ('vecops_language', registration.kernel_def.name)
+  return name
 
 
 def _artifact_hash(path):
@@ -303,7 +316,9 @@ def _candidate(plan, ordinal, collective, recipe, page, prepared_endpoints, work
         return ('torch.dtype',str(arg))
       raise ValueError('non-static native operand in shared-page candidate')
     try:
-      interval.append({'kernel':name,'bridge_binary':_artifact_hash(registration.adapter.artifact),
+      identity = _kernel_identity(name, registration)
+      interval.append({'kernel':identity,'bridge_binary':_artifact_hash(registration.adapter.artifact),
+                       'kernel_binary':_artifact_hash(prepared[0].artifact_path),
                        'workspace':workspace,
                        'arguments':[contract(arg,prepared[1][i] if i < len(prepared[1]) else None)
                                     for i,arg in enumerate(args)]})
@@ -316,7 +331,7 @@ def _candidate(plan, ordinal, collective, recipe, page, prepared_endpoints, work
     return reject('producer and consumers do not share one resident execution team')
   try:
     for entry,path in zip((entry for entry in interval if 'kernel' in entry),artifacts[1:],strict=True):
-      entry['kernel_binary'] = _artifact_hash(path)
+      entry['provider_binary'] = _artifact_hash(path)
   except OSError:
     return reject('native artifact could not be identified')
   copy_route = list(collective.native.route_modes)
@@ -331,16 +346,15 @@ def _candidate(plan, ordinal, collective, recipe, page, prepared_endpoints, work
 
 
 def enabled():
-  return os.environ.get('VECOPS_SHARED_PAGE_PROFILE') or os.environ.get('VECOPS_SHARED_PAGE_AUDIT')
+  from ._routing import has_shared_routes
+  return has_shared_routes()
 
 
 @dataclass(frozen=True)
 class _MixedProducerCandidate:
   submit: int
   await_: int
-  source: object
   storage: str
-  size: int
   page: int
 
 
@@ -349,7 +363,7 @@ class _MixedProducer:
   submit: int
   await_: int
   storage: str
-  pool: str
+  pools: tuple[str, ...]
   page: int
 
 
@@ -432,7 +446,7 @@ def discover_mixed_producers(plan, eligible):
               if isinstance(ref,_Ref) and execution.tensors[ref.id].storage_id==storage]
     if relevant!=[(writer.tensor_id,2)]:
       return None
-    return _MixedProducerCandidate(submit,await_,source,storage,size,page)
+    return _MixedProducerCandidate(submit,await_,storage,page)
 
   selected = []
   for submit,await_,native,source,storage,size,page in candidates:
@@ -442,33 +456,32 @@ def discover_mixed_producers(plan, eligible):
   return tuple(selected)
 
 
-def prepare_mixed_producers(plan, placement, eligible):
+def prepare_mixed_producers(plan, eligible, candidates):
   selected, used = [], set()
   for site in plan.mixed_producer_candidates:
-    endpoint = placement(site.source) if site.storage in eligible-used else None
-    pool = (next(iter(endpoint)) if endpoint and len(endpoint)==1
-            and sum(endpoint.values())==site.size else None)
     native=plan.prepared_cache[site.submit][0].native
-    if native.accepts_producer_pool(pool or ''):
-      selected.append(_MixedProducer(site.submit,site.await_,site.storage,pool,site.page))
+    allowed = tuple(native.producer_pools(candidates if site.storage in eligible-used else ()))
+    if allowed:
+      selected.append(_MixedProducer(site.submit,site.await_,site.storage,allowed,site.page))
       used.add(site.storage)
   return tuple(selected)
 
 
 def bind_mixed_producers(plan, program, bindings):
   import torch
+  from ._workspace import export_range
 
   for site in plan.mixed_producers:
     native=plan.prepared_cache[site.submit][0].native
     key=bindings.get(site.storage,site.storage)
     try:
-      backing,offset=program.export_shared_range(key)
+      backing=export_range(program, key)
       address=program.tensor(key,(1,),torch.uint8).data_ptr()
     except (RuntimeError,ValueError,KeyError):
       # Join native setup even on local failure, so no peer waits for an
       # export which this rank cannot provide.
-      backing,offset,address=None,0,0
-    native.bind_producer(backing,offset,address)
+      backing,address=(),0
+    native.bind_producer(backing,address)
 
 
 @dataclass(frozen=True)
@@ -658,6 +671,7 @@ def _record(row, rank):
 def bind(plan, program, bindings):
   """Import graph-planned backing and bind private logical tensors to its views."""
   from . import PageExchange
+  from ._workspace import export_range
   import torch
 
   aliases, regions = {}, []
@@ -665,7 +679,7 @@ def bind(plan, program, bindings):
     candidate = site.candidate
     dtype = getattr(torch,candidate.dtype.removeprefix('torch.'))
     operation = 'all_gather' if candidate.operation == 'borrowed_all_gather' else candidate.operation
-    backing = program.export_shared_range(bindings.get(site.owner,site.owner))
+    backing = export_range(program, bindings.get(site.owner,site.owner))
     region = PageExchange((candidate.block_bytes//torch.empty((),dtype=dtype).element_size(),),
         dtype,group=site.group,operation=operation,placement=site.route,
         _stripe_layout=candidate.stripe_layout,_backing=backing)

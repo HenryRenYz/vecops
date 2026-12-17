@@ -22,9 +22,9 @@ def template(family, historical=False, tiled=False, shape=None):
              AP: T.Tensor((ca,), dtype=T.bfloat16, access="inout"),
              BP: T.Tensor((cb,), dtype=T.bfloat16, access="inout"),
              C: T.Tensor((m, n), dtype=T.float32, access="output")):
-    T.pack(A, AP, side="A", format=family)
-    T.pack(B, BP, side="B", format=family)
-    a = T.packed_view(AP, (m, k), side="A", format=family)
+    T.pack_into(A, AP, side="A", format=family)
+    T.pack_into(B, BP, side="B", format=family)
+    a = T.packed_view(AP, (m, k), side="A", format=family, streaming_bytes=None)
     b = T.load(B) if historical else T.packed_view(BP, (k, n), side="B", format=family)
     if historical:
       T.store(B, T.zeros(B.shape, dtype=B.dtype))

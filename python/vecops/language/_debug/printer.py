@@ -59,7 +59,12 @@ def format_ir(value, *, max_nodes=20000):
     if isinstance(v, DType):
       return repr(v.name)
     if is_dataclass(v):
-      hidden = {"origins", "manager", "environment", "materializations", "plans", "pass_trace", "vector_regions"}
+      # The witness stores process-local identities to validate reuse. Its
+      # resulting proofs are already visible on the prepared backend IR.
+      hidden = {
+        "origins", "manager", "environment", "materializations", "plans",
+        "pass_trace", "vector_regions", "memory_proof_witness",
+      }
       parts = [f"{f.name}={render(getattr(v, f.name), depth + 1)}" for f in fields(v) if f.name not in hidden]
       return f"{type(v).__name__}(" + ", ".join(parts) + ")"
     if isinstance(v, (str, int, float, bool, type(None))):

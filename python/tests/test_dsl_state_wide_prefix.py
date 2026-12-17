@@ -6,78 +6,15 @@ import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import matrix_test_target
-from dsl_state_consumer_utils import assert_closed_store_consumers, state_consumers
-from dsl_test_utils import cpp_compile_command, make_compiler, x86_target_available_for_test
+from dsl_state_consumer_utils import ProjectionEmitter, assert_closed_store_consumers, state_consumers
+from dsl_test_utils import cpp_compile_command, make_compiler, matrix_test_target, x86_target_available_for_test
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cost import resolve_target
-from vecops.language._compiler.backends.cpu.cpp.state import StateEmitter
-from vecops.language._compiler.backends.cpu.state import StatePiece, StatePlan, state_view
-
-
-class ProjectionEmitter(StateEmitter):
-  """Supply printing primitives while exercising the real state emitter."""
-
-  def __init__(self, bits=512):
-    self.environment = SimpleNamespace(codegen_target=SimpleNamespace(architecture="x86", vector_bits=bits))
-    self.hardware_scope = None
-    shape = (I.Expr(I.ScalarType(T.int64), "raw", data="extent"),)
-    self.state = I.TileState("saved", I.TileType(T.uint8, shape))
-    self.value = I.Expr(self.state.type, "state_ref", data=self.state)
-    self.plan = StatePlan(self.state, state_view(self.state), (StatePiece((0,), 0, scalable=True, power=0),))
-    self.prepared = SimpleNamespace(states={"saved": self.plan})
-    self.tag = "vecops::vec::ScalableTag<std::uint8_t, 1>"
-    self.tag_dtypes = {self.tag: "uint8"}
-    self.tag_geometry = {self.tag: (True, 1)}
-    self.fixed_tag_lanes = {}
-    self.chunk_cache = {"outside": object()}
-    self.lines = []
-    self.counter = 0
-
-  def line(self, text):
-    self.lines.append(text)
-
-  def opening(self, text):
-    self.line(text + " {")
-
-  def close(self):
-    self.line("}")
-
-  def unique(self, prefix):
-    self.counter += 1
-    return f"{prefix}_{self.counter}"
-
-  def coordinates(self, shape, root_shape, coords):
-    return (f"((extent) == 1 ? 0 : ({coords[0]}))",)
-
-  def scalar(self, value):
-    return str(I.constant(value)) if I.constant(value) is not None else value.data
-
-  def vector_size(self, tag):
-    return str((self.environment.codegen_target.vector_bits // 8) << self.tag_geometry[tag][1])
-
-  def same_geometry(self, first, second):
-    return I.same_extent(first, second)
-
-  def arguments(self):
-    root = (I.literal(128),)
-    return (
-      self.plan,
-      self.value,
-      self.tag,
-      root,
-      ("origin",),
-      ("own_origin",),
-      self.state_tags(self.plan, "uint8"),
-      "active",
-      0,
-    )
 
 
 @pytest.mark.parametrize(
@@ -184,7 +121,7 @@ def packing_template():
   ):
     assert D.shape[0] == A.shape[1]
     native = T.cast(T.load(A), T.int8)
-    T.pack(native, O, side="B", format="amx", dtype=T.int8)
+    T.pack_into(native, O, side="B", format="amx", dtype=T.int8)
     sums = T.reduce_add(T.bitcast(T.cast(native, T.int32), T.uint32), axis=0)
     T.store(D, T.bitcast(T.cast(0, T.uint32) - sums * T.cast(3, T.uint32), T.int32))
 

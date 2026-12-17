@@ -247,7 +247,7 @@ def source_templates(scenario, *, blocks=(None, None, None)):
   @T.func
   def packing(A, B, RQ, Z, AP, BP, D):
     if pa:
-      T.pack(input_a(A, RQ, Z), AP, side="A", format=format_, dtype=na)
+      T.pack_into(input_a(A, RQ, Z), AP, side="A", format=format_, dtype=na)
     if pb:
       matrix_b = B[0] if batched else B
       if compensated_pack:
@@ -257,7 +257,7 @@ def source_templates(scenario, *, blocks=(None, None, None)):
         T.library.pack_b_compensated(input_b(matrix_b), BP, sidecar, zero_point=zero_point, format=format_)
         T.store(destination, T.broadcast_to(T.load(sidecar), destination.shape))
       else:
-        T.pack(input_b(matrix_b), BP, side="B", format=format_, dtype=nb)
+        T.pack_into(input_b(matrix_b), BP, side="B", format=format_, dtype=nb)
 
   @T.func
   def compute(A, B, C, D, S, SC, SQ, RQ, RD, W, Z, AP, BP):

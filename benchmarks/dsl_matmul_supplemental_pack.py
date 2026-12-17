@@ -44,7 +44,7 @@ def templates(row):
         value=value*4
       elif pipeline=='add1':
         value=value+T.cast(1,native)
-      T.pack(value,O,side=side,format=format_,dtype=native)
+      T.pack_into(value,O,side=side,format=format_,dtype=native)
       T.compiler_fence()
 
   Native=T.DType(getattr(vecops,native))
@@ -85,7 +85,7 @@ def compensated_templates(row):
       if CompensationMode == 2:
         T.library.pack_b_compensated(native,O,D,zero_point=3,format=format_)
       else:
-        T.pack(native,O,side='B',format=format_,dtype=T.int8)
+        T.pack_into(native,O,side='B',format=format_,dtype=T.int8)
         sums=T.reduce_add(T.bitcast(T.cast(native,T.int32),T.uint32),axis=0)
         correction=T.bitcast(T.cast(0,T.uint32)-sums*T.cast(3,T.uint32),T.int32)
         T.store(D,correction)

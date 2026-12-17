@@ -2,33 +2,26 @@
 # SPDX-License-Identifier: MIT
 """Normalization benchmark metadata and accuracy propagation contracts."""
 
-import importlib.util
 import sys
 from collections import Counter
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import load_benchmark, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.environment import freeze
 from vecops.language._compiler.ir.traversal import nodes
+from vecops.language._compiler.operations.pointwise import PointwiseOptions
 from vecops.language._compiler.passes.kernel.reuse import plan_computation_reuse
 
 
 @pytest.fixture(scope="module")
 def catalog_module():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_norm_catalog.py"
-  spec = importlib.util.spec_from_file_location("vecops_test_norm_catalog", path)
-  module = importlib.util.module_from_spec(spec)
-  # Dataclass postponed annotations resolve through the defining module.
-  sys.modules[spec.name] = module
-  spec.loader.exec_module(module)
-  return module
+  return load_benchmark("dsl_norm_catalog")
 
 
 def test_complete_normalization_benchmark_metadata(catalog_module):
@@ -142,10 +135,7 @@ def test_catalog_collects_representative_schema_and_shares_cpp_variance(catalog_
 
 
 def test_assembly_loop_parser_keeps_function_addresses_separate():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_norm_inspect.py"
-  spec = importlib.util.spec_from_file_location("vecops_test_norm_inspect", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
+  module = load_benchmark("dsl_norm_inspect")
   assembly = """
 0000000000000000 <sve_row>:
   0: ld1w { z0.s }, p0/z, [x0]
@@ -168,7 +158,7 @@ def test_softmax_accuracy_propagates_to_exp_and_reciprocal(rank, accuracy, unrol
 
   @T.template
   def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
-    T.store(C, T.softmax(T.load(A), accuracy=accuracy, unroll=unroll))
+    T.store(C, T.library.softmax(T.load(A), accuracy=accuracy, unroll=unroll))
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SVE")
   source = artifact.source
@@ -181,7 +171,7 @@ def test_softmax_accuracy_propagates_to_exp_and_reciprocal(rank, accuracy, unrol
   assert f"vecops::vec::opt::math::{accuracy}" in source
   assert "vecops::vec::exp" in source
   assert "vecops::vec::opt::assume(vecops::vec::fp::nonpositive_or_nan)" in source
-  assert not any(node.op == "fma" for node in expressions)
+  assert not any(node.op == "fmadd" for node in expressions)
   if accuracy == "strict":
     divisions = [
       node
@@ -206,7 +196,7 @@ def test_reuse_distinguishes_vector_select_from_scalar_control(control):
   """A vector select is pure; a scalar branch may skip its reduction."""
   view = I.View("A", T.float32, (I.literal(137),), (I.literal(1),), I.literal(0))
   x = I.Expr(I.TileType(T.float32, view.shape), "load", data=view)
-  exponential = I.Expr(x.type, "exp_neg", (x,), "estimate")
+  exponential = I.Expr(x.type, "exp", (x,), PointwiseOptions("estimate", (T.fp.nonpositive_or_nan,)))
   # This pure vector select must not disable reuse of the reduction input.
   source = I.Expr(x.type, "where", (I.binary("gt", x, I.literal(-80)), exponential, I.literal(0, T.float32)))
   reduction = I.Expr(I.ScalarType(T.float32), "reduce_add", (source,), 2)
@@ -234,7 +224,7 @@ def test_float64_estimate_softmax_retains_native_exp(rank):
 
   @T.template
   def kernel(A: T.Tensor(shape, dtype=T.float64), C: T.Tensor(shape, dtype=T.float64, access="output")):
-    T.store(C, T.softmax(T.load(A), accuracy="estimate"))
+    T.store(C, T.library.softmax(T.load(A), accuracy="estimate"))
 
   source = CPUBackend().lower(kernel.ir, (), target="SVE").source
   assert "vecops::vec::exp" in source
@@ -245,11 +235,11 @@ def test_float64_estimate_softmax_retains_native_exp(rank):
 def test_estimate_exponential_native_special_values(tmp_path, base):
   """Native Estimate retains NaNs and the vec output-flush contract."""
   shape = (137,)
-  operation = getattr(T, f"{base}_neg")
+  operation = getattr(T, base)
 
   @T.template
   def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
-    T.store(C, operation(T.load(A), accuracy="estimate"))
+    T.store(C, operation(T.load(A), accuracy="estimate", assume=T.fp.nonpositive_or_nan))
 
   compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -278,7 +268,7 @@ def test_nonpositive_exponential_checks_only_logical_tail_lanes(tmp_path, wordwi
 
   @T.template
   def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
-    T.store(C, T.exp_neg(T.load(A) + 1))
+    T.store(C, T.exp(T.assume(T.load(A) + 1, T.fp.nonpositive_or_nan)))
 
   compiler = make_compiler(jobs=2, cflags=("-UNDEBUG",), cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler, pass_options={"cpu_wordwise_math": wordwise})
@@ -290,21 +280,27 @@ def test_nonpositive_exponential_checks_only_logical_tail_lanes(tmp_path, wordwi
   assert "vecops::vec::fp::nonpositive_or_nan" in compiled.generated_source
 
 
-@pytest.mark.parametrize("operation", ["rsqrt", "rcp", "exp", "exp_neg", "exp2", "exp2_neg", "log", "log2"])
+@pytest.mark.parametrize("operation, nonpositive", [
+  ("rsqrt", False), ("rcp", False), ("exp", False), ("exp", True), ("exp2", False), ("exp2", True),
+  ("log", False), ("log2", False),
+])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("accuracy", ["strict", "fast", "estimate"])
-def test_scalar_math_uses_native_math_tier(operation, dtype, accuracy):
+def test_scalar_math_uses_native_math_tier(operation, nonpositive, dtype, accuracy):
   operation_fn = getattr(T, operation)
 
   @T.template
   def kernel(A: T.Tensor((37,), dtype=dtype), C: T.Tensor((), dtype=dtype, access="output")):
     total = T.reduce_add(T.load(A))
-    inverse = operation_fn(total, accuracy=accuracy)
-    T.store(C, inverse)
+    if nonpositive:
+      total = operation_fn(T.assume(total, T.fp.nonpositive_or_nan), accuracy=accuracy)
+    else:
+      total = operation_fn(total, accuracy=accuracy)
+    T.store(C, total)
 
   source = CPUBackend().lower(kernel.ir, (), target="SVE").source
-  assert f"vecops::vec::{operation.removesuffix('_neg')}" in source
-  assert ("vecops::vec::fp::nonpositive_or_nan" in source) == operation.endswith("_neg")
+  assert f"vecops::vec::{operation}" in source
+  assert ("vecops::vec::fp::nonpositive_or_nan" in source) == nonpositive
   assert f"vecops::vec::opt::math::{accuracy}" in source
   assert "std::sqrt" not in source
 
@@ -353,3 +349,19 @@ def test_catalog_dynamic_shapes_and_captures(catalog_module, tmp_path, rank):
   assert captures["Accuracy"] == 0
   assert captures["HasGamma"] == 1
   assert captures["HasBeta"] == 1
+
+
+@pytest.mark.parametrize("arguments,diagnostic", [
+  (["--rows", "0"], "rows and widths must be positive"),
+  (["--widths", "128", "-1"], "rows and widths must be positive"),
+  (["--iterations", "0"], "iteration and unroll counts must be positive"),
+  (["--reduction-unroll", "0"], "iteration and unroll counts must be positive"),
+  (["--math-chunk-pow", "3"], "invalid choice"),
+])
+def test_norm_benchmark_rejects_invalid_schedules_before_building(monkeypatch, capsys, arguments, diagnostic):
+  runner = load_benchmark("dsl_norm")
+  monkeypatch.setattr(runner.vecops, "Compiler", lambda **_: pytest.fail("invalid benchmark must not compile"))
+  with pytest.raises(SystemExit) as error:
+    runner.main(arguments)
+  assert error.value.code == 2
+  assert diagnostic in capsys.readouterr().err

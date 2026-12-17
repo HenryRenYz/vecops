@@ -434,6 +434,32 @@ TEST(LinuxRuntime, SharedAuthorityRejectsStalePlanAndAccountsGlobalPendingAndOve
   auto next = take(second.runtime->allocate(second.view, second.request("free-now", "a", 3)));
   EXPECT_EQ(second.committed(), 4*q);
 }
+TEST(LinuxRuntime, PendingArenaBudgetPinsCacheAndSharesOnlyItsFreshDemand) {
+  Directory d;
+  const U q = static_cast<U>(::sysconf(_SC_PAGESIZE));
+  Fixture first(8, d.path.string(), 4*q), second(8, d.path.string(), 4*q, "peer");
+  auto arena = first.arena(2);
+  const std::vector<std::string> pools{"a", "b"};
+  auto reserve = [&](U pages) {
+    return first.runtime->reserve_arena_budget(first.view, *arena, pages*q, pools);
+  };
+  {
+    auto peer = take(second.runtime->allocate(second.view, second.request("peer", "b", 1)));
+    EXPECT_FALSE(reserve(4));
+    auto [lease, recipe] = take(reserve(3));
+    EXPECT_EQ(take(arena->trim(0)), 0u);
+    EXPECT_FALSE(second.runtime->allocate(second.view, second.request("overflow", "b", 1)));
+  }
+  auto [lease, recipe] = take(reserve(4));
+  ASSERT_TRUE(first.runtime->activate_arena_budget(*arena, recipe, *lease));
+  {
+    auto block = take(arena->allocate({4*q, "a", true, true}));
+    EXPECT_EQ(take(arena->finish_budget()), 2*q);
+    EXPECT_EQ(first.committed(), 4*q);
+  }
+  EXPECT_EQ(take(arena->trim(0)), 4*q);
+  EXPECT_TRUE(second.runtime->allocate(second.view, second.request("refunded", "b", 4)));
+}
 TEST(LinuxRuntime, SharedAuthorityChargesArenaRootOnceAcrossCachedPlanAndExportedAliases) {
   Directory d;
   Fixture first(4, d.path.string()), second(4, d.path.string());
@@ -461,6 +487,27 @@ TEST(LinuxRuntime, ArenaCacheHotPathDoesNotTouchSharedAuthorityMetadata) {
     std::memset(take(a.data()), 19, f.q);
   }
   EXPECT_EQ(take(arena->trim(0)),4*f.q);
+}
+
+TEST(LinuxRuntime, ShareableDirectAllocationReusesOrdinaryArenaPages) {
+  Directory d;
+  Fixture f(4, d.path.string());
+  auto arena = f.arena(4,4);
+  auto ordinary = take(arena->allocate({f.q,"a",false}));
+  auto owner = take(ordinary.export_backing());
+  {
+    InvalidCapacityMetadata invalid(d);
+    auto scratch = take(f.runtime->allocate(f.view, f.request("shared-scratch", "a", 2), 2*f.q));
+    auto shared = take(scratch.export_backing());
+    EXPECT_EQ(take(owner->physical_location()).identity,
+              take(shared->physical_location()).identity);
+    EXPECT_NE(take(owner->physical_location()).offset_bytes,
+              take(shared->physical_location()).offset_bytes);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(take(scratch.data())) % (2*f.q), 0u);
+    std::memset(take(scratch.data()), 41, 2*f.q);
+  }
+  EXPECT_EQ(f.committed(), 4*f.q);
+  EXPECT_EQ(take(arena->trim(0)), 3*f.q);
 }
 
 TEST(LinuxRuntime, BudgetQueriesKeepAutomaticCreditAndWorkspaceDoesNotConsultAuthority) {
@@ -775,8 +822,8 @@ TEST(LinuxRuntime, ArenaSuballocationsRetainOffsetsExportsAndTrim) {
   auto a = take(arena->allocate({f.q, {}, true}));
   auto b = take(arena->allocate({f.q, {}, true}));
   auto ba = take(a.export_backing()), bb = take(b.export_backing());
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*ba)), take(LinuxPageStore::physical_identity(*bb)));
-  EXPECT_NE(take(LinuxPageStore::physical_offset(*ba)), take(LinuxPageStore::physical_offset(*bb)));
+  EXPECT_EQ(take(ba->physical_location()).identity, take(bb->physical_location()).identity);
+  EXPECT_NE(take(ba->physical_location()).offset_bytes, take(bb->physical_location()).offset_bytes);
   std::memset(take(b.data()), 29, f.q);
   auto va = take(f.runtime->reserve_address("host", f.q, f.q));
   auto mapped = take(f.runtime->map(*va, bb, {0, 0, f.q}));
@@ -1210,8 +1257,8 @@ TEST(LinuxRuntime, MappingImportPinsGenerationAndRetainsActualBacking) {
   EXPECT_FALSE(view.read_only);
   EXPECT_EQ(take(imported->endpoint()).segments.front().pool, "a");
   const auto span = take(imported->describe("alias")).spans.front();
-  EXPECT_EQ(span.physical_identity, take(LinuxPageStore::physical_identity(*backing)));
-  EXPECT_EQ(span.physical_offset_bytes, take(LinuxPageStore::physical_offset(*backing)) + f.q);
+  EXPECT_EQ(span.physical_identity, take(backing->physical_location()).identity);
+  EXPECT_EQ(span.physical_offset_bytes, take(backing->physical_location()).offset_bytes + f.q);
 
   auto owner = view.owner;
   imported.reset();
@@ -1224,7 +1271,7 @@ TEST(LinuxRuntime, MappingImportPinsGenerationAndRetainsActualBacking) {
   mapping.reset();
   va.reset();
   EXPECT_EQ(take(held->describe("new-generation")).spans.front().physical_offset_bytes,
-            take(LinuxPageStore::physical_offset(*backing)));
+            take(backing->physical_location()).offset_bytes);
 
   LinuxPageStore pages;
   auto read_va = take(pages.reserve(f.q, f.q));

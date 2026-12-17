@@ -1,10 +1,66 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Author-audited C++ alias contracts plus independent graph donation proof."""
+"""Author-audited alias contracts plus independent graph donation proof."""
 import pytest
 import torch
 import vecops.language as T
 from vecops.graph import GraphCapture
+
+
+@pytest.mark.parametrize(('input_spec', 'output_spec', 'message'), [
+    (T.Tensor((4,), (1,), T.float32, access='inout'), T.Tensor((4,), (1,), T.float32, access='output'),
+     'read-only tensor and a write-only'),
+    (T.Tensor((4,), (1,), T.float32), T.Tensor((4,), (1,), T.float32, access='inout'),
+     'read-only tensor and a write-only'),
+    (T.Tensor((4,), (1,), T.float32) | None, T.Tensor((4,), (1,), T.float32, access='output'),
+     'read-only tensor and a write-only'),
+    (T.Tensor((4,), (1,), T.float32), T.Tensor((4,), (1,), T.int32, access='output'),
+     'identical dtype, shape and strides'),
+    (T.Tensor((4,), (1,), T.float32), T.Tensor((3,), (1,), T.float32, access='output'),
+     'identical dtype, shape and strides'),
+    (T.Tensor((4,), (1,), T.float32), T.Tensor((4,), (2,), T.float32, access='output'),
+     'identical dtype, shape and strides'),
+])
+def test_dsl_inplace_declaration_rejects_access_and_geometry_mismatch(input_spec, output_spec, message):
+  def body(x: input_spec, y: output_spec):
+    T.store(y, 0)
+
+  with pytest.raises(ValueError, match=message):
+    T.template(body, inplace=(('x', 'y'),)).lower()
+  with pytest.raises(ValueError, match='one inplace tensor argument pair'):
+    T.template(body, inplace=(('x', 'y'), ('x', 'y')))
+
+
+@pytest.mark.parametrize('keep_old', [False, True])
+def test_dynamic_dsl_inplace_contract_and_last_read(compiler, keep_old):
+  @T.jit(out_idx=[1], compiler=compiler)
+  def factory():
+    N = T.dynamic(lower=1)
+    def double(x: T.Tensor((N,), (1,), T.float32), y: T.Tensor((N,), (1,), T.float32)):
+      for i in T.grid(x.shape[0]):
+        T.store(y[i], 2 * T.load(x[i]))
+    declared = T.template(double, inplace=(('x', 'y'),))
+    assert declared.ir.canonical() != T.template(double).ir.canonical()
+    return declared
+
+  operation = factory().explicit_torch_function()
+  def body(value):
+    internal = value + 1
+    output = torch.empty_like(internal)
+    operation(internal, output)
+    return output + internal if keep_old else output
+
+  with torch.inference_mode():
+    for size in (17, 41):
+      value = torch.arange(size, dtype=torch.float32)
+      capture = GraphCapture('dynamic-dsl-inplace')
+      capture.capture_torch(body, value)
+      program = capture.compile_torch(native_pointwise=True, native_donation=True, borrow_outputs=True)
+      try:
+        assert program.allocator_policy['native_kernel_donations'] == (0 if keep_old else 1)
+        torch.testing.assert_close(program(value), body(value), rtol=0, atol=0)
+      finally:
+        program.close()
 
 
 @pytest.fixture(scope='module')
@@ -32,14 +88,14 @@ void __kernel__(execution::KernelBuilder& b, auto x, auto y) {
     def kernel(x: T.Tensor((N,), (1,), T.float32), y: T.Tensor((N,), (1,), T.float32)):
       Factor
     return kernel
-  torch.set_num_threads(4)
   return factory().explicit_torch_function()
 
 
 @pytest.mark.parametrize('metadata_op', ['reshape_as','view_as','expand_as'])
 @pytest.mark.parametrize('view_input', [False, True])
 @pytest.mark.parametrize('keep_old', [False, True])
-def test_cpp_inplace_permission_requires_dead_internal_input(native_call, monkeypatch, keep_old, view_input, metadata_op):
+def test_cpp_inplace_permission_requires_dead_internal_input(native_call, monkeypatch, keep_old, view_input, metadata_op, torch_threads):
+  torch_threads(4)
   monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
   def function(x):
     a = x + 1
@@ -65,7 +121,8 @@ def test_cpp_inplace_permission_requires_dead_internal_input(native_call, monkey
 
 
 @pytest.mark.parametrize('view_input', [False, True])
-def test_external_input_is_not_donated(native_call, monkeypatch, view_input):
+def test_external_input_is_not_donated(native_call, monkeypatch, view_input, torch_threads):
+  torch_threads(4)
   monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
   def function(x):
     if view_input:
@@ -117,7 +174,8 @@ def test_opaque_or_peer_provider_uses_prevent_donation(opaque_call, monkeypatch)
     torch.testing.assert_close(program(x), function(x), rtol=0, atol=0)
 
 
-def test_native_donation_resolves_an_unhoisted_view_at_its_use(native_call, monkeypatch):
+def test_native_donation_resolves_an_unhoisted_view_at_its_use(native_call, monkeypatch, torch_threads):
+  torch_threads(4)
   monkeypatch.setenv('VECOPS_THREAD_POOL','native')
   def function(x):
     internal = x + 1
@@ -137,7 +195,8 @@ def test_native_donation_resolves_an_unhoisted_view_at_its_use(native_call, monk
       torch.testing.assert_close(program(value),function(value),rtol=0,atol=0)
 
 
-def test_predefinition_output_template_stays_conservative(native_call, monkeypatch):
+def test_predefinition_output_template_stays_conservative(native_call, monkeypatch, torch_threads):
+  torch_threads(4)
   monkeypatch.setenv('VECOPS_THREAD_POOL','native')
   def function(x):
     output = torch.empty_like(x)
@@ -183,13 +242,13 @@ void __kernel__(execution::KernelBuilder& b, auto x, auto other, auto y) {
                y: T.Tensor((N,), (1,), T.float32)):
       pass
     return kernel
-  torch.set_num_threads(4)
   return factory().explicit_torch_function()
 
 
 @pytest.mark.parametrize('other_alias', ['identical', 'view', 'separate'])
 @pytest.mark.parametrize('packed', [False, True])
-def test_native_donation_excludes_every_other_argument_alias(native_two_input_call, monkeypatch, other_alias, packed):
+def test_native_donation_excludes_every_other_argument_alias(native_two_input_call, monkeypatch, other_alias, packed, torch_threads):
+  torch_threads(4)
   monkeypatch.setenv('VECOPS_THREAD_POOL','native')
   def function(x):
     internal = x + 1

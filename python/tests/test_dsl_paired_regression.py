@@ -4,13 +4,16 @@
 
 import hashlib
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
-import dsl_matmul_paired_regression as paired
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_paired_regression as paired
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def fixture(tmp_path):

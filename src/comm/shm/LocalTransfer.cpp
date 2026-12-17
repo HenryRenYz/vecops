@@ -56,9 +56,9 @@ size_t rounded(size_t bytes,size_t stride) {
 
 struct LocalTransferSchedule::ProducerBindings::State {
   const LocalTransferSchedule* schedule;
-  std::shared_ptr<mm::SharedBacking> owner;
+  Root owner;
   std::vector<std::unique_ptr<PayloadWindow>> readers;
-  struct Place { char* address=nullptr; std::string pool; };
+  struct Place { char* address=nullptr; std::string pool; bool split=false; };
   std::vector<Place> sources;
   std::vector<bool> direct;
 };
@@ -72,6 +72,7 @@ struct LocalTransferSchedule::State {
   Root root;
   std::vector<std::unique_ptr<PayloadWindow>> imports;
   std::vector<std::string> backing_pools;
+  std::vector<bool> split_payloads;
   std::vector<WireEdge> edges;
   struct PublicationSlot {
     int writer, backing_owner;
@@ -104,17 +105,17 @@ struct LocalTransferSchedule::State {
 
   State(std::shared_ptr<Communicator> group, int rank,int size)
       : group(std::move(group)), imports(static_cast<size_t>(size)),
-        backing_pools(static_cast<size_t>(size)),rank(rank) {}
+        backing_pools(static_cast<size_t>(size)),split_payloads(static_cast<size_t>(size)),rank(rank) {}
 
   ~State() {
     // Reuse and release require proof that every registered reader has
     // retired. Unknown readers keep the allocation charged.
     if (active.empty()) return;
     std::vector<Root> roots;
-    if (root.backing) roots.push_back(std::move(root));
+    if (!root.backing.empty()) roots.push_back(std::move(root));
     for (const auto& generation:active)
       if (generation.producers)
-        roots.push_back({{},generation.producers->state_->owner});
+        roots.push_back(generation.producers->state_->owner);
     if (!roots.empty()) shm::retain_unproven(std::move(roots),group->state_->payload->runtime);
   }
 
@@ -325,10 +326,8 @@ std::shared_ptr<LocalTransferSchedule> Communicator::prepare_local_transfers_loc
   try {
     const auto& layout=roots[c.rank];
     if (layout.total) {
-      if (!layout.pool.empty() && layout.pool!=c.payload->pool)
-        throw std::invalid_argument("host-local publication does not match its backing owner's pool");
-      plan->root=layout.pool.empty() ? c.payload->allocate(layout.total,wire) :
-                                      c.payload->allocate_bound(layout.total,wire,layout.pool);
+      const auto preferred=layout.pool.empty() ? std::nullopt : std::optional{layout.pool};
+      plan->root=c.payload->allocate(layout.total,wire,0,preferred,preferred.has_value());
       auto* base=static_cast<char*>(shm::take(plan->root.allocation->data()));
       for (const auto& [writer,region]:layout.by_writer) {
         if (writer==c.rank) continue;
@@ -338,6 +337,7 @@ std::shared_ptr<LocalTransferSchedule> Communicator::prepare_local_transfers_loc
       }
       bases[c.rank]=base;
       plan->backing_pools[c.rank]=shm::wire_text(wire.pool,sizeof(wire.pool));
+      plan->split_payloads[c.rank]=wire.parts!=0;
     }
     own.assign(reinterpret_cast<const char*>(&wire),sizeof(wire));
   } catch (const std::exception& error) {own=error.what();}
@@ -374,6 +374,7 @@ std::shared_ptr<LocalTransferSchedule> Communicator::prepare_local_transfers_loc
         window->map(*c.payload,region.offset,region.bytes,backing,region.offset,region.write);
       bases[peer]=window->address;
       plan->backing_pools[peer]=shm::wire_text(source.pool,sizeof(source.pool));
+      plan->split_payloads[peer]=source.parts!=0;
       plan->imports[peer]=std::move(window);
     }
     for (auto& edge:plan->edges) {
@@ -399,77 +400,89 @@ std::shared_ptr<LocalTransferSchedule> Communicator::prepare_local_transfers_loc
     if (!result.empty()) throw std::runtime_error("host-local transfer setup failed: "+result);
   // Every incoming edge is mapped before the receipt above. A static schedule
   // only reuses these mappings, so its root needs no name during generations.
-  if (plan->root.backing) {
-    const auto withdrawn=plan->root.backing->withdraw_export();
-    if (!withdrawn)
-      std::fprintf(stderr,"vecops could not withdraw host-local transfer backing export: %s\n",
-                   withdrawn.error->message.c_str());
-  }
+  plan->root.withdraw_export();
   auto ready=std::shared_ptr<LocalTransferSchedule>(new LocalTransferSchedule(std::move(plan)));
   c.local_transfers.push_back(ready);
   return ready;
 }
 
-bool LocalTransferSchedule::accepts_producer_pool(
-    const std::vector<size_t>& slots,const std::string& pool) const {
+std::vector<std::string> LocalTransferSchedule::producer_pools(
+    const std::vector<size_t>& slots,std::span<const std::string> candidates) const {
   const auto& s=*state_;
   auto& c=*s.group->state_;
   std::lock_guard lock(c.mutex);
-  const auto pools=c.exchange(pool);
-  const auto contains=[](const auto& choices,const auto& item) {
-    return std::find(choices.begin(),choices.end(),item)!=choices.end();
-  };
-  if (!contains(c.payload->view.allocatable_pools,pool)) return false;
+  const auto& view=c.payload->view;
+  std::ostringstream encoded;
+  for (const auto& pool:view.accessible_pools)
+    encoded << std::quoted(pool) << ' ';
+  const auto peers=c.exchange(encoded.str());
+  std::bitset<shm::max_ranks> readers;
   for (const auto index:slots) {
-    const auto& edge=s.edges[index];
-    if (s.publications[edge.publication].backing_owner!=edge.source) return false;
-    if (edge.destination==s.rank && !contains(c.payload->view.accessible_pools,pools[edge.source]))
-      return false;
+    const auto& edge=s.edges.at(index);
+    if (s.publications[edge.publication].backing_owner!=edge.source) return {};
+    if (edge.source==s.rank) readers.set(edge.destination);
   }
-  auto capabilities=c.payload->runtime->mapping_capabilities(c.payload->view,std::vector<std::string>{pool});
-  if (!capabilities) return false;
-  const auto& capability=capabilities.value();
-  return capability.shareable && capability.remappable && capability.partial_backing_map &&
-      capability.page_bytes==c.payload->page;
+  std::set<std::string> permitted(view.allocatable_pools.begin(),view.allocatable_pools.end());
+  for (size_t rank=0;rank<peers.size();++rank) {
+    if (!readers.test(rank)) continue;
+    std::istringstream decoded(peers[rank]);
+    std::set<std::string> accessible;
+    for (std::string pool; decoded >> std::quoted(pool);) accessible.insert(std::move(pool));
+    std::erase_if(permitted,[&](const auto& pool){return !accessible.contains(pool);});
+  }
+  std::vector<std::string> out;
+  for (const auto& pool:candidates) {
+    if (!permitted.contains(pool)) continue;
+    auto mapping=c.payload->runtime->mapping_capabilities(view,std::vector<std::string>{pool});
+    if (mapping && mapping.value().shareable && mapping.value().remappable &&
+        mapping.value().partial_backing_map && mapping.value().page_bytes==c.payload->page)
+      out.push_back(pool);
+  }
+  return out;
 }
 
 std::shared_ptr<const LocalTransferSchedule::ProducerBindings> LocalTransferSchedule::bind_producers(
-    const std::vector<size_t>& slots,const SharedWorkspaceRange& local,void* address,size_t bytes) {
+    const std::vector<size_t>& slots,const memory::model::BackingRange& local,void* address,size_t bytes) {
   auto& s=*state_;
   auto& c=*s.group->state_;
   std::lock_guard lock(c.mutex);
   auto bound=std::make_unique<ProducerBindings::State>();
   bound->schedule=this;
-  bound->owner=local.backing;
   bound->readers.resize(c.size);
   bound->sources.resize(c.size);
   bound->direct.resize(s.edges.size());
   PayloadWire wire{};
   std::string own;
   try {
-    if (!local.backing || !address ||
+    if (local.empty() || !address ||
         reinterpret_cast<uintptr_t>(address)%c.payload->page)
       throw std::invalid_argument("graph producer must have a page-aligned owned source");
-    wire=c.payload->describe(*local.backing,local.offset,bytes);
-    const auto pool=shm::wire_text(wire.pool,sizeof(wire.pool));
-    const auto identity=shm::wire_text(wire.identity,sizeof(wire.identity));
-    const auto space=shm::wire_text(wire.address_space,sizeof(wire.address_space));
-    if (std::find(c.payload->view.allocatable_pools.begin(),c.payload->view.allocatable_pools.end(),pool)
-          ==c.payload->view.allocatable_pools.end())
-      throw std::invalid_argument("graph producer pool is outside its allocation grant");
-    const mm::ExternalMemoryView external{"graph-publication-source",
-        {space,reinterpret_cast<uintptr_t>(address)},bytes,pool,local.backing,false,{}};
-    const auto binding=shm::take(mm::LinuxPageStore::describe_external(external,"graph-publication-source",0));
-    uint64_t checked=0;
-    for (const auto& span:binding.spans) {
-      if (span.physical_identity!=identity || span.offset_bytes!=checked ||
-          span.physical_offset_bytes!=shm::add(wire.offset,checked) ||
-          std::find(span.access.begin(),span.access.end(),mm::AccessMode::write)==span.access.end())
-        throw std::invalid_argument("graph producer address does not name its writable shared backing");
-      checked=shm::add(checked,span.size_bytes);
+    bound->owner=c.payload->publish(local,bytes,wire);
+    size_t logical_offset=0;
+    for (const auto& slice : local) {
+      const auto& info=slice.backing->info();
+      const auto& pool=info.segments.front().pool;
+      if (std::find(c.payload->view.allocatable_pools.begin(),c.payload->view.allocatable_pools.end(),pool)
+            ==c.payload->view.allocatable_pools.end())
+        throw std::invalid_argument("graph producer pool is outside its allocation grant");
+      const auto location=shm::take(slice.backing->physical_location());
+      const auto physical=shm::add(location.offset_bytes,slice.offset_bytes);
+      const mm::ExternalMemoryView external{"graph-publication-source",
+          {info.address_space,shm::add(reinterpret_cast<uintptr_t>(address),logical_offset)},
+          slice.size_bytes,pool,slice.backing,false,{}};
+      const auto binding=shm::take(mm::LinuxPageStore::describe_external(external,"graph-publication-source",0));
+      uint64_t checked=0;
+      for (const auto& span:binding.spans) {
+        if (span.physical_identity!=location.identity || span.offset_bytes!=checked ||
+            span.physical_offset_bytes!=shm::add(physical,checked) ||
+            std::find(span.access.begin(),span.access.end(),mm::AccessMode::write)==span.access.end())
+          throw std::invalid_argument("graph producer address does not name its writable shared backing");
+        checked=shm::add(checked,span.size_bytes);
+      }
+      if (checked!=slice.size_bytes) throw std::invalid_argument("incomplete graph producer shared backing proof");
+      logical_offset=shm::add(logical_offset,slice.size_bytes);
     }
-    if (checked!=bytes) throw std::invalid_argument("incomplete graph producer shared backing proof");
-    bound->sources[c.rank]={static_cast<char*>(address),pool};
+    bound->sources[c.rank]={static_cast<char*>(address),shm::wire_text(wire.pool,sizeof(wire.pool)),wire.parts!=0};
     own.assign(reinterpret_cast<const char*>(&wire),sizeof(wire));
   } catch (const std::exception& error) {own=error.what();}
   const auto descriptors=c.exchange(own);
@@ -504,13 +517,17 @@ std::shared_ptr<const LocalTransferSchedule::ProducerBindings> LocalTransferSche
     // One writer range per publication, irrespective of how many peers read
     // it. Every participant checks the same backing offsets before importing.
     std::vector<mm::ResolvedMemorySpan> writers;
-    writers.reserve(wires.size());
+    std::vector<mm::BackingRange> backing_ranges(wires.size());
     for (size_t source=0;source<wires.size();++source) if (publications[source]) {
-      const auto& offer=wires[source];
-      auto identity=shm::wire_text(offer.identity,sizeof(offer.identity));
-      if (identity.empty()) throw std::invalid_argument("graph producer lacks a physical backing identity");
-      shm::add(offer.offset,offer.bytes);
-      writers.push_back({0,offer.bytes,std::move(identity),offer.offset,{mm::AccessMode::write},{}});
+      auto& range=backing_ranges[source];
+      range=c.payload->import(wires[source]);
+      for (const auto& slice : range) {
+        auto location=shm::take(slice.backing->physical_location());
+        if (location.identity.empty()) throw std::invalid_argument("graph producer lacks a physical backing identity");
+        const auto offset=shm::add(location.offset_bytes,slice.offset_bytes);
+        shm::add(offset,slice.size_bytes);
+        writers.push_back({0,slice.size_bytes,std::move(location.identity),offset,{mm::AccessMode::write},{}});
+      }
     }
     std::sort(writers.begin(),writers.end(),[](const auto& a,const auto& b) {
       return std::tie(a.physical_identity,a.physical_offset_bytes)<
@@ -531,8 +548,8 @@ std::shared_ptr<const LocalTransferSchedule::ProducerBindings> LocalTransferSche
       const auto& source=wires[edge.source];
       auto window=std::make_unique<PayloadWindow>();
       window->reserve(*c.payload,source.bytes);
-      window->map(*c.payload,0,source.bytes,c.payload->import(source),0,false);
-      bound->sources[edge.source]={window->address,shm::wire_text(source.pool,sizeof(source.pool))};
+      window->map(*c.payload,0,source.bytes,backing_ranges[edge.source],0,false);
+      bound->sources[edge.source]={window->address,shm::wire_text(source.pool,sizeof(source.pool)),source.parts!=0};
       bound->readers[edge.source]=std::move(window);
     }
   } catch (const std::exception& error) {failure=error.what();}
@@ -661,7 +678,9 @@ LocalTransferSchedule::Step LocalTransferSchedule::receive(size_t index,uint64_t
       c.stats.*field+=amount;
     };
     const auto admit_dma=[&]() -> uint64_t Statistics::* {
-      if (method==LocalTransferMethod::cpu_copy) return &Statistics::profile_sdma_cpu_choice;
+      if (method==LocalTransferMethod::cpu_copy ||
+          (bound ? bound->split : s.split_payloads[slot.backing_owner]))
+        return &Statistics::profile_sdma_cpu_choice;
       if (!dma.batch || !c.transfers.dma) return &Statistics::profile_sdma_no_channel;
       if (edge.bytes<c.transfers.sdma_min_bytes || edge.bytes>UINT32_MAX)
         return &Statistics::profile_sdma_size;

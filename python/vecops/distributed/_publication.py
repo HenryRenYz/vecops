@@ -85,12 +85,20 @@ def _cohorts(graph, rows, src, across_domains):
         pool = row['pool']
         domain = () if across_domains else next((members for members in domains if pool in members), (pool,))
         groups.setdefault(domain, []).append(rank)
+    spaces = {pool.id: pool.address_space for pool in graph.pools}
     result = []
-    for members in groups.values():
+    for domain, members in groups.items():
         leader = src if src in members else members[0]
         common = set.intersection(*(set(rows[rank]['access']) for rank in members))
-        allowed = common.intersection(rows[leader]['alloc'])
-        pools = tuple(sorted({rows[rank]['pool'] for rank in members}.intersection(allowed)))
+        address_space = spaces[rows[leader]['pool']]
+        allowed = {pool for pool in common.intersection(rows[leader]['alloc'])
+                   if spaces[pool] == address_space}
+        ordinary = allowed.difference(rows[leader]['borrow_pools'])
+        ranks = {rows[rank]['pool'] for rank in members}.intersection(ordinary)
+        # Preserve the original local choices before widening within the
+        # leader's actual allocation grant. Imported access never grants writes.
+        choices = (ranks, ordinary.intersection(domain), ordinary, allowed)
+        pools = tuple(dict.fromkeys(tuple(sorted(choices)) for choices in choices if choices))
         if not pools:
             raise ValueError(f'no common allocatable publication pool for ranks {members}')
         result.append((leader, members, pools))
@@ -144,7 +152,7 @@ def _new_replica(runtime, pools, page, stripe, size, copy, *, readers=(), access
         allowed_pools=pools, placement=placement, read_bytes=rounded, read_only=True,
         sharing_contract=contract, export_to=exports, shared_stripe_bytes=stripe if optimize else None,
         boundary='external', external_role='output',
-        backing=native.BackingMode.shareable_remappable)
+        independent_mapping=True, backing=native.BackingMode.shareable_remappable)
     compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
         shared_read_cost=access_cost if optimize_placement else None)
     try:
@@ -160,18 +168,20 @@ def _new_replica(runtime, pools, page, stripe, size, copy, *, readers=(), access
     try:
         prepared.materialize()
         copy(prepared.tensor(requirement.id, (size,), torch.uint8), 0, size)
-        roots, recipe = prepared.backings, prepared.recipe
+        ranges = prepared.export_backing_range(requirement.id)
+        region, = prepared.recipe.addresses.regions
+        receipt = _range_receipt(ranges, rounded, region.page_bytes)
     finally:
         prepared.close()
+    return [ranges], receipt
 
-    requests = recipe.backings
-    descriptors = [native._describe_shared_backing(roots.owned_backing(request.id)) for request in requests]
-    root_indexes = {request.id: index for index, request in enumerate(requests)}
-    mappings = sorted(recipe.mappings, key=lambda mapping: mapping.virtual_offset_bytes)
-    spans = [(root_indexes[mapping.backing], mapping.backing_offset_bytes, mapping.size_bytes)
-             for mapping in mappings]
-    region, = recipe.addresses.regions
-    return [roots], {'handles': descriptors, 'spans': spans, 'bytes': region.bytes, 'page': region.page_bytes}
+
+def _range_receipt(ranges, size, page):
+    from vecops.memory import native
+
+    return {'handles': [native._describe_shared_backing(backing) for backing, _, _ in ranges],
+            'spans': [(index, offset, count) for index, (_, offset, count) in enumerate(ranges)],
+            'bytes': size, 'page': page}
 
 
 def _map(runtime, receipt):
@@ -221,23 +231,15 @@ def _packed_payloads(sources, ends, target, first, end):
 
 
 def _source_alloc(runtime, allocation):
-    from vecops.memory import native
-
     info = allocation.info
-    ranges = allocation.export_backings()
+    ranges = allocation.export_range()
     charged = {record.identity for record in runtime.observe(runtime.view()).allocations
                if record.charged_to_this_runtime and record.owner == runtime.participant}
-    if any(backing.physical_identity not in charged for backing in ranges):
+    if any(backing.physical_identity not in charged for backing, _, _ in ranges):
         raise ValueError('source backing is outside the publication runtime charge')
-    descriptors = [native._describe_shared_backing(backing) for backing in ranges]
-    if len(ranges) != len(info.segments) or any(
-        segment.size_bytes != descriptor[5] or segment.pool != descriptor[2]
-        for segment, descriptor in zip(info.segments, descriptors)
-    ):
+    if sum(count for _, _, count in ranges) != info.mapped_bytes:
         raise ValueError('exported backing geometry disagrees with allocation')
-    return [allocation], {'handles': descriptors, 'spans': [
-        (i, 0, segment.size_bytes) for i, segment in enumerate(info.segments)],
-        'bytes': info.mapped_bytes, 'page': info.page_bytes}
+    return [allocation], _range_receipt(ranges, info.mapped_bytes, info.page_bytes)
 
 
 def _map_and_retain(runtime, planner, prefix, receipt, metadata, roots, readers, *, private_copy=False):
@@ -351,7 +353,7 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
                 if rank == src and (allocation is None or size != allocation.info.requested_bytes):
                     raise ValueError('publication shape/dtype does not cover source allocation')
             return {'kind': 'broadcast', 'src': src, 'pool': pool, 'alloc': view.allocatable_pools,
-                    'access': view.accessible_pools, 'page': planner.page,
+                    'access': view.accessible_pools, 'borrow_pools': view.borrow_pools, 'page': planner.page,
                     'participant': runtime.participant,
                     'size': size, 'metadata': metadata, 'stripe': stripe_bytes,
                     'borrow': layout is not None, 'optimize_placement': optimize_placement,
@@ -385,11 +387,18 @@ def _publish(tensors, *, src, group, preferred_pool, stripe_bytes, allocation=No
         roots = []
 
         def replica_for(cohort, copy):
-            _, members, pools = cohort
+            from vecops.planner.compiler import _PlanningCapacityError
+
+            _, members, candidates = cohort
             readers = tuple(rows[reader]['participant'] for reader in members)
-            cost = shared_read_cost(planner.compiler, members) if optimize_placement or len(pools) > 1 else None
-            return _new_replica(runtime, pools, page, stripe, size, copy, readers=readers,
-                                access_cost=cost, optimize_placement=optimize_placement)
+            for index, pools in enumerate(candidates):
+                cost = shared_read_cost(planner.compiler, members) if optimize_placement or len(pools) > 1 else None
+                try:
+                    return _new_replica(runtime, pools, page, stripe, size, copy, readers=readers,
+                                        access_cost=cost, optimize_placement=optimize_placement)
+                except _PlanningCapacityError:
+                    if index == len(candidates) - 1:
+                        raise
 
         def make_source():
             nonlocal roots

@@ -3,22 +3,17 @@
 """Complete transpose metadata, equivalent-schema reuse, and safe resuming."""
 
 import csv
-import importlib.util
 import sys
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
 import vecops
 from dsl_test_utils import make_compiler
 
 
 @pytest.fixture(scope="module")
 def catalog_module():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_transpose.py"
-  spec = importlib.util.spec_from_file_location("vecops_test_transpose_catalog", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  return module
+  return load_benchmark("dsl_transpose")
 
 
 def test_complete_catalog_preserves_every_metadata_row(catalog_module):

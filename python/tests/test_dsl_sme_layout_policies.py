@@ -9,6 +9,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
+from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import children
@@ -26,7 +27,7 @@ def static_template(
   dtype, a_natural=False, b_natural=False, *, pack=True, k=65, paired=False
 ):
   m, n = 64, 48
-  acc_dtype = "float32" if dtype == "bfloat16" else dtype
+  acc_dtype = T.float32 if dtype == "bfloat16" else T.DType(dtype)
 
   @T.template
   def kernel(
@@ -76,7 +77,7 @@ def test_column_output_uses_vertical_za_stores_without_full_result_buffer():
 
 def dynamic_template(dtype, *, paired=False):
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
-  acc_dtype = "float32" if dtype == "bfloat16" else dtype
+  acc_dtype = T.float32 if dtype == "bfloat16" else T.DType(dtype)
 
   @T.template
   def kernel(
@@ -206,10 +207,12 @@ def test_native_leaf_accepts_missing_raw_proofs_and_external_packed_operands(pro
 
 @pytest.mark.parametrize("m,n,k", [(0, 65, 1), (65, 0, 1), (1, 65, 1), (65, 1, 65), (65, 35, 1), (65, 35, 65)])
 def test_raw_fringe_hardware_preflight_accepts_actual_logical_bounds(m, n, k):
-  from vecops.language._compiler.backends.cpu.hardware import preflight
+  from dsl_test_utils import assert_hardware_preflight
   from vecops.language._debug.interpreter import Interpreter
 
-  artifact = CPUBackend().lower(dynamic_template("bfloat16", paired=True).ir, (), target="SME")
+  artifact = CPUBackend().lower(
+    dynamic_template("bfloat16", paired=True).ir, (), target="SME", options={"_vector_state": VectorState(64, 64)}
+  )
 
   class MetadataInterpreter(Interpreter):
     def dtype(self, name):
@@ -229,8 +232,7 @@ def test_raw_fringe_hardware_preflight_accepts_actual_logical_bounds(m, n, k):
     def block(self, block):
       for statement in block.statements:
         if isinstance(statement, I.HardwareRegion):
-          for condition, message in preflight(statement).checks:
-            assert self.value(condition), message
+          assert_hardware_preflight(self, artifact.backend_ir.hardware[id(statement)])
         elif isinstance(statement, (I.Store, I.BindTile)):
           # Data movement is irrelevant to metadata preflight. Allocation
           # and scalar/control staging still use their real implementation.

@@ -47,6 +47,50 @@ struct PreparedScale {
   }
 };
 
+TEST(KernelPlanTest, CallerReplayStaysOutsideResidentTeams) {
+  CountingPool pool;
+  int value = 0;
+  const auto layout = make_shape(meta::cint<1>);
+  KernelBuilder parallel(4);
+  auto first = parallel.input(make_tensor(&value, layout));
+  parallel.grid<4>("produce", 0, 4, 1, kernel_bind(first),
+                   [](auto, const auto& item, auto output) {
+                     if (item.begin() == 0)
+                       output(0) = 13;
+                   });
+  auto produce = std::make_shared<KernelInstance>(parallel.finish(), &pool.abi);
+  produce->set(first, &value);
+
+  KernelBuilder caller(4);
+  auto second = caller.input(make_tensor(&value, layout));
+  caller.require_synchronous_replay();
+  caller.single("consume", kernel_bind(second), [](auto output) { output(0) *= 2; });
+  auto consume = std::make_shared<KernelInstance>(caller.finish(), &pool.abi);
+  consume->set(second, &value);
+  EXPECT_THROW(consume->enter(), std::logic_error);
+  KernelSequence sequence;
+  sequence.append(produce);
+  sequence.append(consume);
+  sequence.replay();
+  EXPECT_EQ(value, 26);
+  EXPECT_NE(pool.submissions, 0);
+  const auto submissions = pool.submissions;
+  consume->replay();
+  EXPECT_EQ(value, 52);
+  EXPECT_EQ(pool.submissions, submissions);
+
+  pool.abi.in_parallel_region = [](void*) -> uint32_t { return 1; };
+  EXPECT_THROW(consume->replay(), std::logic_error);
+  EXPECT_EQ(value, 52);
+}
+
+TEST(KernelPlanTest, RejectsMultilaneCallerReplay) {
+  KernelBuilder builder(4);
+  builder.grid<4>("not caller only", 0, 4, 1, kernel_bind(), [](auto, const auto&) {});
+  builder.require_synchronous_replay();
+  EXPECT_THROW(static_cast<void>(builder.finish()), std::invalid_argument);
+}
+
 TEST(KernelPlanTest, RebindsInputsScalarsAndPreservesConstMetaWithOneSubmission) {
   CountingPool pool;
   std::array<float, 17> x{}, y{}, out{};
@@ -455,7 +499,10 @@ TEST(KernelPlanMemoryTest, ReusesConsumedInternalStorageAtExistingGridBoundaries
     });
   auto plan = builder.finish();
   EXPECT_EQ(plan.buffer_plan().allocations[0].lifetimes[0].end, 2u);
-  EXPECT_EQ(place_buffers(plan.buffer_plan()).fast_bytes, 128);
+  const auto placement = place_buffers(plan.buffer_plan());
+  ASSERT_EQ(placement.entries.size(), 2u);
+  EXPECT_EQ(placement.entries[0].offset, placement.entries[1].offset);
+  EXPECT_EQ(placement.fast_bytes, sizeof(output));
   KernelInstance instance(plan, &pool.abi);
   instance.set(out, output.data()); instance.set(address, addresses.data());
   for (int repeat = 0; repeat < 5; ++repeat) {
@@ -651,7 +698,10 @@ TEST(KernelPlanMemoryTest, OpaqueParentStatePinsTransientChildWorkspace) {
   builder.single("a",kernel_bind(a),[](auto const&){});
   builder.single("b",kernel_bind(b),[](auto const&){});
   auto plan=builder.finish();
-  EXPECT_EQ(place_buffers(plan.buffer_plan()).fast_bytes,128);
+  const auto placement = place_buffers(plan.buffer_plan());
+  ASSERT_EQ(placement.entries.size(), 2u);
+  EXPECT_NE(placement.entries[0].offset, placement.entries[1].offset);
+  EXPECT_EQ(placement.fast_bytes, 2 * sizeof(int));
 }
 
 } // namespace

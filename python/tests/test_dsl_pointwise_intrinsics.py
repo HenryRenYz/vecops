@@ -16,8 +16,8 @@ from vecops.language._compiler.operations import unregister_operation
 def test_native_paired_principal_trig_keeps_outputs_bit_exact(tmp_path, pi_scaled, dtype):
   sine, cosine = (T.sinpi, T.cospi) if pi_scaled else (T.sin, T.cos)
   width = 0.25 if pi_scaled else 0.75
-  assume = (-width, width)
-  different_assume = (-width * 0.75, width)
+  assume = T.fp.interval(-width, width)
+  different_assume = T.fp.interval(-width * 0.75, width)
 
   def template(pair):
     @T.template
@@ -95,7 +95,7 @@ def floating_kernel(A: T.Tensor((257,), dtype=T.float32), Y: T.Tensor((257,), dt
   x = T.load(A)
   good = T.isfinite(x) & ~T.signbit(x)
   domain = T.where(good, x, 0.0)
-  y = T.sin(domain, assume=("finite", (0.0, 0.5)), mask=good, other=-17.0)
+  y = T.sin(domain, assume=(T.fp.finite, T.fp.interval(0.0, 0.5)), mask=good, other=-17.0)
   T.store(Y, y + T.round_even(T.copysign(domain + 2.5, -1.0)))
 
 
@@ -104,7 +104,7 @@ def integer_kernel(A: T.Tensor((19,), dtype=T.uint8), Y: T.Tensor((19,), dtype=T
   x = T.load(A)
   rotated = T.rotl(x, shift)
   valid = x > 100
-  saturated = T.saturating_add(rotated, 100, mask=valid, other=0)
+  saturated = T.add(rotated, 100, overflow="saturate", mask=valid, zero=True)
   T.store(Y, saturated ^ T.countr_zero(x))
 
 
@@ -267,3 +267,71 @@ def test_masked_multi_result_calls_share_lane_population(tmp_path):
   np.testing.assert_array_equal(hi, np.where(logical, (wide >> 32).astype(np.uint32), 5))
   np.testing.assert_array_equal(s, np.where(x == 0.5, 1, 0))
   np.testing.assert_array_equal(c, np.where(x == 0, 1, np.where(x == 1, -1, 0)))
+
+
+def test_masked_operations_do_not_use_unmasked_algebra(tmp_path):
+  @T.template
+  def kernel(A: T.Tensor((19,), dtype=T.int8), B: T.Tensor((19,), dtype=T.int8, access="output")):
+    x = T.load(A)
+    smallest = T.min(x, x, first=15, other=11)
+    y = T.add(smallest, 100, overflow="saturate")
+    T.store(B, T.shl(y, 1, mask=T.lt(x, 0, first=17, zero=True), other=6))
+
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  x = np.arange(-18, 1, dtype=np.int8)
+  y = np.empty_like(x)
+  compiled(x, y)
+  minimum = np.where(np.arange(x.size) < 15, x, 11)
+  summed = np.clip(minimum.astype(np.int32) + 100, -128, 127)
+  expected = np.where(np.arange(x.size) < 17, (2 * summed).astype(np.int8), 6)
+  np.testing.assert_array_equal(y, expected)
+  assert "vecops::vec::opt::saturate" in compiled.generated_source
+
+
+def test_open_assumed_interval_excludes_padding(tmp_path):
+  @T.template
+  def kernel(A: T.Tensor((37,), dtype=T.float32), B: T.Tensor((37,), dtype=T.float32, access="output")):
+    domain = T.fp.or_nan(T.fp.interval(0, T.fp.dyadic(1, -1), lower_open=True))
+    x = T.assume(T.load(A), domain)
+    T.store(B, T.sin(x))
+
+  compiler = make_compiler(jobs=2, cflags=("-UNDEBUG",), cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  x = np.linspace(0.01, 0.5, 37, dtype=np.float32)
+  x[-1] = np.nan
+  actual = np.empty_like(x)
+  compiled(x, actual)
+  np.testing.assert_allclose(actual, np.sin(x), rtol=2e-7, atol=0, equal_nan=True)
+  assert "Endpoints::LeftOpen" in compiled.generated_source
+  assert "vecops::vec::fp::or_nan" in compiled.generated_source
+
+
+def test_shift_wide_runtime_count_does_not_wrap_before_native_dispatch(tmp_path):
+  @T.template
+  def kernel(A: T.Tensor((21,), dtype=T.int32), S: T.Tensor((1,), dtype=T.uint64),
+             L: T.Tensor((21,), dtype=T.int32, access="output"),
+             R: T.Tensor((21,), dtype=T.int32, access="output")):
+    x = T.load(A)
+    count = T.load(S[0])
+    T.store(L, T.shl(x, count))
+    T.store(R, T.shr(x, count, first=20, other=17))
+
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  source = np.arange(-10, 11, dtype=np.int32)
+  left, right = np.empty_like(source), np.empty_like(source)
+  count = np.array([1 << 32], dtype=np.uint64)
+  compiled(source, count, left, right)
+  np.testing.assert_array_equal(left, 0)
+  np.testing.assert_array_equal(right[:-1], np.where(source[:-1] < 0, -1, 0))
+  assert right[-1] == 17
+
+  from vecops.language._compiler.frontend.parser import lower
+  from vecops.language._debug.interpreter import Interpreter
+
+  ref_left, ref_right = np.empty_like(left), np.empty_like(right)
+  ir = lower(kernel.ir)
+  Interpreter(ir, dict(A=source, S=count, L=ref_left, R=ref_right)).block(ir.body)
+  np.testing.assert_array_equal(ref_left, left)
+  np.testing.assert_array_equal(ref_right, right)

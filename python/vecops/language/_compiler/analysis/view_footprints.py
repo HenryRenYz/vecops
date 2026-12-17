@@ -5,7 +5,32 @@
 from dataclasses import replace
 
 from .. import ir as I
-from .affine import canonical_integer, interval_endpoint
+
+
+def disjoint_by_ownership(first, second):
+  """Simultaneously live private allocations cannot overlap other roots.
+
+  Two caller-owned arguments may alias. Distinct views of one allocation
+  also require a span or partition proof, even for a private allocation.
+  """
+  return first.storage != second.storage and (first.owned or second.owned)
+
+
+def index_in_axis(index, extent):
+  """Express an active scalar index's logical view contract."""
+  return I.binary("and", I.binary("ge", index, I.literal(0)), I.binary("lt", index, extent))
+
+
+def clipped_extent_upper(view, axis):
+  """Bound the logical length of a clipped slice in its current coordinates."""
+  region = view.region
+  if region is None or not region.clipped[root_axis := region.axes[axis]]:
+    return None
+  # Clipping a half-open slice cannot add selected positions. The requested
+  # distance is in root coordinates, so divide by the cumulative root step,
+  # including when the current slice is itself a subview.
+  distance = I.binary("max", I.literal(0), region.widths[root_axis])
+  return I.binary("ceildiv", distance, I.literal(region.steps[root_axis]))
 
 
 def permute_view(view, axes):
@@ -62,8 +87,8 @@ def entry_tensor_root(parameters, view):
   """Whether a checked view is a whole, invocation-stable ABI tensor."""
   return (
     view.storage in parameters and not view.owned and I.constant(view.offset) == 0
+    and view.region is not None and view.region.abi_root
     and root_layout_matches(view, view)
-    and all(value.op in {"literal", "raw", "symbol"} for value in (*view.shape, *view.strides))
   )
 
 
@@ -109,57 +134,10 @@ def reindex_bounded_view(view, shape, strides, *, offset=None):
   """
   offset = view.offset if offset is None else offset
   origin = (I.literal(0),) * len(shape)
+  indices = () if view.region is None else tuple((None, index, extent) for _, index, extent in view.region.indices)
   region = I.ViewRegion(
     shape, strides, origin, shape, (1,) * len(shape),
     tuple(range(len(shape))), (False,) * len(shape),
-    exact_starts=origin, affine_partition=False, root_offset=offset, span_source=view,
+    exact_starts=origin, affine_partition=False, root_offset=offset, span_source=view, indices=indices,
   )
   return replace(view, shape=shape, strides=strides, offset=offset, region=region)
-
-
-def axis_footprints(view):
-  """Yield axis, lower bound, width, and whether this is a requested clip.
-
-  Requested intervals can keep their affine origin with a runtime guard
-  that validates the start for every program. For composed clips, use the
-  actual clamped coordinates and active width whenever they are known.
-  """
-  region = view.region
-  if region is None or not region.affine_partition and region.exact_starts is None:
-    return
-  starts = region.starts if region.affine_partition else region.exact_starts
-  for axis, (start, width, clipped) in enumerate(zip(starts, region.widths, region.clipped)):
-    if clipped and not region.affine_partition:
-      if axis not in region.axes or region.steps[axis] != 1:
-        continue
-      width = view.shape[region.axes.index(axis)]
-    yield axis, start, width, clipped
-
-
-def interval_within_axis(start, width, extent, bounds):
-  """Prove containment including the encoding of checked packed prefixes."""
-  if I.constant(start) == 0 and I.same_expr(width, extent):
-    return True
-  if (
-    I.constant(width) == 1 and start.op == "packing_offset" and extent.op == "packing_size"
-    and start.data[:2] == extent.data and all(I.same_expr(a, b) for a, b in zip(start.args[2:], extent.args))
-  ):
-    # In-bounds spatial and reduction coordinates map into the matching
-    # padded packing extent. The producer's checked size covers the padding.
-    return all(interval_within_axis(index, width, size, bounds) for index, size in zip(start.args, extent.args))
-  low = interval_endpoint(start, bounds, upper=False)
-  end = interval_endpoint(I.binary("sub", I.binary("add", start, width), extent), bounds, upper=True)
-  return proves_sign(low, nonnegative=True) and proves_sign(end, nonnegative=False)
-
-
-def proves_sign(value, *, nonnegative):
-  if value is None:
-    return False
-  value = canonical_integer(value)
-  literal = I.constant(value)
-  if type(literal) is int:
-    return literal >= 0 if nonnegative else literal <= 0
-  if value.op in {"min", "max"}:
-    combine = any if nonnegative == (value.op == "max") else all
-    return combine(proves_sign(arm, nonnegative=nonnegative) for arm in value.args)
-  return False

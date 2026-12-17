@@ -12,6 +12,7 @@ from torch.utils._pytree import tree_flatten, treespec_dumps, treespec_loads
 from ._replay import _check_context, _Instruction, _Ref, _Tape
 from ._template_ir import load_graph, pack_graph
 from ._torch_effects import EFFECTS_VERSION
+from .torch import tensor_binding_metadata
 
 try:
   from .._graph_template_native import materialize_instructions as _native_instruction_rows
@@ -23,12 +24,33 @@ class TemplateUnsupported(ValueError):
   """A capture cannot be relocated without guessing its dependencies."""
 
 
-def _tracked_operator(function):
-  if function._schema.name.split('::',1)[0] in {'aten','prims','alphafold3_native','vecops_language'}:
-    return True
+def _operator_identity(function, *, allow_declared=False):
+  schema = function._schema
+  if schema.name.split('::', 1)[0] in {'aten', 'prims'}:
+    return 'torch'
   from vecops import _schema_bridge
-  registration = _schema_bridge._registrations.get(tuple(function._schema.name.split('::',1)))
-  return registration is not None and registration.materialized
+  from .torch_extension import _operators as transfers
+
+  if (transfer := transfers.get(function)) is not None and transfer.binding is not None:
+    return transfer.implementation
+  key = tuple(schema.name.split('::', 1))
+  registration = _schema_bridge._registrations.get(key)
+  if registration is not None and registration.implementation is not None and not schema.overload_name:
+    if registration.materialized and registration.torch_op[0] is function:
+      return registration.implementation
+    if allow_declared and getattr(function, '_region_unresolved', False):
+      signature = _schema_bridge._torch_schema(registration.name, registration.kernel_def,
+                                                spec_order=registration.spec_order)
+      if schema == torch._C.parse_schema(f'{registration.library}::{signature}'):
+        return registration.implementation
+  raise TemplateUnsupported(f'operator implementation/owner is not tracked: {schema.name}')
+
+
+def _bind_operator(function, schema, identities):
+  if str(function._schema) != schema:
+    raise ValueError(f'template operator schema changed: {function._schema.name}')
+  if identities.get(schema) != _operator_identity(function):
+    raise ValueError(f'template operator implementation changed: {function._schema.name}')
 
 
 def encode(value):
@@ -91,33 +113,41 @@ def _operand_symbol(tag, name):
   return torch.device(name) if tag == 4 else decode({'torch':name})
 
 
-def _unpack_operand(value, resolved):
-  if isinstance(value,str):
+def _unpack_operand(value, resolved, depth=0):
+  if depth == 128:
+    raise ValueError('replay operand nesting is too deep')
+  if type(value) is str:
     ref = resolved.get(value)
     if ref is None:
       ref = resolved[value] = _Ref(value)
     return ref
-  if not isinstance(value,list):
+  if value is None or type(value) in (bool, int, float):
     return value
+  if type(value) is not list or not value or type(value[0]) is not int:
+    raise ValueError('invalid compact replay operand')
   tag = value[0]
   if tag == 1:
-    return tuple(_unpack_operand(item, resolved) for item in value[1:])
+    return tuple(_unpack_operand(item, resolved, depth+1) for item in value[1:])
   if tag == 2:
-    return [_unpack_operand(item, resolved) for item in value[1:]]
-  if tag == 3:
-    return {key:_unpack_operand(child, resolved) for key,child in value[1]}
-  if tag == 4 or tag == 5:
+    return [_unpack_operand(item, resolved, depth+1) for item in value[1:]]
+  if tag == 3 and len(value) == 2 and type(value[1]) is list:
+    result = {}
+    for row in value[1]:
+      key, child = _row(row, 2)
+      if key in result:
+        raise ValueError('duplicate replay dictionary key')
+      result[key] = _unpack_operand(child, resolved, depth+1)
+    return result
+  if tag in (4, 5) and len(value) == 2 and type(value[1]) is str:
     name = value[1]
     # Device and dtype/layout symbols are immutable and often repeat across
     # thousands of instructions. Cache them only within this instruction table.
-    if type(name) is not str:
-      return _operand_symbol(tag, name)
     key = tag, name
     result = resolved.get(key)
     if result is None:
       result = resolved[key] = _operand_symbol(tag, name)
     return result
-  if tag == 6:
+  if tag == 6 and len(value) == 2 and type(value[1]) is str:
     return value[1]
   raise ValueError(f'invalid replay operand tag: {tag}')
 
@@ -131,25 +161,23 @@ def pack_instruction_rows(instructions):
   return {'version':1,'schemas':list(schemas),'rows':rows}
 
 
+def _row(value, length=None):
+  if type(value) not in (list, tuple) or (length is not None and len(value) != length):
+    raise ValueError('invalid compact replay row')
+  return value
+
+
 def _instruction_rows(instructions):
-  if isinstance(instructions,list):
-    for event,name,overload,schema,args,result,precision in instructions:
-      yield event,name,overload,schema,decode(args),decode(result),precision
-    return
-  if instructions['version'] != 1:
+  if type(instructions) is not dict or type(instructions.get('version')) is not int or instructions['version'] != 1:
     raise ValueError('unsupported replay instruction rows')
   schemas = instructions['schemas']
   if _native_instruction_rows is not None:
-    try:
-      rows = _native_instruction_rows(instructions['rows'], schemas, _Ref, _operand_symbol)
-    except (TypeError, ValueError):
-      # The portable reader retains legacy/custom row-container semantics.
-      pass
-    else:
-      yield from rows
-      return
+    yield from _native_instruction_rows(instructions['rows'], schemas, _Ref, _operand_symbol)
+    return
+  schemas = [_row(schema, 3) for schema in _row(schemas)]
   resolved = {}
-  for operator,event,args,result,precision in instructions['rows']:
+  for row in _row(instructions['rows']):
+    operator,event,args,result,precision = _row(row, 5)
     if type(operator) is not int or not 0 <= operator < len(schemas):
       raise ValueError('invalid replay instruction schema index')
     name,overload,schema = schemas[operator]
@@ -161,26 +189,20 @@ def _input_sources(leaves):
 
 
 def _state_sources(owner, result=None):
+  from .state_contract import named_tensor_state
+
   result = {} if result is None else result
-  result.update((f'parameter:{n}', x) for n, x in owner.named_parameters(remove_duplicate=False))
-  result.update((f'buffer:{n}', x) for n, x in owner.named_buffers(remove_duplicate=False))
-  # Plain tensor attributes are also model-owned state. Invocation ValueCache
-  # contents are deliberately excluded; those must be explicit graph slots.
-  for module_name, module in owner.named_modules():
-    for name, value in vars(module).items():
-      if isinstance(value, torch.Tensor):
-        result[f'attribute:{module_name}:{name}'] = value
+  for kind, name, value in named_tensor_state(owner):
+    if kind == 'attribute':
+      owner_name, _, attribute = name.rpartition('.')
+      name = f'{owner_name}:{attribute}'
+    result[f'{kind}:{name}'] = value
   return result
 
 
 def sources(owner, args):
   leaves, _ = tree_flatten((args, {}))
   return _state_sources(owner, _input_sources(leaves))
-
-
-def metadata(x):
-  return [list(x.shape), list(x.stride()), str(x.dtype), str(x.device),
-          x.storage_offset(), x.untyped_storage().nbytes(), x.requires_grad]
 
 
 def _alias_contract(tensors):
@@ -254,10 +276,12 @@ def export_capture(capture, owner, args):
       info = graph.tensors[identity]
       raise TemplateUnsupported(f'unbound external tensor {identity} {tuple(tensor.shape)} name={info.name} kind={info.kind} uses={uses}')
     source = available[match]
-    bindings[identity] = [match, metadata(source), metadata(tensor),
+    bindings[identity] = [match, tensor_binding_metadata(source), tensor_binding_metadata(tensor),
                          tensor.untyped_storage().data_ptr()-source.untyped_storage().data_ptr(),
                          tensor.untyped_storage()._cdata == source.untyped_storage()._cdata]
-  instructions, collectives, publication_starts = [], {}, {}
+  from .torch_extension import _template_description
+
+  instructions, collectives, publication_starts, operator_identities, transport_bindings = [], {}, {}, {}, {}
   for ordinal,x in enumerate(tape.instructions):
     schema = x.function._schema
     arguments = x.arguments
@@ -276,29 +300,37 @@ def export_capture(capture, owner, args):
         recipe['publication_start']=publication_starts.pop(handle)
       collectives[str(ordinal)]=recipe
       arguments=(*arguments[:-1],None)
-    elif not _tracked_operator(x.function):
-      raise TemplateUnsupported(f'operator implementation/owner is not tracked: {schema.name}')
+    else:
+      if str(schema) not in operator_identities:
+        operator_identities[str(schema)] = _operator_identity(
+            x.function, allow_declared=getattr(tape, 'metadata_only', False))
+      arguments, descriptor = _template_description(x.function, arguments)
+      if descriptor is not None:
+        transport_bindings[str(ordinal)] = encode(descriptor)
     instructions.append([x.event_id, schema.name, schema.overload_name, str(schema),
                          encode(arguments), encode(x.result), x.matmul_precision])
   # Only lengths are needed; logical starts follow IR storage offsets. Allocator
   # address reuse between distinct temporary lifetimes is not an alias proof.
   spans = {key: end-start for key, (start, end) in tape.tensor_spans.items()}
   return {'version': EFFECTS_VERSION, 'planned_state': planned_state, 'collectives': collectives,
+              'operator_identities': operator_identities,
+              'transport_bindings': transport_bindings,
               'pointwise_recipe':getattr(capture,'_pointwise_recipe',None),
-              'graph': (pack_graph(graph) if getattr(tape,'metadata_only',False) else graph.to_dict()),
+              'graph': pack_graph(graph),
               'bindings': bindings,
               'aliases': _alias_contract(tape.tensors),
               'input_aliases': _alias_contract({k:v for k,v in available.items() if k.startswith('input:')}),
-              'instructions': (pack_instruction_rows(instructions) if getattr(tape,'metadata_only',False)
-                               else instructions),
+              'instructions': pack_instruction_rows(instructions),
               'input_refs': encode(tape.input_refs), 'input_spec': treespec_dumps(tape.input_spec),
               'output_leaves': encode(tape.output_leaves), 'output_spec': treespec_dumps(tape.output_spec),
               'spans': spans}
 
 
 def restore_capture(capture, payload, owner, args):
+  from .torch_extension import _template_rebind
+
   _check_context()
-  if payload['version'] != EFFECTS_VERSION:
+  if type(payload.get('version')) is not int or payload['version'] != EFFECTS_VERSION:
     raise ValueError('unsupported capture template version')
   session = None
   if bool(payload.get('planned_state')) != (session is not None):
@@ -311,9 +343,9 @@ def restore_capture(capture, payload, owner, args):
   storage_views = {}
   for identity, (name, source_meta, target_meta, delta, shared) in payload['bindings'].items():
     source = available[name]
-    if metadata(source) != source_meta:
+    if tensor_binding_metadata(source) != source_meta:
       raise ValueError(f'template binding metadata changed: {name}')
-    if shared and metadata(source) == target_meta:
+    if shared and tensor_binding_metadata(source) == target_meta:
       value = source
     else:
       shape, stride, dtype, device, offset, capacity, requires_grad = target_meta
@@ -336,7 +368,7 @@ def restore_capture(capture, payload, owner, args):
         storage = storage_views[storage_id]
       value = torch.empty(0, dtype=dtype, device=device, requires_grad=requires_grad)
       value.set_(storage, offset, shape, stride)
-    if metadata(value) != target_meta:
+    if tensor_binding_metadata(value) != target_meta:
       raise ValueError(f'template view metadata changed: {name}')
     tensors[identity] = value
   if _alias_contract(tensors) != payload['aliases']:
@@ -372,11 +404,15 @@ def restore_capture(capture, payload, owner, args):
     start = bases[tensor.storage_id] + tensor.metadata.storage_offset * tensor.metadata.element_size
     tape.tensor_spans[identity] = (start, start + length)
   tape.instructions = []
-  for event, name, overload, schema, arguments, result, precision in _instruction_rows(payload['instructions']):
+  for ordinal, (event, name, overload, schema, arguments, result, precision) in enumerate(
+      _instruction_rows(payload['instructions'])):
     namespace, op = name.split('::')
     function = getattr(getattr(getattr(torch.ops, namespace), op), overload or 'default')
-    if str(function._schema) != schema:
-      raise ValueError(f'template operator schema changed: {name}')
+    if str(ordinal) not in payload['collectives']:
+      _bind_operator(function, schema, payload['operator_identities'])
+    elif str(function._schema) != schema:
+      raise ValueError(f'template collective schema changed: {name}')
+    arguments = _template_rebind(function, arguments, decode(payload['transport_bindings'].get(str(ordinal))))
     tape.instructions.append(_Instruction(event, function, arguments, result, precision))
   tape.module_owner = owner
   tape.native_operators = {}
@@ -410,7 +446,7 @@ def export_output_layout(values, owner, args):
       result.append({'value':encode(value)})
       continue
     storage=value.untyped_storage()._cdata
-    result.append(dict(metadata=metadata(value),object=objects.setdefault(id(value),len(objects)),
+    result.append(dict(metadata=tensor_binding_metadata(value),object=objects.setdefault(id(value),len(objects)),
         storage=storages.setdefault(storage,len(storages)),source=storage_sources.get(storage)))
   return dict(spec=treespec_dumps(spec),leaves=result)
 
@@ -459,21 +495,27 @@ def _restore_output_layout(layout, available, mode, prototype_storage=None):
   return tree_unflatten(result, treespec_loads(layout['spec']))
 
 
-def _metadata_restorer(owner):
+def _metadata_restorer(owner, *, inventory=None):
   """Restore related tapes against one model-state inventory.
 
   The caller keeps the model's attribute and registration bindings fixed
   during the batch. Each tape still checks its live tensor geometry, alias
   relationships and argument tree.
   """
-  inventory = None
+  sources = None
 
   def restore(capture, payload, args, **options):
-    nonlocal inventory
-    if inventory is None:
-      inventory = _state_sources(owner)
+    nonlocal sources
+    if sources is None:
+      key = id(owner)
+      if inventory is not None and key in inventory:
+        sources = inventory[key]
+      else:
+        sources = _state_sources(owner)
+        if inventory is not None:
+          inventory[key] = sources
     return restore_metadata_capture(capture, payload, owner, args,
-                                    _state_inventory=inventory, **options)
+                                    _state_inventory=sources, **options)
 
   return restore
 
@@ -490,13 +532,14 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
   from torch._guards import detect_fake_mode
   from torch._subclasses.fake_tensor import is_fake
   from ._metadata import is_template_prototype
+  from .torch_extension import _template_rebind
   mode = detect_fake_mode()
   if prototype_storage is not None:
     if mode is not None or not bind_sources:
       raise ValueError('address-only template restore requires direct state bindings')
   elif mode is None or not getattr(mode, '_vecops_metadata_no_numeric', False):
     raise ValueError('metadata template requires strict metadata_mode()')
-  if payload['version'] != EFFECTS_VERSION:
+  if type(payload.get('version')) is not int or payload['version'] != EFFECTS_VERSION:
     raise ValueError('unsupported metadata template version')
   collectives = payload.get('collectives', {})
   if collectives:
@@ -542,7 +585,8 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
   groups = {}
   for identity, (name, source_meta, target_meta, delta, shared) in payload['bindings'].items():
     source = inputs[name] if name.startswith('input:') else state[identity]
-    if metadata(source) != source_meta:
+    geometry = tensor_binding_metadata(source)
+    if geometry != source_meta:
       raise ValueError(f'metadata template binding geometry changed: {name}')
     if not shared or delta:
       raise TemplateUnsupported('metadata template requires a shared storage view')
@@ -550,7 +594,8 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
     source_is_symbolic = source_is_fake or is_template_prototype(source)
     bound = source if source_is_fake or bind_sources else mode.from_tensor(source)
     shape, stride, dtype, device, offset, capacity, requires_grad = target_meta
-    geometry = source_meta if bound is source else metadata(bound)
+    if bound is not source:
+      geometry = tensor_binding_metadata(bound)
     if geometry != target_meta:
       if capacity != bound.untyped_storage().nbytes() or str(bound.device) != device:
         raise ValueError('metadata template source storage capacity changed')
@@ -605,11 +650,12 @@ def restore_metadata_capture(capture, payload, owner, args, *, output_layout=Non
     if (function := resolved.get(key)) is None:
       namespace,op = name.split('::')
       function = getattr(getattr(getattr(torch.ops,namespace),op),overload or 'default')
-      if recipe is None and not _tracked_operator(function):
-        raise TemplateUnsupported('metadata template operator requires live capture')
-      if str(function._schema) != schema:
-        raise ValueError(f'metadata template operator schema changed: {name}')
+      if recipe is None:
+        _bind_operator(function, schema, payload['operator_identities'])
+      elif str(function._schema) != schema:
+        raise ValueError(f'metadata collective schema changed: {name}')
       resolved[key] = function
+    arguments = _template_rebind(function, arguments, decode(payload['transport_bindings'].get(str(ordinal))))
     tape.instructions.append(_Instruction(event,function,arguments,result,precision))
   tape.module_owner, tape.native_operators = owner, {}
   tape._collective_relocations = collectives

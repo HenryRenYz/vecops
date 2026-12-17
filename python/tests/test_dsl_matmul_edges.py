@@ -5,14 +5,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_available_for_test, make_compiler
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root=tmp_path_factory.mktemp('dsl-matmul-edges')
-  return make_compiler(target='Native',jobs=4,
-                       cache_dir=root/'cache',build_dir=root/'build')
+from dsl_test_utils import amx_available_for_test
 
 
 @pytest.mark.parametrize('dtype',['bfloat16','float16'])

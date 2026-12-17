@@ -12,7 +12,7 @@ from weakref import WeakValueDictionary
 from . import _C
 from ._compiler import Compiler
 from ._dtype import DType, normalize_dtype
-from ._schema import KernelDef, TensorDef, TensorMeta
+from ._schema import KernelDef, TensorAccess, TensorDef, TensorMeta
 
 # Only Python declarations can attest a transferable recipe. Raw expert-level
 # C++ Operators remain valid, but are prepared by their originating process.
@@ -204,7 +204,7 @@ class Operator:
       outputs = tuple(
         argument
         for argument, parameter in zip(args, self.kernel_def.parameters)
-        if isinstance(parameter, TensorDef) and parameter.output
+        if isinstance(parameter, TensorDef) and parameter.access != TensorAccess.input
       )
       return outputs[0] if len(outputs) == 1 else outputs
     return self._native(*args, **specializations)
@@ -216,7 +216,8 @@ class Operator:
       if isinstance(argument, TensorMeta):
         native_arguments.append(argument._native())
       elif index < len(self.kernel_def.parameters) and isinstance(self.kernel_def.parameters[index], TensorDef):
-        native_arguments.append(_C.TensorView(argument, writable=self.kernel_def.parameters[index].output))
+        writable = self.kernel_def.parameters[index].access != TensorAccess.input
+        native_arguments.append(_C.TensorView(argument, writable=writable))
       else:
         native_arguments.append(argument)
     specializations = self._specializations(kwargs)

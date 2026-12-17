@@ -4,19 +4,34 @@
 
 from ..... import _dtype as DT
 from .... import ir as I
+from ....ir.conversion import unordered_conversion_geometry
 from ..capabilities import CPP_TYPES
 
 
 class ConversionEmitter:
+  def complete_conversion_count(self, tag):
+    scalable, extent = self.tag_geometry[tag]
+    return self.vector_size(tag) if scalable else str(extent)
+
+  def validate_unordered_conversion(self, value, tag, coords, active):
+    if (
+      self.tag_geometry.get(tag) != unordered_conversion_geometry(value)
+      or coords != ("0",) or active != self.complete_conversion_count(tag)
+    ):
+      raise TypeError("unordered conversion must execute as one complete Vec")
+
   @staticmethod
   def conversion_options(policy):
+    options = []
     if policy.wrap:
-      return ", vecops::vec::cvt::wrap"
+      options.append("vecops::vec::cvt::wrap")
     if policy.fits_destination:
-      return ", vecops::vec::opt::assume(vecops::vec::cvt::fits_destination)"
+      options.append("vecops::vec::opt::assume(vecops::vec::cvt::fits_destination)")
     if policy.preserve_subnormals:
-      return ", vecops::vec::opt::fp::preserve_subnormals"
-    return ""
+      options.append("vecops::vec::opt::fp::preserve_subnormals")
+    if policy.unordered:
+      options.append("vecops::vec::cvt::unordered")
+    return "".join(f", {option}" for option in options)
 
   def lane_conversion_scalar(self, value, index):
     source = value.args[0]
@@ -30,11 +45,21 @@ class ConversionEmitter:
 
     if not policy.narrowing:
       return converted(f"(({index})*{policy.ratio}+{policy.phase})")
+
+    def inactive():
+      if len(value.args) == 1:
+        return f"{CPP_TYPES[value.type.dtype]}{{}}"
+      merge = value.args[1]
+      if isinstance(merge.type, I.ScalarType):
+        return self.scalar(merge)
+      coordinate, = self.coordinates(merge.type.shape, value.type.shape, (index,))
+      return self.geometry_scalar(merge, coordinate)
+
     condition = I.Expr(I.ScalarType(DT.bool_), "raw", data=f"({index})%{policy.ratio}=={policy.phase}")
     return self.scalar_select(
       condition,
       lambda: converted(f"(({index})/{policy.ratio})"),
-      lambda: f"{CPP_TYPES[value.type.dtype]}{{}}",
+      inactive,
       value.type.dtype,
     )
 
@@ -63,8 +88,20 @@ class ConversionEmitter:
         else:
           source_origin = f"(({origin})*{policy.ratio})"
           source_active = f"(({active})*{policy.ratio})"
-        operand = self.vector(source, source_tag, source.type.shape, (source_origin,), source_active, 0)
-        return self.register_instruction(value, tag, (operand,), (source_tag,))
+        operands = [self.vector(source, source_tag, source.type.shape, (source_origin,), source_active, 0)]
+        tags = [source_tag]
+        if len(value.args) == 2:
+          merge = value.args[1]
+          if isinstance(merge.type, I.ScalarType):
+            operands.append(self.scalar(merge))
+            tags.append(None)
+          else:
+            fill = self.vector(merge, tag, value.type.shape, (origin,), active, 0)
+            name = self.unique("convert_inactive")
+            self.line(f"const auto {name} = {fill};")
+            operands.append(name)
+            tags.append(tag)
+        return self.register_instruction(value, tag, operands, tags)
 
       if policy.narrowing and origin != "0":
         return self.conditional_vector(

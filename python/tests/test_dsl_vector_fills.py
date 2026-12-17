@@ -5,7 +5,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.frontend.parser import lower
 
@@ -57,12 +57,6 @@ def test_vector_fill_rejects_invalid_geometry(case):
 
   with pytest.raises(TypeError, match="dtype conflicts|active prefix|scalar fill"):
     lower(kernel.ir)
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("vector-fills")
-  return make_compiler(jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "int32"])
@@ -130,7 +124,7 @@ def test_tile_first_update_retains_accumulator_vector_tag(compiler, fma):
     value = T.full(T.Vector(T.float32, N=16), 2)
     for _ in T.serial(3):
       if fma:
-        value = T.fma(T.load(A), 0.5, value)
+        value = T.fmadd(T.load(A), 0.5, value)
       else:
         value = T.load(A) + value
     T.store(C, value)

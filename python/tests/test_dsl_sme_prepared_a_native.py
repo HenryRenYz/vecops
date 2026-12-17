@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import vecops.language as T
 from dsl_test_utils import make_compiler
+from sme_matmul_test_utils import prepared_inputs as _arguments
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._library.matrix_recipe import _whole_k_matrix
 from vecops.language._library.sme_matmul import dot_into, prepare_a, prepare_b
@@ -24,6 +25,7 @@ def _epilogue(value, row, column):
 
 
 def _template(a_dtype, b_dtype, acc_dtype):
+  a_dtype, b_dtype, acc_dtype = map(T.DType, (a_dtype, b_dtype, acc_dtype))
   m, n, k = (T.dynamic(lower=0) for _ in range(3))
 
   @T.template
@@ -49,35 +51,6 @@ def full_k_kernel(request, tmp_path_factory):
   compiled = T.compile(_template(*family), compiler=make_compiler(
     jobs=2, cache_dir=root / "cache", build_dir=root / "build"))
   return compiled, family
-
-
-def _arguments(family, m, n, k, reverse, alias):
-  memory_dtype = np.dtype(family[2])
-  rows = max(m, k) + 4 if alias == "B" else m + 4
-  columns = 2 * max(n, k) + 7 if alias == "A" else 2 * n + 7
-  # A/C share a root for alias A; B/C share one for alias B. Each source
-  # gets fully initialized before the oracle snapshots the overlapped views.
-  output_root = np.full((rows, columns), -111, dtype=memory_dtype)
-  a_root = output_root if alias == "A" else np.full((m + 4, 2 * k + 7), -111, dtype=memory_dtype)
-  b_root = output_root if alias == "B" else np.full((k + 4, 2 * n + 7), -111, dtype=memory_dtype)
-  a = a_root[1:m + 1, 2:2 + 2 * k:2]
-  b = b_root[1:k + 1, 2:2 + 2 * n:2]
-  c = output_root[1:m + 1, 2:2 + 2 * n:2]
-  if reverse:
-    a, b, c = a[::-1, ::-1], b[::-1, ::-1], c[::-1, ::-1]
-  a[:] = (np.arange(m * k).reshape(m, k) % 4) if family[0] == "uint8" else (np.arange(m * k).reshape(m, k) % 5 - 2)
-  b[:] = np.arange(k * n).reshape(k, n) % 5 - 2
-  prior = c[:1]
-  prior[:] = np.arange(n) % 5
-  # Small integers remain exactly representable after native narrowing,
-  # products and every partial sum. This oracle uses no vecops packing/dot.
-  left = a.copy().astype(np.int64) * 2 + 1
-  right = b.copy().astype(np.int64) - 1
-  expected = ((left @ right) + prior.copy().astype(np.int64)) * 2 + 1
-  before = output_root.copy()
-  mask = np.ones(output_root.shape, dtype=bool)
-  mask[1:m + 1, 2:2 + 2 * n:2] = False
-  return a, b, prior, c, expected.astype(memory_dtype), output_root, before, mask
 
 
 def test_native_full_k_multiple_m_tiles_n_tail_conversion_alias_and_zero_k(full_k_kernel):

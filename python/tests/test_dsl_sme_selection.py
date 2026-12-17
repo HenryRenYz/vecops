@@ -256,6 +256,42 @@ def test_packed_sme_dot_pairs_the_interior_before_spatial_fringe(rows, cols, sid
 
 
 @pytest.mark.skipif(platform.machine() != "aarch64", reason="requires native SME")
+def test_packed_sme_fringe_keeps_each_grid_chunk_in_bounds(tmp_path):
+  width = get_vector_state().sme_bytes
+  if width is None:
+    pytest.skip("SME streaming length is unavailable")
+  width //= T.float32.itemsize
+  rows = T.dynamic(lower=0)
+  reduction = 2 * width
+
+  @T.template
+  def kernel(A: T.Tensor((rows, reduction), dtype=T.float32),
+             B: T.Tensor((reduction * 2 * width,), dtype=T.float32),
+             Bias: T.Tensor((width,), dtype=T.float32),
+             Y: T.Tensor((rows, width), dtype=T.float32, access="output")):
+    packed = T.packed_view(B, (reduction, width), side="B", format="sme")
+    for task in T.grid(2, workers=1):
+      tiles = T.ceildiv(rows, width)
+      start = tiles * task // 2 * width
+      stop = T.min(tiles * (task + 1) // 2 * width, rows)
+      product = T.dot(T.load(A[start:stop, :]), packed, implementation="sme")
+      T.store(Y[start:stop, :], product + T.load(Bias))
+
+  compiled = T.compile(kernel, compiler=make_compiler(
+    jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build"))
+  rng = np.random.default_rng(54)
+  weights = rng.normal(size=(reduction, width)).astype(np.float32)
+  packed = np.zeros((reduction, 2 * width), dtype=np.float32)
+  packed[:, :width] = weights
+  bias = rng.normal(size=width).astype(np.float32)
+  for count in (6 * width, 6 * width + 1, 7 * width, 7 * width + 3):
+    a = rng.normal(size=(count, reduction)).astype(np.float32)
+    y = np.full((count, width), np.nan, dtype=np.float32)
+    compiled.operator.native(a, packed.reshape(-1), bias, y, **compiled._core.specialization_values)
+    np.testing.assert_allclose(y, a @ weights + bias, atol=3e-5, rtol=2e-5)
+
+
+@pytest.mark.skipif(platform.machine() != "aarch64", reason="requires native SME")
 @pytest.mark.parametrize("columns", [16, 17])
 def test_fp32_native_pack_keeps_partial_rows_and_reduction(tmp_path, columns):
   rows, reduction = 35, 33
@@ -345,7 +381,7 @@ def test_convert_pack_stages_native_panels_without_dense_producer(source, comput
   artifact = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("SME"), options={"_vector_state": VectorState(64, 64)})
   assert f"fused native panel conversion for matrix operand {side}" in artifact.kernel.diagnostics
   instructions = [s for s in nodes(artifact.kernel.body) if isinstance(s, I.ArchitectureCall)]
-  assert any(s.operation == "sme.load" and s.view.storage == side and s.vector.dtype == compute
+  assert any(s.operation == "sme.load" and s.view.storage == side and s.vector.dtype == T.DType(compute)
              for s in instructions)
   assert any(s.operation == "sme.write_hor" for s in instructions)
 
@@ -376,7 +412,7 @@ def test_narrow_panel_widens_at_contiguous_sme_word_loads(source, side):
   assert f"deferred native panel widening for matrix operand {side}" in artifact.kernel.diagnostics
   instructions = [s for s in nodes(artifact.kernel.body) if isinstance(s, I.ArchitectureCall)]
   assert any(s.operation == "sme.load_hor" and s.view.storage == side for s in instructions)
-  assert any(s.operation == "sme.load" and s.view.dtype == source and s.vector.dtype == "float32"
+  assert any(s.operation == "sme.load" and s.view.dtype == T.DType(source) and s.vector.dtype == T.float32
              for s in instructions)
 
 

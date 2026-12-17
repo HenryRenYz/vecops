@@ -7,6 +7,14 @@
 
 namespace vecops::memory::model::details {
 namespace {
+void add_cgroup_constraint(BudgetSnapshot& result, std::optional<U> cgroup_remaining) {
+  if (cgroup_remaining) {
+    BudgetConstraint constraint{"linux.memory-cgroup", {}, *cgroup_remaining};
+    for (const auto& group : result.groups) constraint.capacity_groups.push_back(group.capacity_group);
+    result.constraints.push_back(std::move(constraint));
+  }
+}
+
 std::vector<PoolBudget> budgets(const LinuxDiscovery& d, const LinuxRuntimeOptions& o) {
   std::vector<PoolBudget> result;
   for (const auto& g : d.graph.capacity_groups) {
@@ -116,8 +124,14 @@ std::shared_ptr<const ResourceView> Core::authorize_shared(const ResourceView& v
       v.accessible_pools == canonical_view->accessible_pools &&
       v.execution_slots == canonical_view->execution_slots)
     return canonical_view;
-  return std::make_shared<const ResourceView>(
-      take(model.view({v.executable_agents, v.allocatable_pools, v.accessible_pools, v.execution_slots}, 1)));
+  Scope narrowed{v.executable_agents, v.allocatable_pools, v.accessible_pools, v.execution_slots, {}};
+  for (const auto& pool : narrowed.allocatable_pools)
+    if (auto it = scope.allocation_tiers.find(pool); it != scope.allocation_tiers.end())
+      narrowed.allocation_tiers.emplace(*it);
+  for (const auto& pool : scope.borrow_pools)
+    if (has(narrowed.allocatable_pools, pool))
+      narrowed.borrow_pools.push_back(pool);
+  return std::make_shared<const ResourceView>(take(model.view(narrowed, 1)));
 }
 U Core::reclaim_idle(const std::string& pool, U bytes) {
   std::lock_guard lock(admission);
@@ -211,11 +225,12 @@ std::shared_ptr<SharedBacking> Core::materialize(const BackingRequest& request, 
       capacity_batches.erase(retained);
   }
   owner->charge = take(grant.local->commit(p.capacity_group, request.bytes, initial));
-  auto identity = take(LinuxPageStore::physical_identity(*b));
+  auto location = take(b->physical_location());
+  auto identity = std::move(location.identity);
   // Different charged roots may occupy disjoint ranges of one private inode.
   // Keep the inode identity for alias analysis and use its offset for accounting.
   if (request.mode == BackingMode::private_memory)
-    identity += "@" + std::to_string(take(LinuxPageStore::physical_offset(*b))) +
+    identity += "@" + std::to_string(location.offset_bytes) +
                 "#" + std::to_string(b->info().generation);
   observed[identity] = b;
   records[identity] = {identity, options.participant, p.capacity_group, request.bytes, b->info().segments, true};
@@ -288,9 +303,10 @@ U Core::available_after_headroom(const std::string& group, U free) const {
   return floor == options.group_min_free_bytes.end() ? free : (free > floor->second ? free - floor->second : 0);
 }
 std::unique_ptr<RootGrant> Core::reserve_capacity(const std::map<std::string, U>& bytes,
-                                                 std::optional<U> shared_epoch, U physical_page, bool allow_credit_growth) {
+                                                 std::optional<ExactPlan> plan, U physical_page, bool allow_credit_growth,
+                                                 SharedPhysicalShortfall* shortfall) {
   std::lock_guard lock(admission);
-  auto result = protect([&] { return reserve_capacity_once(bytes, shared_epoch, physical_page, allow_credit_growth); });
+  auto result = protect([&] { return reserve_capacity_once(bytes, plan, physical_page, allow_credit_growth, shortfall); });
   if (result)
     return std::move(result).value();
   const auto& error = std::get<Error>(result.state);
@@ -305,17 +321,30 @@ std::unique_ptr<RootGrant> Core::reserve_capacity(const std::map<std::string, U>
       reclaimed = add(reclaimed, reclaim_idle(pool.id, demand->second));
   if (!reclaimed)
     throw Failure{error};
-  if (shared_epoch)
+  if (plan && plan->shared_epoch)
     throw Failure{Error{"invalid_argument", "stale budget snapshot"}};
-  return reserve_capacity_once(bytes, std::nullopt, physical_page, allow_credit_growth);
+  return reserve_capacity_once(bytes, plan, physical_page, allow_credit_growth, shortfall);
 }
 std::unique_ptr<RootGrant> Core::reserve_capacity_once(const std::map<std::string, U>& bytes,
-                                                      std::optional<U> shared_epoch, U physical_page,
-                                                      bool allow_credit_growth) {
+                                                      std::optional<ExactPlan> plan, U physical_page,
+                                                      bool allow_credit_growth, SharedPhysicalShortfall* shortfall) {
   std::lock_guard lock(admission);
+  if (shortfall)
+    *shortfall = {};
+  const bool batched = authority && !plan && (bytes.size() == 1 || physical_page ||
+      std::ranges::all_of(bytes, [&](const auto& entry) {
+        const auto credit = capacity_batches.find({entry.first, physical_page});
+        return credit != capacity_batches.end() && credit->second &&
+               credit->second->available() >= entry.second;
+      }));
+  if (authority && !batched) {
+    return reserve_planned([&](const auto&, const auto&) -> Result<SharedCapacityAuthority::Amounts> {
+      return {bytes};
+    }, plan ? plan->shared_epoch : std::nullopt, shortfall);
+  }
   auto grant = std::make_unique<RootGrant>();
   grant->physical_page = physical_page;
-  if (authority && !shared_epoch) {
+  if (batched) {
     grant->local = take(ledger->reserve_authorized(bytes));
     for (const auto& [group, needed] : bytes) {
       auto& batch = capacity_batches[{group, physical_page}];
@@ -328,39 +357,29 @@ std::unique_ptr<RootGrant> Core::reserve_capacity_once(const std::map<std::strin
           // Admission already holds the host-wide transaction lock. A batch
           // uses one capacity group, including each physical pool in it.
           return protect([&] { return physical_free(false, physical_page, group); });
-        }, physical_page));
+        }, physical_page, shortfall));
       }
       grant->batches.emplace(group, batch);
     }
     return grant;
   }
   std::map<std::string, U> free;
-  if (authority) {
-    // A plan can outlive this call and reserves the declared recipe exactly.
-    // An exact plan can trade unused ordinary-page credit in its own groups
-    // or in an overlapping limit. The authority makes that decision.
-    grant->local = take(ledger->reserve_authorized(bytes));
-    std::vector<SharedCapacityBatch*> releasable;
-    for (const auto& [key, batch] : capacity_batches)
-      if (key.second == 0 && batch && batch->available())
-        releasable.push_back(batch.get());
-    auto exact = authority->reserve_exact_batches(bytes, *shared_epoch, [&] {
-      return protect([&] { return physical_free(); });
-    }, releasable);
-    // A closed batch may still own live backing. Remove its cached handle
-    // after the authority exits its transaction to avoid a nested refund.
-    std::erase_if(capacity_batches, [](const auto& item) {
-      return item.first.second == 0 && (!item.second || !item.second->available());
-    });
-    grant->batches = take(std::move(exact));
-    return grant;
-  } else if (has_physical_capacity()) {
+  if (has_physical_capacity()) {
     free = physical_free(false, physical_page);
   }
   if (physical_page) {
     for (const auto& [group, demand] : bytes)
       if (demand > free.at(group))
         throw Failure{Error{"capacity_exhausted", "physical HugeTLB capacity exceeded"}};
+  }
+  if (!physical_page && cgroup.observed()) {
+    U pending = 0, demand = 0;
+    for (const auto& group : ledger->snapshot().groups)
+      pending = add(pending, group.unbacked_reserved_bytes);
+    if (auto remaining = cgroup.remaining({{static_cast<U>(::getpid()), pending}})) {
+      for (const auto& [group, amount] : bytes) demand = add(demand, amount);
+      if (demand > *remaining) throw Failure{Error{"capacity_exhausted", "Linux cgroup memory hard limit exhausted"}};
+    }
   }
   if (physical_page) {
     grant->local = take(ledger->reserve_authorized(bytes));
@@ -373,50 +392,93 @@ std::unique_ptr<RootGrant> Core::reserve_capacity_once(const std::map<std::strin
   }
   return grant;
 }
+std::unique_ptr<RootGrant> Core::reserve_planned(const SharedCapacityAuthority::Placement& place,
+                                                 std::optional<U> epoch, SharedPhysicalShortfall* shortfall) {
+  std::lock_guard lock(admission);
+  auto grant = std::make_unique<RootGrant>();
+  std::vector<SharedCapacityBatch*> releasable;
+  for (const auto& [key, batch] : capacity_batches)
+    if (key.second == 0 && batch && batch->available())
+      releasable.push_back(batch.get());
+  auto exact = authority->reserve_planned_batches([&](const auto& shared, const auto& free) {
+    return protect([&] {
+      auto demand = take(place(shared, free));
+      if (!demand.empty())
+        grant->local = take(ledger->reserve_authorized(demand));
+      return demand;
+    });
+  }, epoch, [&] {
+    return protect([&] { return physical_free(); });
+  }, releasable, shortfall);
+  // A closed batch may still own live backing. Remove its cached handle
+  // after the authority exits its transaction to avoid a nested refund.
+  std::erase_if(capacity_batches, [](const auto& item) {
+    return item.first.second == 0 && (!item.second || !item.second->available());
+  });
+  grant->batches = take(std::move(exact));
+  return grant;
+}
+
 BudgetSnapshot Core::snapshot(const ResourceView& input) const {
   std::lock_guard lock(admission);
   const auto v = authorize(input);
-  auto result = ledger->snapshot();
   if (authority) {
     const auto shared = take(authority->snapshot());
-    const auto free = physical_free();
-    std::map<std::string, U> reusable_credit;
-    for (auto& group : result.groups) {
-      const auto& global = find(shared.groups, group.capacity_group);
-      const U sample = available_after_headroom(group.capacity_group, free.at(group.capacity_group));
-      auto pending_page = global.pending_pages.find(0);
-      const U ordinary_pending = pending_page == global.pending_pages.end() ? 0 : pending_page->second;
-      const auto batch = capacity_batches.find({group.capacity_group, 0});
-      const U own = batch == capacity_batches.end() || !batch->second ? 0 :
-        std::min(ordinary_pending, batch->second->available());
-      if (own)
-        reusable_credit.emplace(group.capacity_group, own);
-      group.shared_remaining_bytes = add(global.hard_remaining_bytes, own);
-      const U other_pending = ordinary_pending - own;
-      group.system_available_bytes = sample > other_pending ? sample - other_pending : 0;
-    }
-    for (auto& c : result.constraints) {
-      U remaining = find(shared.constraints, c.id).remaining_bytes;
-      for (const auto& group : c.capacity_groups)
-        if (auto credit = reusable_credit.find(group); credit != reusable_credit.end())
-          remaining = add(remaining, credit->second);
-      c.remaining_bytes = std::min(c.remaining_bytes, remaining);
-    }
-    const auto signature = std::pair{result.epoch, shared.epoch};
-    if (signature != budget_signature) {
-      require(budget_epoch != std::numeric_limits<U>::max(), "budget epoch exhausted");
-      ++budget_epoch;
-      budget_signature = signature;
-    }
-    result.epoch = budget_epoch;
-    snapshot_shared_epoch = shared.epoch;
-  } else if (has_physical_capacity()) {
+    return shared_snapshot(v, shared, physical_free());
+  }
+  auto result = ledger->snapshot();
+  std::optional<U> cgroup_remaining;
+  if (has_physical_capacity()) {
     const auto free = physical_free();
     for (auto& group : result.groups) {
       const U sample = available_after_headroom(group.capacity_group, free.at(group.capacity_group));
       group.system_available_bytes = sample > group.unbacked_reserved_bytes ? sample - group.unbacked_reserved_bytes : 0;
     }
   }
+  if (cgroup.observed()) {
+    U pending = 0;
+    for (const auto& group : result.groups) pending = add(pending, group.unbacked_reserved_bytes);
+    cgroup_remaining = cgroup.remaining({{static_cast<U>(::getpid()), pending}});
+  }
+  add_cgroup_constraint(result, cgroup_remaining);
+  project_pool_budgets(v, result);
+  return result;
+}
+BudgetSnapshot Core::shared_snapshot(const ResourceView& v, const SharedCapacitySnapshot& shared,
+                                    const SharedCapacityAuthority::Amounts& free) const {
+  auto result = ledger->snapshot();
+  const auto cgroup_remaining = shared.cgroup_remaining_bytes;
+  std::map<std::string, U> reusable_credit;
+  for (auto& group : result.groups) {
+    const auto& global = find(shared.groups, group.capacity_group);
+    const U sample = available_after_headroom(group.capacity_group, free.at(group.capacity_group));
+    auto pending_page = global.pending_pages.find(0);
+    const U ordinary_pending = pending_page == global.pending_pages.end() ? 0 : pending_page->second;
+    const auto batch = capacity_batches.find({group.capacity_group, 0});
+    const U own = batch == capacity_batches.end() || !batch->second ? 0 :
+      std::min(ordinary_pending, batch->second->available());
+    if (own)
+      reusable_credit.emplace(group.capacity_group, own);
+    group.shared_remaining_bytes = add(global.hard_remaining_bytes, own);
+    const U other_pending = ordinary_pending - own;
+    group.system_available_bytes = sample > other_pending ? sample - other_pending : 0;
+  }
+  for (auto& c : result.constraints) {
+    U remaining = find(shared.constraints, c.id).remaining_bytes;
+    for (const auto& group : c.capacity_groups)
+      if (auto credit = reusable_credit.find(group); credit != reusable_credit.end())
+        remaining = add(remaining, credit->second);
+    c.remaining_bytes = std::min(c.remaining_bytes, remaining);
+  }
+  const auto signature = std::pair{result.epoch, shared.epoch};
+  if (signature != budget_signature) {
+    require(budget_epoch != std::numeric_limits<U>::max(), "budget epoch exhausted");
+    ++budget_epoch;
+    budget_signature = signature;
+  }
+  result.epoch = budget_epoch;
+  snapshot_shared_epoch = shared.epoch;
+  add_cgroup_constraint(result, cgroup_remaining);
   project_pool_budgets(v, result);
   return result;
 }
@@ -425,11 +487,13 @@ U Core::capacity_hint(const ResourceView& input, std::span<const std::string> po
   const auto v = authorize_shared(input);
   auto budget = ledger->snapshot();
   project_pool_budgets(*v, budget);
-  U largest = 0;
+  std::map<std::string,U> groups;
   for (const auto& pool : budget.pools)
-    if (std::ranges::find(pools, pool.pool) != pools.end())
-      largest = std::max(largest, pool.allocatable_bytes);
-  return largest;
+    if (std::ranges::find(pools,pool.pool)!=pools.end())
+      groups[pool.capacity_group]=std::max(groups[pool.capacity_group],pool.allocatable_bytes);
+  U total=0;
+  for (const auto& [group,bytes] : groups) total=add(total,bytes);
+  return total;
 }
 void Core::project_pool_budgets(const ResourceView& v, BudgetSnapshot& result) const {
   const auto committed = committed_by_pool();

@@ -4,14 +4,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_source_algorithms_lowered, make_compiler
-
-
-@pytest.fixture(scope='module')
-def compiler(tmp_path_factory):
-  root=tmp_path_factory.mktemp('dsl-matmul-layout')
-  return make_compiler(target='Native',jobs=4,
-                       cache_dir=root/'cache',build_dir=root/'build')
+from dsl_test_utils import assert_source_algorithms_lowered
 
 
 def test_dense_pack_uses_automatic_transpose(compiler):
@@ -36,7 +29,7 @@ def test_dense_pack_overlap_and_plain_transpose_plan(compiler):
   @T.template
   def kernel(B:T.Tensor((19,23),dtype=T.float32),
              P:T.Tensor((19*23,),dtype=T.float32,access='output')):
-    T.pack(B,P,side='B',format='dense')
+    T.pack_into(B,P,side='B',format='dense')
   compiled=T.compile(kernel,compiler=compiler)
   assert_source_algorithms_lowered(compiled.backend_ir)
   b=np.arange(19*23,dtype=np.float32).reshape(19,23)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Additional C++ translation units are linked and attested as recipe inputs."""
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +13,12 @@ import vecops
 import vecops.language as T
 from vecops import _prepare_cache
 from vecops._precompile import CompileRequestCollector, collect_compile_requests
+
+
+def _compiled_sources(build_dir):
+  graph = next(build_dir.glob("kernel-batch-*/build/build.ninja"))
+  commands = subprocess.check_output(["ninja", "-C", str(graph.parent), "-t", "compdb", "compile"], text=True)
+  return {Path(item["file"]).name for item in json.loads(commands)}
 
 
 def test_translation_unit_attested_and_restored(tmp_path):
@@ -52,8 +59,7 @@ float companion(float x) { return x + static_cast<float>(vecops::spec::N); }
   _prepare_cache.restore_requests(CompileRequestCollector(), saved)
 
   np.testing.assert_array_equal(operation(x), x + 5)
-  compile_database = next((tmp_path / "build").glob("kernel-batch-*/build/compile_commands.json"))
-  names = {Path(item["file"]).name for item in json.loads(compile_database.read_text())}
+  names = _compiled_sources(tmp_path / "build")
   assert {"vecops_adapter.cpp", "stage.cpp"} <= names
 
   stage.write_text(stage.read_text().replace("return x +", "return x -"))
@@ -89,6 +95,5 @@ def test_lowered_translation_units_enter_native_batch(tmp_path, monkeypatch):
   assert op.operator.source is None
   vecops.compile_batch(captured.requests, parallelism=1)
   np.testing.assert_array_equal(op(x), x)
-  compile_database = next((tmp_path / "build").glob("kernel-batch-*/build/compile_commands.json"))
-  names = {Path(item["file"]).name for item in json.loads(compile_database.read_text())}
+  names = _compiled_sources(tmp_path / "build")
   assert {"vecops_adapter.cpp", "helper.cpp"} <= names

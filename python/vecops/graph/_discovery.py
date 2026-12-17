@@ -26,7 +26,7 @@ def _compiler_bookkeeping():
     _active_capture.reset(token)
 
 
-def discover_pointwise_requests(function, *args, borrow_outputs=False, include_grid_seed=False, **kwargs):
+def discover_pointwise_requests(function, *args, borrow_outputs=False, **kwargs):
   """Add a named region's pointwise artifacts to model-level collection.
 
   Real-tensor traces keep their existing behavior. Fake semantic memory
@@ -47,7 +47,6 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
   from vecops import TensorMeta
   from vecops._arm_vector_state import get_vector_state
 
-  from . import _int_scalar
   from ._pointwise_plan import select_kernel
   from ._torch_effects import effects
 
@@ -112,15 +111,10 @@ def discover_pointwise_requests(function, *args, borrow_outputs=False, include_g
         compiled(tensor_meta(a), tensor_meta(b), tensor_meta(target), alpha)
         collector.graph_kernels[id(compiled)] = compiled
 
-    if include_grid_seed:
-      compiled = _int_scalar.kernel((1,), (1,), (1,), (1,), parallelism, vector_token)
-      seed = TensorMeta((1,), dtype="int64")
-      compiled(seed, seed, seed, 0)
-      collector.graph_kernels[id(compiled)] = compiled
   return result
 
 
-def discover_recorded_requests(capture, *, borrow_outputs=False, include_grid_seed=False):
+def discover_recorded_requests(capture, *, borrow_outputs=False):
   """Select artifacts from an already recorded tape, without another observer."""
   from vecops import _precompile, TensorMeta
   collector = _precompile._active_collector
@@ -130,7 +124,6 @@ def discover_recorded_requests(capture, *, borrow_outputs=False, include_grid_se
   from vecops._arm_vector_state import get_vector_state
   from vecops._build_session import current_build_session
   from ._pointwise_plan import DiscoveredSelection, select_tape, tape_policy
-  from . import _int_scalar
   tape,graph = capture._torch_replay_tape,capture._torch_execution_graph
   workers=int(os.environ.get('VECOPS_NUM_THREADS',torch.get_num_threads()))
   vector=get_vector_state().env_token
@@ -142,10 +135,6 @@ def discover_recorded_requests(capture, *, borrow_outputs=False, include_grid_se
     selection = select_tape(tape, graph, workers, vector, borrow_outputs)
     for compiled,a,b,target,alpha in selection[0].values():
       compiled(tensor_meta(a),tensor_meta(b),tensor_meta(target),alpha)
-      collector.graph_kernels[id(compiled)]=compiled
-    if include_grid_seed:
-      compiled=_int_scalar.kernel((1,),(1,),(1,),(1,),workers,vector)
-      seed=TensorMeta((1,),dtype='int64');compiled(seed,seed,seed,0)
       collector.graph_kernels[id(compiled)]=compiled
   # Per-process handoff for this exact finalized projection. Binding only
   # relocates source tensors and resolves equivalent dispatcher schemas.

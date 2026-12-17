@@ -611,6 +611,16 @@ struct ResidentReduction {
   }
 
   uint32_t advance() {
+    const auto status = advance_phase();
+    // A missing publication or acknowledgement cannot arrive after its
+    // owner stops. Poll the same termination words as ordinary transfers,
+    // without putting peer scans on the successful grid path.
+    if (status == VECOPS_GRAPH_ACTION_PENDING && transfers)
+      transfers->check_running();
+    return status;
+  }
+
+  uint32_t advance_phase() {
     TORCH_CHECK(active && Clock::now()<=deadline,"resident reduction timed out");
     if (transfers && !generation && phase==Phase::publish) {
       transfer_lease=std::unique_lock(*transfer_gate,std::try_to_lock);

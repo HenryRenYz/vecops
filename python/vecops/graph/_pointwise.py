@@ -153,7 +153,9 @@ def select(schema, arguments, result, metadata):
     if not hasattr(a, 'id') or not (operand(a) or
                                   (code == 3 and broadcast_bool(a))):
       return None
-    alpha = arguments[2] if code in (1, 2) else 1.
+    alpha = 1.
+    if code in (1, 2):
+      alpha = arguments[2] if len(arguments) > 2 else schema.arguments[2].default_value
     if type(alpha) not in (int, float):
       return None
     if hasattr(b, 'id'):

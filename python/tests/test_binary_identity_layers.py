@@ -12,20 +12,20 @@ import pytest
 def identity_tree(tmp_path,monkeypatch):
   from vecops import _identity,_compiler
   package=tmp_path/'package';sdk=tmp_path/'sdk'
-  for path in (package/'graph',package/'planner',sdk/'include',sdk/'src',sdk/'cmake'):
+  for path in (package/'graph',sdk/'include',sdk/'src',sdk/'cmake'):
     path.mkdir(parents=True)
   (sdk/'CMakeLists.txt').write_text('project(vecops)\n')
   (sdk/'include/contract.h').write_text('// ABI one\n')
   (package/'lowering.py').write_text('# generator one\n')
   (package/'_schema_bridge.py').write_text('# registration one\n')
-  for name in ('graph/_replay.py','graph/_metadata.py','graph/_pointwise_recipe.py','planner/runtime.py'):
+  for name in ('graph/_replay.py','graph/_metadata.py','graph/_pointwise_recipe.py','graph/_resources.py'):
     (package/name).write_text('# runtime one\n')
   monkeypatch.setattr(_identity,'__file__',str(package/'_identity.py'))
   monkeypatch.setattr(_compiler,'_sdk',lambda:(sdk,SimpleNamespace(name='source_tree')))
   return _identity,package,sdk
 
 
-@pytest.mark.parametrize('name',['graph/_replay.py','graph/_metadata.py','graph/_pointwise_recipe.py','planner/runtime.py','_schema_bridge.py'])
+@pytest.mark.parametrize('name',['graph/_replay.py','graph/_metadata.py','graph/_pointwise_recipe.py','graph/_resources.py','_schema_bridge.py'])
 def test_runtime_edit_preserves_native_but_invalidates_frontend(identity_tree,name):
   identity,package,_=identity_tree
   native=identity._implementation_identity(binary=True)

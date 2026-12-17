@@ -7,8 +7,9 @@ must attest model code, state structure, inputs and execution configuration.
 Restoration validates the operator/compiler byte inputs at the job's cache root.
 """
 import json
-from pathlib import Path
 import re
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from . import _C
@@ -35,44 +36,238 @@ def _compiler_record(compiler):
               inventory_excludes=list(map(str,compiler._source_include_inventory_excludes)))
 
 
-def export_requests(collector):
+def export_requests(collector, *, native_only=False):
   from . import _schema_bridge as bridge
+  from ._installed_kernels import installed_declaration
   operators,handles,requests = [],{},[]
   for request in collector.requests:
     handle=request.operator._handle
     if handle not in handles:
       declaration=declaration_for(request.operator)
-      if declaration is None:
+      installed=installed_declaration(request.operator)
+      if declaration is None and installed is None:
         raise ValueError('raw operator declaration is not persistently relocatable')
-      if isinstance(declaration, DeferredOperator):
-        if declaration._resolved is None:
-          raise ValueError('cannot publish a discovery recipe before lowering')
-        declaration=declaration._resolved
-      record=dict(definition=_definition_key(declaration.kernel_def),
-          compiler=_compiler_record(declaration.compiler),recipe_id=declaration._recipe_id,
-          dependencies=list(map(str,declaration._dependencies)),source_identity=declaration._source_identity,
-          bridges=[])
-      if bundle := declaration._generated_sources:
-        record['generated'] = dict(location=bundle.location, files=bundle.files)
+      if installed is not None:
+        record=dict(installed_kernel=installed.key, installation=installed.installation, digest=installed.digest)
       else:
-        record['source'] = str(declaration.source)
-        record['translation_units'] = list(map(str, declaration._translation_units))
+        if isinstance(declaration, DeferredOperator):
+          if declaration._resolved is None:
+            raise ValueError('cannot publish a discovery recipe before lowering')
+          declaration=declaration._resolved
+        record=dict(definition=_definition_key(declaration.kernel_def))
+        if not native_only:
+          record.update(compiler=_compiler_record(declaration.compiler), recipe_id=declaration._recipe_id,
+                        dependencies=list(map(str,declaration._dependencies)), source_identity=declaration._source_identity)
+          if bundle := declaration._generated_sources:
+            record['generated'] = dict(location=bundle.location, files=bundle.files)
+          else:
+            record['source'] = str(declaration.source)
+            record['translation_units'] = list(map(str, declaration._translation_units))
+      record['bridges'] = []
       for registration in bridge._registrations.values():
         if (registration.operator._handle != handle
-            and registration.declaration is not request.operator):continue
+            and registration.declaration is not request.operator
+            and registration.preparation_operator is not request.operator):continue
         # Every entry here is attached to the validated, persistently
         # reconstructible source Operator above. Namespace spelling is not an
         # ownership proof (AF3 peer kernels have their own namespace).
+        if registration.implementation is None:
+          raise ValueError(f'Torch bridge implementation is process-local: {registration.library}::{registration.name}')
         record['bridges'].append(dict(library=registration.library,name=registration.name,
-            return_outputs=registration.return_outputs,
-            spec_order=registration.spec_order))
+            spec_order=registration.spec_order, _implementation=registration.implementation))
       handles[handle]=len(operators);operators.append(record)
+    if native_only:
+      requests.append(dict(operator=handles[handle]))
+      continue
     values=[(name,('dtype',int(value)) if isinstance(value,_C.DType) else ('int',value))
             for name,value in request.call.values.items()]
     requests.append(dict(operator=handles[handle],name=request.name,phase=request.phase,
         signature=request.key[1],values=values,
         arguments=[_encode_argument(x) for x in request.call.arguments.values]))
-  return dict(version=4,operators=operators,requests=requests)
+  return dict(version=7,operators=operators,requests=requests)
+
+
+def export_native_manifest(collector, packet):
+  """Record the exact DSOs accepted by normal preparation for this workload."""
+  import torch
+
+  from ._compiler import default_cache_dir, cached_artifact_execution
+  from ._operator import native_operator
+  from ._artifact_identity import preparation_proofs, record_observation, verify
+
+  root = (default_cache_dir() / 'artifacts').resolve()
+  operators = packet['operators']
+  libraries = [{} for _ in operators]
+  proofs = preparation_proofs()
+  workers = torch.get_num_threads()
+  with cached_artifact_execution():
+    for request, row in zip(collector.requests, packet['requests'], strict=True):
+      index = row['operator']
+      record = operators[index]
+      if not record['bridges']:
+        # An unregistered eager consumer needs its original Python declaration.
+        return None
+      if 'installed_kernel' in record:
+        continue
+      artifact = native_operator(request.operator)._resolve_artifact(request.call, workers)
+      path = artifact.artifact_path.resolve()
+      if not path.is_relative_to(root):
+        return None
+      proof = proofs.get(path)
+      if proof is None:
+        proof = proofs[path] = verify(path)
+      else:
+        record_observation('export-reuse')
+      proof.check_path(path)
+      # Export the digest of the version we admitted. Hashing a replacement
+      # would bless bytes that the already loaded executable never used.
+      target = [str(path.relative_to(root)), proof.checksum]
+      if libraries[index].setdefault(artifact.specialization_key, target) != target:
+        return None
+  return dict(version=1, workers=workers, libraries=libraries, requests=len(packet['requests']))
+
+
+class NativeManifestInUse(ValueError):
+  """Another prepared workload already owns a required Torch registration."""
+
+
+def load_native_manifest(packet, manifest, *, required_bridges=None, shared_proofs=None):
+  """Stage verified runtime owners without constructing compiler requests."""
+  if packet.get('version') != 7:
+    raise ValueError('unsupported native discovery recipe version')
+  import torch
+
+  from . import _schema_bridge as bridge
+  from ._compiler import default_cache_dir
+  from ._installed_kernels import installed_kernel
+  from ._artifact_identity import preparation_proofs, record_observation, verify
+
+  if (manifest['version'] != 1 or manifest['workers'] != torch.get_num_threads()
+      or manifest['requests'] != len(packet['requests'])):
+    raise ValueError('native manifest execution contract changed')
+  root = (default_cache_dir() / 'artifacts').resolve()
+  registrations = {}
+  files = preparation_proofs()
+  for record, libraries in zip(packet['operators'], manifest['libraries'], strict=True):
+    bridges = [item for item in record['bridges'] if required_bridges is None
+               or (item['library'], item['name']) in required_bridges]
+    if not bridges:
+      continue
+    if 'installed_kernel' in record:
+      selected = installed_kernel(record['installed_kernel'])
+      if (selected is None or selected.installation != record['installation']
+          or selected.digest != record['digest']):
+        raise ValueError('native manifest requires its original installed kernels')
+      operator, definition, compiler = selected.operator, selected.definition, selected.compiler
+      artifacts = ()
+    else:
+      if not libraries:
+        raise ValueError('native manifest is missing executable specializations')
+      definition = _restore_definition(record['definition'])
+      paths, owners = {}, []
+      for specialization, (relative, checksum) in libraries.items():
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+          raise ValueError('native manifest contains an artifact outside its cache')
+        proof = files.get(path)
+        if proof is None:
+          shared = None if shared_proofs is None else shared_proofs.get((relative, checksum))
+          proof = verify(path, checksum, shared=shared)
+        else:
+          record_observation('load-reuse')
+        proof.check_path(path)
+        executable = proof.executable
+        if executable is None:
+          executable = _C.Executable.load(str(path))
+          proof.check_path(path)
+          files[path] = replace(proof, executable=executable)
+        if (checksum != proof.checksum or executable.operator_name != definition.name
+            or executable.specialization_key != specialization):
+          raise ValueError(f'native manifest artifact identity changed: {relative}')
+        paths[specialization] = path
+        owners.append(executable)
+      operator = _C.Operator._from_installed(definition, paths)
+      compiler = SimpleNamespace(cache_mode=_C.ArtifactCacheMode.cache_only, cache_dir=root)
+      artifacts = tuple(owners)
+    for item in bridges:
+      key = item['library'], item['name']
+      if previous := bridge._registrations.get(key):
+        if previous.operator is not operator:
+          raise NativeManifestInUse(f'native manifest cannot replace live bridge {"::".join(key)}')
+        registrations[key] = previous
+      else:
+        registration = bridge._make_registration(
+            *key, operator, definition, compiler, item['spec_order'], None, item['_implementation'])
+        registration.manifest_artifacts = artifacts
+        if key in registrations:
+          raise ValueError(f'duplicate native manifest bridge {"::".join(key)}')
+        registrations[key] = registration
+  if required_bridges is not None and registrations.keys() != required_bridges:
+    raise ValueError('native manifest is missing required bridges')
+  return registrations
+
+
+def share_native_verification(manifest, rank, exchange):
+  """Share content verification only for files protected by filesystem verity.
+
+  Peers still measure the protected identity when opening the file and load
+  their own executable. Mutable cache entries take the ordinary local path.
+  """
+  from ._artifact_identity import verify, verity_identity
+  from ._compiler import default_cache_dir
+
+  root = (default_cache_dir() / 'artifacts').resolve()
+  candidates = {}
+  if manifest is not None:
+    try:
+      for libraries in manifest['libraries']:
+        for relative, checksum in libraries.values():
+          key = relative, checksum
+          if key in candidates:
+            continue
+          path = (root / relative).resolve()
+          if not path.is_relative_to(root) or (identity := verity_identity(path)) is None:
+            # A manifest with mixed or mutable storage is checked locally.
+            raise ValueError('native manifest does not have a protected generation')
+          candidates[key] = identity
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+      candidates.clear()
+  presence = exchange('compile.verified-cache.presence', bool(candidates))
+  if sum(presence) < 2:
+    return {}
+  # A measured verity digest proves content equality even across separate
+  # read-only mounts. No writable cache witness is required.
+  advertised = [[*key, *identity] for key, identity in sorted(candidates.items())]
+  advertisements = exchange('compile.verified-cache.advertise', advertised)
+  by_identity = {}
+  for peer, rows in enumerate(advertisements):
+    for row in rows:
+      by_identity.setdefault(tuple(row), []).append(peer)
+  verified = []
+  assigned = 0
+  for row, peers in sorted(by_identity.items()):
+    if len(peers) < 2:
+      continue
+    owner = peers[assigned % len(peers)]
+    assigned += 1
+    if owner == rank:
+      relative, checksum, algorithm, digest = row
+      try:
+        path = (root / relative).resolve()
+        identity = algorithm, digest
+        if not path.is_relative_to(root):
+          continue
+        verify(path, checksum, required_verity=identity)
+        verified.append(row)
+      except (OSError, ValueError):
+        pass  # The consumers retry full local verification.
+  shared = {}
+  for peer, rows in enumerate(exchange('compile.verified-cache.proofs', verified)):
+    for relative, checksum, algorithm, digest in rows:
+      key, identity = (relative, checksum), (algorithm, digest)
+      if candidates.get(key) == identity and peer in by_identity.get((*key, *identity), ()):
+        shared[key] = identity
+  return shared
 
 
 def _restore_definition(record):
@@ -85,7 +280,8 @@ def _restore_definition(record):
     if kind=='dynamic':
       if not value[1]:raise ValueError('persisted runtime expression needs a named symbol')
       return _C.DimensionExpr.runtime_symbol(value[1])
-    method={'add':'add','sub':'sub','mul':'mul','floordiv':'floordiv','mod':'mod','min':'minimum','max':'maximum'}[kind]
+    method={'add':'add','sub':'sub','mul':'mul','floordiv':'floordiv','ceildiv':'ceildiv',
+            'mod':'mod','min':'minimum','max':'maximum'}[kind]
     return getattr(_C.DimensionExpr,method)(expression(value[1]),expression(value[2]))
   def dimension(value):
     if value[0]=='expression':return _C.DimensionDef.expression(expression(value[1]))
@@ -116,13 +312,27 @@ def _restore_definition(record):
 
 def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
   """Recreate operators under the current byte attestation, without execution."""
+  from ._installed_kernels import installed_kernel
   from ._precompile import CompileRequest
   from ._schema_bridge import register_torch_operator
-  if payload['version']!=4:raise ValueError('unsupported discovery recipe version')
+  if payload.get('version')!=7:raise ValueError('unsupported discovery recipe version')
   declarations=[]
+  operators=[]
   compilers={}
+  bundles={}
+  definitions={}
   cwd=Path.cwd().resolve()
   for record in payload['operators']:
+    if 'installed_kernel' in record:
+      selected=installed_kernel(record['installed_kernel'])
+      if (selected is None or selected.installation!=record['installation'] or selected.digest!=record['digest']):
+        raise ValueError('discovery requires its original installed kernel artifacts')
+      declarations.append(selected)
+      operators.append((selected.operator,None))
+      for registration in record['bridges']:
+        register_torch_operator(operator=selected.operator,kernel_def=selected.definition,
+                                compiler=selected.compiler,**registration)
+      continue
     policy=record['compiler']
     generated=record.get('generated')
     if generated is None and cwd!=Path(policy['cwd']):
@@ -139,15 +349,23 @@ def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
       if compiler.vector_state.env_token!=policy['vector_state'] or compiler_identity(compiler)!=policy['identity']:
         raise ValueError('discovery compiler input identity changed')
       compilers[policy_key]=compiler
-    native=_restore_definition(record['definition'])
-    definition=SimpleNamespace(name=native.name,parameters=native.inputs,
-        _native=lambda native=native:native,_discovery_key=record['definition'])
+    definition_key = json.dumps(record['definition'], separators=(',', ':'))
+    definition = definitions.get(definition_key)
+    if definition is None:
+      native = _restore_definition(record['definition'])
+      definition = SimpleNamespace(name=native.name, parameters=native.inputs,
+          _native=lambda native=native:native, _discovery_key=record['definition'])
+      definitions[definition_key] = definition
+    native = definition._native()
     bundle=None
     if generated is not None:
       location=generated['location']
       if not re.fullmatch(r'[0-9a-f]{64}', location):
         raise ValueError('invalid generated source location in the discovery recipe')
-      bundle=GeneratedSources.load(compiler.cache_dir.parent/'dsl-sources'/location)
+      directory = compiler.cache_dir.parent / 'dsl-sources' / location
+      if directory not in bundles:
+        bundles[directory] = GeneratedSources.load(directory)
+      bundle = bundles[directory]
       if bundle.files!=tuple(map(tuple,generated['files'])):
         raise ValueError('discovery generated source manifest changed')
       source,*units=bundle.paths
@@ -159,19 +377,20 @@ def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
     if declaration._source_identity!=record['source_identity']:
       raise ValueError('discovery operator source inputs changed')
     declarations.append(declaration)
+    operators.append((declaration.native,str(declaration.source)))
     for registration in record['bridges']:
       register_torch_operator(operator=declaration.native,kernel_def=native,compiler=declaration.compiler,
                               source=str(declaration.source),**registration)
   pending=[]
   for record in payload['requests']:
-    declaration=declarations[record['operator']]
+    operator,source=operators[record['operator']]
     values={key:_C.DType(value) if kind=='dtype' else value for key,(kind,value)in record['values']}
     def tuples(value):return tuple(map(tuples,value)) if isinstance(value,(list,tuple)) else value
     signature=tuples(record['signature'])
     # Runtime scalar payloads are not specialization keys, exactly as in live
     # collection; tensor argument geometry remains part of the request key.
-    key=(declaration.native._handle,signature,tuple((key,str(value))for key,value in values.items()))
+    key=(operator._handle,signature,tuple((key,str(value))for key,value in values.items()))
     call=_C.KernelCall([_decode_argument(x,s)for x,s in zip(record['arguments'],signature)],values)
-    pending.append(CompileRequest(declaration.native,call,key,record['name'],str(declaration.source),record['phase']))
+    pending.append(CompileRequest(operator,call,key,record['name'],source,record['phase']))
   collector._restored_declarations=declarations
   for request in pending:collector.add(request)

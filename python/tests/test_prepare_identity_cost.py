@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Compact identities retain byte invalidation; cost hints normalize Ninja paths."""
-import json
 import os
 
 import pytest
@@ -28,12 +27,13 @@ def test_compact_content_identity_rejects_same_size_same_mtime_edit(tmp_path):
 @pytest.mark.parametrize('absolute_command_output',[False,True])
 @pytest.mark.parametrize('absolute_ninja_output',[False,True])
 def test_cost_history_matches_relative_and_absolute_objects(tmp_path,absolute_command_output,absolute_ninja_output):
-  build=tmp_path/'build';build.mkdir();source=tmp_path/'adapter.cpp'
+  build=tmp_path/'build';build.mkdir();source=tmp_path/'vecops_adapter.cpp'
   kernel=tmp_path/'kernel.cpp';kernel.write_text('kernel')
   source.write_text('#include "kernel.cpp"\n')
   obj='obj/adapter.o';absolute=str(build/obj)
-  (build/'compile_commands.json').write_text(json.dumps([dict(directory=str(build),file=str(source),
-      output=absolute if absolute_command_output else obj)]))
+  output = absolute if absolute_command_output else obj
+  (build/'build.ninja').write_text(
+      f'rule compile\n  command = clang++ -c $in -o $out\nbuild {output}: compile {source}\n')
   (build/'.ninja_log').write_text('# ninja log v5\n0\t12345\t0\t'+
       (absolute if absolute_ninja_output else obj)+'\thash\n')
   assert observe_batch(build/'vecops-build.log')=={str(kernel):12.345}

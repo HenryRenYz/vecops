@@ -9,7 +9,7 @@ across other graphs. Transfers are explicit native vec grids, never SDMA/libc.
 """
 import threading
 
-from .._byte_transfer import byte_copy_arguments, byte_copy_kernel, byte_copy_parallelism, prepare_byte_rows
+from .._byte_transfer import byte_copy_parallelism, collect_byte_copy, prepare_byte_rows
 from ..memory._physical import copy_range_conflict, describe_bound_slots, describe_host_ranges, physical_ranges
 
 
@@ -17,16 +17,12 @@ def collect_byte_copy_dependency():
   """Include a needed graph copy in the same frontier as model operators."""
   import torch
   from vecops import _precompile
-  from vecops._arm_vector_state import get_vector_state
 
   collector = _precompile._active_collector
   if (collector is None or not collector.discover_graph_artifacts or
       'byte-copy-lane' in collector.graph_dependencies or torch.get_num_threads() != byte_copy_parallelism()):
     return
-  compiled = byte_copy_kernel(get_vector_state().env_token)
-  _precompile.maybe_collect_call(compiled.operator.native, compiled.kernel_def._native(),
-      byte_copy_arguments(), compiled._core.specialization_values,
-      source=str(compiled.operator.source), record_graph=False)
+  collect_byte_copy(record_graph=False)
   collector.graph_dependencies.add('byte-copy-lane')
 
 

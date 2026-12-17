@@ -12,14 +12,18 @@ from contextlib import contextmanager
 from .config import Hints, Options, Policy
 from ._mpi_session import initialize_mpi
 from ._p2p_replay import compile_recv, compile_recv_into, compile_send
+from ._template import group_contract
 
 
 def _payload_runtime(placement=None):
   """Select a payload pool through the shared host placement policy."""
   from vecops import memory
   from vecops.memory._placement import single_pool_candidates
+  from vecops.memory.placement import default_working_pools
   runtime = memory.current_runtime() or memory.default_runtime()
-  choices = single_pool_candidates(runtime, placement, mode=memory.native.BackingMode.shareable_remappable)
+  grant = default_working_pools(runtime) if placement is None else None
+  choices = single_pool_candidates(runtime, placement,
+      mode=memory.native.BackingMode.shareable_remappable, grant=grant)
   if not choices:
     raise ValueError('no runtime pool supports shared communication page aliases')
   pool, page, space = choices[0]
@@ -39,7 +43,6 @@ def register_backend():
 def _create(dist_options, pg_options=None):
   import json
   import os
-  from pathlib import Path
   import torch
   from vecops import _C
   from ._build import load
@@ -66,21 +69,29 @@ def _create(dist_options, pg_options=None):
     pool_address = int(_C.native_thread_pool_address(pool_threads))
     compute_cpus = extension._native_team_affinity(pool_address, pool_threads)
   policy = platform.communication
-  from .tuning import context, load_profile, runtime_signature
+  from .tuning import context, load_profile, runtime_signature, _local_performance_placement
   from .compiler import rank_facts, CommunicationCompiler
   from ._shared_lowering import profile_manifest
   from ._progress import communication_cpu, progress_context
-  from ._mpi_session import collect_group_members
+  from ._host_facts import observe_host, read_observation
+  from ._mpi_session import _boot_id, collect_group_members, is_host_local_group
   from ._transfer_topology import local_transfer_facts, transfer_model_inputs
   comm_cpu = communication_cpu(options.comm_cpu)
+  host = _boot_id()
+  local_group = is_host_local_group(dist_options)
+  resources = rank_facts(runtime, payload_pool, threads)
+  resources['compute_cpus'] = compute_cpus
+  observation, machine = observe_host(
+      store, host, resources['topology'], local_group=local_group)
   try:
-    shared_profile, shared_digest = profile_manifest()
+    shared_profile, shared_digest = profile_manifest(platform.profile_path('shared_page_profile'))
     shared_error = None
   except (OSError, ValueError, TypeError, AttributeError) as error:
     shared_profile, shared_digest, shared_error = {}, None, str(error)
-  local = {'resources':rank_facts(runtime,payload_pool,threads), 'host': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+  local = {'resources':resources, 'host':host,
            'platform': platform.fingerprint, 'binary': extension.build_id,
-           'threads':threads, 'runtime':runtime_signature(),
+           'threads':threads, 'runtime':runtime_signature(host=host, frequency_policy=machine['frequency_policy']),
+           'packing_vectors': list(_C.current_thread_vector_lengths()),
            'communication_cpu':comm_cpu,
            'payload_pool':payload_pool,'payload_page':payload_page,
            'accessible_payload_pools':list(runtime.view().accessible_pools),
@@ -91,9 +102,16 @@ def _create(dist_options, pg_options=None):
            'shared_page_measure':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE'),
            'shared_page_measure_kinds':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_KINDS'),
            'shared_page_filter':os.environ.get('VECOPS_SHARED_PAGE_CALIBRATE_CASES')}
-  local['resources']['compute_cpus'] = compute_cpus
-  local['transfer'] = local_transfer_facts(comm_cpu, local['resources'])
-  members, local_exchange, remote = collect_group_members(dist_options, local)
+  local['transfer'] = local_transfer_facts(
+      comm_cpu, resources, inventory=(dict(machine['locations']), dict(machine['cpus']), machine['ports']))
+  del resources['topology']
+  if local_group:
+    local['host_observation'] = observation
+    local['performance_placement'] = _local_performance_placement(runtime, threads)
+    if observation is None:
+      local['performance_placement']['hardware'] = machine['hardware']
+  timeout = options.operation_timeout_ms(platform, default=int(dist_options.timeout.total_seconds() * 1000))
+  members, local_exchange, remote = collect_group_members(dist_options, local, timeout)
   if any(not member['host'] for member in members):
     raise ValueError('VecOps host identity is required for every participant')
   local_indices = [i for i, member in enumerate(members) if member['host'] == local['host']]
@@ -129,11 +147,6 @@ def _create(dist_options, pg_options=None):
   compiler=CommunicationCompiler([member['resources'] for member in local_members],
       stage_us=policy.get('stage_us'))
   groups=list(range(len(local_members)))
-  timeout = options.timeout_ms
-  if timeout is None:
-    timeout = int(policy.get('timeout_ms', dist_options.timeout.total_seconds()*1000))
-  if timeout <= 0:
-    raise ValueError('vecops communication timeout must be positive')
   levels=[list(level) for level in compiler.topology.partitions]
   modes=[0]*len(levels)
   sdma_min_bytes = policy.get('sdma_min_bytes')
@@ -143,6 +156,7 @@ def _create(dist_options, pg_options=None):
   progress = progress_context(comm_cpu) if comm_cpu >= 0 or sdma_configured or remote else None
   band = policy.get('small_copy')
   small_copy = None if band is None else (band['max_bytes'], band['chunk_bytes'])
+  all_to_all = policy.get('all_to_all')
   backend = extension.Backend(local_exchange, rank, size, timeout, threads,
       pool_address, runtime.native.export_bridge(), payload_pool, groups,
       int(policy.get('initial_capacity_bytes', 1 << 20)),
@@ -153,18 +167,22 @@ def _create(dist_options, pg_options=None):
       policy.get('copy_schedule','auto')!='peer', bool(policy.get('early_snapshot',False)),
       sdma_min_bytes, policy.get('sdma_min_strided_run_bytes'),
       progress, policy.get('sdma_cross_engine_only', True),
-      policy.get('sdma_numa_nodes', []), policy.get('all_to_all'),
+      policy.get('sdma_numa_nodes', ()), None if all_to_all is None else dict(all_to_all),
       locations=locations, resources=resources, paths=paths,
       remote_transport=remote, minimum_gain=policy.get('minimum_gain', .05),
       minimum_domain_traffic_bytes=(1 << 64)-1 if policy.get('algorithm') == 'flat' else
           policy.get('relay_threshold_bytes', 1 << 20),
       small_copy=small_copy, payload_fallback_pools=payload_fallbacks)
+  from . import _control
+  _control.install(backend, dist_options, members, timeout)
   backend.payload_page=payload_page
   if host_count == 1:
     from ._routing import install, for_backend
     install(backend,compiler,local_exchange,rank,size,policy,authority=local["capacity_authority"],page=payload_page)
     backend.set_native_stage_cost(compiler.stage_us)
     shared_planner=for_backend(backend)
+    team_contracts = {(member['threads'], tuple(member['packing_vectors'])) for member in members}
+    shared_planner.packing_team_width = next(iter(team_contracts))[0] if len(team_contracts) == 1 else None
     shared_planner.shared_profile=shared_profile
     shared_planner.shared_audit=local['shared_page_audit']
     shared_planner.shared_measure=local['shared_page_measure']
@@ -175,11 +193,21 @@ def _create(dist_options, pg_options=None):
   # Performance portability must not weaken this full live authority context.
   from .tuning import bind_profile_context, profile_context
   if host_count == 1:
-    bind_profile_context(backend,signature,runtime)
-  if host_count == 1 and (profile := policy.get('calibration')):
-    path = Path(profile).expanduser()
-    if not path.is_absolute():
-      path = Path(platform.path).parent/path
+    facts = None
+    if local_group:
+      hardware_by_observation = {observation: machine['hardware']}
+      facts = []
+      for member in members:
+        key = member['host_observation']
+        placement = member['performance_placement']
+        if key is None:
+          facts.append(placement)
+          continue
+        if key not in hardware_by_observation:
+          hardware_by_observation[key] = read_observation(store, key)['hardware']
+        facts.append({'hardware': hardware_by_observation[key], **placement})
+    bind_profile_context(backend, signature, runtime, facts=facts)
+  if host_count == 1 and (path := platform.profile_path('calibration')):
     import hashlib
     try:
       routes, digest = load_profile(path, profile_context(backend))
@@ -216,6 +244,26 @@ def backend(group=None):
   if str(dist.get_backend(group)).lower() != 'vecops':
     raise ValueError('process group is not a vecops communicator')
   return group._get_backend(torch.device('cpu'))
+
+
+def host_groups(group=None):
+  """Partition world ranks in communicator order by their verified physical host."""
+  import torch.distributed as dist
+  from . import _mpi_session
+  native = backend(group)
+  ranks = tuple(dist.get_process_group_ranks(group or dist.distributed_c10d._get_default_group()))
+  if native.is_local:
+    return (ranks,)
+  return _mpi_session.host_groups(ranks)
+
+
+def local_team_width(group=None):
+  """Return the attested host-local width when all packing vector states agree."""
+  from ._routing import for_backend
+
+  native = backend(group)
+  planner = for_backend(native)
+  return planner.packing_team_width if planner is not None else None
 
 
 def statistics(group=None):
@@ -332,10 +380,11 @@ def launch(kind, outputs, inputs, *, output=None, output_splits=(), input_splits
   if copy_levels is not None:
     if kind != 'all_gather' or root or output_splits or input_splits or gather_receivers:
       raise ValueError('per-operation replica hints currently require list AllGather')
-    handle = backend(group).prepare_routed(kind, list(outputs), list(inputs), list(copy_levels))
+    handle = backend(group).prepare_routed(kind, list(outputs), list(inputs), list(copy_levels),
+                                           graph_backing=True)
   else:
     handle = backend(group).prepare(kind, list(outputs), list(inputs),
-        list(output_splits or ()), list(input_splits or ()), root, list(gather_receivers))
+        list(output_splits or ()), list(input_splits or ()), root, list(gather_receivers), graph_backing=True)
   from ._template import remember
   remember('vecops_comm::run', handle, group, kind=kind,
       options=dict(output_splits=list(output_splits or ()), input_splits=list(input_splits or ()),
@@ -406,22 +455,11 @@ def broadcast_metadata(value, *, src=0, group=None):
   planner = for_backend(backend(group))
   if planner is not None:
     return planner.metadata.broadcast(value, src)
-  import json
-  import torch
-  import torch.distributed as dist
-  if type(src) is not int or not 0 <= src < dist.get_world_size(group):
+  from ._control import for_backend as control_for
+  control = control_for(backend(group))
+  if type(src) is not int or not 0 <= src < control.size:
     raise ValueError('metadata source is outside the communicator')
-  root = src if group is None else dist.get_global_rank(group, src)
-  if dist.get_rank(group) == src:
-    encoded = bytearray(json.dumps(value).encode())
-    size = torch.tensor([len(encoded)], dtype=torch.int64)
-  else:
-    encoded = None
-    size = torch.empty(1, dtype=torch.int64)
-  dist.broadcast(size, src=root, group=group)
-  payload = torch.frombuffer(encoded, dtype=torch.uint8) if encoded is not None else torch.empty(size.item(), dtype=torch.uint8)
-  dist.broadcast(payload, src=root, group=group)
-  return json.loads(bytes(payload.numpy()))
+  return control.gather(('broadcast', src), value if src == control.rank else None)[src]
 
 
 class Group:
@@ -512,7 +550,7 @@ def group(process_group=None):
   return Group(process_group)
 
 
-__all__ = ['Hints', 'initialize_mpi', 'Options', 'Policy', 'all_gatherv_into_tensor', 'all_gatherv_to', 'backend',
+__all__ = ['Hints', 'initialize_mpi', 'Options', 'Policy', 'all_gatherv_into_tensor', 'all_gatherv_to', 'backend', 'local_team_width',
            'broadcast_metadata', 'group',
            'prepare_point_to_point', 'prepare_point_to_point_edges', 'compile_send', 'compile_recv', 'compile_recv_into',
            'send', 'recv',
@@ -534,20 +572,21 @@ def consume_all_gather(source, output, operator_name, specs=(), *, group=None, o
   """
   import torch
   from ._template import record_deferred_consumer
+  from vecops.graph.capture import current_capture
   if type(read_passes) is not int or not 0 <= read_passes < 2**32:
     raise ValueError('read_passes must be a nonnegative 32-bit count')
   if record_deferred_consumer(source,output,operator_name,specs,group,owners,read_passes):
     return output
+  capture = current_capture()
   # Preparing owns an internal address table, not part of the captured program.
   # Do not let its allocation become a graph factory or inspect its storage
   # through the capture's TorchFunction escape guard.
   with torch._C.DisableTorchFunction(), torch._C._DisableTorchDispatch():
-    handle = backend(group).prepare_consumer(source, output, operator_name, list(specs), read_passes)
+    handle = backend(group).prepare_consumer(source, output, operator_name, list(specs), read_passes,
+                                             graph_backing=capture is not None)
   from ._template import remember
   remember('vecops_comm::consume', handle, group, operator_name=operator_name, specs=list(specs),
            read_passes=read_passes)
-  from vecops.graph.capture import current_capture
-  capture = current_capture()
   tape = getattr(capture, '_torch_replay_tape', None) if capture else None
   if tape is not None:
     tape.native_operators.update(native_operators(group))
@@ -610,7 +649,7 @@ class PageExchange:
   """
   def __init__(self, block_shape, dtype, *, slots=1, placement=None, group=None,
                operation='all_to_all', _stripe_layout=(0,False,False),
-               _backing=(None,0)):
+               _backing=()):
     import torch.distributed as dist
     from vecops.graph.capture import current_capture
     if current_capture() is not None:
@@ -620,12 +659,16 @@ class PageExchange:
     self.group = group or dist.distributed_c10d._get_default_group()
     self.handle, self.producers, self.consumers, self._binding = backend(self.group).prepare_exchange(
         list(block_shape), dtype, slots, placement, operation, *_stripe_layout,
-        *_backing)
+        _backing)
+    from ._template import remember
+    remember('vecops_comm::exchange', self.handle, self.group)
 
   def close(self):
     """Collectively unbind shared aliases owned by a stopped graph."""
     if self._binding is not None:
       load_communication().close_exchange(self.handle)
+      from ._template import forget
+      forget('vecops_comm::exchange', self.handle)
       self._binding = None
 
   def producer(self, slot=0):
@@ -686,4 +729,4 @@ __all__ += ["publish_readonly", "publish_readonly_allocation", "publish_readonly
 
 from ._publication_domains import readonly_domain_page_bytes
 
-__all__ += ['readonly_domain_page_bytes']
+__all__ += ['group_contract', 'host_groups', 'readonly_domain_page_bytes']

@@ -76,27 +76,32 @@ reserved and retired without charging the same pages twice. Failed admission and
 unused grants leave no partial reservations. Refreshing an external free-memory
 sample is coordinated between physical materialization transactions.
 
-`HardwareTemplate` expands the compact `memory-model/0.3` TOML format entirely in
-C++. Discovery fills generated IDs with capacities, page geometry, access and
-backend metadata; `ResourceModel.view` applies process grants afterwards. Tests
-use the LX2, A800 and H800 examples and arbitrary replacement names, plus directed
-sparse links. Recipe/layout TOML uses only exact integers, with standard TOML's
-signed 64-bit representable range checked explicitly.
+`HardwareTemplate` expands `memory-model/0.4` in C++. Load hardware file contents
+through `read_hardware_template` before computing an identity or building a graph.
+It merges nested fragments within the configuration directory and rejects cycles,
+unknown fragment sections, and duplicate definitions. The resulting text and its
+identity do not depend on the absolute directory. Discovery fills instance IDs
+with capacities, page geometry, access and backend metadata.
 
 ## Physical topology and process grants
 
-`LinuxDiscovery` keeps physical topology separate from execution/allocation
-permission. `sched_getaffinity` selects execution agents; `Mems_allowed_list`
-selects allocatable pools. Host pools outside the allocation grant can still be
-represented for imports. An inactive CPU domain does not automatically hide its
-memory from another agent allowed to allocate there.
+`LinuxDiscovery` distinguishes possible, present and online NUMA domains.
+An online node may have CPUs, addressable memory, both or neither. Package, die
+and distance evidence is kept by physical NUMA ID. `sched_getaffinity` selects
+execution agents while `Mems_allowed_list` limits allocation. Host pools outside
+the allocation grant can remain accessible to validated imports. Memory and CPU
+grants are independent.
 
-The explicit LX2 Flat backend profile binds CPU groups to DDR NUMA0–15 and HBM
-NUMA16–31, verifies the complete layout and rejects missing/cache-mode HBM.
-Physical resource sharing comes from the template; the discovery adapter only
-binds roles to OS entities. It preserves the raw CPU model as diagnostic evidence.
-SDMA agents enter the executable scope only when device access is actually
-permitted; discovery does not invent queue/channel capacity.
+The installed LX2 Flat and Cache resources share CPU and RoCE definitions. Flat
+requires every explicitly mapped memory-only pool to be addressable. Cache uses
+only separately addressable host pools and does not inherit Flat transfer or
+fabric calibration. Raw CPU names remain diagnostic. Discovery checks declared
+package and die membership against sysfs topology or available NUMA distances.
+Explicit object mappings select stable physical IDs where the OS does not supply
+a unique association. The same binder accepts custom resource and technology
+names. SDMA device access is checked by the Linux backend and only granted
+engines become executable. Pool placement records expose the owner, locality
+group and configured priority and borrowing eligibility for the runtime policy.
 
 ## Concrete host runtime
 

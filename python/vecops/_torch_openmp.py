@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -55,6 +56,30 @@ def _torch_gomp_library(torch_libraries: tuple[Path, ...]) -> Path:
   return next(iter(candidates))
 
 
+def torch_openmp_library(torch_libraries: tuple[Path, ...]) -> Path:
+  """Find the OpenMP symbol provider in the loaded libtorch_cpu dependency scope."""
+  candidates = [root / name for root in torch_libraries
+                for name in ("libtorch_cpu.so", "libtorch_cpu.dylib") if (root / name).is_file()]
+  for path in candidates:
+    try:
+      handle = ctypes.CDLL(str(path))
+      symbol = ctypes.cast(handle.omp_get_max_threads, ctypes.c_void_p).value
+      runtime = _dladdr_path(symbol)
+      if _is_openmp_runtime_basename(runtime.name):
+        return runtime
+    except (OSError, AttributeError, RuntimeError):
+      continue
+  packaged = {path.resolve() for root in torch_libraries for path in root.iterdir()
+              if path.is_file() and _is_openmp_runtime_basename(path.name)}
+  if len(packaged) == 1:
+    return packaged.pop()
+  if sys.platform.startswith("linux"):
+    loaded = _mapped_openmp_runtime_paths()
+    if len(loaded) == 1:
+      return loaded.pop()
+  raise RuntimeError("OpenMP runtime could not be identified unambiguously for libtorch_cpu")
+
+
 def _is_openmp_runtime_basename(name: str, family: str | None = None) -> bool:
   return _openmp_runtime_kind(name) in ({family} if family is not None else {"gomp", "omp", "iomp5"})
 
@@ -93,7 +118,7 @@ def _mapped_openmp_runtime_paths() -> set[Path]:
   }
 
 
-def _dladdr_library(address: int) -> Path:
+def _dladdr_path(address: int) -> Path:
   class DlInfo(ctypes.Structure):
     _fields_ = [
       ("dli_fname", ctypes.c_char_p),
@@ -110,8 +135,12 @@ def _dladdr_library(address: int) -> Path:
   dladdr.restype = ctypes.c_int
   info = DlInfo()
   if not dladdr(ctypes.c_void_p(address), ctypes.byref(info)) or not info.dli_fname:
-    raise RuntimeError("cannot determine the shared library providing a Torch GOMP symbol")
-  logical = Path(os.fsdecode(info.dli_fname)).resolve()
+    raise RuntimeError("cannot determine the shared library providing a Torch OpenMP symbol")
+  return Path(os.fsdecode(info.dli_fname)).resolve()
+
+
+def _dladdr_library(address: int) -> Path:
+  logical = _dladdr_path(address)
   # glibc can retain the requested/original l_name after audit redirection.
   # The VMA containing the FUNCTION ADDRESS proves which inode was mapped.
   from ._numa_loader import is_loader_copy, placement_configured

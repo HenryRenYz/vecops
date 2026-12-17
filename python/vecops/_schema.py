@@ -14,6 +14,7 @@ from ._dtype import Const, DType, normalize_dtype, scalar_dtype
 
 _MISSING = object()
 TensorAccess = _C.TensorAccess
+_ACCESS_FLAGS = {TensorAccess.input: 1, TensorAccess.output: 2, TensorAccess.inout: 3}
 
 
 @dataclass(frozen=True)
@@ -94,14 +95,9 @@ class TensorDef:
     dtype: Any = None,
     optional: bool = False,
     access: _C.TensorAccess = _C.TensorAccess.input,
-    output: bool = False,
     device_type: int = 1,
     device_index: int = -1,
   ) -> None:
-    if output:
-      if access != _C.TensorAccess.input:
-        raise ValueError("cannot specify output=True together with a non-input access")
-      access = _C.TensorAccess.output
     shape_tuple = tuple(shape)
     stride_tuple = tuple(strides) if strides is not None else tuple(Const for _ in shape_tuple)
     if len(shape_tuple) != len(stride_tuple):
@@ -116,11 +112,6 @@ class TensorDef:
     object.__setattr__(self, "access", access)
     object.__setattr__(self, "device_type", device_type)
     object.__setattr__(self, "device_index", device_index)
-
-  @property
-  def output(self) -> bool:
-    """Compatibility spelling for whether this parameter is writable."""
-    return self.access != _C.TensorAccess.input
 
   def _native(self, symbols: Mapping[str, Dynamic] | None = None) -> _C.TensorDef:
     dtype = self.dtype if isinstance(self.dtype, str) or self.dtype is None else normalize_dtype(self.dtype)
@@ -211,12 +202,11 @@ class TensorMeta:
     object.__setattr__(self, "device_index", device_index)
 
   def _native(self) -> _C.TensorMeta:
-    flags = 1 if self.access == _C.TensorAccess.input else 2 if self.access == _C.TensorAccess.output else 3
     return _C.TensorMeta(
       normalize_dtype(self.dtype),
       self.shape,
       self.strides,
-      flags,
+      _ACCESS_FLAGS[self.access],
       self.device_type,
       self.device_index,
     )

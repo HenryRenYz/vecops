@@ -196,7 +196,9 @@ public:
     };
     vc::Options options;options.threads=threads;
     payload_pool=pool;
-    queue_->payload_pool=pool;
+    queue_->workspace_pools.push_back(pool);
+    queue_->workspace_pools.insert(queue_->workspace_pools.end(),
+                                   payload_fallbacks.begin(),payload_fallbacks.end());
     options.memory_runtime=std::move(runtime);options.payload_pool=std::move(pool);
     options.payload_fallback_pools=std::move(payload_fallbacks);
     options.locality_groups=std::move(groups);options.timeout_ms=timeout;
@@ -249,7 +251,7 @@ public:
   bool is_local() const { return context_->local_members.size() == context_->locations.size(); }
   std::shared_ptr<Prepared> prepare(const std::string& kind,at::TensorList outputs,
       at::TensorList inputs,std::vector<int64_t> out_splits={},std::vector<int64_t> in_splits={},int root=0,std::vector<int> requested_modes={},bool scoped_consumer=false,
-      std::vector<int> gather_receivers={},unsigned gather_read_passes=0) {
+      std::vector<int> gather_receivers={},unsigned gather_read_passes=0,bool graph_backing=false) {
     std::ostringstream stream;stream<<kind<<':'<<root;
     for(auto list:{outputs,inputs})for(const auto& t:list) {
       stream<<'/'<<t.scalar_type()<<':'<<t.sizes()<<':'<<t.strides();
@@ -265,6 +267,7 @@ public:
       if(modes.empty())if(auto it=routes_.find(base_key);it!=routes_.end())modes=it->second;
     }
     if(scoped_consumer)key="borrowed/"+key;
+    if(graph_backing)key="graph/"+key;
     if(gather_read_passes)key+="@passes/"+std::to_string(gather_read_passes);
     for(int mode:modes)key+="@"+std::to_string(mode);
     uint32_t sum_tasks=0;
@@ -386,7 +389,8 @@ public:
     if (spec.operation==vc::Operation::SumFloat32)
       p->reduction=prepare_eager_reduction(*p,kind,sample_options_.threads);
     else if (is_local() && kind!="scatter")
-      p->plan=communicator_->prepare(std::move(spec));
+      p->plan=communicator_->prepare(std::move(spec),graph_backing
+          ? vc::Communicator::CollectiveBacking::graph : vc::Communicator::CollectiveBacking::eager);
     else
       p->distributed=std::make_shared<DistributedPlan>(context_,spec,kind,std::move(out_splits),scoped_consumer);
     p->in_pointers.resize(p->in_refs.size());p->out_pointers.resize(p->out_refs.size());
@@ -510,7 +514,7 @@ public:
   py::tuple prepare_exchange(std::vector<int64_t> shape,at::ScalarType type,uint32_t slots,
       const std::string& placement,const std::string& operation,
       size_t stripe_bytes,bool interleaved_producer,bool interleaved_consumer,
-      py::object planned_backing,size_t backing_offset) {
+      const ExportedRange& planned_backing) {
     TORCH_CHECK(is_local(),"a global PageExchange requires one shared-address host");
     TORCH_CHECK(placement=="source" || placement=="destination","page placement must be source or destination");
     const bool gather=operation=="all_gather";
@@ -529,15 +533,15 @@ public:
     TORCH_CHECK(count<=SIZE_MAX/item,"exchange byte count overflow");
     auto p=std::make_shared<PreparedExchange>();p->queue=queue_;p->pool=executor_;
     p->workers=sample_options_.threads;
-    auto backing=planned_backing.is_none()?nullptr:import_backing_bridge(planned_backing);
-    p->graph_owned=static_cast<bool>(backing);
+    auto backing=import_range(planned_backing);
+    p->graph_owned=!backing.empty();
     {
       py::gil_scoped_release release;
       p->buffer=communicator_->prepare_exchange(count*item,slots,
           placement=="source"?vc::PagePlacement::Source:vc::PagePlacement::Destination,
           gather?vc::PageExchangeKind::AllGather:vc::PageExchangeKind::AllToAll,
           {stripe_bytes,interleaved_producer,interleaved_consumer},
-          {std::move(backing),backing_offset});
+          std::move(backing));
     }
     TORCH_CHECK(p->buffer->block_stride()%item==0 && p->buffer->block_stride()/item<=INT64_MAX,
         "page stride cannot be represented in dtype elements");
@@ -567,10 +571,10 @@ public:
     return py::make_tuple(p->id,p->producers,p->consumers,owner);
   }
   int64_t prepare_consumer(at::Tensor source,at::Tensor output,const std::string& name,
-                           std::vector<int64_t> specs,unsigned read_passes=0) {
+                           std::vector<int64_t> specs,unsigned read_passes=0,bool graph_backing=false) {
     // Layout-only placeholders: no P-way full-result allocation.
     std::vector<at::Tensor> outputs(getSize(),source);
-    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},true,{},read_passes);
+    auto publication=prepare("all_gather",outputs,{source},{},{},0,{},true,{},read_passes,graph_backing);
     std::ostringstream key_stream;key_stream<<publication->id<<'/'<<name<<'/'<<output.scalar_type()<<':'<<output.sizes()<<':'<<output.strides();
     for(auto value:specs)key_stream<<'/'<<value;
     auto key=key_stream.str();std::lock_guard lock(plans_mutex_);
@@ -820,7 +824,8 @@ public:
     }catch(const std::exception& error) {
       // Teardown of an already failed collective must not mask its original
       // error. No stopped proof means no refund; core owners remain retained.
-      shutdown_error_=error.what();abort();
+      shutdown_error_=error.what();communicator_->abandon_close();
+      for(auto& p:exchanges_)p->buffer->abort();
     }
   }
   void prepare_point_to_point(size_t max_payload_bytes,uint32_t slots) {
@@ -1043,10 +1048,10 @@ void register_backend(py::module_& m) {
     .def("route_receipt",&Backend::route_receipt)
     .def("can_prepare_point_to_point_edges",&Backend::can_prepare_point_to_point_edges)
     .def("prepare",[](Backend& b,const std::string& kind,const std::vector<at::Tensor>& out,const std::vector<at::Tensor>& in,
-        std::vector<int64_t> os,std::vector<int64_t> is,int root,std::vector<int> receivers){
-      return b.prepare(kind,out,in,std::move(os),std::move(is),root,{},false,std::move(receivers))->id;
+        std::vector<int64_t> os,std::vector<int64_t> is,int root,std::vector<int> receivers,bool graph_backing){
+      return b.prepare(kind,out,in,std::move(os),std::move(is),root,{},false,std::move(receivers),0,graph_backing)->id;
     },py::arg("kind"),py::arg("outputs"),py::arg("inputs"),py::arg("output_splits"),py::arg("input_splits"),
-      py::arg("root"),py::arg("gather_receivers")=std::vector<int>{})
+      py::arg("root"),py::arg("gather_receivers")=std::vector<int>{},py::arg("graph_backing")=false)
     .def("gatherv",[](Backend& b,at::Tensor out,at::Tensor in,std::vector<int64_t> counts){return b.submit("all_gatherv",{out},{in},std::move(counts));},py::call_guard<py::gil_scoped_release>())
     .def("gatherv_to",[](Backend& b,const std::vector<at::Tensor>& out,at::Tensor in,
         std::vector<int64_t> counts,std::vector<int> receivers){
@@ -1069,7 +1074,10 @@ void register_backend(py::module_& m) {
     .def("provision_capacity",&Backend::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())
     .def("preparation_consensus",&Backend::preparation_consensus,py::call_guard<py::gil_scoped_release>())
     .def("graph_preparation_consensus",&Backend::graph_preparation_consensus,py::call_guard<py::gil_scoped_release>())
-    .def("prepare_routed",[](Backend& b,const std::string& k,const std::vector<at::Tensor>& o,const std::vector<at::Tensor>& i,std::vector<int> modes){return b.prepare(k,o,i,{}, {},0,std::move(modes))->id;})
+    .def("prepare_routed",[](Backend& b,const std::string& k,const std::vector<at::Tensor>& o,
+        const std::vector<at::Tensor>& i,std::vector<int> modes,bool graph_backing){
+      return b.prepare(k,o,i,{},{},0,std::move(modes),false,{},0,graph_backing)->id;
+    },py::arg("kind"),py::arg("outputs"),py::arg("inputs"),py::arg("modes"),py::arg("graph_backing")=false)
     .def("plan_key",[](Backend& b,const std::string& k,const std::vector<at::Tensor>& o,const std::vector<at::Tensor>& i){return b.plan_key(k,o,i);})
     .def("set_native_stage_cost",&Backend::set_native_stage_cost)
     .def("set_route",&Backend::set_route)
@@ -1084,7 +1092,7 @@ void register_backend(py::module_& m) {
     .def("bind_point_to_point_graph",&Backend::bind_point_to_point_graph)
     .def("point_to_point",&Backend::point_to_point,py::call_guard<py::gil_scoped_release>())
     .def("prepare_consumer",&Backend::prepare_consumer,py::arg("source"),py::arg("output"),
-         py::arg("name"),py::arg("specs"),py::arg("read_passes")=0)
+         py::arg("name"),py::arg("specs"),py::arg("read_passes")=0,py::arg("graph_backing")=false)
     .def("statistics",&Backend::statistics)
     .def("shutdown",&Backend::shutdown,py::call_guard<py::gil_scoped_release>())
     .def("abort",&Backend::abort)

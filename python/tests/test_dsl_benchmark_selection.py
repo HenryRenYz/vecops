@@ -3,12 +3,16 @@
 """Exact subset scope and immutable selection identity, without native builds."""
 import json
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 import pytest
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'benchmarks'))
-from dsl_benchmark_selection import selection_identity, select_rows, verify_selection_resume
-from dsl_matmul_full_suite import make_plan
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  from dsl_benchmark_selection import selection_identity, select_rows, verify_selection_resume
+  from dsl_matmul_full_suite import make_plan
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.mark.parametrize('field', ['execution_ids', 'registration_ids'])

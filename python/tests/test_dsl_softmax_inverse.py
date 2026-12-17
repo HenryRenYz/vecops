@@ -15,7 +15,7 @@ from vecops.language._compiler.operations import snapshot
 from vecops.language._library.math import softmax_inverse
 
 
-def template(dtype="float32", rank=2, *, masked=False, accuracy="strict", explicit=False):
+def template(dtype="float32", rank=2, *, axis=-1, masked=False, accuracy="strict", explicit=False):
   Shape = tuple(T.dynamic(lower=0) for _ in range(rank))
   InputStrides = tuple(T.dynamic() for _ in range(rank))
   OutputStrides = tuple(T.dynamic() for _ in range(rank))
@@ -30,9 +30,9 @@ def template(dtype="float32", rank=2, *, masked=False, accuracy="strict", explic
     if explicit:
       T.store(C, x * T.rcp(T.reduce_add(x), accuracy=accuracy))
     elif masked:
-      T.store(C, T.library.masked_softmax(x, T.load(Mask), accuracy=accuracy))
+      T.store(C, T.library.softmax(x, T.load(Mask), axis=axis, accuracy=accuracy))
     else:
-      T.store(C, T.library.softmax(x, accuracy=accuracy))
+      T.store(C, T.library.softmax(x, axis=axis, accuracy=accuracy))
 
   return kernel
 
@@ -40,7 +40,8 @@ def template(dtype="float32", rank=2, *, masked=False, accuracy="strict", explic
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 @pytest.mark.parametrize("accuracy", ("strict", "fast", "estimate"))
 def test_visible_inverse_helper_keeps_dtype_and_accuracy_contract(dtype, accuracy):
-  denominator = I.Expr(I.ScalarType(T.DType(dtype)), "local", data="denominator")
+  dtype = T.DType(dtype)
+  denominator = I.Expr(I.ScalarType(dtype), "local", data="denominator")
   result, prelude = expand_helper(
     softmax_inverse, (denominator, accuracy), catalog=snapshot(), prefix="inverse_test"
   )
@@ -66,6 +67,7 @@ def test_strict_softmax_inverse_is_scalar_division_in_all_schedules(dtype, rank,
   lowered = CPUBackend().lower(
     template(dtype, rank).ir, (), target="SVE", options={"row_map_streaming": streaming}
   )
+  dtype = T.DType(dtype)
   expressions = [node for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr)]
   divisions = [node for node in expressions if node.op == "div" and isinstance(node.type, I.ScalarType)]
   assert divisions
@@ -82,6 +84,7 @@ def test_masked_rank_two_uses_typed_division_of_a_safe_denominator(dtype, stream
   lowered = CPUBackend().lower(
     template(dtype, masked=True).ir, (), target="SVE", options={"row_map_streaming": streaming}
   )
+  dtype = T.DType(dtype)
   expressions = [node for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr)]
   assert any(
     node.op == "div" and isinstance(node.type, I.ScalarType) and node.type.dtype == dtype for node in expressions
@@ -92,11 +95,17 @@ def test_masked_rank_two_uses_typed_division_of_a_safe_denominator(dtype, stream
 
 
 @pytest.mark.parametrize("accuracy", ("fast", "estimate"))
-@pytest.mark.parametrize("rank", (1, 2))
-def test_non_strict_softmax_retains_native_reciprocal(rank, accuracy):
-  source = CPUBackend().lower(template(rank=rank, accuracy=accuracy).ir, (), target="SVE").source
-  assert "vecops::vec::rcp(" in source
-  assert f"vecops::vec::opt::math::{accuracy}" in source
+@pytest.mark.parametrize(("rank", "axis"), ((1, 0), (2, 1), (2, 0), (3, -1), (3, 1)))
+@pytest.mark.parametrize("masked", (False, True))
+def test_non_strict_softmax_retains_native_reciprocal(rank, axis, accuracy, masked):
+  program = template(rank=rank, axis=axis, accuracy=accuracy, masked=masked)
+  lowered = CPUBackend().lower(program.ir, (), target="SVE")
+  tiers = {node.data for node in nodes(lowered.kernel.body) if isinstance(node, I.Expr) and node.op == "rcp"}
+  assert tiers == {accuracy}
+  assert any(
+    "vecops::vec::rcp" in line and f"vecops::vec::opt::math::{accuracy}" in line
+    for line in lowered.source.splitlines()
+  )
 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
@@ -215,3 +224,33 @@ def test_native_typed_inverse_ieee_specials_and_signed_zero(native_kernels, dtyp
   np.testing.assert_allclose(output, expected, rtol=0, atol=0, equal_nan=True)
   defined_sign = ~np.isnan(expected)
   np.testing.assert_array_equal(np.signbit(output[defined_sign]), np.signbit(expected[defined_sign]))
+
+
+def test_softmax_compute_dtype_and_gradual_exp_are_visible():
+  @T.template
+  def kernel(A: T.Tensor((2, 19), dtype=T.float32), C: T.Tensor((2, 19), dtype=T.float64, access="output")):
+    with T.exp_options(preserve_subnormals=True):
+      T.store(C, T.library.softmax(T.load(A), compute_dtype=T.float64))
+
+  source = CPUBackend().lower(kernel.ir, (), target="SVE").source
+  assert "vecops::vec::opt::fp::preserve_subnormals" in source
+  assert "vecops::vec::ScalableTag<double," in source
+
+
+def test_online_softmax_nonlast_axis_and_all_masked_rows(tmp_path):
+  @T.template
+  def kernel(A: T.Tensor((131, 3), dtype=T.float32), M: T.Tensor((131, 3), dtype=T.bool_),
+             C: T.Tensor((131, 3), dtype=T.float32, access="output")):
+    T.store(C, T.library.softmax(T.load(A), T.load(M), axis=0, accuracy="strict", strategy="online"))
+
+  compiler = make_compiler(jobs=2, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
+  compiled = T.compile(kernel, compiler=compiler)
+  rng = np.random.default_rng(1741)
+  values = rng.uniform(-40, 40, size=(131, 3)).astype(np.float32)
+  mask = rng.random(values.shape) > 0.3
+  mask[:, 1] = False
+  mask[:72, 0] = False
+  result = np.empty_like(values)
+  compiled(values, mask, result)
+  np.testing.assert_allclose(result, reference(values.T, mask.T, True).T, rtol=3e-6, atol=1e-9)
+  np.testing.assert_array_equal(result[~mask], 0)

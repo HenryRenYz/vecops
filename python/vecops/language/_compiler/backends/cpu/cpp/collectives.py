@@ -3,9 +3,9 @@
 """CPU resident teams, scalar shared slots and portable atomic operations."""
 
 from .... import ir as I
+from ....analysis.scoped_geometry import team_capacity
 from ....ir.traversal import children
 from ..capabilities import CPP_TYPES
-from ..workspace import team_capacity
 
 
 def team_statements(block):

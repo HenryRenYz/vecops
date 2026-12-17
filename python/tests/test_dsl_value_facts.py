@@ -67,12 +67,63 @@ def test_ceiling_division_bounds_include_negative_values_without_add_overflow(di
     assert (result.lower, result.upper) == (-(-lower // divisor), -(-upper // divisor))
 
 
-@pytest.mark.parametrize("divisor", [0, -1, -2])
+@pytest.mark.parametrize("divisor", [0, -1])
 def test_ceiling_division_retains_unknown_and_potentially_trapping_divisors(divisor):
   expression = binary("ceildiv", I.literal(-(1 << 63)), I.literal(divisor))
   assert ValueFacts().infer(expression) is None
   statements, _, _ = run([I.Assign("result", expression)])
   assert statements[0].value is expression
+
+
+def test_division_by_a_negative_nontrapping_divisor():
+  expression = binary("ceildiv", I.literal(-(1 << 63)), I.literal(-2))
+  assert ValueFacts().infer(expression).constant == 1 << 62
+  statements, _, _ = run([I.Assign("result", expression)])
+  assert I.constant(statements[0].value) == 1 << 62
+
+
+def test_dynamic_integer_products_and_quotients_keep_their_bounds():
+  a, b = local("a"), local("b")
+  facts = ValueFacts({("local", "a"): IntegerFacts(16, 64, 16),
+                      ("local", "b"): IntegerFacts(8, 32, 8)})
+  assert facts.infer(binary("mul", a, b)) == IntegerFacts(128, 2048, 128)
+  assert facts.infer(binary("floordiv", a, b)) == IntegerFacts(0, 8)
+  assert facts.infer(binary("ceildiv", a, b)) == IntegerFacts(1, 8)
+
+
+def test_branch_refines_only_the_dominating_compatible_congruence():
+  from vecops.language._compiler.backends.cpu.backend import CPUBackend
+
+  n = T.dynamic(lower=0, upper=1024)
+
+  @T.template
+  def kernel(A: T.Tensor((n,), dtype=T.float32), Y: T.Tensor((1,), dtype=T.int64, access="output")):
+    if A.shape[0] % 16 == 0:
+      if A.shape[0] % 8 == 0:
+        T.store(Y[0], 101)
+      else:
+        T.store(Y[0], 102)
+    if A.shape[0] % 8 != 0:
+      T.store(Y[0], 103)
+
+  body = CPUBackend().lower(kernel.ir, (), target="AVX512").source.split("void __kernel__", 1)[1]
+  assert "{101}" in body and "{102}" not in body and "{103}" in body
+
+
+def test_positive_bounded_abi_step_reaches_hardware_preflight():
+  from vecops._arm_vector_state import VectorState
+  from vecops.language._compiler.backends.cpu.backend import CPUBackend
+
+  step = T.dynamic(lower=1, upper=16)
+
+  @T.template
+  def kernel(A: T.Tensor((step, 256), dtype=T.float32)):
+    with T.sme.region():
+      for i in T.serial(0, 256, step, unroll=1):
+        T.prefetch(A[0, i])
+
+  lowered = CPUBackend().lower(kernel.ir, (), target="SME", options={"_vector_state": VectorState(64, 64)})
+  assert "vecops::vec::prefetch" in lowered.source
 
 
 def test_positive_ceiling_division_can_fold_after_a_lexical_definition():
@@ -781,6 +832,21 @@ def test_cleanup_does_not_evaluate_unselected_ceildiv_trap():
   kernel = I.KernelIR(I.Block([I.Assign("result", expression)]), {}, {})
   simplify_ir(kernel, PassContext("kernel-cleanup"))
   assert kernel.body.statements[0].value is selected
+
+
+def test_cleanup_revisits_a_mutated_child_of_an_unchanged_statement():
+  from vecops.language._compiler.passes.kernel.cleanup import simplify_ir
+
+  child = I.Block([I.Assign("result", I.literal(7))])
+  branch = I.If(local("condition", "bool"), child, I.Block([]))
+  kernel = I.KernelIR(I.Block([branch]), {}, {})
+  context = PassContext("kernel-cleanup", iteration_cache={})
+
+  assert not simplify_ir(kernel, context).changed
+  child.statements.append(I.Assert(I.literal(True), "already checked"))
+  assert kernel.body.statements[0] is branch
+  assert simplify_ir(kernel, context).changed
+  assert len(child.statements) == 1
 
 
 @pytest.mark.parametrize("dtype,a,b", [

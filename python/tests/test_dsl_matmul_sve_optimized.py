@@ -8,20 +8,18 @@ Native tests separately exercise poisoned physical padding and logical tails.
 
 import ctypes
 import mmap
-import os
-import subprocess
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from pathlib import Path
 
 import numpy as np
 import pytest
 import vecops.language as T
+from arm_test_utils import sme_available
 from dsl_test_utils import (
-  arm_cross_cxx_include_flags,
   make_compiler,
+  strided_matrix_output,
 )
-from test_dsl_sve_packed_mmla import _lower, _sme_available, _template
+from sve_packed_test_utils import lower_packed_mmla, packed_mmla_template
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -49,7 +47,7 @@ def _fp16_template(*, shape=None, output="float32", transformed=False, epilogue=
     if epilogue == "affine":
       T.store(C, T.cast((value + T.load(Bias)) * 0.5 + 0.125, output))
     else:
-      T.store(C, T.cast(T.fma(value + T.load(Bias), 0.5, 0.125), output))
+      T.store(C, T.cast(T.fmadd(value + T.load(Bias), 0.5, 0.125), output))
 
   return kernel
 
@@ -70,47 +68,8 @@ def _fp16_lower(*, vl=64, svl=64, target="SME", **kwargs):
 def test_fp16_widening_preserves_explicit_fma_epilogue():
   source = _fp16_lower(transformed=True, epilogue="fma")
   assert "dsl_recipe_dot_" in source
-  assert "vecops::vec::fmadd(" in source
+  assert "vecops::vec::fmadd" in source
   assert "vecops::vec::mul(" in source and "vecops::vec::add(" in source
-
-
-def _cross(tmp_path, source, wrapper, *, vl, svl):
-  clang = os.environ.get("VECOPS_TEST_ARM_CROSS_CLANG")
-  sysroot = os.environ.get("VECOPS_TEST_ARM_CROSS_SYSROOT")
-  if not clang or not sysroot:
-    pytest.skip("set VECOPS_TEST_ARM_CROSS_CLANG/SYSROOT for real ARM codegen")
-  root = Path(__file__).resolve().parents[2]
-  cpp = tmp_path / "optimized.cpp"
-  cpp.write_text(wrapper(source), encoding="utf-8")
-  assembly = cpp.with_suffix(".s")
-  command = [
-    clang,
-    "--target=aarch64-linux-gnu",
-    f"--sysroot={sysroot}",
-    "-march=armv9.2-a+sme+sme-f64f64+bf16",
-    "-std=c++20",
-    "-O3",
-    "-S",
-    "-ffp-contract=off",
-    "-DNDEBUG",
-    "-DVECOPS_TARGET_SME_FA64=1",
-    "-DVECOPS_TARGET_SME_F64F64=1",
-    f"-DVECOPS_TARGET_FIXED_STREAMING_SVE_BITS={svl * 8}",
-    f"-DVECOPS_KERNEL_SVE_BYTES={vl}",
-    f"-DVECOPS_KERNEL_SME_BYTES={svl}",
-    "-I",
-    str(root / "include"),
-    "-I",
-    str(root / "include/vecops"),
-    *arm_cross_cxx_include_flags(sysroot),
-    str(cpp),
-    "-o",
-    str(assembly),
-  ]
-  result = subprocess.run(command, capture_output=True, text=True, check=False)
-  cpp.with_suffix(".log").write_text(result.stdout + result.stderr, encoding="utf-8")
-  assert result.returncode == 0, result.stderr[-6000:]
-  return assembly.read_text(encoding="utf-8")
 
 
 def _fp16_wrapper(source):
@@ -131,13 +90,6 @@ def _fp16_wrapper(source):
     "}",
   )
   return "\n".join(definitions)
-
-
-def _strided_output(m, n, dtype, layout):
-  strides = (n, 1) if layout == "row" else (1, m) if layout == "column" else (2 * n + 3, 2)
-  backing = np.empty(max(1, (m - 1) * strides[0] + (n - 1) * strides[1] + 1), dtype=dtype)
-  result = np.ndarray((m, n), dtype=dtype, buffer=backing, strides=tuple(s * np.dtype(dtype).itemsize for s in strides))
-  return result[::-1, ::-1] if layout == "negative" else result
 
 
 @contextmanager
@@ -343,13 +295,13 @@ def test_packed_window_ir_retains_original_capacity_and_runtime_boundary_proof()
 
 def test_packed_window_plugin_unregistered_on_exception_and_skips_other_kernels():
   with pytest.raises(RuntimeError, match="deliberate fixture exception"), _packed_window_pass(32):
-    source = _lower(shape=(2, 2, 5), vl=64, svl=64)
+    source = lower_packed_mmla(shape=(2, 2, 5), vl=64, svl=64)
     assert "OriginA" not in source and "OriginK" not in source
     raise RuntimeError("deliberate fixture exception")
   assert "test-packed-mmla-window" not in {p.name for p in T.passes.registered_passes()}
 
 
-@pytest.mark.skipif(not _sme_available(), reason="actual ARM ordinary-SVE/SME packing required")
+@pytest.mark.skipif(not sme_available(), reason="actual ARM ordinary-SVE/SME packing required")
 def test_bf16_arm_native_packed_window_poison_tail_and_guard_page(tmp_path):
   pytest.importorskip("ml_dtypes")
   state = get_vector_state()
@@ -374,7 +326,7 @@ def test_bf16_arm_native_packed_window_poison_tail_and_guard_page(tmp_path):
             anchor = np.ascontiguousarray(av)
             bias = rng.integers(-2, 3, size=(1, 2)).astype(np.float32)
             for layout in ("row", "column", "negative"):
-              c = _strided_output(2, 2, np.float32, layout)
+              c = strided_matrix_output(2, 2, np.float32, layout)
               c[:] = rng.integers(-2, 3, size=(2, 2))
               d = np.broadcast_to(c[:1], (2, 2))
               expected = np.maximum(av.astype(np.float32) @ bv.astype(np.float32) + d.copy() + bias, 0)
@@ -384,7 +336,7 @@ def test_bf16_arm_native_packed_window_poison_tail_and_guard_page(tmp_path):
               np.testing.assert_array_equal(c, expected, err_msg=f"{k=}, {oa=}, {ob=}, {origin_k=}, {layout=}")
 
 
-@pytest.mark.skipif(not _sme_available(), reason="actual ARM ordinary-SVE/SME packing required")
+@pytest.mark.skipif(not sme_available(), reason="actual ARM ordinary-SVE/SME packing required")
 @pytest.mark.parametrize("blocked", (False, True))
 def test_bf16_arm_native_poison_padding_boundary_and_alias(blocked, tmp_path):
   pytest.importorskip("ml_dtypes")
@@ -393,7 +345,7 @@ def test_bf16_arm_native_poison_padding_boundary_and_alias(blocked, tmp_path):
   panel = state.sme_bytes // 2
   compiler = make_compiler(target="Native", jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   kernel = T.compile(
-    _template(bm=2 if blocked else None, bn=2 if blocked else None, bk=3 if blocked else None), compiler=compiler
+    packed_mmla_template(bm=2 if blocked else None, bn=2 if blocked else None, bk=3 if blocked else None), compiler=compiler
   )
   rng = np.random.default_rng(2020)
 
@@ -408,7 +360,7 @@ def test_bf16_arm_native_poison_padding_boundary_and_alias(blocked, tmp_path):
       context = _guarded_copy if blocked else nullcontext
       with context(packed_a) as ap, context(packed_b) as bp:
         for layout in ("row", "column", "negative"):
-          c = _strided_output(m, n, np.float32, layout)
+          c = strided_matrix_output(m, n, np.float32, layout)
           c[:] = rng.integers(-2, 3, size=(m, n))
           for broadcast in (False, True):
             d = np.broadcast_to(c[:1], (m, n)) if broadcast else c
@@ -437,7 +389,7 @@ def test_fp16_native_widening_tails_fusion_alias_and_strides(output, transformed
         b = np.ndarray((k, n), dtype=np.float16, buffer=backing, strides=(2, 0))
       bias = rng.integers(-2, 3, size=(1, n)).astype(np.float32)
       for layout in ("row", "column", "negative"):
-        c = _strided_output(m, n, output, layout)
+        c = strided_matrix_output(m, n, output, layout)
         c[:] = rng.integers(-2, 3, size=(m, n))
         d = (
           np.broadcast_to(c[:1], (m, n))

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Checked preflight for structured no-throw hardware instruction regions.
 
-All potentially throwing metadata checks are planned once, before ownership.
-Loop intervals prove every indexed access without replaying the instruction
-loops. Clipped slices keep their frontend bounds; lost provenance is rejected.
+All potentially throwing metadata checks precede ownership. A relational
+proof discharges common obligations. When its sufficient condition fails,
+exact checks visit the original metadata domain without issuing instructions.
 """
 
 from dataclasses import dataclass, replace
@@ -12,11 +12,13 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import affine_contains, branch_bounds, expand_definitions, interval, positive_extent
+from ...analysis.affine import affine_contains, branch_bounds, expand_definitions, positive_extent
+from ...analysis.constraints import IterationConstraints, local_references
 from ...analysis.effects import ARCH_MEMORY_WRITES, ValueEffects
-from ...analysis.facts import IntegerFacts, ValueFacts, abi_metadata_constants
+from ...analysis.facts import IntegerFacts, ValueFacts, abi_metadata_constants, induction_facts
 from ...analysis.loops import trivial_true
 from ...analysis.scoped_geometry import ScopedGeometry, prove_writable_layout
+from ...analysis.view_footprints import clipped_extent_upper, index_in_axis
 from ...ir.traversal import children, nodes
 from ...operations import current
 from ...passes.manager import register_pass
@@ -36,10 +38,32 @@ class HardwarePreflight:
   layouts: tuple
   writes: tuple
   bindings: tuple
+  fallback: I.Block | None = None
   continuations: tuple = ()
   instruction_views: tuple = ()
   initializes_tiles: bool = False
   deferral: HardwareDeferral | None = None
+
+
+@dataclass(frozen=True)
+class ExactHardwareCheck(I.Node):
+  index: int
+  condition: I.Expr
+
+
+@dataclass(frozen=True)
+class ExactHardwareLayout(I.Node):
+  index: int
+  once: bool
+
+
+@dataclass(frozen=True)
+class PreflightScope:
+  domain: IterationConstraints
+  active: I.Expr
+  exact_activity: bool
+  block: I.Block
+  definitions: dict
 
 
 _SME_DATA_MOVES = frozenset({
@@ -122,16 +146,22 @@ def amx_initializes_tiles(block, initialized=frozenset()):
   return initialized
 
 
-def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None, facts=None):
+def preflight(region, catalog=None, *, available, abi_constants=None, streaming_bytes=None, facts=None, ambient=None):
   catalog = catalog or current()
-  checks, layouts, writes, definitions = [], [], [], {}
-  established, activation = {}, {}
+  checks, layouts, writes = [], [], []
+  established, obligations, layout_checks = set(), set(), set()
   geometry = GeometryDAG()
-  intervals = {}
   resolved = {}
+  combined_domains = {}
   abi_constants = abi_constants or {}
   facts = facts or ValueFacts()
   effects = ValueEffects(catalog, facts)
+  external = frozenset(available)
+
+  def scoped(value, defined=frozenset()):
+    if unknown := local_references(value) - external - defined:
+      raise TypeError(f"hardware preflight references unavailable metadata: {', '.join(sorted(unknown))}")
+    return value
 
   def metadata(value):
     key = geometry.number(value)
@@ -174,279 +204,276 @@ def preflight(region, catalog=None, *, abi_constants=None, streaming_bytes=None,
       resolved[key] = result
     return resolved[key]
 
-  def bound(value, bounds):
-    expanded = metadata(expand_definitions(value, definitions))
-    key = geometry.number(expanded), tuple((name, geometry.number(lo), geometry.number(hi)) for name, (lo, hi) in bounds.items())
-    if key not in intervals:
-      intervals[key] = interval(expanded, bounds)
-    result = intervals[key]
-    if result is None:
-      raise TypeError("hardware access has no provable integer loop interval")
-    return result
+  def expand(value, scope):
+    return scoped(metadata(expand_definitions(value, scope.definitions)), scope.domain.bounds.keys())
 
-  def require(condition, active, message):
-    # Static layout/width facts need no runtime branch. Keep every unproved
-    # access check outside ownership, including checks for captured strides.
-    condition, active = metadata(condition), metadata(active)
-    enabled = I.constant(active)
-    if trivial_true(condition) or enabled is not None and not enabled:
+  def prove(condition, domain):
+    result = domain.predicate(condition)
+    if result is not None or ambient is None or not (ambient.bounds or ambient.definitions):
+      return result
+
+    def normalize(value):
+      return metadata(expand_definitions(value, ambient.definitions))
+
+    if domain not in combined_domains:
+      combined_domains[domain] = IterationConstraints({
+        name: (normalize(lo), normalize(hi))
+        for name, (lo, hi) in (ambient.bounds | domain.bounds).items()
+      })
+    return combined_domains[domain].predicate(normalize(condition))
+
+  def require(condition, scope, message, *, alternative=None):
+    condition = expand(condition, scope)
+    domain = scope.domain
+    obligation = domain, geometry.number(condition)
+    if obligation in obligations:
       return
-    condition_key = geometry.number(condition)
-    active_key = geometry.number(active)
-    if active_key not in activation:
-      pending, terms = [active], set()
-      while pending:
-        term = pending.pop()
-        if term.op == "and":
-          pending.extend(term.args)
-        elif I.constant(term) is not True:
-          terms.add(geometry.number(term))
-      activation[active_key] = frozenset(terms)
-    terms = activation[active_key]
-    previous = established.setdefault(condition_key, [])
-    if any(known <= terms for known in previous):
+    obligations.add(obligation)
+    if alternative is not None:
+      alternative = expand(alternative, scope)
+      if prove(alternative, domain) is True:
+        return
+    sufficient = domain.sufficient(condition)
+    if sufficient is not None:
+      sufficient = metadata(sufficient)
+      if trivial_true(sufficient):
+        return
+
+    # A direct invariant check needs no fallback if its precise activation
+    # is available. A known failing obligation also needs no loop variables.
+    constant = prove(condition, domain)
+    if constant is True:
       return
-    previous.append(terms)
-    checks.append((active, condition, message))
+    if constant is False:
+      condition = I.literal(False)
+    invariant = not (local_references(condition) & domain.bounds.keys())
+    direct = invariant and scope.exact_activity
+    if direct:
+      guard = condition
+      key = geometry.number(scope.active), geometry.number(condition)
+    else:
+      # Synthetic endpoint arithmetic can overflow even when the original
+      # expressions fit. Only speculate a representable endpoint check.
+      guard = sufficient if sufficient is not None and effects.speculatable(sufficient) else I.literal(False)
+      key = id(scope.block), geometry.number(condition)
+    if key in established:
+      return
+    established.add(key)
+    index = len(checks)
+    checks.append((scoped(scope.active), scoped(guard), message))
+    if not direct:
+      scope.block.statements.append(ExactHardwareCheck(index, condition))
 
-  def shape_interval(view, axis, bounds):
-    root = view.region.axes[axis] if view.region is not None else None
-    if root is not None and view.region.clipped[root]:
-      requested = bound(view.region.widths[root], bounds)[1]
-      upper = I.binary("min", I.binary("max", I.literal(0), requested), view.region.root_shape[root])
-      return I.literal(0), upper
-    return bound(view.shape[axis], bounds)
+  def compare(op, left, right, scope, message):
+    require(I.binary(op, left, right), scope, message)
 
-  def memory(statement, bounds, active, *, hint=False):
+  def within(value, limit, *, inclusive):
+    return I.binary(
+      "and", I.binary("ge", value, I.literal(0)), I.binary("le" if inclusive else "lt", value, limit)
+    )
+
+  def memory(statement, scope, *, hint=False):
     view = statement.view
     if view is None:
       return
     if view.region is None and any(
-      affine_contains(v, bounds, definitions) for v in (view.offset, *view.shape, *view.strides)
+      affine_contains(v, scope.domain.bounds, scope.definitions) for v in (view.offset, *view.shape, *view.strides)
     ):
       raise TypeError("structured hardware memory access requires root-coordinate provenance")
     writable = statement.operation in ARCH_MEMORY_WRITES
     if writable:
       writes.append(view)
-    # Non-clipped axes include scalar indices: unlike region slices those
-    # are not clamped by the frontend and must be proved within the root.
-    axes = (
-      ()
-      if view.region is None
-      else zip(
+    if view.region is not None:
+      message = "hardware view index is outside its tensor"
+      parent_axes = set()
+      for axis, index, extent in view.region.indices:
+        parent_axes.add(axis)
+        require(index_in_axis(index, extent), scope, message)
+      axes = zip(
         view.region.exact_starts or view.region.starts, view.region.widths, view.region.root_shape, view.region.clipped
       )
-    )
-    for start, width, extent, clipped in axes:
-      if clipped:
-        continue
-      lower, upper = bound(start, bounds)
-      end = bound(I.binary("add", start, width), bounds)[1]
-      require(
-        I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("le", end, extent)),
-        active,
-        "hardware view index is outside its tensor",
-      )
+      for axis, (start, width, extent, clipped) in enumerate(axes):
+        if clipped or axis in parent_axes:
+          continue
+        # The frontend clips region slices. Scalar indices, by contrast,
+        # must stay in the logical view from which they were taken.
+        if axis not in view.region.axes and I.constant(width) == 1:
+          require(index_in_axis(start, extent), scope, message)
+        else:
+          require(
+            I.binary("and", within(start, extent, inclusive=True),
+                     I.binary("le", width, I.binary("sub", extent, start))),
+            scope,
+            message,
+          )
     if hint:
-      # Prefetch does not consume a vector/tile, but its C++ pointer must
-      # still be formed within the proven storage region.
       return
-    # Requested width retains correlation at a fully clipped/empty fringe.
-    shape_bounds = [shape_interval(view, axis, bounds) for axis in range(len(view.shape))]
+
     if region.kind == "sme":
-      # Numeric memory conversion may consume/produce several storage words
-      # while retaining one compute vector. Raw ZA moves use storage width.
+      # The actual logical extent accounts for the slice step. In particular
+      # a gather consumes one lane per selected element, irrespective of the
+      # distance between the first and last source coordinates.
       word_dtype = statement.vector.dtype if statement.vector is not None else view.dtype
+      rounding = None
       if statement.operation in {"sme.load_hor", "sme.load_ver", "sme.store_hor", "sme.store_ver"}:
         word_dtype = statement.operands[0]
-        # Raw reinterpretation transfers only complete words. Fractional
-        # terminal words are untouched, never rounded up into an overread.
-        shape_bounds = [
-          tuple(
-            I.binary(
-              "floordiv",
-              I.binary("mul", endpoint, I.literal(view.dtype.itemsize)),
-              I.literal(word_dtype.itemsize),
-            )
-            for endpoint in pair
-          )
-          for pair in shape_bounds
-        ]
+        rounding = "floordiv"
       elif statement.operation in {"sme.load_bits", "sme.store_bits"}:
-        # Storage-element masking rounds a partial word up after zeroing its
-        # absent bytes, unlike raw ZA memory moves which transfer whole words.
-        size = word_dtype.itemsize
-        shape_bounds = [
-          tuple(
-            I.binary(
-              "floordiv",
-              I.binary("add", I.binary("mul", endpoint, I.literal(view.dtype.itemsize)), I.literal(size - 1)),
-              I.literal(size),
-            )
-            for endpoint in pair
-          )
-          for pair in shape_bounds
-        ]
+        # Mask off the absent bytes of a partial word. Raw ZA moves above
+        # transfer whole words and leave a fractional suffix untouched.
+        rounding = "ceildiv"
+
+      def words(extent):
+        if rounding is None or word_dtype.itemsize == view.dtype.itemsize:
+          return extent
+        bytes_ = I.binary("mul", extent, I.literal(view.dtype.itemsize))
+        return I.binary(rounding, bytes_, I.literal(word_dtype.itemsize))
+
       lanes = I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=word_dtype)
       if not (statement.operation == "sme.load" and statement.operands and statement.operands[0] is True):
-        require(
-          I.binary("eq", expand_definitions(view.strides[-1], definitions), I.literal(1)),
-          active,
-          "SME operand must have unit column stride",
-        )
+        compare("eq", view.strides[-1], I.literal(1), scope, "SME operand must have unit column stride")
       paired_store = statement.operation == "sme.store" and bool(statement.operands)
       capacity = I.binary("mul", lanes, I.literal(2)) if paired_store else lanes
-      for lower, upper in shape_bounds:
+      for axis, shape in enumerate(view.shape):
+        bound = clipped_extent_upper(view, axis)
         require(
-          I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("le", upper, capacity)),
-          active,
+          within(words(shape), capacity, inclusive=True),
+          scope,
           "SME store destination exceeds two streaming words" if paired_store else "SME operand must fit one streaming word/tile",
+          alternative=None if bound is None else I.binary("le", words(bound), capacity),
         )
       if statement.slice_index is not None:
-        lower, upper = bound(statement.slice_index, bounds)
-        require(
-          I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("lt", upper, lanes)),
-          active,
-          "SME ZA slice index is outside its streaming tile",
-        )
+        require(within(statement.slice_index, lanes, inclusive=False), scope,
+                "SME ZA slice index is outside its streaming tile")
     else:
       rows, columns = region.configuration[statement.tile]
       needed = (rows, (columns + view.dtype.itemsize - 1) // view.dtype.itemsize)
-      # An AMX tile always reads its configured rectangle, not the clipped
-      # slice width. A lower bound is necessary here, not an upper bound.
+      # A tile always reads its configured rectangle, including every row
+      # and column that would be outside a clipped view of insufficient size.
       for shape, size in zip(view.shape, needed):
-        require(
-          I.binary("ge", bound(shape, bounds)[0], I.literal(size)),
-          active,
-          "AMX memory view is smaller than its configured tile",
-        )
-      require(
-        I.binary("eq", expand_definitions(view.strides[-1], definitions), I.literal(1)),
-        active,
-        "AMX memory view is not row-contiguous",
-      )
+        compare("ge", shape, I.literal(size), scope, "AMX memory view is smaller than its configured tile")
+      compare("eq", view.strides[-1], I.literal(1), scope, "AMX memory view is not row-contiguous")
     if writable and not (region.kind == "sme" and len(view.shape) == 1):
-      # A validated nonnegative, unit-stride row needs no separate layout
-      # check. It still needs every access/capacity check above and must be
-      # recorded as a write for historical-load snapshots.
-      # Check the actual subview rather than demand a non-overlapping root:
-      # disjoint writable subregions of a broadcast root can still be legal.
-      if any(affine_contains(v, bounds, definitions) for v in (*view.shape, *view.strides)):
-        if region.kind != "amx" or any(affine_contains(v, bounds, definitions) for v in view.strides):
-          raise TypeError("hardware store layout must be invariant within its instruction loops")
-        # AMX stores exactly the configured rectangle. The capacity checks
-        # above prove it fits even when a clipped source slice retains loop-
-        # dependent shape expressions. Check that invariant rectangle's
-        # layout, rather than an unused larger logical slice.
-        view = replace(view, shape=tuple(I.literal(v) for v in needed))
-      checked_view = replace(
-        view,
-        shape=tuple(expand_definitions(v, definitions) for v in view.shape),
-        strides=tuple(expand_definitions(v, definitions) for v in view.strides),
-      )
-      shape = tuple(metadata(v) for v in checked_view.shape)
-      strides = tuple(metadata(v) for v in checked_view.strides)
+      # Check the subview rather than the whole root. An AMX store writes
+      # its invariant configured rectangle even if the view is larger.
+      shape = view.shape if region.kind == "sme" else tuple(I.literal(v) for v in needed)
+      shape = tuple(expand(v, scope) for v in shape)
+      strides = tuple(expand(v, scope) for v in view.strides)
+      invariant = not (local_references((shape, strides)) & scope.domain.bounds.keys())
+      direct = scope.exact_activity and invariant
+      identity = geometry.number(scope.active) if direct else scope.domain
+      key = identity, tuple(map(geometry.number, shape)), tuple(map(geometry.number, strides))
+      if key in layout_checks:
+        return
+      layout_checks.add(key)
       if not prove_writable_layout(shape, strides, facts, total=effects.discardable):
-        layouts.append((checked_view, active))
+        checked_view = replace(view, shape=shape, strides=strides)
+        index = len(layouts)
+        layouts.append((checked_view, scoped(scope.active)))
+        if not direct:
+          scope.block.statements.append(ExactHardwareLayout(index, invariant))
 
-  def visit(block, bounds, active):
+  def visit(block, scope):
     for statement in block.statements:
       if isinstance(statement, I.Assign):
-        definitions[statement.target] = expand_definitions(statement.value, definitions)
+        scope.definitions[statement.target] = expand(statement.value, scope)
       elif isinstance(statement, I.For):
-        step_expression = expand_definitions(statement.step, definitions)
+        start, stop, step_expression = (expand(v, scope) for v in (statement.start, statement.stop, statement.step))
         step = I.constant(step_expression)
-        native_step = step is None and positive_extent(step_expression, catalog)
-        if not native_step and (type(step) is not int or step == 0):
-          raise TypeError("hardware instruction loops require a nonzero constant step")
-        ascending = native_step or step > 0
-        start, stop = (expand_definitions(v, definitions) for v in (statement.start, statement.stop))
-        # These endpoints describe executions of the body. On an empty
-        # inner-loop domain the preflight has no obligation to validate an
-        # address. Clamping its distance to zero invents an iteration and
-        # loses the dependence of the tail on its enclosing index.
-        if native_step or step == 1:
-          last_iteration = I.binary("sub", stop, I.literal(1))
-        elif step == -1:
-          last_iteration = I.binary("add", stop, I.literal(1))
-        else:
-          distance = I.binary("sub", stop, start) if ascending else I.binary("sub", start, stop)
-          steps = I.binary("floordiv", I.binary("sub", distance, I.literal(1)), I.literal(abs(step)))
-          last_iteration = I.binary("add", start, I.binary("mul", steps, I.literal(step)))
-        first, last = (start, last_iteration) if ascending else (last_iteration, start)
-        start_range, stop_range = bound(start, bounds), bound(stop, bounds)
-        direction = "lt" if ascending else "gt"
-        executes = (
-          I.binary("lt", start_range[0], stop_range[1]) if ascending else I.binary("gt", start_range[1], stop_range[0])
+        native_step = step is None and (
+          positive_extent(step_expression, catalog)
+          or induction_facts(replace(statement, start=start, stop=stop, step=step_expression), facts) is not None
         )
-        # Preserve the lexical correlation separately from the loop-invariant
-        # test used to decide whether to emit/execute a guard.
-        refined = branch_bounds(I.binary(direction, start, stop), bounds) if bounds else bounds
+        if not native_step and (type(step) is not int or step == 0):
+          raise TypeError("hardware instruction loops require a proven nonzero step")
+        ascending = native_step or step > 0
+        proof_stop = scope.domain.loop_stop(start, stop, ascending=ascending)
+        test = I.binary("lt" if ascending else "gt", start, proof_stop)
+        enters = prove(test, scope.domain)
+        if enters is False:
+          continue
+        independent = not (local_references(test) & scope.domain.bounds.keys())
+        exact_activity = scope.exact_activity and (independent or enters is True)
+        possible = I.literal(True)
+        if enters is not True:
+          if independent and (scope.exact_activity or effects.speculatable(test)):
+            possible = test
+          elif not independent:
+            candidate = scope.domain.loop_activity(start, proof_stop, ascending=ascending)
+            if candidate is not None and effects.speculatable(candidate):
+              possible = candidate
+        active = scoped(metadata(I.binary("and", scope.active, possible)))
+        if I.constant(active) is False:
+          continue
+
+        # The half-open range retains stop/start relations even for a
+        # nonunit step. If ignoring the step's congruence leaves a proof
+        # inconclusive, the fallback uses the original step.
+        first, last = (start, I.binary("sub", proof_stop, I.literal(1))) if ascending else (
+          I.binary("add", proof_stop, I.literal(1)), start
+        )
+        bounds = scope.domain.bounds
+        refined = branch_bounds(test, bounds) if bounds else bounds
         nested = {name: refined[name] for name in bounds}
         nested[statement.target] = (first, last)
-        visit(statement.body, nested, I.binary("and", active, executes))
+        domain = IterationConstraints(nested)
+        nested_block = I.Block()
+        visit(statement.body, PreflightScope(domain, active, exact_activity, nested_block, dict(scope.definitions)))
+        if nested_block.statements:
+          scope.block.statements.append(replace(
+            statement, start=start, stop=stop, step=step_expression, body=nested_block
+          ))
       elif isinstance(statement, I.If):
-        if affine_contains(statement.condition, bounds, definitions):
-          raise TypeError("hardware branches must be invariant in their enclosing instruction loops")
-        condition = expand_definitions(statement.condition, definitions)
-        visit(statement.body, bounds, I.binary("and", active, condition))
-        visit(
-          statement.otherwise,
-          bounds,
-          I.binary("and", active, I.Expr(I.ScalarType(DT.bool_), "not", (condition,))),
-        )
+        condition = expand(statement.condition, scope)
+        inverse = I.Expr(I.ScalarType(DT.bool_), "not", (condition,))
+        bodies = []
+        for body, take in ((statement.body, condition), (statement.otherwise, inverse)):
+          nested_block = I.Block()
+          bodies.append(nested_block)
+          proof = prove(take, scope.domain)
+          if proof is False:
+            continue
+          independent = not (local_references(take) & scope.domain.bounds.keys())
+          exact_activity = scope.exact_activity and (independent or proof is True)
+          may_take = take if independent and proof is not True and (
+            scope.exact_activity or effects.speculatable(take)
+          ) else I.literal(True)
+          active = scoped(metadata(I.binary("and", scope.active, may_take)))
+          if I.constant(active) is False:
+            continue
+          bounds = scope.domain.bounds
+          refined = branch_bounds(take, bounds) if bounds else bounds
+          domain = IterationConstraints({name: refined[name] for name in bounds})
+          visit(body, PreflightScope(domain, active, exact_activity, nested_block, dict(scope.definitions)))
+        if any(body.statements for body in bodies):
+          scope.block.statements.append(I.If(condition, *bodies))
       elif isinstance(statement, I.ArchitectureCall):
-        memory(statement, bounds, active)
-        if statement.vector is not None:
-          vector = statement.vector
-          lanes = I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=vector.dtype)
-          lower, upper = (
-            shape_interval(statement.view, 0, bounds)
-            if statement.operation == "sme.load" and I.same_expr(vector.extent, statement.view.shape[0])
-            else bound(vector.extent, bounds)
-          )
-          require(
-            I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("le", upper, lanes)),
-            active,
-            "SME vector must fit one streaming word",
-          )
-          if statement.slice_index is not None:
-            lower, upper = bound(statement.slice_index, bounds)
-            require(
-              I.binary("and", I.binary("ge", lower, I.literal(0)), I.binary("lt", upper, lanes)),
-              active,
-              "SME ZA slice index is outside its streaming tile",
-            )
-          if statement.operation == "sme.store":
-            extent = vector.extent
-            if statement.operands:
-              second, = statement.operands
-              for word in (vector, second):
-                first, last = bound(word.extent, bounds)
-                require(
-                  I.binary("and", I.binary("eq", first, lanes), I.binary("eq", last, lanes)),
-                  active,
-                  "SME store pair requires two full streaming words",
-                )
-              extent = I.binary("mul", lanes, I.literal(2))
-            if not I.same_expr(statement.view.shape[0], extent):
-              difference = I.binary("sub", statement.view.shape[0], extent)
-              require(
-                I.binary("ge", bound(difference, bounds)[0], I.literal(0)),
-                active,
-                "SME store destination is shorter than its streaming vector",
-              )
-      elif isinstance(statement, I.Prefetch):
-        memory(I.ArchitectureCall("prefetch", view=statement.view), bounds, active, hint=True)
-      elif isinstance(statement, I.Assert):
-        if trivial_true(statement.condition):
+        memory(statement, scope)
+        if statement.vector is None:
           continue
-        if affine_contains(statement.condition, bounds, definitions):
-          raise TypeError("hardware assertion must be invariant in its instruction loops")
-        require(expand_definitions(statement.condition, definitions), active, statement.message)
+        vector = statement.vector
+        lanes = I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=vector.dtype)
+        require(within(vector.extent, lanes, inclusive=True), scope, "SME vector must fit one streaming word")
+        if statement.view is None and statement.slice_index is not None:
+          require(within(statement.slice_index, lanes, inclusive=False), scope,
+                  "SME ZA slice index is outside its streaming tile")
+        if statement.operation == "sme.store":
+          extent = vector.extent
+          if statement.operands:
+            second, = statement.operands
+            for word in (vector, second):
+              compare("eq", word.extent, lanes, scope, "SME store pair requires two full streaming words")
+            extent = I.binary("mul", lanes, I.literal(2))
+          compare("ge", statement.view.shape[0], extent, scope, "SME store destination is shorter than its streaming vector")
+      elif isinstance(statement, I.Prefetch):
+        memory(I.ArchitectureCall("prefetch", view=statement.view), scope, hint=True)
+      elif isinstance(statement, I.Assert):
+        require(statement.condition, scope, statement.message)
 
-  visit(region.body, {}, I.literal(True))
-  return HardwarePreflight(tuple(checks), tuple(layouts), tuple(writes), tuple(facts.bindings.items()))
+  fallback = I.Block()
+  visit(region.body, PreflightScope(IterationConstraints({}), I.literal(True), True, fallback, {}))
+  return HardwarePreflight(tuple(checks), tuple(layouts), tuple(writes), tuple(facts.bindings.items()),
+                           fallback if fallback.statements else None)
 
 
 @register_pass("cpu-plan-hardware", stage="cpu-memory", after="cpu-plan-register-programs")
@@ -497,12 +524,13 @@ def plan_hardware(prepared, context):
         for child in children(statement):
           yield from instruction_views(child)
 
-  def visit(block):
+  def visit(block, available=frozenset()):
     sme_programs = set()
     for index, statement in enumerate(block.statements):
       if isinstance(statement, I.HardwareRegion):
-        plan = preflight(statement, environment.operations, abi_constants=constants,
-                         streaming_bytes=streaming_bytes, facts=scope.at(block, index).value_facts(abi_facts))
+        site = scope.at(block, index)
+        plan = preflight(statement, environment.operations, abi_constants=constants, streaming_bytes=streaming_bytes,
+                         facts=site.value_facts(abi_facts), available=available, ambient=site)
         if statement.kind == "sme":
           plan = replace(plan, instruction_views=tuple(instruction_views(statement.body)))
           if instructions_only(statement):
@@ -511,8 +539,19 @@ def plan_hardware(prepared, context):
           plan = replace(plan, initializes_tiles=amx_initializes_tiles(statement.body) is not None)
         plans[id(statement)] = plan
       else:
+        nested = available
+        if isinstance(statement, I.For):
+          nested = nested | {statement.target}
+        elif isinstance(statement, (I.PipelineFor, I.UnrolledFor)):
+          nested = nested | {statement.loop.target}
+        elif isinstance(statement, I.Grid):
+          nested = nested | set(statement.targets)
         for child in children(statement):
-          visit(child)
+          visit(child, nested)
+        if (isinstance(statement, I.Assign) and statement.declare) or isinstance(statement, I.TeamReduce):
+          available = available | {statement.target}
+        elif isinstance(statement, I.ReductionGroup):
+          available = available | {assignment.target for assignment in statement.assignments if assignment.declare}
 
     leader, runs = None, {}
     for statement in block.statements:

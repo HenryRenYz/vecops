@@ -92,7 +92,7 @@ def select_kernel(schema, arguments, result, metadata, parallelism, vector_token
     if (storage is None or storage(output) in {storage(a), storage(b)}
         or am.dtype != om.dtype or bm.dtype != om.dtype):
       return None
-  if any(m.device != "cpu" or getattr(m, 'layout', 'torch.strided') != 'torch.strided'
+  if any(m.device != "cpu" or getattr(m, 'layout', 'torch.strided') not in {'strided', 'torch.strided'}
          or (m.shape and m.shape[-1] != 1 and m.strides[-1] != 1) for m in (am, bm, om)):
     return None
   if not (

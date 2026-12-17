@@ -126,8 +126,8 @@ def test_borrowed_outputs_are_separate_in_shared_resource_program():
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
-def test_pointwise_broadcast_rebinding_and_escaping_outputs(dtype):
-  torch.set_num_threads(4)
+def test_pointwise_broadcast_rebinding_and_escaping_outputs(dtype, torch_threads):
+  torch_threads(4)
   x = torch.randn(3, 2, 37).to(dtype)
   b = torch.randn(37).to(dtype)
   def function(x, b):
@@ -144,6 +144,36 @@ def test_pointwise_broadcast_rebinding_and_escaping_outputs(dtype):
       actual = replay(x + i, b - i * .1)
       torch.testing.assert_close(actual, function(x + i, b - i * .1), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(first, saved, rtol=0, atol=0)
+
+
+def test_scan_binds_fixed_scratch_views_outside_the_body():
+  from vecops.graph import ScanRows, scan
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  def run(initial, rows):
+    def step(carry, row):
+      first = carry + row.view(2, 3)
+      return (first.view(3, 2) * 2).view(2, 3)
+    return scan(step, initial, ScanRows(rows))
+
+  with torch.inference_mode():
+    initial = torch.arange(6, dtype=torch.float32).view(2, 3)
+    rows = tuple(torch.full((6,), i, dtype=torch.float32) for i in (1, 3, 5, 7))
+    capture = GraphCapture('scan-fixed-scratch-view')
+    with metadata_mode() as mode:
+      capture.capture_torch_metadata(
+          run, mode.from_tensor(initial), tuple(mode.from_tensor(row) for row in rows))
+    bind_metadata(capture, (initial, rows))
+    replay = capture.compile_torch(native_pointwise=True, borrow_outputs=True)
+    assert replay.ir.count('prim::Loop') == 1
+    assert replay.allocator_policy['hoisted_static_views'] > 0
+    assert replay.allocator_policy['resident_island_sizes'] == [2]
+    assert 'aten::view' in replay.ir  # Row and carry aliases still follow the current iteration.
+    for value, current_rows in ((initial, rows), (initial - 2, rows[::-1])):
+      expected = value
+      for row in current_rows:
+        expected = (expected + row.view(2, 3)) * 2
+      torch.testing.assert_close(replay(value, current_rows), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('inference', [False, True])
@@ -177,8 +207,8 @@ def test_bound_state_views_compile_outside_inference_scope(inference):
       torch.testing.assert_close(replay(value), model(value), rtol=0, atol=0)
 
 
-def test_static_views_join_island_and_dynamic_aliases_follow_new_storage():
-  torch.set_num_threads(4)
+def test_static_views_join_island_and_dynamic_aliases_follow_new_storage(torch_threads):
+  torch_threads(4)
   def function(x):
     a = (x + 1).view(8, 17)
     return (a.relu() * x.view(8, 17)).sum()
@@ -332,8 +362,8 @@ def test_relative_as_strided_of_fixed_scratch_does_not_split_native_team():
       torch.testing.assert_close(replay(x), function(x), rtol=0, atol=0)
 
 
-def test_relu_keeps_nan_and_negative_zero_and_noncontiguous_falls_back():
-  torch.set_num_threads(4)
+def test_relu_keeps_nan_and_negative_zero_and_noncontiguous_falls_back(torch_threads):
+  torch_threads(4)
   x = torch.tensor([-0., float('nan'), -1., float('inf')])
   def function(x):
     return (x.clone().relu(), x.t().clone())
@@ -427,8 +457,8 @@ def test_inplace_copy_broadcast_and_arithmetic_keep_output_and_input_aliases():
 
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16, torch.float16])
-def test_boolean_feature_broadcast_preserves_mul_and_conversion_semantics(dtype):
-  torch.set_num_threads(4)
+def test_boolean_feature_broadcast_preserves_mul_and_conversion_semantics(dtype, torch_threads):
+  torch_threads(4)
   mask = torch.tensor([[True, False, True], [False, True, False]])[..., None]
   x = torch.randn(2, 3, 17).to(dtype)
   x[0, 1, :3] = torch.tensor([float('nan'), -0., -float('inf')]).to(dtype)
@@ -488,8 +518,8 @@ def test_same_dtype_copy_preserves_raw_nan_payloads(dtype, broadcast):
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('count,keepdim', [(0,False),(24,False),(24,True)])
-def test_short_axis_sum_preserves_dtype_rebinding_and_empty_reduction(dtype,count,keepdim):
-  torch.set_num_threads(4)
+def test_short_axis_sum_preserves_dtype_rebinding_and_empty_reduction(dtype,count,keepdim,torch_threads):
+  torch_threads(4)
   # Noncontiguous outer rows, contiguous features; no shared output fill.
   x=torch.randn(6,count,128,dtype=dtype)[::2]
   function=lambda x: x.sum(-2,keepdim=keepdim)
@@ -506,8 +536,8 @@ def test_short_axis_sum_preserves_dtype_rebinding_and_empty_reduction(dtype,coun
       torch.testing.assert_close(program(rebound),function(rebound))
 
 
-def test_scalar_noise_chain_and_fill_are_recorded_without_reading_uninitialized_output():
-  torch.set_num_threads(4)
+def test_scalar_noise_chain_and_fill_are_recorded_without_reading_uninitialized_output(torch_threads):
+  torch_threads(4)
   def function(x):
     y=torch.empty(3,128)
     y.fill_(2.)
@@ -525,8 +555,8 @@ def test_scalar_noise_chain_and_fill_are_recorded_without_reading_uninitialized_
     assert not {'aten::fill_','aten::pow','aten::sqrt'}.intersection(x.key for x in profile.key_averages())
 
 
-def test_float64_scalar_conversion_and_float32_promotion_stay_in_island():
-  torch.set_num_threads(4)
+def test_float64_scalar_conversion_and_float32_promotion_stay_in_island(torch_threads):
+  torch_threads(4)
   def function(x,scalar):
     value=scalar.to(torch.float32)
     return ((x+scalar)*value).relu()

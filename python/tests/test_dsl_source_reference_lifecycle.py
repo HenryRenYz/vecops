@@ -3,7 +3,6 @@
 """Source lifecycle selectors and representative paired native numerics."""
 
 import platform
-import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,9 +11,14 @@ import pytest
 from dsl_test_utils import make_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks"))
-import dsl_matmul_source_catalog as source
-from dsl_matmul_artifact_ab import template_contract
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_source_catalog as source
+  from dsl_matmul_artifact_ab import template_contract
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def executions(architecture="x86"):

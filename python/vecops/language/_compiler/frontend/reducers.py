@@ -23,22 +23,61 @@ def reduction_identity(operation, dtype):
 
 
 class ReducersFrontend:
+  def reduction_axis(self, axis, shape, node):
+    if axis is None:
+      return None
+    axis = I.constant(self.value(axis, node))
+    if type(axis) is not int or not -len(shape) <= axis < len(shape):
+      self.error(node, "reduction axis must be an in-range compile-time integer")
+    return axis % len(shape)
+
+  def reduction_keepdim(self, kwargs, node):
+    keepdim = I.constant(self.value(kwargs.get("keepdim", False), node))
+    if type(keepdim) is not bool:
+      self.error(node, "reduction keepdim must be a compile-time boolean")
+    return keepdim
+
+  def keep_reduction_dims(self, value, shape, axis):
+    if isinstance(value, tuple):
+      return tuple(self.keep_reduction_dims(item, shape, axis) for item in value)
+    if isinstance(value.type, I.TileType):
+      output = shape[:axis] + (I.literal(1),) + shape[axis + 1 :]
+      return I.Expr(I.TileType(value.type.dtype, output, value.type.mask),
+                    "value_transform", (value,), ("expand_dims", axis))
+    return I.Expr(I.TileType(value.type.dtype, (I.literal(1),) * len(shape)), "fill", (value,))
+
+  def native_reduction(self, value, axis, operation, unroll, keepdim):
+    dtype, shape = value.type.dtype, value.type.shape
+    collapsed = () if axis is None else shape[:axis] + shape[axis + 1 :]
+    if collapsed:
+      reduced = I.Expr(I.TileType(dtype, collapsed), "axis_reduce", (value,), (axis, operation, unroll))
+    else:
+      reduced = I.Expr(I.ScalarType(dtype), "reduce_" + operation, (value,), unroll)
+    return self.keep_reduction_dims(reduced, shape, axis) if keepdim else reduced
+
+  def reduction_mask(self, shape, predicate, node):
+    if predicate is None:
+      return None
+    mask = self.value(predicate, node)
+    if not mask.type.is_predicate:
+      self.error(node, "reduction mask must be a predicate")
+    if isinstance(mask.type, I.TileType):
+      if len(mask.type.shape) > len(shape):
+        self.error(node, "reduction mask cannot increase the input rank")
+      for dim, extent in zip(reversed(mask.type.shape), reversed(shape)):
+        self.block.statements.append(I.Assert(
+          I.binary("or", I.binary("eq", dim, I.literal(1)), I.binary("eq", dim, extent)),
+          "reduction mask shape mismatch",
+        ))
+    return mask
+
   def masked_reduction_input(self, value, predicate, operation, node):
     if predicate is None:
       return value
-    mask = self.value(predicate, node)
-    if value.type.dtype == DT.bool_ or getattr(value.type, "mask", False):
+    if value.type.is_predicate:
       self.error(node, "masked numeric reductions require numeric input")
-    if mask.type.dtype != DT.bool_ and not getattr(mask.type, "mask", False):
-      self.error(node, "reduction mask must be a predicate")
-    if isinstance(mask.type, I.TileType):
-      if not isinstance(value.type, I.TileType) or len(mask.type.shape) > len(value.type.shape):
-        self.error(node, "reduction mask cannot increase the input rank")
-      for dim, extent in zip(reversed(mask.type.shape), reversed(value.type.shape)):
-        self.block.statements.append(I.Assert(
-          I.binary("or", I.binary("eq", dim, I.literal(1)), I.binary("eq", dim, extent)),
-          "reduction mask cannot expand the input",
-        ))
+    shape = value.type.shape if isinstance(value.type, I.TileType) else ()
+    mask = self.reduction_mask(shape, predicate, node)
     neutral = I.literal(reduction_identity(operation, value.type.dtype), value.type.dtype)
     return I.Expr(value.type, "where", (mask, value, neutral))
 
@@ -69,12 +108,9 @@ class ReducersFrontend:
         self.error(node, "tuple reduction inputs must have equal ranks")
       for a, b in zip(shape, value.type.shape):
         self.block.statements.append(I.Assert(I.binary("eq", a, b), "tuple reduction shape mismatch"))
-    axis = kwargs.get("axis", I.literal(-1) if operation == "scan" else None)
-    if axis is not None:
-      axis = I.constant(self.value(axis, node))
-      if type(axis) is not int or not -len(shape) <= axis < len(shape):
-        self.error(node, "fold axis must be a compile-time in-range integer")
-      axis %= len(shape)
+    axis = self.reduction_axis(kwargs.get("axis", -1 if operation == "scan" else None), shape, node)
+    keepdim = self.reduction_keepdim(kwargs, node)
+    mask = None
     if isinstance(reducer, str):
       if reducer not in {"add", "min", "max"} or isinstance(values, tuple):
         self.error(node, "built-in reducer is add/min/max and requires one value")
@@ -84,14 +120,9 @@ class ReducersFrontend:
       identity = reduction_identity(reducer, dtype)
       if operation == "reduce":
         values = self.masked_reduction_input(values, kwargs.get("mask"), reducer, node)
-        if axis is not None:
-          output_shape = shape[:axis] + shape[axis + 1 :]
-          if output_shape:
-            return I.Expr(I.TileType(dtype, output_shape), "axis_reduce", (values,), (axis, reducer, unroll))
-        return I.Expr(I.ScalarType(dtype), "reduce_" + reducer, (values,), unroll)
+        return self.native_reduction(values, axis, reducer, unroll, keepdim)
     elif isinstance(reducer, CapturedReducer):
-      if kwargs.get("mask") is not None:
-        self.error(node, "masked T.reduce requires the built-in add, min or max reducer")
+      mask = self.reduction_mask(shape, kwargs.get("mask"), node)
       identity = reducer.identity
     else:
       self.error(node, "reducer must be add/min/max or a T.reducer helper")
@@ -171,6 +202,17 @@ class ReducersFrontend:
 
     if operation == "scan" and exclusive:
       store_outputs(outputs, accumulators)
+    if mask is not None:
+      active = mask
+      if isinstance(mask.type, I.TileType):
+        axes = coords[-len(mask.type.shape):]
+        own = tuple(I.binary("eq", extent, I.literal(1)) for extent in mask.type.shape)
+        indices = tuple(self.select(singleton, I.literal(0), index) for singleton, index in zip(own, axes))
+        active = I.Expr(I.ScalarType(DT.bool_), "element_at", (mask, *indices))
+      masked_body = I.Block()
+      enclosing = self.block
+      enclosing.statements.append(I.If(active, masked_body, I.Block()))
+      self.block = masked_body
     if isinstance(reducer, str):
       value = I.binary("add" if reducer == "add" else reducer, accumulators, point(values))
     else:
@@ -191,7 +233,7 @@ class ReducersFrontend:
 
       pure(I.Block(self.block.statements[start:]))
 
-      if operation == "reduce" and reducer.associative:
+      if operation == "reduce" and reducer.associative and mask is None:
         native = self.native_combiner(value, accumulators, point(values), values, identity, axis, unroll)
         if native is not None:
           # Drop the ordered fallback's unused output sites. The recognized
@@ -212,8 +254,8 @@ class ReducersFrontend:
 
             bound = bind(native)
             parent.statements.append(FoldLoop(tuple(assignments), explicit_tuple=True))
-            return bound
-          return native
+            return self.keep_reduction_dims(bound, shape, axis) if keepdim else bound
+          return self.keep_reduction_dims(native, shape, axis) if keepdim else native
 
     def update(target, source):
       if isinstance(target, tuple):
@@ -233,6 +275,8 @@ class ReducersFrontend:
         self.block.statements.append(I.Assign(target.data, I.Expr(target.type, "cast", (source,)), False))
 
     update(accumulators, value)
+    if mask is not None:
+      self.block = enclosing
     if operation == "scan" and not exclusive:
       store_outputs(outputs, accumulators)
     body = self.block
@@ -273,7 +317,8 @@ class ReducersFrontend:
         tuple(result(x) for x in v) if isinstance(v, tuple) else I.Expr(I.TileType(v.dtype, v.shape), "load", data=v)
       )
 
-    return result(outputs) if outputs is not None else accumulators
+    reduced = result(outputs) if outputs is not None else accumulators
+    return self.keep_reduction_dims(reduced, shape, axis) if keepdim else reduced
 
   def native_combiner(self, result, left, right, inputs, identity, axis, unroll):
     """Recognize pure independent builtin folds without trusting op names alone.

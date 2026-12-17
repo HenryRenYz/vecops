@@ -3,6 +3,7 @@
 #include "vecops/memory/RuntimePolicy.h"
 #include "details/RuntimeInternal.h"
 #include "../../third_party/tomlplusplus/toml.hpp"
+#include <limits>
 #include <cmath>
 #include <fstream>
 #include <regex>
@@ -98,11 +99,106 @@ RuntimeCounts local_counts(std::string_view hardware, RuntimeCounts explicit_cou
         }
   return explicit_counts;
 }
-LinuxDiscovery discover(const std::optional<std::string>& file, LinuxCpuProfile profile, LinuxRuntimeOptions& options,
-                        bool infer_profile, const std::optional<std::string>& calibration = std::nullopt) {
+void restrict_linux_allocation(LinuxDiscovery& discovery, const LinuxRuntimeOptions& options) {
+  if (!options.home_numa) {
+    check(options.region_numa.empty() && options.borrow_numa.empty(),
+          "NUMA allocation region requires a home node");
+    return;
+  }
+  const auto home=*options.home_numa;
+  const std::set<unsigned> region(options.region_numa.begin(),options.region_numa.end());
+  const std::set<unsigned> borrow(options.borrow_numa.begin(),options.borrow_numa.end());
+  check(region.contains(home) && region.size()==options.region_numa.size() &&
+        borrow.size()==options.borrow_numa.size(),"invalid NUMA allocation region");
+  auto& scope=discovery.scope;
+  std::set<std::string> home_services;
+  std::set<std::optional<std::string>> home_localities;
+  std::set<unsigned> ordinary_grant;
+  for (const auto& [id, placement] : discovery.placements) {
+    if (!placement.ordinary || !has(scope.allocatable_pools, id)) continue;
+    ordinary_grant.insert(placement.os_numa);
+    if (placement.os_numa != home) continue;
+    home_localities.insert(placement.locality_group);
+    if (const auto& service = find(discovery.graph.pools, id).read_service)
+      home_services.insert(*service);
+  }
+  check(ordinary_grant.contains(home), "memory target is outside the Linux ordinary allocation grant");
+  check(std::includes(ordinary_grant.begin(), ordinary_grant.end(), region.begin(), region.end()),
+        "memory region contains a node outside the Linux ordinary allocation grant");
+  unsigned last_ordinary = 0;
+  std::map<std::string,double> outside;
+  std::set<unsigned> resolved_borrow;
+  for (const auto& id : scope.allocatable_pools) {
+    const auto entry = discovery.placements.find(id);
+    if (entry == discovery.placements.end()) continue;
+    const auto& placement = entry->second;
+    const auto node = placement.os_numa;
+    const auto& pool = find(discovery.graph.pools, id);
+    if ((placement.ordinary && node == home) || placement.cpu_numa == home) {
+      check(placement.priority <= std::numeric_limits<unsigned>::max(), "allocation priority exceeds tier range");
+      const auto tier = static_cast<unsigned>(placement.priority);
+      scope.allocation_tiers.emplace(id, tier);
+      last_ordinary = std::max(last_ordinary, tier);
+      continue;
+    }
+    if (region.contains(node)) {
+      const bool same_service = pool.read_service && home_services.contains(*pool.read_service);
+      if (home_localities.contains(placement.locality_group)) {
+        check(placement.priority <= std::numeric_limits<unsigned>::max() - !same_service,
+              "allocation priority exceeds tier range");
+        const auto tier = static_cast<unsigned>(placement.priority + !same_service);
+        scope.allocation_tiers.emplace(id, tier);
+        last_ordinary = std::max(last_ordinary, tier);
+      }
+      continue;
+    }
+    if (!borrow.contains(node) || !placement.borrowable) continue;
+    scope.borrow_pools.push_back(id);
+    resolved_borrow.insert(node);
+    // Rank explicit borrowing by read paths from the actual compute grant.
+    // A memory-only target is not an execution agent. Unknown path costs
+    // remain eligible and follow known paths.
+    std::optional<double> bandwidth;
+    for (const auto& agent : discovery.graph.agents) {
+      if (!has(scope.executable_agents,agent.id) || !has(agent.capabilities,std::string("host_load_store")))
+        continue;
+      double best = 0;
+      for (const auto& access : discovery.graph.access) {
+        if (access.agent != agent.id || access.pool != id || access.read_fabric.empty()) continue;
+        double rate = std::numeric_limits<double>::infinity();
+        for (const auto& link : access.read_fabric)
+          rate = std::min(rate,find(discovery.graph.resources,link).bandwidth.value_or(0));
+        best = std::max(best,rate);
+      }
+      bandwidth = bandwidth ? std::min(*bandwidth,best) : best;
+    }
+    outside.emplace(id,bandwidth.value_or(0));
+  }
+  for (const auto node : borrow)
+    check(region.contains(node) || resolved_borrow.contains(node),
+          "requested borrowed memory node is outside the Linux borrowable allocation grant");
+  std::set<double,std::greater<>> levels;
+  for (const auto& [id, bandwidth] : outside) levels.insert(bandwidth);
+  check(levels.size() <= std::numeric_limits<unsigned>::max() - last_ordinary,
+        "borrowing priority exceeds tier range");
+  for (const auto& [id, bandwidth] : outside) {
+    const auto rank = static_cast<unsigned>(std::distance(levels.begin(), levels.find(bandwidth)));
+    scope.allocation_tiers.emplace(id, last_ordinary + 1 + rank);
+  }
+  std::erase_if(scope.allocatable_pools, [&](const auto& id) { return !scope.allocation_tiers.contains(id); });
+  const auto rank_pool = [&](const auto& id) {
+    const auto& placement = discovery.placements.at(id);
+    return std::pair{!(placement.ordinary && placement.os_numa == home), scope.allocation_tiers.at(id)};
+  };
+  std::stable_sort(scope.allocatable_pools.begin(), scope.allocatable_pools.end(),
+                   [&](const auto& lhs, const auto& rhs) { return rank_pool(lhs) < rank_pool(rhs); });
+}
+
+LinuxDiscovery discover(const std::optional<std::string>& file, LinuxRuntimeOptions& options,
+                        const std::optional<std::string>& calibration = std::nullopt) {
   std::optional<HardwareExpansion> expansion;
   if (file) {
-    const auto text = read_file(*file);
+    const auto text = take(read_hardware_template(*file));
     if (calibration) {
       check(!options.calibration, "calibration supplied both as file and compiled options");
       auto compiled = take(expand_calibrated_hardware_template(text, *calibration,
@@ -111,15 +207,9 @@ LinuxDiscovery discover(const std::optional<std::string>& file, LinuxCpuProfile 
       options.calibration = std::move(compiled.calibration);
     } else
       expansion = take(expand_hardware_template(text, local_counts(text, options.runtime_counts)));
-    if (infer_profile) {
-      const auto model = expansion->requirements.find("cpu_model");
-      if (model != expansion->requirements.end())
-        if (const auto* name = std::get_if<std::string>(&model->second); name && *name == "LX2")
-          profile = LinuxCpuProfile::lx2_flat;
-    }
   } else
     check(options.runtime_counts.empty(), "runtime counts require a hardware template");
-  auto result = take(discover_linux_cpu(take(probe_linux_topology()), expansion ? &*expansion : nullptr, profile));
+  auto result = take(discover_linux_cpu(take(probe_linux_topology()), expansion ? &*expansion : nullptr));
   // These names are Linux backend bindings, independent of the hardware template
   // parser. An arbitrary requester-executed method may be a network method and
   // must never be inferred to mean memcpy.
@@ -134,6 +224,30 @@ LinuxDiscovery discover(const std::optional<std::string>& file, LinuxCpuProfile 
   return result;
 }
 } // namespace
+void details::configure_numa_allocation(LinuxDiscovery& discovery, const LinuxRuntimeOptions& options) {
+  auto& granted = discovery.scope.allocatable_pools;
+  if (options.allowed_numa) {
+    const std::set<unsigned> allowed(options.allowed_numa->begin(), options.allowed_numa->end());
+    check(allowed.size() == options.allowed_numa->size(), "repeated NUMA node in allocation grant");
+    const auto in_grant = [&](const auto& id) {
+      const auto entry = discovery.placements.find(id);
+      return entry == discovery.placements.end() || allowed.contains(entry->second.os_numa);
+    };
+    std::erase_if(granted, [&](const auto& id) { return !in_grant(id); });
+    std::erase_if(discovery.scope.allocation_tiers, [&](const auto& pair) { return !in_grant(pair.first); });
+    std::erase_if(discovery.scope.borrow_pools, [&](const auto& id) { return !in_grant(id); });
+  }
+  if (discovery.scope.allocation_tiers.empty())
+    restrict_linux_allocation(discovery, options);
+}
+Result<LinuxDiscovery> inspect_linux_runtime(const std::optional<std::string>& hardware_file,
+                                            LinuxRuntimeOptions options) {
+  return checked([&] {
+    auto result = discover(hardware_file, options);
+    details::configure_numa_allocation(result, options);
+    return result;
+  });
+}
 Result<RuntimePolicy> parse_runtime_policy(std::string_view text) {
   return checked([&] {
     const auto root = toml::parse(text);
@@ -233,6 +347,7 @@ Result<std::vector<ArenaOptions>> apply_runtime_policy(const LinuxDiscovery& dis
 Result<std::unique_ptr<MemoryRuntime>> make_policy_linux_runtime(LinuxDiscovery discovery, const RuntimePolicy& policy,
                                                                  LinuxRuntimeOptions options) {
   return checked([&] {
+    details::configure_numa_allocation(discovery,options);
     auto arenas = take(apply_runtime_policy(discovery, options, policy));
     auto runtime = take(make_linux_runtime(std::move(discovery), std::move(options)));
     auto view = take(runtime->view(take(runtime->current_scope())));
@@ -242,9 +357,9 @@ Result<std::unique_ptr<MemoryRuntime>> make_policy_linux_runtime(LinuxDiscovery 
   });
 }
 Result<std::unique_ptr<MemoryRuntime>> discover_linux_runtime(const std::optional<std::string>& hardware_file,
-                                                              LinuxCpuProfile profile, LinuxRuntimeOptions options) {
+                                                              LinuxRuntimeOptions options) {
   return checked([&] {
-    auto d = discover(hardware_file, profile, options, false);
+    auto d = discover(hardware_file, options);
     return take(make_linux_runtime(std::move(d), std::move(options)));
   });
 }
@@ -262,7 +377,7 @@ Result<std::unique_ptr<MemoryRuntime>> open_linux_runtime(const std::string& har
     if (policy_file)
       policy = take(parse_runtime_policy(read_file(*policy_file)));
     const auto calibration = calibration_file ? std::optional<std::string>{read_file(*calibration_file)} : std::nullopt;
-    auto d = discover(hardware_file, LinuxCpuProfile::generic_cpu, options, true, calibration);
+    auto d = discover(hardware_file, options, calibration);
     return policy ? take(make_policy_linux_runtime(std::move(d), *policy, std::move(options)))
                   : take(make_linux_runtime(std::move(d), std::move(options)));
   });

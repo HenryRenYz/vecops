@@ -2,20 +2,24 @@
 # SPDX-License-Identifier: MIT
 """Supplemental coverage preserves original selectors, metadata and lifecycle."""
 
-import sys
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'benchmarks'))
-from dsl_matmul_supplemental_catalog import manifest, supplemental_cases
-from dsl_matmul_supplemental_lifecycle import lifecycle_arguments, scenario_for
-from dsl_matmul_supplemental_lifecycle import templates as lifecycle_templates
-from dsl_matmul_supplemental_pack import compensation_oracle, oracle, templates
-from dsl_matmul_supplemental_summary import summarize
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  from dsl_matmul_supplemental_catalog import manifest, supplemental_cases
+  from dsl_matmul_supplemental_lifecycle import lifecycle_arguments, scenario_for
+  from dsl_matmul_supplemental_lifecycle import templates as lifecycle_templates
+  from dsl_matmul_supplemental_pack import compensation_oracle, oracle, templates
+  from dsl_matmul_supplemental_summary import summarize
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.mark.parametrize('arch,features,counts,equivalent',[

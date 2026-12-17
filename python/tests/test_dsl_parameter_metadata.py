@@ -67,14 +67,16 @@ def test_entry_parameter_metadata_reads_once_and_uses_only_exact_raw_mapping(tar
     ),
     *(f"{name}.data()" for name in captured),
   }
-  execute = source[source.index("void __kernel__") :]
-  assert all(execute.count(expression) == 1 for expression in snapshots.values())
+  entry = "void __vecops_dsl_resident_lane__" if "void __vecops_dsl_resident_lane__" in source else "void __kernel__"
+  execute = source.split(entry, 1)[1].split("\n}", 1)[0]
+  assert snapshot_map(execute) == snapshots
+  assert all(execute.count(expression) == 1 for expression in snapshots.values() if ".template " in expression)
   # Runtime scalar arguments and induction/carried locals are not tensor
   # descriptor metadata. Their evaluation must remain in the loop domain.
   assert not any("repeat" in expression or "offset" in expression for expression in snapshots.values())
   assert_no_vec_mask_arrays(source)
   if grid:
-    assert "grid_lanes" in source
+    assert "dsl_invocation.lanes" in execute
     assert "VECOPS_INLINE_LAMBDA" in source
   else:
     loop = source[source.index("for (vecops::nint_t") :]
@@ -258,3 +260,47 @@ def test_native_typed_metadata_preserves_required_stride_validation(tmp_path):
       with pytest.raises(ValueError, match=r"stride\[0\] violates Dynamic<16, 16, 128>"):
         compiled(a, c)
       np.testing.assert_array_equal(c, -123)
+
+
+
+def test_native_artifact_rechecks_derived_shape_stride_and_shared_axes(tmp_path):
+  n = T.dynamic(alignment=4, lower=4, upper=20)
+  width = T.ceildiv(n, 3)
+
+  @T.template
+  def kernel(A: T.Tensor((n,), dtype=T.float32),
+             B: T.Tensor((width, 3), (width + 2, 1), T.float32),
+             C: T.Tensor((n,), dtype=T.float32),
+             Y: T.Tensor((1,), dtype=T.int64, access="output")):
+    Y[0] = B.shape[0] + B.strides[0]
+
+  cache = tmp_path / "cache"
+  compiled = T.compile(kernel, compiler=make_compiler(jobs=2, cache_dir=cache, build_dir=tmp_path / "build"))
+  a = np.zeros(16, dtype=np.float32)
+  c = a.copy()
+  y = np.full(1, -1, dtype=np.int64)
+  storage = np.zeros(100, dtype=np.float32)
+
+  def view(rows, stride):
+    return np.ndarray((rows, 3), dtype=storage.dtype, buffer=storage,
+                      strides=(stride * storage.itemsize, storage.itemsize))
+
+  compiled(a, view(6, 8), c, y)
+  assert y[0] == 14
+  [library] = cache.rglob("kernel.so")
+  executable = vecops._C.Executable.load(str(library))
+  for rows, stride, repeated, accepted in ((6, 8, c, True), (5, 8, c, False),
+                                           (6, 9, c, False), (6, 8, c[:-4], False)):
+    y[0] = -1
+    arguments = vecops._C.ArgumentMetadata((
+      vecops._C.TensorView(a), vecops._C.TensorView(view(rows, stride)), vecops._C.TensorView(repeated),
+      vecops._C.TensorView(y, writable=True),
+    ))
+    assert executable.can_invoke(arguments) == accepted
+    if accepted:
+      executable.invoke(arguments)
+      assert y[0] == 14
+    else:
+      with pytest.raises(ValueError, match="must equal"):
+        executable.invoke(arguments)
+      assert y[0] == -1

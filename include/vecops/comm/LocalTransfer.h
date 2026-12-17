@@ -3,6 +3,7 @@
 #pragma once
 
 #include "vecops/ops/ByteTransferAbi.h"
+#include "vecops/memory/Model.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,6 @@
 namespace vecops::comm {
 
 class Communicator;
-struct SharedWorkspaceRange;
 enum class LocalTransferMethod;
 
 /** A publication range and one reader of it. Equal publication IDs for the
@@ -84,11 +84,12 @@ public:
    * Peer mappings are read-only. Their owner may write a new invocation only
    * after all local and transport readers of its prior invocation retired. */
   std::shared_ptr<const ProducerBindings> bind_producers(
-      const std::vector<std::size_t>& slots,const SharedWorkspaceRange& local,
+      const std::vector<std::size_t>& slots,const memory::model::BackingRange& local,
       void* producer,std::size_t bytes);
-  /** Check a proposed producer pool against the allocation and mapping
-   * grants of participants in the same host-local route. */
-  bool accepts_producer_pool(const std::vector<std::size_t>& slots,const std::string& pool) const;
+  /** Return the producer's candidate pools that every reader on its route
+   * is allowed to map and that satisfy the shared-page contract. */
+  std::vector<std::string> producer_pools(const std::vector<std::size_t>& slots,
+      std::span<const std::string> candidates) const;
   /** Serialize generation/receipt bookkeeping when several prepared
    * invocations use this schedule. Never hold across payload execution. */
   std::unique_lock<std::mutex> lock_generation();

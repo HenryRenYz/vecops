@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import inf, ldexp
 from types import MappingProxyType
 
 from .. import _dtype as native
@@ -32,6 +33,10 @@ class DType:
   is_floating: bool
   integer_min: int | None
   integer_max: int | None
+  epsilon: float | None
+  min_finite: float | None
+  max_finite: float | None
+  inf: float | None
 
   def __new__(cls, value):
     if isinstance(value, cls):
@@ -58,12 +63,14 @@ class DType:
     return self.name
 
 
-def _builtin(abi, kind):
+def _builtin(abi, kind, *, fraction_bits=None, max_exponent=None):
   dtype = object.__new__(DType)
   itemsize = native.dtype_itemsize(abi)
   bits = itemsize * 8
   signed = kind is DTypeKind.SIGNED_INTEGER
   unsigned = kind is DTypeKind.UNSIGNED_INTEGER
+  epsilon = ldexp(1.0, -fraction_bits) if fraction_bits is not None else None
+  maximum = ldexp(2.0 - epsilon, max_exponent) if epsilon is not None else None
   fields = {
     "name": native.dtype_name(abi),
     "abi": abi,
@@ -77,6 +84,10 @@ def _builtin(abi, kind):
     "is_floating": kind is DTypeKind.FLOATING,
     "integer_min": -(1 << (bits - 1)) if signed else 0 if unsigned else None,
     "integer_max": (1 << (bits - signed)) - 1 if signed or unsigned else None,
+    "epsilon": epsilon,
+    "min_finite": -maximum if maximum is not None else None,
+    "max_finite": maximum,
+    "inf": inf if maximum is not None else None,
   }
   for name, value in fields.items():
     object.__setattr__(dtype, name, value)
@@ -92,10 +103,10 @@ int32 = _builtin(native.int32, DTypeKind.SIGNED_INTEGER)
 uint32 = _builtin(native.uint32, DTypeKind.UNSIGNED_INTEGER)
 int64 = _builtin(native.int64, DTypeKind.SIGNED_INTEGER)
 uint64 = _builtin(native.uint64, DTypeKind.UNSIGNED_INTEGER)
-float16 = _builtin(native.float16, DTypeKind.FLOATING)
-bfloat16 = _builtin(native.bfloat16, DTypeKind.FLOATING)
-float32 = _builtin(native.float32, DTypeKind.FLOATING)
-float64 = _builtin(native.float64, DTypeKind.FLOATING)
+float16 = _builtin(native.float16, DTypeKind.FLOATING, fraction_bits=10, max_exponent=15)
+bfloat16 = _builtin(native.bfloat16, DTypeKind.FLOATING, fraction_bits=7, max_exponent=127)
+float32 = _builtin(native.float32, DTypeKind.FLOATING, fraction_bits=23, max_exponent=127)
+float64 = _builtin(native.float64, DTypeKind.FLOATING, fraction_bits=52, max_exponent=1023)
 
 _BY_ABI = {abi: globals()[name] for name, abi in native.DTYPE_CONSTANTS.items()}
 DTYPE_CONSTANTS = MappingProxyType({name: _BY_ABI[abi] for name, abi in native.DTYPE_CONSTANTS.items()})

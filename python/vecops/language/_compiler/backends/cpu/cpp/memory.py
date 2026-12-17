@@ -11,7 +11,7 @@ from functools import wraps
 from ..... import _dtype as DT
 from .... import ir as I
 from ....analysis.facts import abi_metadata_aliases, abi_metadata_constants
-from ....analysis.view_footprints import covered_by_root
+from ....analysis.view_footprints import covered_by_root, disjoint_by_ownership
 from ....ir.traversal import walk_unique
 from ....operations import Trait
 from ..broadcasts import BroadcastProof, ScalarGeometry, broadcast_key
@@ -479,7 +479,7 @@ class MemoryEmitter:
         options += self.conversion_layout_option()
         if masks is not None:
           mask = (
-            I.Expr(statement.mask.type, "vector_ref", data=masks[slot])
+            self.vector_reference(statement.mask.type, masks[slot], base)
             if isinstance(statement.mask.type, I.TileType)
             else statement.mask
           )
@@ -638,7 +638,7 @@ class MemoryEmitter:
   def disjoint_proven(self, a, b):
     # The workspace planner keeps simultaneously live allocations disjoint
     # from one another and from caller-owned storage.
-    if a.storage != b.storage and (a.owned or b.owned):
+    if disjoint_by_ownership(a, b):
       return True
     proof = getattr(self, "disjoint_roots", {}).get(tuple(sorted((a.storage, b.storage))))
     return proof is not None and self.covered_by_disjoint_roots(a, b, proof)

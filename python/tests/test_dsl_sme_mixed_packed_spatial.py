@@ -14,6 +14,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
+from sme_pack_test_utils import mixed_spatial_pack_template as _packer
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
@@ -83,17 +84,6 @@ def _wrapper(source, dtype):
       "}",
     )
   )
-
-
-def _packer(dtype, side):
-  R, S, PS = (T.dynamic(lower=0) for _ in range(3))
-  stride = (S, 1) if side == "A" else (1, R)
-
-  @T.template
-  def kernel(A: T.Tensor((R, S), stride, dtype), P: T.Tensor((PS,), dtype=dtype, access="output")):
-    T.pack(A, P, side=side, format="auto")
-
-  return kernel
 
 
 @pytest.mark.parametrize("side", ("A", "B"))

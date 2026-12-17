@@ -46,8 +46,7 @@
  *
  * `RowRecipe` tunes the fold unrolling, the tail blocking, the shift
  * fusion, and the tail carry policy. `SVE16RowRecipe` is the SVE2 16-bit
- * fast path for fp16/bf16 inputs computed in fp32 (see its comment); it can
- * be disabled with `VECOPS_DISABLE_SVE_16BIT_LAYERNORM_FAST_PATH`.
+ * fast path for fp16/bf16 inputs computed in fp32.
  */
 
 namespace vecops::ops {
@@ -225,8 +224,7 @@ struct RowRecipe {
 using GenericRowRecipe = RowRecipe<
     4, 1, false, kernel::loop::TailCarryPolicy::independent>;
 
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE2) && \
-    !defined(VECOPS_DISABLE_SVE_16BIT_LAYERNORM_FAST_PATH)
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_SVE2)
 /// SVE2 fast path for fp16/bf16 rows computed in fp32: the fused shift
 /// shortens the conversion-dominated dependency chain, and reusing the
 /// full-width carry in the tail avoids materializing a separate narrow
@@ -677,8 +675,7 @@ public:
     const nint_t n = tensor::logical_layout(x).shape()[0];
     // Recipe selection for already-bound rows. Keep in sync with the
     // identical #if block in execute_specs().
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE2) && \
-    !defined(VECOPS_DISABLE_SVE_16BIT_LAYERNORM_FAST_PATH)
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_SVE2)
     using InElement = std::remove_const_t<typename X::MemoryElement>;
     constexpr bool UseSVE16 =
         std::same_as<ComputeType, float32_t> &&
@@ -722,8 +719,7 @@ private:
     layernorm_details::validate_layernorm_param(n, bias);
     // Recipe selection for Spec-driven rows. Keep in sync with the
     // identical #if block in run_bound().
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE2) && \
-    !defined(VECOPS_DISABLE_SVE_16BIT_LAYERNORM_FAST_PATH)
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_SVE2)
     using InElement = std::remove_const_t<typename InSpec::MemoryElement>;
     constexpr bool UseSVE16 =
         std::same_as<ComputeType, float32_t> &&

@@ -9,19 +9,44 @@ to reproduce native ordering/approximation behavior.
 
 import ctypes
 import math
+import operator
+from dataclasses import replace
+from functools import cache
 
 from .. import _dtype as DT
 from ..._dtype import bfloat16, framework_dtype, normalize_dtype
 from .._compiler import ir as I
+from .._compiler.ir.conversion import unordered_conversion_geometry
 from .._compiler.operations import Trait, current
-from .._compiler.operations.pointwise import PointwiseOptions
+from .._compiler.operations.pointwise import FUSED_SIGNS, PointwiseOptions
 
 
 class UnsupportedInterpretation(NotImplementedError):
   pass
 
 
-def _integer_pointwise(op, dtype, args):
+@cache
+def _libm_fma(compute_itemsize):
+  # Use the compute-width entry. F64 followed by conversion to F32 can
+  # double-round an exact midpoint.
+  ctype, symbol = (ctypes.c_float, "fmaf") if compute_itemsize == 4 else (ctypes.c_double, "fma")
+  try:
+    intrinsic = getattr(ctypes.CDLL(None), symbol)
+  except AttributeError as error:
+    raise UnsupportedInterpretation(f"platform libm does not expose {symbol}") from error
+  intrinsic.argtypes = (ctype, ctype, ctype)
+  intrinsic.restype = ctype
+  return np.frompyfunc(intrinsic, 3, 1)
+
+
+def _shift(operation, value, count, dtype):
+  # NumPy cannot safely promote signed values and an unsigned 64-bit count
+  # together. Match the native lane-width limit before converting the count.
+  limited = np.asarray(np.minimum(count, dtype.itemsize * 8), dtype=dtype)
+  return operation(np.asarray(value, dtype=dtype), limited)
+
+
+def _integer_pointwise(op, dtype, args, *, saturate=False):
   bits = dtype.itemsize * 8
   mask = (1 << bits) - 1
   limits = np.iinfo(dtype)
@@ -37,8 +62,6 @@ def _integer_pointwise(op, dtype, args):
 
   implementations = {
     "mul_hi": lambda a, b: (a * b) >> bits,
-    "saturating_add": lambda a, b: min(max(a + b, limits.min), limits.max),
-    "saturating_sub": lambda a, b: min(max(a - b, limits.min), limits.max),
     "popcount": lambda a: (a & mask).bit_count(),
     "countl_zero": lambda a: bits - (a & mask).bit_length(),
     "countl_one": lambda a: bits - ((~a) & mask).bit_length(),
@@ -47,7 +70,12 @@ def _integer_pointwise(op, dtype, args):
     "rotl": rotate,
     "rotr": rotate,
   }
-  function = implementations.get(op)
+  if saturate:
+    operation = operator.add if op == "add" else operator.sub
+    def function(a, b):
+      return min(max(operation(a, b), limits.min), limits.max)
+  else:
+    function = implementations.get(op)
   if function is None:
     return NotImplemented
   result = np.frompyfunc(function, len(args), 1)(*args)
@@ -116,6 +144,11 @@ def _inverse_special(op, value):
 class _HelperExit(Exception):
   def __init__(self, region):
     self.region = region
+
+
+class _LoopControl(Exception):
+  def __init__(self, kind):
+    self.kind = kind
 
 
 class Interpreter:
@@ -192,6 +225,9 @@ class Interpreter:
   def value(self, expression):
     if not isinstance(expression, I.Expr):
       return expression
+    if expression.op == "pointwise_call":
+      call = expression.data
+      expression = replace(expression, op=call.operation, data=call.options)
     op = expression.op
     if op == "view_disjoint":
 
@@ -208,6 +244,11 @@ class Interpreter:
       return a is None or b is None or a[1] <= b[0] or b[1] <= a[0]
     if op == "load":
       view = expression.data
+      if expression.args and isinstance(expression.type, I.ScalarType):
+        mask, inactive = expression.args
+        if not self.value(mask):
+          return self.value(inactive)
+        return self.numeric_cast(self.view(view), view.dtype, expression.type.dtype)
       result = self.numeric_cast(self.view(view), view.dtype, expression.type.dtype)
       if expression.args:
         mask, inactive = expression.args
@@ -241,7 +282,23 @@ class Interpreter:
           raise ValueError("nonintegral virtual subword extent")
         return lanes // divisor
       return lanes << power
+    if isinstance(expression.type, I.ScalarType):
+      if op in {"and", "or"}:
+        left, right = expression.args
+        selected = bool(self.value(left))
+        return bool(self.value(right)) if selected == (op == "and") else selected
+      if op in {"where", "select"}:
+        condition, a, b = expression.args
+        return self.value(a if self.value(condition) else b)
     args = tuple(self.value(a) for a in expression.args)
+    if op == "checked_shape":
+      count = 1
+      for dim in args:
+        extent = int(dim)
+        count *= extent
+        if not 0 <= extent < (1 << 63) or count >= (1 << 63):
+          raise OverflowError("DSL scratch shape overflow")
+      return count
     if op == "intrinsic_result":
       call, index = expression.data.call, expression.data.index
       name = call.signature.name
@@ -283,16 +340,32 @@ class Interpreter:
       return {"add": np.sum, "min": np.min, "max": np.max}[operation](args[0], axis=axis)
     if op in ("cast", "convert"):
       return self.numeric_cast(args[0], expression.args[0].type.dtype, expression.type.dtype)
+    if op == "assumed_value":
+      return args[0]
     if op == "convert_policy":
+      source_width = expression.args[0].type.dtype.itemsize
+      output_width = expression.type.dtype.itemsize
+      if expression.data.unordered and source_width != output_width:
+        scalable, extent = unordered_conversion_geometry(expression)
+        # Native unordered phases need at least one multiword operand. A
+        # larger fixed descriptor can use one under VLS with a short VL.
+        multiword = (
+          max(extent, extent + source_width.bit_length() - output_width.bit_length()) > 0
+          if scalable else extent * max(source_width, output_width) > 16
+        )
+        if multiword:
+          raise UnsupportedInterpretation("unordered conversion depends on the native register layout")
       output = self.dtype(expression.type.dtype)
+      mask = args[1] if len(args) > 1 else True
       if expression.data.fits_destination:
         value = np.trunc(np.asarray(args[0]).astype(np.float64))
         limits = np.iinfo(output)
-        if not np.all((value >= limits.min) & (value < limits.max + 1)):
+        if not np.all(~np.asarray(mask, dtype=bool) | ((value >= limits.min) & (value < limits.max + 1))):
           raise ValueError("floating-point input does not fit the conversion destination")
-      return self.numeric_cast(
+      result = self.numeric_cast(
         args[0], expression.args[0].type.dtype, expression.type.dtype, wrap=expression.data.wrap
       )
+      return np.where(mask, result, args[2] if len(args) == 3 else 0).astype(output) if len(args) > 1 else result
     if op == "convert_lane":
       output = self.dtype(expression.type.dtype)
       layout = expression.data
@@ -304,7 +377,7 @@ class Interpreter:
       converted = self.numeric_cast(source, expression.args[0].type.dtype, expression.type.dtype, wrap=layout.wrap)
       if not layout.narrowing:
         return converted
-      result = np.zeros(converted.size * layout.ratio, dtype=output)
+      result = np.full(converted.size * layout.ratio, args[1] if len(args) == 2 else 0, dtype=output)
       result[layout.phase::layout.ratio] = converted
       return result
     if op == "widening_dot":
@@ -405,7 +478,6 @@ class Interpreter:
       sequence = ((start + step * i) & mask for i in range(extent))
       return np.fromiter(sequence, dtype=unsigned, count=extent).view(dtype)
     if op in ("mwhilelt", "mwhilele", "mwhilege", "mwhilegt"):
-      import operator
 
       extent = int(self.value(expression.type.shape[0]))
       a, b = (int(v) for v in args)
@@ -435,6 +507,9 @@ class Interpreter:
         for axis, start in enumerate(args[1:])
       )
       return args[0][indices]
+    if op == "value_transform" and expression.data[0] in {"expand_dims", "squeeze"}:
+      transform, axis = expression.data
+      return getattr(np, transform)(args[0], axis=axis)
     if op == "reshape":
       return np.reshape(args[0], tuple(int(self.value(n)) for n in expression.type.shape))
     if op == "broadcast" or op == "value_transform" and expression.data[0] == "broadcast_to":
@@ -446,8 +521,6 @@ class Interpreter:
       "exp": np.exp,
       "exp2": np.exp2,
       "exp10": lambda x: np.power(10.0, x),
-      "exp_neg": np.exp,
-      "exp2_neg": np.exp2,
       "log": np.log,
       "log2": np.log2,
       "log10": np.log10,
@@ -510,23 +583,29 @@ class Interpreter:
       "trunc": np.trunc,
       "round": lambda x: np.copysign(np.floor(np.abs(x)) + (np.abs(x) % 1 >= 0.5), x),
       "round_even": np.rint,
-      "shl": np.left_shift,
-      "shr": np.right_shift,
+      "shl": lambda value, count: _shift(np.left_shift, value, count, self.dtype(expression.type.dtype)),
+      "shr": lambda value, count: _shift(np.right_shift, value, count, self.dtype(expression.type.dtype)),
     }
-    if op in {"fma", "fmsub", "fnmadd", "fnmsub"}:
+    if op in FUSED_SIGNS:
       functions[op] = lambda *values: self.fused_multiply_add(op, expression.type.dtype, values)
     if contract.pointwise is not None:
       core = args[:contract.arity]
       dtype = self.dtype(expression.type.dtype)
-      result = (
-        functions[op](*core) if op in functions else
-        _integer_pointwise(op, dtype, core) if dtype.kind in "iu" else NotImplemented
-      )
+      if isinstance(expression.data, PointwiseOptions) and expression.data.overflow == "saturate":
+        result = _integer_pointwise(op, dtype, core, saturate=True)
+      else:
+        result = (
+          functions[op](*core) if op in functions else
+          _integer_pointwise(op, dtype, core) if dtype.kind in "iu" else NotImplemented
+        )
       if result is not NotImplemented:
         is_mask = expression.type.dtype == DT.bool_ or getattr(expression.type, "mask", False)
         if isinstance(expression.data, PointwiseOptions) and expression.data.masked:
           mask = args[contract.arity]
-          inactive = args[contract.arity + 1] if expression.data.merge else False if is_mask else core[0]
+          inactive = (
+            args[contract.arity + 1] if expression.data.merge else
+            False if is_mask else 0 if expression.data.zero else core[0]
+          )
           result = np.where(mask, result, inactive)
         return np.asarray(result, dtype=np.bool_ if is_mask else dtype)
     elif op in functions:
@@ -544,23 +623,21 @@ class Interpreter:
     dtype = self.dtype(dtype)
     compute = np.dtype("float32") if narrow_float else dtype
     a, b, c = (np.asarray(x, dtype=compute) for x in operands)
-    if operation in {"fnmadd", "fnmsub"}:
+    negate_product, negate_addend = FUSED_SIGNS[operation]
+    if negate_product:
       a = np.negative(a)
-    if operation in {"fmsub", "fnmsub"}:
+    if negate_addend:
       c = np.negative(c)
     if np.issubdtype(compute, np.integer):
       return np.add(np.multiply(a, b, dtype=compute), c, dtype=compute)
-    # Use the compute-width libm entry. Evaluating a float32 operation in
-    # double and then rounding can double-round an exact midpoint.
-    libm = ctypes.CDLL(None)
-    ctype, symbol = (ctypes.c_float, "fmaf") if compute.itemsize == 4 else (ctypes.c_double, "fma")
+    return np.asarray(_libm_fma(compute.itemsize)(a, b, c), dtype=dtype)
+
+  def loop_iteration(self, body):
     try:
-      intrinsic = getattr(libm, symbol)
-    except AttributeError as error:
-      raise UnsupportedInterpretation(f"platform libm does not expose {symbol}") from error
-    intrinsic.argtypes = (ctype, ctype, ctype)
-    intrinsic.restype = ctype
-    return np.asarray(np.frompyfunc(intrinsic, 3, 1)(a, b, c), dtype=dtype)
+      self.block(body)
+    except _LoopControl as control:
+      return control.kind != "break"
+    return True
 
   def block(self, block):
     from .._compiler.ir.pipeline import PipelineFor
@@ -605,12 +682,16 @@ class Interpreter:
       elif isinstance(statement, I.While):
         while self.value(statement.condition):
           self.step()
-          self.block(statement.body)
+          if not self.loop_iteration(statement.body):
+            break
       elif isinstance(statement, (I.For, I.UnrolledFor, PipelineFor)):
         loop = statement if isinstance(statement, I.For) else statement.loop
         for index in range(int(self.value(loop.start)), int(self.value(loop.stop)), int(self.value(loop.step))):
           self.environment[loop.target] = index
-          self.block(loop.body)
+          if not self.loop_iteration(loop.body):
+            break
+      elif isinstance(statement, I.Control) and statement.kind in {"break", "continue"}:
+        raise _LoopControl(statement.kind)
       elif isinstance(statement, I.Grid):
         import itertools
 

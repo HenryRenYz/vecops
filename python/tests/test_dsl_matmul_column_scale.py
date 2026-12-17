@@ -8,7 +8,6 @@ accepts agreement between two wrong implementations. The complete old catalog
 keeps its recorded two failures and must be rerun under new source hashes.
 """
 
-import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,11 +19,16 @@ from dsl_test_utils import make_compiler
 from vecops._arm_vector_state import get_vector_state
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks"))
 
-import dsl_matmul_source_catalog as runner
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_source_catalog as runner
 
 PIPELINES = ("PerColumnScale", "BiasPerColumnDequantize", "BiasPerColumnRequantizeU8")
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def transform_template(pipeline, axis, swap):

@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import tempfile
+from concurrent.futures import FIRST_COMPLETED, wait
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
@@ -28,13 +30,14 @@ from ..template import TemplateFunction
 from .backends.cpu.source import _build_definition
 from .cache import _compile_cache, _compile_lock, _compiler_key, _compiler_policy_key, _recipe_id, _source_identity
 from .environment import registry_fingerprint
-from .passes.manager import registered_passes
+from .pipeline import persistent_pass_options, uses_builtin_passes
 
 
 def _strict_dsl_compiler(compiler: Compiler) -> Compiler:
   """Disable implicit contraction for DSL arithmetic, preserving explicit FMA."""
   result = copy(compiler)
   result.environment = dict(compiler.environment)
+  result._translation_unit_cflags = (*compiler._translation_unit_cflags, "-ffp-contract=off")
   result.cflags = (*compiler.cflags, "-ffp-contract=off")
   result._native_compiler = None
   return result
@@ -53,10 +56,20 @@ class Lowering:
     self.implementation = implementation_identity()
     self.registry = registry_fingerprint()
     self.policy = _compiler_key(compiler)
-    self.shareable = (pipeline is None and not options and debug is None
-                      and all(p.callback.__module__.startswith("vecops.") for p in registered_passes()))
+    persistent_options, unknown = persistent_pass_options(self.options)
+    self.local_reason = None
+    if pipeline is not None or debug is not None:
+      self.local_reason = "custom pipeline or debugging options"
+    elif unknown is not None:
+      self.local_reason = f"process-local pass options {unknown}"
+    elif not uses_builtin_passes():
+      self.local_reason = "process-local pass registry"
+    self.shareable = self.local_reason is None
+    if self.shareable:
+      self.options = dict(persistent_options)
+    options_key = ("builtin-pass-options-v1", persistent_options) if self.shareable else self.options
     self.semantic_key = digest((template.ir.canonical(), indices, self.implementation, self.registry,
-                                compiler.target, compiler.vector_state.env_token, pipeline, self.options, debug))
+                                compiler.target, compiler.vector_state.env_token, pipeline, options_key, debug))
     self.build_identity = None
     self.declaration_key = None
     self.directory = None
@@ -72,7 +85,7 @@ class Lowering:
 
       self.build_identity = compiler_identity(self.compiler)
       self.target = compiler_target(self.compiler, self.build_identity)
-      key = digest(("dsl-lowering-v2", self.semantic_key, self.target))
+      key = digest(("dsl-lowering-v3", self.semantic_key, self.target))
       self.declaration_key = digest((key, self.build_identity))
       self.directory = self.source_root / key
 
@@ -130,7 +143,7 @@ class Lowering:
       session.sources["kernel"] = bundle.paths[0].read_text()
     cached_files = bundle.paths
     ir = replace(self.template.ir, source=cached_files[0], translation_units=cached_files[1:])
-    recipe = (f"language-generated-v1:{ir.recipe_id or ir.name}" if self.shareable
+    recipe = (f"language-generated-v2:{ir.recipe_id or ir.name}" if self.shareable
               else _recipe_id(ir, _source_identity(ir)))
     native_operator = Operator(
       ir.source, operator.kernel_def, self.compiler, recipe_id=recipe,
@@ -144,6 +157,7 @@ class Lowering:
                              "build_identity": self.build_identity})
     debug.owner = self.result
     debug._validate_cache = previous._validate_cache
+    debug._validate_binding = previous._validate_binding
     if output and artifact.kernel is not None:
       self._set_ir(artifact, debug)
     previous.__dict__.update(debug.__dict__)
@@ -194,6 +208,9 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
           op.lowering.bind(op, cached=hit)
         elif not cache_only and (op.compiler.cache_mode == _C.ArtifactCacheMode.cache_only
                                  or _C._artifact_read_only()):
+          if op.lowering.local_reason is not None:
+            raise ImportError(f"cache-only DSL lowering cannot recover {op.kernel_def.name} "
+                              f"with {op.lowering.local_reason}")
           raise ImportError(f"cache-only DSL lowering artifact not found for {op.kernel_def.name} "
                             f"(source bundle {op.lowering.directory.name})")
         else:
@@ -201,6 +218,29 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
   if cache_only or not waiting:
     return tuple(waiting)
 
+  # Protect source generation, not only publication. Acquiring in path
+  # order keeps independent sessions with overlapping batches deadlock-free.
+  directories = sorted({op.lowering.directory for op in waiting if op.lowering.shareable})
+  with ExitStack() as locks:
+    for directory in directories:
+      directory.mkdir(parents=True, exist_ok=True)
+      locks.enter_context(file_lock(directory / ".lowering.lock"))
+    cold = []
+    for op in waiting:
+      with op._lock:
+        if op._resolved is not None:
+          continue
+        if cached := op.lowering._cached():
+          op.lowering.bind(op, cached=cached)
+        else:
+          cold.append(op)
+    if cold:
+      _lower_missing(cold, parallelism, lower_source)
+  return ()
+
+
+def _lower_missing(waiting, parallelism, lower_source):
+  from ..._build_session import build_frontier, current_build_session
   from ._lowering_pool import LoweringPool
 
   session = current_build_session()
@@ -211,36 +251,55 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
   with build_frontier("dsl-lowering", validate=False, declarations=len(waiting)):
     try:
       gate = BoundedSemaphore(parallelism) if use_pool else None
-      futures = {op: pool.submit(op.lowering.inputs(), gate)
-                 for op in waiting if pool is not None and op.lowering.shareable}
-      completed = []
-      failure = None
+      futures = {}
+      local = []
       for op in waiting:
-        try:
-          output = futures[op].result() if op in futures else lower_source(op.lowering.inputs())
-        except Exception as error:
-          if hasattr(error, "add_note"):
+        if pool is not None and op.lowering.shareable:
+          futures[pool.submit(op.lowering.inputs(), gate)] = op
+        else:
+          local.append(op)
+
+      # Native consumers validate individual source manifests. Publish each
+      # ready set under the existing ordered source locks. Keep snapshot
+      # validation batched and drain all submitted work even on failure.
+      failure = None
+      while futures or local:
+        if local:
+          ready = [(op, None) for op in local]
+          local.clear()
+        else:
+          done, _ = wait(futures, return_when=FIRST_COMPLETED)
+          ready = [(futures.pop(future), future) for future in done]
+        completed = []
+        for op, future in ready:
+          try:
+            output = future.result() if future is not None else lower_source(op.lowering.inputs())
+          except Exception as error:
             error.add_note(f"while lowering DSL kernel {op.kernel_def.name}")
-          if failure is None:
-            failure = error
+            if failure is None:
+              failure = error
+            continue
+          completed.append((op, output))
+          if session is not None:
+            session.events.append({"kind": "dsl-lowering-kernel", "name": op.kernel_def.name,
+                                   "seconds": output[-1], "cpu_seconds": output[1].lowering_cpu_seconds,
+                                   "worker": future is not None})
+        if failure is not None:
           continue
-        completed.append((op, output))
-        if session is not None:
-          session.events.append({"kind": "dsl-lowering-kernel", "name": op.kernel_def.name,
-                                 "seconds": output[-1], "cpu_seconds": output[1].lowering_cpu_seconds,
-                                 "worker": op in futures})
+        try:
+          if session is not None:
+            session.checkpoint()
+          for op, output in completed:
+            with op._lock:
+              if op._resolved is None:
+                op.lowering.bind(op, output=output)
+        except Exception as error:
+          failure = error
       if failure is not None:
         raise failure
-      if session is not None:
-        session.checkpoint()
-      for op, output in completed:
-        with op._lock:
-          if op._resolved is None:
-            op.lowering.bind(op, output=output)
     finally:
       if pool is not None and session is None:
         pool.close()
-  return ()
 
 
 def compile(
@@ -308,8 +367,12 @@ def compile(
       if is_dsl:
         lowering.result = result
     policy = _compiler_policy_key(original)
+    result.debug._validate_binding = lambda vector_state=None: (
+      (selected.is_environment_current() if vector_state is None else selected.vector_state == vector_state)
+      and (compiler is None or _compiler_policy_key(original) == policy)
+    )
     result.debug._validate_cache = lambda: (
-      selected.is_environment_current()
+      result.debug._validate_binding()
       and implementation_identity() == implementation
       and _compiler_policy_key(original) == policy
       and (registry_fingerprint() == lowering.registry if is_dsl else

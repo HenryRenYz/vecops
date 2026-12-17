@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """Recovery, exact coverage, and evidence retention without native builds."""
 
-import importlib.util
 import json
 import signal
 import tarfile
@@ -10,11 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from dsl_test_utils import load_benchmark
 
-MODULE = Path(__file__).resolve().parents[2] / "benchmarks/dsl_matmul_full_suite.py"
-spec = importlib.util.spec_from_file_location("full_suite_test", MODULE)
-suite = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(suite)
+suite = load_benchmark("dsl_matmul_full_suite")
+driver_path = Path(suite.__file__).resolve()
 
 
 def args(tmp_path, **changes):
@@ -62,8 +60,7 @@ def test_subset_manifest_does_not_duplicate_full_plan():
 
 
 @pytest.fixture
-def prelowered_case(tmp_path, monkeypatch):
-  monkeypatch.syspath_prepend(str(MODULE.parent))
+def prelowered_case(tmp_path, monkeypatch, benchmark_path):
   import dsl_matmul_artifact_ab as ab
   import dsl_matmul_source_equivalence as emission
 
@@ -119,7 +116,7 @@ def test_prelowered_driver_revision_has_separate_current_identity(prelowered_cas
   c.manifest.write_text(json.dumps(c.document))
   c.plan["prelowered"] = suite.prelowered_identity(c.manifest)
   c.plan["runner_hashes"] = {**original["runner_hashes"], "dsl_matmul_full_suite.py": "new driver"}
-  c.plan["native_build_driver"] = {"path": str(MODULE.resolve()), "sha256": suite.file_sha(MODULE)}
+  c.plan["native_build_driver"] = {"path": str(driver_path), "sha256": suite.file_sha(driver_path)}
   if change == "other":
     c.plan["runner_hashes"]["catalog.py"] = "changed template machinery"
   elif change == "missing":
@@ -181,7 +178,7 @@ def test_prelowered_program_rejects_stale_or_wrong_specialization(prelowered_cas
 
 def test_prelowered_manifest_is_immutable_on_resume(prelowered_case):
   c = prelowered_case
-  c.plan["native_build_driver"] = {"path": str(MODULE), "sha256": suite.file_sha(MODULE)}
+  c.plan["native_build_driver"] = {"path": str(driver_path), "sha256": suite.file_sha(driver_path)}
   suite.verify_plan_sources(c.snapshot, c.plan)
   c.manifest.write_text("changed")
   with pytest.raises(ValueError, match="manifest changed"):
@@ -338,8 +335,7 @@ def test_deadline_ignores_historical_future_clock_after_reboot(monkeypatch, tmp_
   assert suite.timing_deadline_base(tmp_path, 42, 100) == 100
 
 
-def test_failed_group_runs_available_packing_only_and_keeps_build_failure(tmp_path, monkeypatch):
-  monkeypatch.syspath_prepend(str(MODULE.parent))
+def test_failed_group_runs_available_packing_only_and_keeps_build_failure(tmp_path, monkeypatch, benchmark_path):
   import dsl_matmul_artifact_ab as artifact
 
   directory = tmp_path / "groups/partial"
@@ -371,8 +367,7 @@ def test_failed_group_runs_available_packing_only_and_keeps_build_failure(tmp_pa
   assert suite.read(directory / "build.json")["status"] == "failed"
 
 
-def test_failed_group_missing_packers_records_not_run_without_starting_worker(tmp_path, monkeypatch):
-  monkeypatch.syspath_prepend(str(MODULE.parent))
+def test_failed_group_missing_packers_records_not_run_without_starting_worker(tmp_path, monkeypatch, benchmark_path):
   group = {"id": "missing", "index": 0, "execution_ids": ["id"]}
   plan = {"executions": [{"execution_id": "id", "packing": "packedab"}]}
   directory = tmp_path / "groups/missing"
@@ -386,8 +381,7 @@ def test_failed_group_missing_packers_records_not_run_without_starting_worker(tm
   assert suite.read(directory / "build.json")["status"] == "failed"
 
 
-def test_dispatch_failed_group_with_available_packing_stage(tmp_path, monkeypatch):
-  monkeypatch.syspath_prepend(str(MODULE.parent))
+def test_dispatch_failed_group_with_available_packing_stage(tmp_path, monkeypatch, benchmark_path):
   group = {"id": "partial", "index": 0, "execution_ids": ["id"]}
   plan = {"executions": [{"execution_id": "id", "packing": "packeda"}]}
   directory = tmp_path / "groups/partial"
@@ -417,8 +411,7 @@ def test_dispatch_failed_group_with_available_packing_stage(tmp_path, monkeypatc
   assert suite.read(directory / "build.json")["error"] == "compile crash"
 
 
-def test_newly_available_stage_retries_not_run_without_retrying_runtime_failures(tmp_path, monkeypatch):
-  monkeypatch.syspath_prepend(str(MODULE.parent))
+def test_newly_available_stage_retries_not_run_without_retrying_runtime_failures(tmp_path, monkeypatch, benchmark_path):
   import dsl_matmul_artifact_ab as artifact
 
   group = {"id": "recovered", "index": 0, "execution_ids": ["id"]}

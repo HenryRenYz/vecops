@@ -5,18 +5,40 @@
  * The declaration and execution entry points request identical workspace sites.
  * Serial source kernels can replay on the team leader. A source program
  * with independent grid programs can also borrow the resident team directly.
+ * A generated author-audited inplace pair comes from the source artifact.
+ * Preparation validates its call-value geometry and exports the same ABI
+ * contract as the recordable builder. Workspace replay does not rebind it
+ * unless the caller proved ownership, aliasing and last-use conditions.
  */
 #ifndef VECOPS_EXECUTION_SOURCE_WORKSPACE_PLAN_H
 #define VECOPS_EXECUTION_SOURCE_WORKSPACE_PLAN_H
 
 #include <array>
 #include <atomic>
+#include <span>
 
 #include "vecops/execution/Grid.h"
 #include "vecops/execution/SourceKernelPlan.h"
 #include "vecops/execution/WorkspaceContext.h"
 
 namespace vecops::execution::source_plan_details {
+
+inline void validate_inplace_contracts(const VecopsCall& call,
+                                       std::span<const VecopsKernelInplaceV1> contracts) {
+  for (const auto& pair : contracts) {
+    if (pair.input >= call.num_values || pair.output >= call.num_values || pair.input == pair.output ||
+        call.values[pair.input].kind != VECOPS_VALUE_TENSOR ||
+        call.values[pair.output].kind != VECOPS_VALUE_TENSOR)
+      throw std::invalid_argument("inplace contract requires distinct tensor arguments");
+    const auto& input = call.values[pair.input].value.tensor;
+    const auto& output = call.values[pair.output].value.tensor;
+    if (input.dtype != output.dtype || input.device_type != output.device_type ||
+        input.device_index != output.device_index || input.rank != output.rank ||
+        (input.rank && (!std::equal(input.sizes, input.sizes + input.rank, output.sizes) ||
+                         !std::equal(input.strides, input.strides + input.rank, output.strides))))
+      throw std::invalid_argument("inplace contract requires identical tensor layouts");
+  }
+}
 
 template <typename T>
 T rebind_source_argument(const T& pattern, const VecopsValue& item) {
@@ -45,9 +67,10 @@ class PreparedWorkspace {
 
 public:
   PreparedWorkspace(const VecopsCall& call, std::string_view recipe, LogicalBufferPlan logical, Arguments arguments,
-                    nint_t resident_workers)
+                    nint_t resident_workers, std::span<const VecopsKernelInplaceV1> inplace)
     : guard_(call), recipe_(recipe), logical_(std::move(logical)), arguments_(std::move(arguments)),
-      vector_lengths_(current_thread_vector_lengths()), resident_workers_(resident_workers) {
+      vector_lengths_(current_thread_vector_lengths()), inplace_(inplace), resident_workers_(resident_workers) {
+    validate_inplace_contracts(call, inplace_);
     if (call.context)
       std::memcpy(&context_, call.context, std::min<std::size_t>(sizeof(context_), call.context->struct_size));
     context_.struct_size = sizeof(context_);
@@ -104,6 +127,7 @@ public:
       },
       .destroy = [](void* p) { delete static_cast<PreparedWorkspace*>(p); },
       .execution_context = &context_,
+      .inplace_count = static_cast<uint32_t>(inplace_.size()), .inplace = inplace_.data(),
       .buffer_count = static_cast<uint32_t>(requirements_.size()), .buffers = requirements_.data(),
       .activate_buffers = [](void* p, const VecopsKernelBufferBindingV1* buffers, size_t count,
                              const VecopsBufferOwnerV1* owner, VecopsError* e) {
@@ -300,13 +324,15 @@ private:
   std::unique_ptr<WorkspaceContext> replay_;
   std::vector<std::unique_ptr<WorkspaceContext>> lane_workspaces_;
   std::array<std::atomic<nint_t>, CursorCount> grid_cursors_{};
+  std::span<const VecopsKernelInplaceV1> inplace_;
   nint_t resident_workers_;
   bool running_ = false;
 };
 
 template <typename Setup, typename Describe, typename Execute, typename... Args>
 void launch_workspace(const VecopsCall* call, VecopsPreparedKernelV1* output, std::string_view recipe,
-                      Setup setup, Describe describe, Execute execute, const Args&... args) {
+                      std::span<const VecopsKernelInplaceV1> inplace, Setup setup, Describe describe, Execute execute,
+                      const Args&... args) {
   static_assert(std::is_empty_v<Describe> && std::is_empty_v<Execute>);
   auto layout = [&](WorkspaceContext& workspace) { describe(workspace, args...); };
   if (output) {
@@ -340,7 +366,7 @@ void launch_workspace(const VecopsCall* call, VecopsPreparedKernelV1* output, st
 #endif
     auto instance = std::make_unique<PreparedWorkspace<Execute, std::tuple<Args...>, leader_only, Lane, Preflight,
                                                        cursor_count, joined_phases>>(
-      *call, recipe, workspace.finish_trace(), std::tuple{args...}, resident_workers);
+      *call, recipe, workspace.finish_trace(), std::tuple{args...}, resident_workers, inplace);
     auto abi = instance->abi();
     abi.struct_size = std::min<uint32_t>(output->struct_size, sizeof(abi));
     std::memcpy(output, &abi, abi.struct_size);

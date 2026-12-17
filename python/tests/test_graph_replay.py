@@ -5,6 +5,7 @@ import gc
 import weakref
 
 import pytest
+from graph_test_utils import committed_bytes, resource_runtime
 
 torch = pytest.importorskip('torch')
 from vecops import graph, planner
@@ -18,6 +19,7 @@ def _compile(function, *args, **kwargs):
 
 def test_executor_polls_between_boxed_cpu_kernels():
   import ctypes
+
   from vecops.graph._replay import _load_executor
 
   tensor = torch.ones(4, dtype=torch.float32)
@@ -45,17 +47,23 @@ graph(%input : Tensor):
 
 
 def test_executor_reads_hit_without_lock_and_rechecks_after_lock(tmp_path, monkeypatch):
+  import json
   from contextlib import contextmanager
   from pathlib import Path
   from types import SimpleNamespace
-  from vecops import _cache_lock
+
+  from vecops import _torch_bridge_build as runtime
   from vecops.graph import _replay
 
-  monkeypatch.setenv('VECOPS_GRAPH_REPLAY_CACHE', str(tmp_path))
-  monkeypatch.setenv('VECOPS_GRAPH_REPLAY_CXX', '/mock/compiler')
-  monkeypatch.setattr(_replay.shutil, 'which', lambda _: '/mock/compiler')
-  monkeypatch.setattr(_replay.subprocess, 'check_output', lambda *_, **__: 'compiler version')
-  monkeypatch.setattr(_replay.subprocess, 'run', lambda *_, **__: pytest.fail('peer already built the executor'))
+  compiler = tmp_path / 'compiler'
+  compiler.write_bytes(b'compiler')
+  monkeypatch.setenv('VECOPS_CACHE_DIR', str(tmp_path))
+  monkeypatch.setattr(runtime, 'installed_extension', lambda *_: None)
+  monkeypatch.setattr(runtime, 'torch_installation', lambda *_: ((), (), '', 'torch'))
+  monkeypatch.setattr(runtime, '_bridge_include_root', lambda: tmp_path)
+  monkeypatch.setattr(runtime, '_bridge_sources', lambda _: 'sources')
+  monkeypatch.setattr(runtime, 'torch_cxx', lambda *_: ([str(compiler)], str(compiler)))
+  monkeypatch.setattr(runtime.subprocess, 'run', lambda *_, **__: pytest.fail('peer already built the runtime'))
   monkeypatch.setattr(_replay, '_executor_class', None)
   monkeypatch.setattr(_replay, '_executor_namespace', None)
   executor = object()
@@ -65,22 +73,29 @@ def test_executor_reads_hit_without_lock_and_rechecks_after_lock(tmp_path, monke
   monkeypatch.setattr(torch.ops, 'load_library', lambda path: loaded.append(Path(path).read_bytes()))
 
   @contextmanager
-  def peer_publish(lock):
+  def peer_publish(lock, *, ready):
     assert lock.name == 'build.lock'
-    (lock.parent / 'executor.so').write_bytes(b'complete executor')
+    binary = lock.parent / 'libvecops_torch_rt.so'
+    binary.write_bytes(b'complete runtime')
+    (lock.parent / 'build.json').write_text(json.dumps({
+      'runtime_key': lock.parent.parent.name, 'direct_gomp': False, 'namespace': 'mock_executor',
+      'output': runtime.content_hash(binary),
+    }))
+    assert ready()
     yield
 
-  monkeypatch.setattr(_cache_lock, 'file_lock', peer_publish)
+  monkeypatch.setattr(runtime, 'file_lock', peer_publish)
   assert _replay._load_executor() is executor
   monkeypatch.setattr(_replay, '_executor_class', None)
-  monkeypatch.setattr(_cache_lock, 'file_lock', lambda *_: pytest.fail('published executor needs no lock'))
+  monkeypatch.setattr(runtime, 'file_lock', lambda *_: pytest.fail('published runtime needs no lock'))
   assert _replay._load_executor() is executor
-  assert loaded == [b'complete executor', b'complete executor']
+  assert loaded == [b'complete runtime', b'complete runtime']
 
 
 @pytest.mark.parametrize('protocol', ['exchange', 'publication'])
 def test_prepare_rejects_an_unretired_communication_lease(protocol, monkeypatch):
   from types import SimpleNamespace
+
   from vecops.distributed import _graph_contracts
   from vecops.graph._replay import _Instruction, _Ref
   from vecops.graph.ir import Event, ExecutionGraph, StorageValue, TensorMetadata, TensorValue
@@ -157,8 +172,14 @@ def test_dynamic_input_view_is_emitted_only_if_referenced():
   assert replay.ir.count('::static_view(') == 1
 
 
-def test_default_cpu_rng_is_preserved_by_capture_and_advanced_by_replay():
-  torch.manual_seed(1923)
+@pytest.fixture
+def cpu_rng_seed():
+  with torch.random.fork_rng(devices=[]):
+    yield torch.default_generator.manual_seed
+
+
+def test_default_cpu_rng_is_preserved_by_capture_and_advanced_by_replay(cpu_rng_seed):
+  cpu_rng_seed(1923)
   value = torch.ones(17)
   before = torch.get_rng_state().clone()
   capture, replay, expected = _compile(lambda x:x + torch.randn_like(x), value)
@@ -166,7 +187,7 @@ def test_default_cpu_rng_is_preserved_by_capture_and_advanced_by_replay():
   first = replay(value); second = replay(value)
   torch.testing.assert_close(first, expected, rtol=0, atol=0)
   assert not torch.equal(first, second)
-  torch.manual_seed(1923)
+  cpu_rng_seed(1923)
   torch.testing.assert_close(replay(value), expected, rtol=0, atol=0)
 
 
@@ -231,7 +252,7 @@ def test_python_dispatch_modes_subclasses_and_python_custom_ops_are_rejected():
   library.impl('python_cpu', lambda x:x + 1, 'CPU')
   capture = graph.GraphCapture('python-custom')
   capture.capture_torch(torch.ops.vecops_replay_python_test.python_cpu.default, torch.ones(4))
-  with pytest.raises(ValueError, match='proven C\+\+ CPU'):
+  with pytest.raises(ValueError, match=r'proven C\+\+ CPU'):
     capture.compile_torch(native_operators={'vecops_replay_python_test::python_cpu':library})
 
 
@@ -263,11 +284,11 @@ def test_compile_releases_intermediates_and_exceptions_release_replay_lock():
   torch.testing.assert_close(again(torch.ones(8), torch.tensor([0, 1])), torch.full((2,), 3.))
 
 
-def test_native_vecops_out_side_effects_and_bridge_owner_survive(tmp_path, monkeypatch):
+def test_native_vecops_out_side_effects_and_bridge_owner_survive(tmp_path, monkeypatch, torch_threads):
   import vecops
   import vecops.language as T
   from dsl_test_utils import make_compiler
-  torch.set_num_threads(2)
+  torch_threads(2)
   compiler = make_compiler(target='Native', jobs=2,
       cache_dir=tmp_path/'kernel', build_dir=tmp_path/'build')
   @T.jit(out_idx=-1, compiler=compiler)
@@ -331,30 +352,6 @@ def test_overlap_component_also_guards_relative_displacements():
     replay(t(0), t(16), t(24))
 
 
-def _resource_runtime():
-  from vecops.memory import native as m
-  def obj(name,**fields):
-    value=getattr(m,name)()
-    for key,item in fields.items():setattr(value,key,item)
-    return value
-  resources=obj('ResourceGraph',agents=[obj('Agent',id='executor',capabilities=['host_load_store'],address_space='host')],
-      pools=[obj('MemoryPool',id='uma',capacity_bytes=1<<20,address_space='host',granularity_bytes=4096,
-                 page_sizes_bytes=[4096],capacity_group='capacity')],
-      capacity_groups=[obj('CapacityGroup',id='capacity',capacity_bytes=1<<20)],
-      access=[obj('AccessConnection',id='access',rule='custom',agent='executor',pool='uma',
-                  access=[m.AccessMode.read,m.AccessMode.write],mapping=m.MappingMode.direct)])
-  resources.domains=[obj('AllocationDomain',id='eager',rule='arbitrary',members=['uma'])]
-  discovery=obj('LinuxDiscovery',graph=resources,
-      scope=obj('Scope',executable_agents=['executor'],allocatable_pools=['uma'],accessible_pools=['uma'],execution_slots={'executor':1}),
-      pool_bindings=[obj('LinuxPoolBinding',pool='uma',numa_nodes=[])],pool_available_bytes={'uma':1<<20})
-  return m.make_linux_runtime(discovery,obj('LinuxRuntimeOptions',participant='test'))
-
-
-def _committed(runtime):
-  view=runtime.view(runtime.current_scope())
-  return sum(group.committed_bytes for group in runtime.snapshot(view).groups)
-
-
 def _factory_plan(execution,runtime):
   from vecops.memory import native
   view=runtime.view(runtime.current_scope())
@@ -371,19 +368,19 @@ def _factory_model(value):
 def test_same_capture_plan_reuses_private_factory_arena_and_preserves_output_values():
   value=torch.arange(8.);capture=graph.GraphCapture('planned')
   capture.capture_torch(_factory_model, value)
-  runtime=_resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
+  runtime=resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
   replay=capture.compile_torch(memory_program=plan,runtime=runtime)
   assert replay.planned_factory_count == 1
   assert replay.allocator_policy['functional_aten']=='native ATen allocator'
   result=replay(value);saved=result.clone()
   torch.testing.assert_close(replay(value + 4), (value + 5) * 3)
   torch.testing.assert_close(result, saved)
-  assert _committed(runtime)>0
+  assert committed_bytes(runtime)>0
 
 
 def test_resource_factory_owner_survives_explicit_program_close():
   value=torch.arange(8.)
-  runtime=_resource_runtime()
+  runtime=resource_runtime()
   capture=graph.GraphCapture('resource-factory-owner')
   expected=capture.capture_torch(_factory_model,value)
   plan=_factory_plan(capture._torch_execution_graph,runtime)
@@ -391,7 +388,7 @@ def test_resource_factory_owner_survives_explicit_program_close():
   prepared=plan.prepare(runtime,view).materialize()
   replay=capture.compile_torch(memory_program=prepared,runtime=runtime)
   prepared.close()
-  assert _committed(runtime)>0
+  assert committed_bytes(runtime)>0
   torch.testing.assert_close(replay(value),expected)
   other=graph.GraphCapture('resource-other-owner')
   other.capture_torch(_factory_model,value)
@@ -446,7 +443,7 @@ def test_planned_factory_view_chain_rejects_absolute_storage_offset():
     return torch.as_strided(alias, value.shape, value.stride(), 0) + 1
   capture=graph.GraphCapture('planned-offset')
   capture.capture_torch(model, torch.ones(8))
-  runtime=_resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
+  runtime=resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
   with pytest.raises(ValueError, match='storage-offset'):
     capture.compile_torch(memory_program=plan,runtime=runtime)
 
@@ -460,56 +457,74 @@ def test_wrapped_python_float_preserves_scalar_tensor_promotion(dtype):
   torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_each_native_node_preserves_eager_matmul_precision_and_restores_caller():
-  old=torch.get_float32_matmul_precision()
+@pytest.fixture
+def torch_matmul_policy():
+  previous = torch.get_float32_matmul_precision()
   try:
-    torch.set_float32_matmul_precision('medium')
-    x=torch.randn(37,256);weight=torch.randn(256,384)
-    def model(x):
-      try:
-        torch.set_float32_matmul_precision('highest')
-        exact=torch.einsum('mk,kn->mn',x,weight)
-      finally:torch.set_float32_matmul_precision('medium')
-      return exact,torch.einsum('mk,kn->mn',x,weight)
-    capture,replay,expected=_compile(model,x)
-    torch.set_float32_matmul_precision('high')
-    result=replay(x)
-    assert torch.get_float32_matmul_precision()=='high'
-    for a,b in zip(result,expected):assert torch.equal(a,b)
-    assert 'vecops_matmul_precision="highest"' in replay.ir
-    with torch.autocast('cpu',dtype=torch.bfloat16):
-      with pytest.raises(RuntimeError,match='autocast'):replay(x)
-    # An internal autocast context is normalized by Torch before this recorder:
-    # explicit cast operators and the BF16 matrix product enter the tape.
-    inner,inner_replay,inner_expected=_compile(lambda x:_autocast_mm(x,weight),x)
-    assert torch.equal(inner_replay(x),inner_expected)
-  finally:torch.set_float32_matmul_precision(old)
+    yield torch.set_float32_matmul_precision
+  finally:
+    torch.set_float32_matmul_precision(previous)
 
 
-def _autocast_mm(x,weight):
-  with torch.autocast('cpu',dtype=torch.bfloat16):return x @ weight
+def test_replay_requires_capture_process_matmul_precision(torch_matmul_policy):
+  torch_matmul_policy('highest')
+  x, weight = torch.randn(37, 256), torch.randn(256, 384)
+  sentinel = torch.zeros(1)
+
+  def model(x, sentinel):
+    sentinel.fill_(1)
+    return x @ weight
+
+  _, replay, expected = _compile(model, x, sentinel)
+  torch.testing.assert_close(replay(x, sentinel), expected, rtol=0, atol=0)
+  assert 'vecops_matmul_precision="highest"' in replay.ir
+
+  sentinel.zero_()
+  torch_matmul_policy('high')
+  with pytest.raises(RuntimeError, match='requires Torch FP32 matmul precision highest'):
+    replay(x, sentinel)
+  assert sentinel.item() == 0
+  assert torch.get_float32_matmul_precision() == 'high'
+  with torch.autocast('cpu', dtype=torch.bfloat16):
+    with pytest.raises(RuntimeError, match='autocast'):
+      replay(x, sentinel)
 
 
-def test_matmul_policy_restores_caller_after_native_exception():
-  old=torch.get_float32_matmul_precision()
-  try:
-    torch.set_float32_matmul_precision('medium')
-    table=torch.arange(8.)
-    def model(index):
-      try:
-        torch.set_float32_matmul_precision('highest')
-        return table[index]
-      finally:torch.set_float32_matmul_precision('medium')
-    _,replay,_=_compile(model,torch.tensor([1,2]))
-    torch.set_float32_matmul_precision('high')
-    with pytest.raises(RuntimeError,match='index'):
-      replay(torch.tensor([99,2]))
-    assert torch.get_float32_matmul_precision()=='high'
-    assert torch.equal(replay(torch.tensor([1,2])),torch.tensor([1.,2.]))
-  finally:torch.set_float32_matmul_precision(old)
+def test_replay_rejects_different_process_policies_in_one_graph(torch_matmul_policy):
+  x, weight = torch.randn(37, 256), torch.randn(256, 384)
+
+  def model(x):
+    torch_matmul_policy('highest')
+    full = x @ weight
+    torch_matmul_policy('medium')
+    return full, x @ weight
+
+  with pytest.raises(RuntimeError, match='multiple Torch FP32 matmul policies'):
+    _compile(model, x)
+  assert torch.get_float32_matmul_precision() == 'medium'
 
 
-def test_factory_default_dtype_is_frozen_per_observed_tensor_result():
+def test_ops_without_fp32_matmul_replay_under_other_process_policies(torch_matmul_policy):
+  torch_matmul_policy('highest')
+  x, weight = torch.randn(8, 16), torch.randn(16, 12)
+
+  def autocast_matmul(x):
+    with torch.autocast('cpu', dtype=torch.bfloat16):
+      return x @ weight
+
+  _, autocast_replay, expected = _compile(autocast_matmul, x)
+  table = torch.arange(8.)
+  _, index_replay, _ = _compile(lambda index: table[index], torch.tensor([1, 2]))
+
+  torch_matmul_policy('high')
+  assert torch.equal(autocast_replay(x), expected)
+  with pytest.raises(RuntimeError, match='index'):
+    index_replay(torch.tensor([99, 2]))
+  assert torch.get_float32_matmul_precision() == 'high'
+  assert torch.equal(index_replay(torch.tensor([1, 2])), torch.tensor([1., 2.]))
+
+
+def test_factory_default_dtype_is_frozen_per_observed_tensor_result(cpu_rng_seed):
   old=torch.get_default_dtype()
   try:
     torch.set_default_dtype(torch.float32)
@@ -518,7 +533,7 @@ def test_factory_default_dtype_is_frozen_per_observed_tensor_result():
         torch.set_default_dtype(torch.float64)
         return torch.ones(7)+x,torch.empty(3).fill_(4),torch.randn(5),torch.ones_like(x)
       finally:torch.set_default_dtype(torch.float32)
-    torch.manual_seed(77)
+    cpu_rng_seed(77)
     capture,replay,expected=_compile(model,torch.ones(7))
     torch.set_default_dtype(torch.float16)
     actual=replay(torch.ones(7,dtype=torch.float32))
@@ -601,18 +616,15 @@ def test_python_tensor_data_escapes_are_rejected_before_becoming_constants(metho
   assert graph.current_capture() is None
 
 
-@pytest.mark.parametrize('profile', ['native', 'python', 'older-sdk', 'declined-native'])
+@pytest.mark.parametrize('profile', ['native', 'python', 'declined-native'])
 def test_storage_identity_escape_rejects_nested_calls_and_restores_profile(monkeypatch, profile):
   import sys
+
   from vecops import _C
   from vecops.graph._replay import _reject_tensor_data_escapes
 
-  if profile == 'native' and not hasattr(_C, '_install_graph_alias_check'):
-    pytest.skip('native alias check requires the current SDK')
-  if profile == 'older-sdk':
-    monkeypatch.delattr(_C, '_install_graph_alias_check', raising=False)
   if profile == 'declined-native':
-    monkeypatch.setattr(_C, '_install_graph_alias_check', lambda _state: None, raising=False)
+    monkeypatch.setattr(_C, '_install_graph_alias_check', lambda _state: None)
   original = sys.getprofile()
   events = []
 
@@ -658,13 +670,13 @@ def test_capture_and_private_arena_do_not_need_cyclic_gc_to_release():
     capture=graph.GraphCapture('no-capture-cycle')
     capture.capture_torch(_factory_model,value)
     reference=weakref.ref(capture)
-    runtime=_resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
+    runtime=resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
     replay=capture.compile_torch(memory_program=plan,runtime=runtime)
     del capture
     assert reference() is None, 'mode classes, weak identity callbacks and tape must not retain capture'
-    assert _committed(runtime)>0
+    assert committed_bytes(runtime)>0
     del replay
-    assert _committed(runtime)==0, 'physical roots must release without gc.collect()'
+    assert committed_bytes(runtime)==0, 'physical roots must release without gc.collect()'
   finally:
     if was_enabled:gc.enable()
 
@@ -677,13 +689,13 @@ def test_compile_error_releases_arena_even_while_traceback_is_retained_and_can_r
   capture=graph.GraphCapture('compile-rollback')
   expected=capture.capture_torch(model,value)
   original={key:tensor.data_ptr()for key,tensor in capture._torch_replay_tape.storage_bindings.items()}
-  runtime=_resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
+  runtime=resource_runtime();plan=_factory_plan(capture._torch_execution_graph,runtime)
   was_enabled=gc.isenabled();gc.disable()
   try:
     with pytest.raises(ValueError,match='storage-offset') as failure:
       capture.compile_torch(memory_program=plan,runtime=runtime)
     assert failure.value.__traceback__ is not None
-    assert _committed(runtime)==0
+    assert committed_bytes(runtime)==0
     assert {key:tensor.data_ptr()for key,tensor in capture._torch_replay_tape.storage_bindings.items()}==original
     # The retry adopts an explicitly relative offset, which is representable
     # after resource-program slab placement; the failed absolute form remains
@@ -707,6 +719,7 @@ def test_tensor_build_without_named_tensor_property(monkeypatch):
   torch.testing.assert_close(replay(torch.arange(7.) + 3), torch.arange(7.) + 4)
 def test_executor_recipe_relocates_only_the_recorded_operands():
   from types import SimpleNamespace
+
   from vecops.graph import _executor_recipe
 
   text = """graph(%input : Tensor):
@@ -741,3 +754,59 @@ def test_executor_recipe_relocates_only_the_recorded_operands():
     assert _executor_recipe.restore(dict(packet, ir=invalid), 'guard', target, {7:71}, 12) is None
   target[9][1].append(2)
   assert _executor_recipe.restore(packet,'guard',target,{7:71},12) is None
+
+
+def test_executor_recipe_relocates_split_publication_plans():
+  from types import SimpleNamespace
+
+  from vecops.graph import _executor_recipe as recipe
+
+  def instruction(name, *arguments):
+    return SimpleNamespace(function=SimpleNamespace(_schema=SimpleNamespace(name=name)), arguments=arguments)
+
+  def publication(plan):
+    return [
+        instruction('vecops_comm::start_publication', [], [], plan),
+        instruction('vecops_comm::wait_publication', 'ticket', [], [], plan),
+    ]
+
+  text = """graph(%outputs : Tensor[], %inputs : Tensor[]):
+  %plan_start : int = prim::Constant[value=42]()
+  %plan_wait : int = prim::Constant[value=42]()
+  %other : int = prim::Constant[value=42]()
+  %ticket : Tensor = vecops_comm::start_publication(%outputs, %inputs, %plan_start)
+  vecops_comm::wait_publication(%ticket, %outputs, %inputs, %plan_wait)
+  return (%other)
+"""
+  handles = recipe.collective_operands(publication(42))
+  assert handles == {0: 42, 1: 42}
+  assert not recipe.collective_operands(publication(42), {0, 1})
+  assert recipe.collective_operands(publication('not a plan')) is None
+  assert recipe.collective_operands([instruction('vecops_comm::exchange', 42)]) is None
+  packet = recipe.export(text, 'guard', {}, [], {'plan_start': 0, 'plan_wait': 1}, handles, 0)
+  assert '%other : int = prim::Constant[value=42]' in packet['ir']
+  assert packet['ir'].count('prim::Constant[value=0]') == 2
+  rebound, _ = recipe.restore(packet, 'guard', {}, recipe.collective_operands(publication(99)), 2)
+  assert rebound == text.replace('value=42', 'value=99', 2)
+  graph = torch._C.parse_ir(rebound)
+  start, = graph.findAllNodes('vecops_comm::start_publication')
+  wait, = graph.findAllNodes('vecops_comm::wait_publication')
+  assert wait.inputsAt(0) == start.output()
+  assert start.inputsAt(2).toIValue() == wait.inputsAt(3).toIValue() == 99
+
+  # A validated synchronous pair emits one run at the original wait ordinal.
+  folded = """graph(%outputs : Tensor[], %inputs : Tensor[]):
+  %plan : int = prim::Constant[value=42]()
+  vecops_comm::run(%plan, %outputs, %inputs)
+  return ()
+"""
+  names = {'plan': 1}
+  assert recipe.export(folded, 'folded', {}, [], names, handles, 0) is None
+  live = recipe.collective_operands(publication(42), folded_starts={0})
+  assert live == {1: 42}
+  assert recipe.collective_operands(publication(42), folded_starts={1}) is None
+  packet = recipe.export(folded, 'folded', {}, [], names, live, 0)
+  assert packet is not None
+  rebound, _ = recipe.restore(packet, 'folded', {}, {1: 99}, 2)
+  assert rebound == folded.replace('value=42', 'value=99')
+  assert recipe.restore(packet, 'asynchronous', {}, {0: 99, 1: 99}, 2) is None

@@ -123,23 +123,41 @@ class GraphCapture:
     different shapes, layouts or non-Tensor arguments. Existing manual and
     precompile captures remain metadata-only and do not retain activations.
     """
-    from .._build_session import build_frontier
     from ._replay import capture_torch
-    with build_frontier('graph-capture', validate=False, name=self.name):
-      return capture_torch(self, function, args, kwargs,
-                           preserve_rng_state=preserve_rng_state)
+    return capture_torch(self, function, args, kwargs, preserve_rng_state=preserve_rng_state)
 
-  def capture_torch_metadata(self, function, *args, **kwargs):
+  @property
+  def recording_executable_metadata(self) -> bool:
+    """Whether the current region is capturing a metadata-only executable."""
+    return bool(getattr(getattr(self, '_torch_replay_tape', None), 'metadata_only', False))
+
+  @property
+  def recording_torch(self) -> bool:
+    """Whether this capture is now recording a Torch replay tape."""
+    return current_capture() is self and getattr(self, '_torch_replay_tape', None) is not None
+
+  @property
+  def recording_projected_regions(self) -> bool:
+    """Whether Torch recording observes complete projected region semantics."""
+    return self.recording_torch and bool(getattr(self._torch_replay_tape, '_region_projection', False))
+
+  def capture_torch_metadata(self, function, *args, state_owner=None, **kwargs):
     """Record an executable with active FakeTensorMode, without CPU execution.
 
-    Call ``bind_metadata`` with real storage before ``compile_torch``. Binding
+    Call ``bind_torch_metadata`` with real storage before ``compile_torch``. Binding
     allocates no values by execution; input-dependent initialization belongs
     to the first real replay. Unsupported data escapes fail during tracing.
+    Supply ``state_owner`` when a closure invokes a module with external state.
     """
     from ._metadata import capture_metadata
     from .._build_session import build_frontier
     with build_frontier('graph-metadata-capture', validate=False, name=self.name):
-      return capture_metadata(self, function, args, kwargs)
+      return capture_metadata(self, function, args, kwargs, state_owner=state_owner)
+
+  def bind_torch_metadata(self, args, kwargs=None):
+    """Bind the current real inputs to a metadata-only Torch capture."""
+    from ._metadata import bind_metadata
+    return bind_metadata(self, args, kwargs)
 
   def prepare_torch(self,*,native_operators=None,borrow_readonly_state=False,
                     native_pointwise=False,borrow_outputs=False,native_donation=False,_preparation=None):
@@ -601,6 +619,17 @@ class GraphCapture:
   ) -> Event:
     return self._append_event(kind, name, attributes=attributes)
 
+  def record_scan_row_writes(self, name: str, rows: Iterable[tuple[str, int]]) -> None:
+    """Summarize writes to row bindings outside the representative body."""
+    uses = []
+    for ident, writes in rows:
+      storage = self.tensors[ident].storage_id
+      before = self._storage_versions[storage]
+      after = before + writes
+      self._storage_versions[storage] = after
+      uses.append(TensorUse(ident, AccessKind.read_write, 'row', before, after))
+    self._append_event('loop_write', name, uses=uses)
+
   def enter_scope(self, name: str, *, kind: str = "scope") -> None:
     self._append_event(f"{kind}_enter", name)
     self._scope.append(name)
@@ -628,6 +657,20 @@ class GraphCapture:
         accesses[use.tensor_id].append(event.index)
       for output in event.outputs:
         accesses[output].append(event.index)
+
+    for loop in self.loops:
+      if not loop.attributes.get('scan_body'):
+        continue
+      begin = event_indexes[loop.begin_event]
+      end = event_indexes[loop.end_event]
+      invariant = {ident for column in loop.attributes['scan_rows'] for ident in column}
+      for event in self.events[begin:end - 1]:
+        for use in event.uses:
+          storage = self.storages[self.tensors[use.tensor_id].storage_id]
+          if event_indexes.get(storage.allocation_event, 0) < begin:
+            invariant.add(use.tensor_id)
+      for ident in invariant:
+        accesses[ident].append(end)
 
     for tensor_id, tensor in self.tensors.items():
       start = event_indexes.get(tensor.producer_event, 0)
@@ -793,8 +836,7 @@ def wrap_region(
   """Wrap capture regions and mirror their lexical scopes during factory replay.
 
   Replay needs the same scope keys as capture, including decorated callables.
-  Ordinary eager execution and dynamic-only sessions do not add region scopes;
-  ``VECOPS_MIRROR_REGION_SCOPE=1`` can also request them for diagnostics.
+  Ordinary eager execution and dynamic-only sessions leave ambient region scopes alone.
   """
   if function is None:
     return functools.partial(wrap_region, name=name, attributes=attributes)

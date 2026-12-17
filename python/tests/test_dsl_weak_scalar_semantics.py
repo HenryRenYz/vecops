@@ -4,7 +4,6 @@
 
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._compiler.ir.traversal import nodes, walk_unique
@@ -82,12 +81,6 @@ def test_loop_helper_returns_same_dtype_with_mixed_literal_strength(dtype, one, 
   assert isinstance(store.value.type, I.ScalarType) and store.value.type.dtype == dtype
   assert not store.value.type.weak
   assert all(not value.type.weak for value in walk_unique(store.value) if value.op == "local")
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("weak-helper-return")
-  return make_compiler(jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 @pytest.mark.parametrize("dtype,one,zero", (("bool", True, False), ("int64", 1, 0), ("float64", 1.0, 0.0)))

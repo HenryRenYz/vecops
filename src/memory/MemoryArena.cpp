@@ -202,7 +202,8 @@ struct ArenaState : std::enable_shared_from_this<ArenaState> {
     BackingRequest request{core->id("arena-chunk"), core->options.participant, pool, bytes, q, options.backing, {}};
     const auto& physical = find(core->model.graph().pools, pool);
     auto quota = core->reserve_pools({request});
-    auto grant = core->reserve_capacity({{physical.capacity_group, bytes}});
+    auto grant = core->reserve_capacity({{physical.capacity_group, bytes}},
+                                        std::nullopt, 0, options.grow_by_bytes != 0);
     add_chunk(request, *grant, *quota);
   }
   std::optional<CachedBacking> claim(const BackingRequest& r, CapacityState state, U subalignment = 0) {
@@ -360,11 +361,9 @@ class Arena final
       auto missing = cached_split_shortfall(bytes, pools);
       if (!missing || missing > s_->limit - s_->committed)
         return;
-      auto uncovered = missing;
-      for (const auto& pool : pools)
-        uncovered -= std::min(uncovered, available(pool));
-      if (uncovered)
-        return;
+      // Admission has already charged these pages. Materialize even a
+      // partial grant so split growth only requests the residual demand.
+      // A contiguous allocation below still needs a single sufficient bank.
       for (const auto& pool : pools) {
         missing -= std::min(missing, redeem(pool, missing));
         if (!missing)
@@ -379,34 +378,31 @@ class Arena final
     }
   }
 
-  void claim_split_cached(const std::string& pool, U& remaining, std::vector<SplitPart>& parts) {
+  void claim_split_cached(const std::string& pool, U& remaining, std::vector<SplitPart>& parts,
+                          CapacityState state) {
     while (remaining) {
       const U size = std::min(remaining, largest(pool));
       if (!size)
         break;
       BackingRequest request{s_->core->id("arena-range"), s_->core->options.participant,
                              pool, size, s_->q, s_->options.backing, {}};
-      auto cached = s_->claim(request, CapacityState::live);
+      auto cached = s_->claim(request, state);
       require(cached.has_value(), "cached range disappeared during split reservation");
       parts.push_back({std::move(request), size, std::move(cached)});
       remaining -= size;
     }
   }
 
-  SplitReservation reserve_split(U bytes, const std::vector<std::string>& pools, bool batch_growth,
-                                 bool preferred_only) {
-    std::optional<BudgetSnapshot> budget;
-    if (!preferred_only)
-      budget = s_->core->snapshot(s_->view);
-    std::map<std::string, U> needed;
+  SplitReservation plan_split(U bytes, const std::vector<std::string>& pools, bool batch_growth,
+                              BudgetSnapshot* budget, std::map<std::string, U>& needed) {
     std::vector<SplitPart> parts;
     std::vector<BackingRequest> fresh_requests;
     U remaining = bytes;
     U growth = s_->options.allow_growth ? s_->limit - s_->committed : 0;
-    const auto candidates = preferred_only ? std::span(pools).first(1) : std::span(pools);
+    const auto candidates = !budget ? std::span(pools).first(1) : std::span(pools);
     for (const auto& pool : candidates) {
       const U idle = s_->core->pool_idle[pool];
-      claim_split_cached(pool, remaining, parts);
+      claim_split_cached(pool, remaining, parts, CapacityState::live);
       if (!remaining)
         break;
       if (!growth)
@@ -423,7 +419,7 @@ class Arena final
         });
         available = allowance->allocatable_bytes > idle ? allowance->allocatable_bytes - idle : 0;
         const U fresh = take(budget_available(*group)) - group->idle_available_bytes;
-        available = std::min(available, fresh - charged);
+        available = std::min(available, fresh > charged ? fresh - charged : 0);
         for (const auto& cut : budget->constraints)
           if (has(cut.capacity_groups, group->capacity_group))
             available = std::min(available, cut.remaining_bytes);
@@ -456,72 +452,67 @@ class Arena final
     std::erase_if(needed, [](const auto& entry) { return entry.second == 0; });
     if (fresh_requests.empty())
       return {std::move(parts), {}, {}};
-    auto quota = s_->core->reserve_pools(fresh_requests);
-    // This is an automatic placement. The estimate chooses candidate parts,
-    // then admission checks their exact demand against current authority state.
-    auto grant = s_->core->reserve_capacity(needed);
-    return {std::move(parts), std::move(quota), std::move(grant)};
+    return {std::move(parts), s_->core->reserve_pools(fresh_requests), {}};
+  }
+
+  SplitReservation reserve_split(U bytes, const std::vector<std::string>& pools, bool batch_growth,
+                                 bool preferred_only) {
+    auto& core = *s_->core;
+    if (core.authority && !preferred_only) {
+      // The planner and the receipt share the same host admission, physical
+      // sample and pending grants. Hold claimed ranges until commit or rollback.
+      SplitReservation result;
+      auto grant = core.reserve_planned([&](const auto& shared, const auto& free) {
+        return protect([&] {
+          auto budget = core.shared_snapshot(s_->view, shared, free);
+          std::map<std::string, U> needed;
+          result = plan_split(bytes, pools, false, &budget, needed);
+          return needed;
+        });
+      });
+      result.grant = std::move(grant);
+      return result;
+    }
+    std::optional<BudgetSnapshot> budget;
+    if (!preferred_only)
+      budget = core.snapshot(s_->view);
+    std::map<std::string, U> needed;
+    auto result = plan_split(bytes, pools, batch_growth, budget ? &*budget : nullptr, needed);
+    if (!needed.empty())
+      result.grant = core.reserve_capacity(needed, std::nullopt, 0, s_->options.grow_by_bytes != 0);
+    return result;
   }
 
   SplitReservation reserve_split_with_growth(U bytes, const std::vector<std::string>& pools) {
-    // Competing grants can change the best split between snapshot and reserve.
-    // This retry is before any mapping or backing becomes visible.
-    bool reclaimed = false;
-    for (int attempt = 0;; ++attempt) {
-      const bool preferred_only = attempt == 0 && bool(s_->core->authority);
-      auto result = protect([&] { return reserve_split(bytes, pools, attempt == 0, preferred_only); });
-      if (result)
-        return std::move(result).value();
-      const auto& error = std::get<Error>(result.state);
-      if (preferred_only && placement_capacity_rejected(error))
-        continue;
-      if (error.code == "capacity_exhausted" && !reclaimed && s_->options.allow_growth) {
-        U released = 0;
-        for (const auto& pool : pools)
-          released += s_->core->reclaim_idle(pool, bytes);
-        if (released) {
-          reclaimed = true;
-          continue;
-        }
-      }
-      if (attempt >= 15 || (error.code != "shared_capacity.exhausted" &&
-                            error.code != "shared_capacity.physical_free"))
-        throw Failure{error};
-      std::this_thread::yield();
+    if (s_->core->authority) {
+      // Single-bank growth can normally consume existing shared credit.
+      auto result = protect([&] { return reserve_split(bytes, pools, true, true); });
+      if (result || !placement_capacity_rejected(std::get<Error>(result.state)))
+        return take(std::move(result));
     }
+    auto result = protect([&] { return reserve_split(bytes, pools, !s_->core->authority, false); });
+    if (result || !placement_capacity_rejected(std::get<Error>(result.state)))
+      return take(std::move(result));
+    U released = 0;
+    for (const auto& pool : pools) {
+      if (released >= bytes)
+        break;
+      released += s_->core->reclaim_idle(pool, bytes - released);
+    }
+    // Without a shared authority the first attempt may include optional growth.
+    if (!released && s_->core->authority)
+      return take(std::move(result));
+    return reserve_split(bytes, pools, false, false);
   }
 
-  Allocation allocate_split(const AllocateRequest& request, U bytes, const std::vector<std::string>& pools) {
-    // Admission serializes this check with claims and releases. An insufficient
-    // cache does not take tickets or trim ranges before the growth path.
-    SplitReservation reservation;
-    if (!cached_split_shortfall(bytes, pools)) {
-      U remaining = bytes;
-      for (const auto& pool : pools) {
-        claim_split_cached(pool, remaining, reservation.parts);
-        if (!remaining)
-          break;
-      }
-      require(!remaining, "cached ranges disappeared during split reservation");
-    } else {
-      reservation = reserve_split_with_growth(bytes, pools);
-    }
-    for (auto& part : reservation.parts) {
-      if (part.cached)
-        continue;
-      s_->add_chunk(part.request, *reservation.grant, *reservation.quota);
-      auto allocation = part.request;
-      allocation.bytes = part.used_bytes;
-      part.cached = s_->claim(allocation, CapacityState::live);
-      require(part.cached.has_value(), "new arena range unavailable");
-    }
-    if (reservation.parts.size() == 1)
-      return from_cached(request, *reservation.parts.front().cached);
+  Allocation map_split(const AllocateRequest& request, U bytes, std::vector<SplitPart> parts) {
+    if (parts.size() == 1)
+      return from_cached(request, *parts.front().cached);
     auto storage = std::make_shared<AllocationStorage>();
-    storage->reservation = take(s_->core->pages.reserve(bytes, s_->q));
+    storage->reservation = take(s_->core->pages.reserve(bytes, s_->q, request.base_alignment_bytes));
     AllocationInfo info{};
     info.id = s_->core->id("arena-allocation");
-    info.address_space = *find(s_->view.graph.pools, pools.front()).address_space;
+    info.address_space = *find(s_->view.graph.pools, parts.front().request.pool).address_space;
     info.requested_bytes = request.bytes;
     info.mapped_bytes = bytes;
     info.page_bytes = s_->q;
@@ -529,7 +520,7 @@ class Arena final
     info.mode = s_->options.backing;
     info.shareable = info.remappable = info.mode == BackingMode::shareable_remappable;
     U offset = 0;
-    for (auto& part : reservation.parts) {
+    for (auto& part : parts) {
       const auto& backing = part.request;
       auto root = std::move(part.cached->backing);
       storage->split_backings.push_back(root);
@@ -550,6 +541,13 @@ class Arena final
     storage->backing = std::move(chosen.backing);
     const auto generation = s_->core->serial();
     storage->mapping = chosen.mapping(generation);
+    if (request.base_alignment_bytes > s_->q &&
+        reinterpret_cast<std::uintptr_t>(take(storage->mapping->data())) % request.base_alignment_bytes) {
+      require(bool(storage->backing),"strong base alignment requires independently mapped backing");
+      storage->reservation=take(s_->core->pages.reserve(chosen.info.mapped_bytes,s_->q,request.base_alignment_bytes));
+      storage->mapping=take(s_->core->pages.map(*storage->reservation,storage->backing,
+                                               {0,0,chosen.info.mapped_bytes}));
+    }
     auto info = std::move(chosen.info);
     info.requested_bytes = request.bytes;
     info.generation = generation;
@@ -576,6 +574,13 @@ public:
   }
   U page_bytes() const override {
     return s_->q;
+  }
+  std::map<std::string, U> cached_intervals() const override {
+    std::lock_guard lock(s_->core->admission);
+    std::map<std::string, U> result;
+    for (const auto& pool : s_->pools)
+      result.emplace(pool, largest(pool));
+    return result;
   }
   BudgetSnapshot snapshot() const override {
     std::lock_guard lock(s_->core->admission);
@@ -646,71 +651,204 @@ public:
     return s_->claim(r, CapacityState::idle_reserved);
   }
   Result<std::vector<std::string>> allocation_pools(const AllocateRequest& request) const override {
-    return order_placement_pools(s_->pools, request.allowed_pools, request.preferred_pool,
-                                 s_->options.allow_domain_fallback && request.allow_domain_fallback);
-  }
-  Result<Allocation> allocate(const AllocateRequest& r) override {
     return protect([&] {
-      LinuxPageStore::poll_retired_publications();
-      std::lock_guard lock(s_->core->admission);
-      require(r.bytes > 0, "zero allocation");
-      const U alignment = r.suballocation_alignment_bytes;
-      require(!alignment || (power2(alignment) && alignment <= s_->q && !r.allow_split),
-              "invalid private suballocation alignment or split policy");
-      const U n = page_charge(r.bytes, alignment ? alignment : s_->q);
-      const U minimum_growth = page_charge(n, s_->q);
-      auto pools = take(allocation_pools(r));
-      // The ordered candidates already enforce strict placement when fallback
-      // is disabled. Reuse an admitted range before growing a preferred pool.
-      BackingRequest cached{
-        s_->core->id("arena-slice"), s_->core->options.participant, {}, n, s_->q, s_->options.backing, {}};
+      auto pools=take(order_placement_pools(s_->pools,request.allowed_pools,request.preferred_pool,
+                                           s_->options.allow_domain_fallback && request.allow_domain_fallback));
+      std::stable_sort(pools.begin(),pools.end(),[&](const auto& a,const auto& b) {return tier(a)<tier(b);});
+      return pools;
+    });
+  }
+
+private:
+  unsigned tier(const std::string& pool) const {
+    const auto found=s_->view.allocation_tiers.find(pool);
+    return found==s_->view.allocation_tiers.end()?0:found->second;
+  }
+  std::optional<Allocation> try_reuse(const AllocateRequest& request, U bytes,
+                                     const std::vector<std::string>& pools) {
+    const U alignment = request.suballocation_alignment_bytes;
+    BackingRequest cached{s_->core->id("arena-slice"), s_->core->options.participant,
+                          {}, bytes, s_->q, s_->options.backing, {}};
+    for (const auto& pool : pools) {
+      cached.pool = pool;
+      if (auto chosen = s_->claim(cached, CapacityState::live, alignment))
+        return from_cached(request, *chosen);
+    }
+
+    // Redeeming a live budget materializes already charged capacity. It does
+    // not sample the host or acquire new shared capacity.
+    const bool can_redeem = s_->budget && s_->budget->grant;
+    if (can_redeem)
+      redeem_budget(page_charge(bytes, s_->q), request.allow_split, pools);
+    if (!request.allow_split) {
+      if (!can_redeem)
+        return {};
       for (const auto& pool : pools) {
         cached.pool = pool;
         if (auto chosen = s_->claim(cached, CapacityState::live, alignment))
-          return from_cached(r, *chosen);
+          return from_cached(request, *chosen);
       }
-      if (s_->budget) {
-        redeem_budget(minimum_growth, r.allow_split, pools);
-        if (!r.allow_split)
-          for (const auto& pool : pools) {
-            cached.pool = pool;
-            if (auto chosen = s_->claim(cached, CapacityState::live, alignment))
-              return from_cached(r, *chosen);
-          }
-      }
-      if (r.allow_split)
-        return allocate_split(r, n, pools);
+      return {};
+    }
+    if (cached_split_shortfall(bytes, pools))
+      return {};
+    std::vector<SplitPart> parts;
+    U remaining = bytes;
+    for (const auto& pool : pools) {
+      claim_split_cached(pool, remaining, parts, CapacityState::live);
+      if (!remaining)
+        break;
+    }
+    require(!remaining, "cached ranges disappeared during split reservation");
+    return map_split(request, bytes, std::move(parts));
+  }
 
-      std::optional<Error> last;
-      if (s_->options.allow_growth)
-        for (const auto& pool : pools) {
-          if (minimum_growth > s_->limit - s_->committed) {
-            s_->reclaim(minimum_growth - (s_->limit - s_->committed));
-            if (minimum_growth > s_->limit - s_->committed)
-              continue;
-          }
-          U growth = std::min(page_charge(std::max(minimum_growth, s_->options.grow_by_bytes), s_->q),
+  Allocation grow_and_allocate(const AllocateRequest& request, U bytes,
+                               const std::vector<std::string>& pools) {
+    if (!s_->options.allow_growth)
+      throw Failure{Error{"capacity_exhausted", "arena growth is disabled"}};
+    if (request.allow_split) {
+      auto reservation = reserve_split_with_growth(bytes, pools);
+      for (auto& part : reservation.parts) {
+        if (part.cached)
+          continue;
+        s_->add_chunk(part.request, *reservation.grant, *reservation.quota);
+        auto allocation = part.request;
+        allocation.bytes = part.used_bytes;
+        part.cached = s_->claim(allocation, CapacityState::live);
+        require(part.cached.has_value(), "new arena range unavailable");
+      }
+      return map_split(request, bytes, std::move(reservation.parts));
+    }
+
+    const U minimum_growth = page_charge(bytes, s_->q);
+    if (minimum_growth > s_->limit - s_->committed)
+      s_->reclaim(minimum_growth - (s_->limit - s_->committed));
+    if (minimum_growth > s_->limit - s_->committed)
+      throw Failure{Error{"capacity_exhausted", "arena hard limit exhausted"}};
+    const U growth = std::min(page_charge(std::max(minimum_growth, s_->options.grow_by_bytes), s_->q),
                               (s_->limit - s_->committed) / s_->q * s_->q);
-          auto grow = protect([&] { s_->grow(pool, growth); });
-          if (!grow && placement_capacity_rejected(*grow.error) && growth != minimum_growth)
-            grow = protect([&] { s_->grow(pool, minimum_growth); });
-          if (!grow) {
-            if (!placement_capacity_rejected(*grow.error))
-              throw Failure{*grow.error};
-            last = *grow.error;
-            continue;
-          }
-          cached.pool = pool;
-          auto chosen = s_->claim(cached, CapacityState::live, alignment);
-          require(chosen.has_value(), "new arena chunk unavailable");
-          return from_cached(r, *chosen);
-        }
-      throw Failure{last.value_or(Error{"capacity_exhausted", "no arena block can satisfy allocation"})};
-    });
+    std::optional<Error> last;
+    for (const auto& pool : pools) {
+      auto grown = protect([&] { s_->grow(pool, growth); });
+      if (!grown && placement_capacity_rejected(*grown.error) && growth != minimum_growth)
+        grown = protect([&] { s_->grow(pool, minimum_growth); });
+      if (!grown) {
+        if (!placement_capacity_rejected(*grown.error))
+          throw Failure{*grown.error};
+        last = *grown.error;
+        continue;
+      }
+      BackingRequest cached{s_->core->id("arena-slice"), s_->core->options.participant,
+                            pool, bytes, s_->q, s_->options.backing, {}};
+      auto chosen = s_->claim(cached, CapacityState::live, request.suballocation_alignment_bytes);
+      require(chosen.has_value(), "new arena chunk unavailable");
+      return from_cached(request, *chosen);
+    }
+    throw Failure{last.value_or(Error{"capacity_exhausted", "no arena block can satisfy allocation"})};
   }
   BackingMode backing_mode() const override { return s_->options.backing; }
+  MemoryRecipe reserve_budget(U bytes, const std::vector<std::string>& pools, Lease& lease) override {
+    MemoryRecipe recipe{};
+    recipe.participant = s_->core->options.participant;
+    recipe.layout_generation = 1;
+    if (!bytes)
+      return recipe;
+    // Pin reusable ranges before sampling fresh capacity so the snapshot
+    // excludes exactly the bytes already held by this lease.
+    U remaining = page_charge(bytes, s_->q);
+    std::vector<SplitPart> cached;
+    for (const auto& pool : pools)
+      claim_split_cached(pool, remaining, cached, CapacityState::idle_reserved);
+    for (auto& part : cached) {
+      lease.cache_owners.emplace(part.request.id, id());
+      lease.cached.emplace(part.request.id, std::move(*part.cached));
+      recipe.backings.push_back(std::move(part.request));
+    }
+    if (remaining) {
+      auto reservation = reserve_split(remaining, pools, false, false);
+      lease.grant = std::move(reservation.grant);
+      lease.quota = std::move(reservation.quota);
+      for (auto& part : reservation.parts) {
+        require(!part.cached, "cached range appeared during budget admission");
+        recipe.backings.push_back(std::move(part.request));
+      }
+    }
+    return recipe;
+  }
+
   bool budget_active() const override { return bool(s_->budget); }
   void activate_budget(std::unique_ptr<ArenaBudget> budget) override { s_->budget = std::move(budget); }
+public:
+  Result<Allocation> allocate(const AllocateRequest& request) override {
+    return protect([&] {
+      std::unique_lock lock(s_->core->admission);
+      require(request.bytes>0,"zero allocation");
+      require(!request.base_alignment_bytes || power2(request.base_alignment_bytes),"invalid arena base alignment");
+      const auto alignment=request.suballocation_alignment_bytes;
+      require(!alignment || request.base_alignment_bytes<=s_->q,"suballocation cannot change its base alignment");
+      require(!alignment || (power2(alignment) && alignment <= s_->q && !request.allow_split),
+              "invalid private suballocation alignment or split policy");
+      auto candidates = take(allocation_pools(request));
+      const U bytes = page_charge(request.bytes, alignment ? alignment : s_->q);
+      bool retired_polled = false;
+      std::optional<Error> rejected;
+      for (auto end = candidates.cbegin(); end != candidates.cend();) {
+        const auto level = tier(*end);
+        const auto budget_tier = s_->budget ? s_->budget->allocation_tier : std::nullopt;
+        if (budget_tier && level > *budget_tier)
+          break;
+        do { ++end; } while (end != candidates.cend() && tier(*end) == level);
+        const std::vector<std::string> eligible(candidates.cbegin(), end);
+        if (auto allocation = try_reuse(request, bytes, eligible))
+          return std::move(*allocation);
+        if (budget_tier && end != candidates.cend() && tier(*end) <= *budget_tier)
+          continue; // Spend already-admitted credit before sampling for growth.
+        if (!retired_polled) {
+          // Owner destructors from retired mappings may take admission locks.
+          lock.unlock();
+          LinuxPageStore::poll_retired_publications();
+          lock.lock();
+          // A phase may have changed the active budget while unlocked.
+          // Rebuild eligibility before touching cached ranges.
+          retired_polled = true;
+          end = candidates.cbegin();
+          continue;
+        }
+        // In a demand window a failed local growth can recur at every ATen
+        // call. Try already charged home backing first for comparable sizes.
+        // Never skip growth for a borrow pool, extend a reservation, or
+        // suppress a retry if no cached range actually fits.
+        auto* demand = s_->budget && !budget_tier ? s_->budget.get() : nullptr;
+        if (demand && end != candidates.cend()) {
+          auto pressure = demand->pressure.find(eligible);
+          if (pressure != demand->pressure.end() && bytes >= pressure->second) {
+            auto home = eligible;
+            for (auto it = end; it != candidates.cend() && !has(s_->view.borrow_pools, *it); ++it)
+              home.push_back(*it);
+            if (home.size() > eligible.size())
+              if (auto allocation = try_reuse(request, bytes, home))
+                return std::move(*allocation);
+          }
+        }
+        auto result = protect([&] { return grow_and_allocate(request, bytes, eligible); });
+        if (result) {
+          if (demand)
+            demand->pressure.erase(eligible);
+          return take(std::move(result));
+        }
+        if (!placement_capacity_rejected(std::get<Error>(result.state)))
+          return take(std::move(result));
+        if (demand && end != candidates.cend()) {
+          auto it = demand->pressure.try_emplace(eligible, bytes).first;
+          it->second = std::min(it->second, bytes);
+        }
+        rejected = std::get<Error>(std::move(result.state));
+      }
+      throw Failure{rejected.value_or(Error{"capacity_exhausted", "no eligible arena pool"})};
+    });
+  }
+
   Result<U> finish_budget() override {
     std::lock_guard lock(s_->core->admission);
     auto budget = std::move(s_->budget);
@@ -751,7 +889,12 @@ std::shared_ptr<MemoryArena> make_arena(std::shared_ptr<Core> core, std::shared_
   s->options = o;
   s->id = s->core->id("arena");
   std::vector<std::string> members;
-  if (auto i = std::find_if(s->view.graph.pools.begin(), s->view.graph.pools.end(),
+  if (o.domain.empty()) {
+    members = o.allowed_pools;
+    require(!members.empty(), "arena without a domain requires explicit pools");
+    require(std::set<std::string>(members.begin(), members.end()).size()==members.size(),
+            "duplicate allowed arena pool");
+  } else if (auto i = std::find_if(s->view.graph.pools.begin(), s->view.graph.pools.end(),
                             [&](const auto& p) { return p.id == o.domain; });
       i != s->view.graph.pools.end())
     members.push_back(i->id);

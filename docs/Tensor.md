@@ -74,6 +74,12 @@ Two honest caveats on that "near-intrinsic" claim:
   (an accurate `ReadPasses`, the right plan) so the planner resolves to the
   intended path.
 
+DataAccess resolves the caller's mask, addressing and population through the
+Vec memory request entry points and applies tensor stride and coordinate rules
+before calling the resolved load or store conversion. It checks the memory
+element rebind before creating the working vector. A widened VLA SVE extent
+can require partitioning even when the original tensor block fits one register.
+
 ---
 
 ## Core Concepts

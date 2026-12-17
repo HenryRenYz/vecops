@@ -59,7 +59,7 @@ def validate_p2p_leases(execution, phases, outputs, instructions):
           continue
         contract = _schema_bridge._argument_contract(registration.kernel_def)
         native_writes[instruction.event_id] = {schema.arguments[index].name for index in full
-                                              if contract[index][0] == 2 and contract[index][2]}
+                                              if contract[index][0] == 2}
   for event in events:
     if event.id in phases:
       active = None

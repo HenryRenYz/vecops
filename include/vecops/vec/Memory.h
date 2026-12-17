@@ -26,6 +26,13 @@ consteval bool valid_memory_options();
 /* **************************************************************************** */
 
 struct LoadOp {
+  /** Resolve concrete options for a caller that builds a physical request.
+   * Any pointed-to mask, index vector or merge operand remains borrowed.
+   */
+  template <VectorTag Tag, typename Resources = execution::details::ResourceSet<>, typename... Options>
+    requires (details::valid_memory_options<Tag, false, Options...>())
+  VECOPS_ALWAYS_INLINE auto request(Options&... options) const;
+
   template <VectorTag Tag, typename... Options>
     requires (details::valid_memory_options<Tag, false,
               details::BroadcastOptionType<Tag, false, Options>...>())
@@ -47,6 +54,11 @@ struct LoadOp {
 };
 
 struct StoreOp {
+  /** Resolve concrete options while borrowing any mask and index operands. */
+  template <VectorTag Tag, typename Resources = execution::details::ResourceSet<>, typename... Options>
+    requires (details::valid_memory_options<Tag, true, Options...>())
+  VECOPS_ALWAYS_INLINE auto request(Options&... options) const;
+
   template <VectorTag Tag, details::BroadcastOperand B, typename... Options>
     requires details::VectorOperand<Tag, B>
   VECOPS_ALWAYS_INLINE void operator()(
@@ -92,6 +104,18 @@ inline constexpr StoreOp store{};
 
 namespace vecops::vec {
 
+template <VectorTag Tag, typename Resources, typename... Options>
+  requires (details::valid_memory_options<Tag, false, Options...>())
+VECOPS_ALWAYS_INLINE auto LoadOp::request(Options&... options) const {
+  return details::resolve_load_request<Tag, Resources>(options...);
+}
+
+template <VectorTag Tag, typename Resources, typename... Options>
+  requires (details::valid_memory_options<Tag, true, Options...>())
+VECOPS_ALWAYS_INLINE auto StoreOp::request(Options&... options) const {
+  return details::resolve_store_request<Tag, Resources>(options...);
+}
+
 /**
  * Loads consecutive logical lanes from pointer.
  *
@@ -122,10 +146,7 @@ template <VectorTag Tag, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<Tag> LoadOp::operator()(
     Tag tag, const ElementOf<Tag>* pointer, Options&&... options) const {
   VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, pointer)
-  return details::execute_load_request(
-      *this, tag, pointer,
-      details::resolve_load_request<Tag>(
-          std::forward<Options>(options)...));
+  return (*this)(tag, pointer, request<Tag>(options...));
 }
 
 template <VectorTag Tag, Active A, Addressing Addr, Populate P,
@@ -170,10 +191,7 @@ VECOPS_ALWAYS_INLINE void StoreOp::operator()(
     Tag tag, ElementOf<Tag>* pointer, Vec<Tag> value,
     Options&&... options) const {
   VECOPS_VEC_BIND_BROADCAST_OPTIONS(false, tag, pointer, value)
-  details::execute_store_request(
-      *this, tag, pointer, value,
-      details::resolve_store_request<Tag>(
-          std::forward<Options>(options)...));
+  (*this)(tag, pointer, value, request<Tag>(options...));
 }
 
 template <VectorTag Tag, Active A, Addressing Addr,

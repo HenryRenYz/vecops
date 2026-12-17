@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Soft alignment remains a cold layout policy under real capacity admission."""
 import pytest
-from test_memory_graph_compiler import Buffer, Q, compiler, native, packing_runtime
+from memory_planner_fixtures import Buffer, Q, compiler, native, packing_runtime
 
 
 def plan(runtime, requirements, preference=None):

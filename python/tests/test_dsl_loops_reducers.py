@@ -6,15 +6,6 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import make_compiler
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-loops-reducers")
-  return make_compiler(
-    target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build"
-  )
 
 
 @pytest.mark.parametrize("fixed", [True, False])
@@ -168,3 +159,24 @@ def test_scan(compiler, exclusive, reverse):
   if reverse:
     expected = expected[:, ::-1]
   np.testing.assert_array_equal(factory()(a), expected)
+
+
+def test_masked_custom_reducer_only_invokes_combiner_for_active_input(compiler):
+  @T.reducer(identity=1, associative=True)
+  def product(a, b):
+    assert b > 0, "masked lanes must be skipped before invoking the combiner"
+    return a * b
+
+  @T.template
+  def kernel(A: T.Tensor((2, 5), dtype=T.int32), M: T.Tensor((5,), dtype=T.bool_),
+             O: T.Tensor((2,), dtype=T.int32, access="output")):
+    T.store(O, T.reduce(T.load(A), reducer=product, axis=1, mask=T.load(M)))
+
+  source = np.array([[1, -8, 2, -9, 3], [5, -10, 6, -11, 7]], dtype=np.int32)
+  mask = np.array([True, False, True, False, True])
+  output = np.empty(2, dtype=np.int32)
+  compiled = T.compile(kernel, compiler=compiler)
+  compiled(source, mask, output)
+  np.testing.assert_array_equal(output, [6, 210])
+  compiled(source, np.zeros_like(mask), output)
+  np.testing.assert_array_equal(output, [1, 1])

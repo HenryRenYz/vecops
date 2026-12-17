@@ -9,14 +9,18 @@ from contextlib import contextmanager
 from ..... import _dtype as DT
 from .... import ir as I
 from ....ir.vector import VectorGroup
-from ....operations.pointwise import PointwiseOptions
+from ....operations.pointwise import FUSED_SIGNS, PointwiseOptions, admits_zero
 from ..capabilities import CPP_TYPES
 from .memory import scoped_stream_stores
 from .packed_memory import validate_vector_region
-from .pointwise import count_argument, vector_options
+from .pointwise import count_argument, fused_vector, vector_options
 
 
 class VectorsEmitter:
+  def vector_reference(self, typ, name, base):
+    # Boolean IR types do not carry the element width of a scheduled mask.
+    return I.Expr(typ, "vector_ref", data=(name, self.rebound_tag(typ.dtype, base)))
+
   def conditional_vector(self, typ, tag, condition, true_value, false_value):
     """Bind a lazy scalar choice without evaluating the inactive read/DAG."""
     name = self.unique("reused")
@@ -120,6 +124,15 @@ class VectorsEmitter:
       if dtype == DT.bool_:
         return f"vecops::vec::mfill({tag}{{}}, {self.scalar(value)})"
       return f"vecops::vec::fill({tag}{{}}, static_cast<vecops::vec::ElementOf<{tag}>>({self.scalar(value)}))"
+    if value.op == "streaming_vector_ref":
+      # The SME owner admits one streaming geometry and binds the named
+      # register before projecting its validated expression.
+      return value.data
+    if value.op == "vector_ref":
+      original, source_tag = value.data
+      if self.same_register_tag(source_tag, tag):
+        return original
+      return f"vecops::vec::convert({tag}{{}}, {source_tag}{{}}, {original})"
     if dtype != DT.bool_ and dtype != self.tag_dtypes[tag]:
       own_tag = self.rebound_tag(dtype, tag)
       original = self.vector(value, own_tag, root_shape, coords, active, axis)
@@ -127,8 +140,6 @@ class VectorsEmitter:
       self.line(f"auto {name} = vecops::vec::convert({tag}{{}}, {own_tag}{{}}, {original});")
       self.chunk_cache[key] = name
       return name
-    if value.op == "vector_ref":
-      return value.data
     if value.op == "intrinsic_result":
       return self.vector_register_result(value, tag, root_shape, coords, active, axis)
     if value.op == "block_intrinsic_result":
@@ -336,15 +347,31 @@ class VectorsEmitter:
         own_tag = self.rebound_tag(source.type.dtype, tag)
         original = self.vector(source, own_tag, root_shape, coords, active, axis)
         expression = f"vecops::vec::bitcast({tag}{{}}, {own_tag}{{}}, {original})"
+    elif value.op == "assumed_value":
+      return self.vector(value.args[0], tag, root_shape, coords, active, axis)
     elif value.op == "convert_policy":
       source = value.args[0]
+      if value.data.unordered:
+        self.validate_unordered_conversion(value, tag, coords, active)
       source_tag = self.rebound_tag(source.type.dtype, tag)
       original = self.vector(source, source_tag, root_shape, coords, active, axis)
       options = self.conversion_options(value.data)
-      if value.data.fits_destination and not (getattr(self, "full_vector", False) or self.full_fixed_access(tag, active)):
-        mask = self.unique("convert_active")
-        self.line(f"const auto {mask} = vecops::vec::mwhilelt({tag}{{}}, 0, {active});")
-        options += f", vecops::vec::opt::masked({mask})"
+      full = value.data.unordered or getattr(self, "full_vector", False) or self.full_fixed_access(tag, active)
+      mask = None
+      if len(value.args) > 1:
+        mask = self.vector(value.args[1], tag, root_shape, coords, active, axis)
+      if not full and (mask is not None or value.data.fits_destination):
+        prefix = f"vecops::vec::mwhilelt({tag}{{}}, 0, {active})"
+        mask = prefix if mask is None else f"vecops::vec::mask_and({tag}{{}}, {prefix}, {mask})"
+      if mask is not None:
+        mask_name = self.unique("convert_active")
+        self.line(f"const auto {mask_name} = {mask};")
+        options += f", vecops::vec::opt::masked({mask_name})"
+      if len(value.args) == 3:
+        merge = self.vector(value.args[2], tag, root_shape, coords, active, axis)
+        merge_name = self.unique("convert_inactive")
+        self.line(f"const auto {merge_name} = {merge};")
+        options += f", vecops::vec::opt::merge({merge_name})"
       expression = f"vecops::vec::convert({tag}{{}}, {source_tag}{{}}, {original}{options})"
     elif value.op == "cast":
       source = value.args[0]
@@ -441,7 +468,10 @@ class VectorsEmitter:
       return name
     else:
       wordwise = value.op == "wordwise_math"
-      operation, data = value.data if wordwise else (value.op, value.data)
+      if value.op == "pointwise_call":
+        operation, data = value.data.operation, value.data.options
+      else:
+        operation, data = value.data if wordwise else (value.op, value.data)
       definition = self.environment.operations.get(operation)
       implementation = self.environment.implementations.get(operation)
       op = implementation.vector_name
@@ -450,15 +480,24 @@ class VectorsEmitter:
       full = getattr(self, "full_vector", False)
       count_index = definition.pointwise.count_operand if definition.pointwise is not None else None
       args = [
-        count_argument(a, self.scalar(a), value.args[0].type.dtype)
+        count_argument(a, self.scalar(a), value.args[0].type.dtype, operation)
         if i == count_index and isinstance(a.type, I.ScalarType)
         else self.vector(a, tag, root_shape, coords, active, axis)
         for i, a in enumerate(value.args)
       ]
-      if implementation.nonpositive_or_nan and not full and not (
-        isinstance(data, PointwiseOptions) and data.masked
+      if operation in FUSED_SIGNS and value.type.dtype in {DT.float32, DT.float64}:
+        expression = fused_vector(self, operation, data, tag, args, active, full)
+        name = self.unique()
+        self.line(f"auto {name} = {expression};")
+        self.chunk_cache[key] = name
+        return name
+      if (
+        not full and isinstance(data, PointwiseOptions) and data.assumptions
+        and not data.masked and admits_zero(data.assumptions)
       ):
+        # Keep a wordwise call when padding can be replaced with a legal input.
         args[0] = f"vecops_dsl::math_zero_inactive_lanes({tag}{{}}, {args[0]}, {active})"
+        full = True
       options = vector_options(self, definition, implementation, data, tag, args, active, full)
       if isinstance(data, PointwiseOptions):
         # A masked or sliced call owns the entire tag's activation. The
@@ -474,13 +513,6 @@ class VectorsEmitter:
         return name
       if op == "identity":
         return args[0]
-      if op in {"shl", "shr"} and isinstance(value.args[1].type, I.ScalarType):
-        count = I.constant(value.args[1])
-        args[1] = (
-          f"vecops::meta::Const<{count}>{{}}"
-          if isinstance(count, int) and count >= 0
-          else f"static_cast<int>({self.scalar(value.args[1])})"
-        )
       expression = f"vecops::vec::{op}({tag}{{}}, {', '.join([*args, *options])})"
     name = self.unique()
     self.line(f"auto {name} = {expression};")
@@ -561,7 +593,7 @@ class VectorsEmitter:
           group_key = projection.call, selected.args, slot
           if group_key not in register_results:
             arguments = tuple(
-              I.Expr(region.operations[index].type, "vector_ref", data=references[(index, slot)])
+              self.vector_reference(region.operations[index].type, references[(index, slot)], base)
               if index is not None else argument
               for argument, index in zip(selected.args, operation.operands)
             )
@@ -609,7 +641,7 @@ class VectorsEmitter:
             source = operation.expression.args[0]
             source_operation = region.operations[converting_loads[operation.index]]
             source_args = tuple(
-              I.Expr(region.operations[index].type, "vector_ref", data=references[(index, slot)])
+              self.vector_reference(region.operations[index].type, references[(index, slot)], base)
               if index is not None
               else arg
               for arg, index in zip(source.args, source_operation.operands)
@@ -622,7 +654,7 @@ class VectorsEmitter:
             args = (proxy,)
           else:
             args = tuple(
-              I.Expr(region.operations[index].type, "vector_ref", data=references[(index, slot)])
+              self.vector_reference(region.operations[index].type, references[(index, slot)], base)
               if index is not None
               else arg
               for arg, index in zip(operation.expression.args, operation.operands)
@@ -658,6 +690,29 @@ class VectorsEmitter:
       )
     self.chunk_cache = previous_cache
     return roots
+
+  def exact_vector_group(self, region, base, base_power, native_bytes, *, peel):
+    fact = region.extent_fact
+    if (not native_bytes or peel or self.hardware_scope is not None or not region.full_chunks
+        or I.constant(region.shape[-1]) is not None or fact is None or fact.lower < 0):
+      return None
+    native = native_bytes // region.dtype.itemsize
+    lanes = native << base_power if base_power >= 0 else native >> -base_power
+    if not lanes or not fact.multiple_of(lanes * region.unroll):
+      return None
+
+    # Also verify the compiled width. A standalone source consumer may build
+    # the same lowering with a different width or scalable SVE.
+    name = self.unique("exact_vector_groups")
+    modulo = fact.constant if fact.constant is not None else fact.divisor
+    residue = 0 if fact.constant is not None else fact.residue
+    width = f"({self.vector_size(base)} * {region.unroll})"
+    self.line("#if !defined(CPU_CAPABILITY_SVE) || defined(VECOPS_KERNEL_SVE_BYTES)")
+    self.line(f"constexpr bool {name} = ({modulo}ULL % {width} == 0 && {residue}ULL % {width} == 0);")
+    self.line("#else")
+    self.line(f"constexpr bool {name} = false;")
+    self.line("#endif")
+    return name
 
   @validate_vector_region
   @scoped_stream_stores
@@ -712,6 +767,9 @@ class VectorsEmitter:
         self.line(f"using {tag} = vecops::vec::ScalableTag<{CPP_TYPES[region.dtype]}, {group.power}>;")
         tags.append(tag)
       state = setup(tags) if setup else None
+      exact_groups = None if words else self.exact_vector_group(
+        region, base, base_power, native_bytes, peel=peel_store is not None
+      )
       full_end = None
       if (
         self.environment.codegen_target.architecture == "x86"
@@ -834,6 +892,8 @@ class VectorsEmitter:
         )
         body(True)
         self.close()
+        if exact_groups is not None:
+          self.opening(f"if constexpr (!{exact_groups})")
         self.opening(f"if ({coordinate} < ({stop})) /* masked vector tail */")
         fragments = region.native_tails.get(power)
         if fragments and (setup is None or project_tail is not None and restore_tail is not None):
@@ -852,6 +912,8 @@ class VectorsEmitter:
         else:
           body(False)
         self.close()
+        if exact_groups is not None:
+          self.close()
       else:
         self.opening(
           f"for (vecops::nint_t {coordinate} = 0; {coordinate} < ({stop}); {coordinate} += {region.unroll} * {self.vector_size(base)})"

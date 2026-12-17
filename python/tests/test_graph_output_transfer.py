@@ -20,7 +20,7 @@ def value(name, **fields):
 
 
 @pytest.fixture
-def runtime(monkeypatch):
+def runtime(monkeypatch, torch_threads):
   graph = value('ResourceGraph',
       agents=[value('Agent', id='executor', capabilities=['host_load_store'], address_space='host')],
       pools=[value('MemoryPool', id='opaque-bank', capacity_bytes=16<<20, address_space='host',
@@ -34,15 +34,11 @@ def runtime(monkeypatch):
       pool_bindings=[value('LinuxPoolBinding', pool='opaque-bank', numa_nodes=[])],
       pool_available_bytes={'opaque-bank':16<<20})
   runtime = m.make_linux_runtime(discovery, value('LinuxRuntimeOptions', participant='copy-test'))
-  threads = torch.get_num_threads()
-  torch.set_num_threads(1)
+  torch_threads(1)
   monkeypatch.setenv('VECOPS_NUM_THREADS', '1')
   monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
-  try:
-    with use_runtime(Runtime(runtime)):
-      yield runtime
-  finally:
-    torch.set_num_threads(threads)
+  with use_runtime(Runtime(runtime)):
+    yield runtime
 
 
 def committed(runtime):
@@ -383,15 +379,14 @@ def test_copy_rejects_overlapping_distinct_storage_or_bound_state(runtime,bound_
 
 
 @pytest.mark.parametrize('provider_workers', [1,2])
-def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,provider_workers):
+def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,provider_workers,torch_threads):
   import ctypes
   from vecops import _C, _schema_bridge
   from vecops._arm_vector_state import get_vector_state
   from vecops._byte_transfer import byte_copy_kernel
-  previous_threads = torch.get_num_threads()
   previous_budget = _C.cpu_thread_limit(provider_workers)
   try:
-    torch.set_num_threads(provider_workers)
+    torch_threads(provider_workers)
     # The ordinary native bridge factory is first-call-fixed. Select the public
     # adaptive provider explicitly, and certify its actual capacity independently
     # of the requested width. A one-lane provider must clamp the request.
@@ -417,7 +412,6 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
       torch.testing.assert_close(consumer(*transfer.replay(values)),x+2,rtol=0,atol=0)
   finally:
     _C.cpu_thread_limit(previous_budget)
-    torch.set_num_threads(previous_threads)
 
 
 

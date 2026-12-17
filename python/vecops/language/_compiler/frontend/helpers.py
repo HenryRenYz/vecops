@@ -117,13 +117,13 @@ class HelperFrontend:
           if name not in defaults:
             self.error(node, f"missing helper argument {name!r}")
           self.env[name] = self.expression(defaults[name])
-      loop_returns = any(
-        isinstance(s, (ast.For, ast.While)) and any(isinstance(r, ast.Return) for r in ast.walk(s))
+      nested_returns = any(
+        isinstance(s, (ast.For, ast.While, ast.With)) and any(isinstance(r, ast.Return) for r in ast.walk(s))
         for s in ast.walk(body.tree)
       )
       if not body.inline and self.hardware_regions:
         self.error(node, "private T.func calls cannot cross an active hardware instruction region")
-      if loop_returns or not body.inline:
+      if nested_returns or not body.inline:
         return self.helper_exit_region(body, node)
       if any(isinstance(s, ast.Return) and s.value is not None for s in ast.walk(body.tree)):
         result = self.unique("helper_result")
@@ -291,7 +291,8 @@ class HelperFrontend:
 
 
 def expand_helper(
-  function, arguments, *, catalog, prefix, keyword_arguments=None, hardware_kind=None, helper_overrides=None
+  function, arguments, *, catalog, prefix, keyword_arguments=None, hardware_kind=None, helper_overrides=None,
+  captures=None, streaming_bytes=None,
 ):
   """Expand a DSL helper into an executable region with a unique namespace.
 
@@ -304,6 +305,11 @@ def expand_helper(
   helper binding, return checks and hardware-boundary validation still apply.
   This lets a backend select a call boundary without changing shared library
   functions or the policy of independent packing kernels.
+
+  ``captures`` reuses lexical bodies within a pass. ``streaming_bytes`` is the
+  target's guarded streaming vector length, when the caller has selected a
+  length-specialized recipe. Bindings and generated IR remain local to each
+  expansion.
   """
   import inspect
 
@@ -312,9 +318,10 @@ def expand_helper(
   from .capture import capture
   from .parser import Frontend
 
-  body = capture(function.function, inline=function.inline)
+  snapshot = capture if captures is None else captures.capture
+  body = snapshot(function.function, inline=function.inline)
   ir = TemplateIR(prefix, inspect.Signature(), {}, (), None, (), None, body.filename, body)
-  frontend = Frontend(ir, catalog=catalog)
+  frontend = Frontend(ir, catalog=catalog, streaming_bytes=streaming_bytes)
   # Scope captured specializations to this expansion; never mutate a helper's
   # global capture or let the policy escape into another recipe.
   from types import MappingProxyType

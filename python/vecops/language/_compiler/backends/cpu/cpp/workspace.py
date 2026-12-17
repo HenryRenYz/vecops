@@ -10,8 +10,9 @@ from dataclasses import dataclass
 
 from ..... import _dtype as DT
 from .... import ir as I
+from ....analysis.scoped_geometry import team_capacity
 from ..capabilities import CPP_TYPES
-from ..workspace import ScratchGeometry, team_capacity
+from ..workspace import ScratchGeometry
 from .geometry import GeometryEmission
 
 
@@ -33,19 +34,25 @@ class ScratchRequest:
 
 class WorkspaceEmitter:
   def init_scratch(self):
-    self.scratch_geometry = ScratchGeometry(self.ir, self.environment.operations)
+    storage = self.prepared.storage
+    self.scratch_geometry = (
+      storage.scratch_geometry if storage is not None and storage.scratch_geometry is not None
+      else ScratchGeometry(self.ir, self.environment.operations)
+    )
+    self.scratch_subject = None
     self.scratch_requests = {}
     self.scratch_replica = None
     self.scratch_owner = None
     self.scratch_guards = ()
     self.scratch_launch_guards = ()
 
-  def scratch_binding(self, name, dtype, shape, *, slot=None, origin=None, shared=False):
+  def scratch_binding(self, name, dtype, shape, *, slot=None, origin=None, shared=False, capacity=None):
     worker = not shared and self.scratch_replica is not None
-    capacity = self.scratch_geometry.capacity(shape, origin=origin)
+    if capacity is None:
+      capacity = self.scratch_geometry.capacity(shape, origin=origin, statement=self.scratch_subject)
     if capacity is None:
       raise TypeError(f"scratch site {name!r} has no metadata-only capacity bound")
-    extent = ScratchExtent(capacity, self.scratch_guards)
+    extent = ScratchExtent(capacity, self.entry_scratch_guards(self.scratch_guards))
     owner = self.scratch_owner if worker else None
     key = (slot or name, id(owner))
     entry = self.scratch_requests.get(key)
@@ -54,7 +61,7 @@ class WorkspaceEmitter:
       site = f"{key[0]}_worker_{index}" if worker else key[0]
       self.scratch_requests[key] = (
         index,
-        ScratchRequest(site, dtype, [extent], worker, owner, self.scratch_launch_guards),
+        ScratchRequest(site, dtype, [extent], worker, owner, self.entry_scratch_guards(self.scratch_launch_guards)),
       )
     else:
       index, request = entry
@@ -75,14 +82,19 @@ class WorkspaceEmitter:
     self.line(f"{name}.require({self.checked_shape(dimensions)});")
 
   @contextmanager
-  def scratch_branch(self, condition, taken):
+  def scratch_branch(self, statement, taken):
     enclosing = self.scratch_guards
-    if condition is not None:
-      self.scratch_guards = (*enclosing, (condition, taken))
+    self.scratch_guards = (*enclosing, (statement, taken))
     try:
       yield
     finally:
       self.scratch_guards = enclosing
+
+  def entry_scratch_guards(self, path):
+    return tuple(
+      (guard, taken) for statement, taken in path
+      if (guard := self.scratch_geometry.guard(statement)) is not None and I.constant(guard) is not taken
+    )
 
   @contextmanager
   def worker_workspace_scope(self, statement, worker):
@@ -95,17 +107,22 @@ class WorkspaceEmitter:
     finally:
       self.scratch_replica, self.scratch_owner, self.scratch_launch_guards = previous
 
-  def guarded_scratch_size(self, geometry, shape, guards):
+  def guarded_scratch_value(self, value, guards):
     if not guards:
-      return self.checked_shape(", ".join(geometry.emit(n) for n in shape))
+      return value
+    zero = I.literal(0, dtype=value.type.dtype)
     active = I.literal(True)
     for condition, taken in guards:
+      if I.constant(condition) is not None and I.constant(condition) is not taken:
+        return zero
       term = condition if taken else I.Expr(I.ScalarType(DT.bool_), "not", (condition,))
       active = I.binary("and", active, term)
+    return I.Expr(value.type, "where", (active, value, zero))
+
+  def scratch_size(self, shape, guards):
     # Keep checked capacity arithmetic in the taken branch.
     check = I.Expr(I.ScalarType(DT.uint64), "checked_shape", shape)
-    value = I.Expr(check.type, "where", (active, check, I.literal(0, dtype=DT.uint64)))
-    return f"static_cast<std::size_t>({GeometryEmission(self, (value,)).emit(value)})"
+    return self.guarded_scratch_value(check, guards)
 
   def scratch_descriptor(self, parameters):
     """Print the metadata-only entry with the exact same requests as execution."""
@@ -115,40 +132,48 @@ class WorkspaceEmitter:
     try:
       self.opening(f"auto __vecops_dsl_scratch__({', '.join(parameters)})")
       self.line("[[maybe_unused]] const auto dsl_entry_worker_capacity = dsl_workspace.parallelism();")
-      geometry = GeometryEmission(self, [
-        dimension for _, request in self.scratch_requests.values()
-        for extent in request.capacities if not extent.guards for dimension in extent.shape
-      ])
-      requests, launch_sizes = [], {}
+      sizes, launches = {}, {}
+      zero = I.literal(0, dtype=DT.uint64)
       for index, request in self.scratch_requests.values():
-        counts = []
-        for extent in request.capacities:
-          counts.append(self.guarded_scratch_size(geometry, extent.shape, extent.guards))
-        count = counts[0] if len(counts) == 1 else f"std::max({{{', '.join(counts)}}})"
+        if isinstance(request.owner, I.Grid) and id(request.owner) not in launches:
+          shape = self.scratch_geometry.entry_shape(request.owner.extents, statement=request.owner)
+          workers = self.scratch_geometry.entry_shape((request.owner.workers,), statement=request.owner)
+          count = self.scratch_size(shape, request.launch_guards) if shape is not None else None
+          # Scalar arguments can change across metadata-preserving rebinds.
+          # Only shape-keyed or constant limits may reduce the reservation.
+          cap = self.guarded_scratch_value(workers[0], request.launch_guards) if workers is not None else None
+          launches[id(request.owner)] = count, cap
+        counts = tuple(self.scratch_size(extent.shape, extent.guards) for extent in request.capacities)
+        launch, _ = launches.get(id(request.owner), (None, None))
+        if launch is not None:
+          active = I.binary("gt", launch, zero)
+          counts = tuple(I.Expr(count.type, "where", (active, count, zero)) for count in counts)
+        sizes[index] = counts
+      geometry = GeometryEmission(self, (
+        *(size for counts in sizes.values() for size in counts),
+        *(value for plan in launches.values() for value in plan if value is not None),
+      ))
+      requests, launch_replicas = [], {}
+      for index, request in self.scratch_requests.values():
+        counts = [geometry.emit(size) for size in sizes[index]]
+        count = counts[0] if len(counts) == 1 else f"std::max<std::size_t>({{{', '.join(counts)}}})"
         dtype = CPP_TYPES[request.dtype]
         domain = "WorkerLocal" if request.worker else "Global"
         replicas = "dsl_entry_worker_capacity" if request.worker else "1"
         if isinstance(request.owner, I.Grid):
-          cap = self.scratch_geometry.entry_shape((request.owner.workers,))
-          # Rebinding may change an ordinary scalar without changing the
-          # workspace cache key. Reserve the execution budget for that case;
-          # only a shape-keyed or constant limit may reduce the reservation.
-          cap = "0" if cap is None else self.scalar(cap[0])
           key = id(request.owner)
-          if key not in launch_sizes:
-            launch_shape = self.scratch_geometry.entry_shape(request.owner.extents)
-            programs = None
-            if launch_shape is not None:
-              programs = f"dsl_scratch_programs_{index}"
-              launch = GeometryEmission(self, launch_shape)
-              size = self.guarded_scratch_size(launch, launch_shape, request.launch_guards)
-              self.line(f"const auto {programs} = static_cast<vecops::nint_t>({size});")
-            launch_sizes[key] = programs
-          programs = launch_sizes[key]
-          if programs is not None:
-            count = f"({programs}>0 ? {count} : 0)"
-          launch = programs if programs is not None else "dsl_entry_worker_capacity"
-          replicas = f"std::max<vecops::nint_t>(1,vecops_dsl::grid_workers({launch},dsl_entry_worker_capacity,{cap}))"
+          if key not in launch_replicas:
+            launch_count, cap = launches[key]
+            launch = (
+              f"static_cast<vecops::nint_t>({geometry.emit(launch_count)})"
+              if launch_count is not None else "dsl_entry_worker_capacity"
+            )
+            limit = "0" if cap is None else geometry.emit(cap)
+            replicas = f"dsl_scratch_replicas_{index}"
+            self.line(f"const auto {replicas} = std::max<vecops::nint_t>"
+                      f"(1,vecops_dsl::grid_workers({launch},dsl_entry_worker_capacity,{limit}));")
+            launch_replicas[key] = replicas
+          replicas = launch_replicas[key]
         elif isinstance(request.owner, I.Team):
           replicas = self.scalar(team_capacity(request.owner))
         requests.append(

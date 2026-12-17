@@ -28,20 +28,11 @@ using UniformWorkTag = vec::Rebind<
  * eight-word f32 working Tag. The caller evaluates matching halves and
  * concatenates their results instead.
  *
- * Fixed-width SVE stores words in sized arrays and has no such tuple limit.
- * This predicate enforces representability before any working Vec or Mask
- * is instantiated.
- *
- * TODO should be a common issue in SVE backend, maybe a uniform API for vector test & split?
+ * The representation query also covers a fixed extent that fits in half
+ * precision and exceeds the architectural minimum VL after widening.
  */
 template <vec::FloatingTag ToTag>
-inline constexpr bool split_uniform_work_v = [] {
-#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
-  if constexpr (vec::is_scalable_tag_v<ToTag>)
-    return vec::scale_power_v<UniformWorkTag<ToTag>> > VEC_MAX_POW;
-#endif
-  return false;
-}();
+inline constexpr bool split_uniform_work_v = vec::requires_vla_split_v<UniformWorkTag<ToTag>>;
 
 template <int Exponent>
 consteval double uniform_pow2() {

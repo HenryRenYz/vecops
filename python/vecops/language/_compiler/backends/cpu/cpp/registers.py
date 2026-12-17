@@ -17,6 +17,11 @@ class RegistersEmitter:
   def register_instruction(self, value, tag, arguments, argument_tags, *, native_bits=False):
     if value.op == "convert_lane":
       suffix = ", vecops::vec::cvt::wrap" if value.data.wrap else ""
+      if len(value.args) == 2:
+        merge = arguments[1]
+        if isinstance(value.args[1].type, I.ScalarType):
+          merge = f"static_cast<{CPP_TYPES[value.type.dtype]}>({merge})"
+        suffix += f", vecops::vec::opt::merge({merge})"
       return (
         f"vecops::vec::convert({tag}{{}}, {argument_tags[0]}{{}}, {arguments[0]}, "
         f"vecops::vec::cvt::lane<{value.data.phase}>{suffix})"

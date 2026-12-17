@@ -39,16 +39,20 @@ Result<std::shared_ptr<SharedBacking>> Allocation::export_backing() const {
     return storage.split_backings.front();
   });
 }
-Result<std::vector<std::shared_ptr<SharedBacking>>> Allocation::export_backings() const {
+Result<BackingRange> Allocation::export_range() const {
   return details::protect([&] {
     details::require(impl_ && impl_->info.shareable && impl_->info.remappable,
                      "allocation is not shareable/remappable");
-    std::vector<std::shared_ptr<SharedBacking>> result;
-    if (impl_->storage->backing)
-      result.push_back(impl_->storage->backing);
-    else
-      result = impl_->storage->split_backings;
-    return result;
+    const auto& storage = *impl_->storage;
+    if (storage.backing)
+      return BackingRange{{storage.backing,0,info().mapped_bytes}};
+    const auto& backings = storage.split_backings;
+    BackingRange range;
+    range.reserve(backings.size());
+    details::require(backings.size() == info().segments.size(), "split backing geometry differs from allocation");
+    for (std::size_t i = 0; i < backings.size(); ++i)
+      range.push_back({backings[i], 0, info().segments[i].size_bytes});
+    return range;
   });
 }
 namespace details {

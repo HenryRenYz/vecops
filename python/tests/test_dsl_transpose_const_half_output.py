@@ -13,16 +13,15 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import PR_SME_SET_VL, PR_SVE_SET_VL
 from dsl_test_utils import (
   arm_cross_cxx_include_flags,
   assert_no_vec_mask_arrays,
   assert_snapshot_selected_loads,
   make_compiler,
 )
-from test_dsl_arm_vector_state_native import PR_SME_SET_VL, PR_SVE_SET_VL
-from test_dsl_arm_vector_state_native import arm_vector_control as _arm_vector_control
-from test_dsl_transpose_sme_metadata import cross_wrapper
 from transpose_recipe_utils import assert_static_pairs, normalized_calls, static_schedule, transpose_plan
+from transpose_recipe_utils import transpose_cross_wrapper as cross_wrapper
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -388,22 +387,26 @@ def native_pairs(tmp_path_factory):
   return result
 
 
+def oracle_input(source, raw, *, shared):
+  if not shared:
+    return source.copy()
+  a = np.ndarray(
+    source.shape,
+    dtype=np.float32,
+    buffer=raw,
+    offset=64,
+    strides=(source.shape[1] * source.itemsize, source.itemsize),
+  )
+  a[...] = source
+  return a
+
+
 def invoke_oracle(kernel, source, pitch, shift, *, capture):
   rows, columns = source.shape
   span = ((columns - 1) * abs(pitch) + rows) * 2 if rows and columns else 0
   start = 64 + (0 if shift is None else shift)
   raw = np.full(max(start + span, 64 + source.nbytes) + 64, 17, dtype=np.uint8)
-  if shift is None:
-    a = source.copy()
-  else:
-    a = np.ndarray(
-      source.shape,
-      dtype=np.float32,
-      buffer=raw,
-      offset=64,
-      strides=(columns * source.itemsize, source.itemsize),
-    )
-    a[...] = source
+  a = oracle_input(source, raw, shared=shift is not None)
   offset = start + ((columns - 1) * abs(pitch) * 2 if pitch < 0 and columns else 0)
   output = np.ndarray((columns, rows), dtype=np.float16, buffer=raw, offset=offset, strides=(pitch * 2, 2))
   with np.errstate(invalid="ignore"):
@@ -432,28 +435,13 @@ def invoke_oracle(kernel, source, pitch, shift, *, capture):
 
 
 @pytest.mark.parametrize("shape", ((0, 0), (7, 0), (0, 7), (7, 9)))
-@pytest.mark.parametrize("pitch", (64, -64))
-@pytest.mark.parametrize("shift", (None, 0, 1, 16))
+@pytest.mark.parametrize("shared", (False, True))
 @pytest.mark.parametrize("capture", (False, True))
-def test_oracle_input_metadata_obeys_declared_dense_layout(shape, pitch, shift, capture):
-  import ast
-  import inspect
-  import textwrap
-
+def test_oracle_input_metadata_obeys_declared_dense_layout(shape, shared, capture):
   source = np.arange(shape[0] * shape[1], dtype=np.float32).reshape(shape)
   raw = np.full(64 + source.nbytes + 64, 17, dtype=np.uint8)
-  # Evaluate the fixture's exact A-construction expression. In particular,
-  # do not duplicate it with a hand-built TensorMeta or silently normalize
-  # its strides. The output oracle is outside this metadata-only test.
-  function = ast.parse(textwrap.dedent(inspect.getsource(invoke_oracle))).body[0]
-  branch = next(node for node in function.body if isinstance(node, ast.If))
-  assignment = branch.body[0] if shift is None else branch.orelse[0]
-  assert isinstance(assignment, ast.Assign) and assignment.targets[0].id == "a"
-  expression = ast.Expression(body=assignment.value)
-  a = eval(
-    compile(expression, "fixture_input_metadata", "eval"), {"np": np, "source": source, "raw": raw, "columns": shape[1]}
-  )
-  if shift is not None:
+  a = oracle_input(source, raw, shared=shared)
+  if shared:
     assert a.strides == (shape[1] * source.itemsize, source.itemsize)
     assert a.base is raw and a.ctypes.data == raw.ctypes.data + 64
   view = vecops._C.TensorView(a, writable=capture)
@@ -497,8 +485,8 @@ def test_arm_native_const_half_full_tails_signed_overlap_and_historical_capture(
 
 
 @pytest.fixture
-def arm_control(tmp_path):
-  yield from _arm_vector_control.__wrapped__(tmp_path)
+def arm_control(arm_vector_control):
+  return arm_vector_control
 
 
 @pytest.mark.skipif(os.uname().machine.lower() not in {"aarch64", "arm64"}, reason="actual ARM unequal state gate")

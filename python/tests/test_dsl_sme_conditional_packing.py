@@ -13,28 +13,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
-
-
-def library_template(dtype="bfloat16", *, captured=False):
-  M, N, K = (T.dynamic(lower=0) for _ in range(3))
-  AS, AK, BKs, BS, CS, CN, DS, DN = (T.dynamic() for _ in range(8))
-
-  @T.template
-  def kernel(
-    A: T.Tensor((M, K), (AS, AK), T.float32),
-    B: T.Tensor((K, N), (BKs, BS), T.float32),
-    C: T.Tensor((M, N), (CS, CN), T.float32, access="output"),
-    D: T.Tensor((M, N), (DS, DN), T.float32),
-  ):
-    a = T.load(A)
-    if captured:
-      T.store(C, T.broadcast_to(T.expand_dims(T.reduce_add(a, axis=1), 1), (M, N)))
-    left = T.cast(a * 0.5 + 0.125, dtype)
-    right = T.cast(T.load(B), dtype)
-    result = T.matmul(left, right, acc=T.load(D), BM=16, BN=4, BK=3, packing="AB")
-    T.store(C, T.max(result * 0.5, 0.0))
-
-  return kernel
+from sme_pack_test_utils import conditional_library_template as library_template
 
 
 @pytest.mark.parametrize("fusion", ("auto", "never"))

@@ -16,20 +16,19 @@ std::shared_ptr<vecops::memory::model::MemoryRuntime> import_runtime_bridge(py::
   auto* descriptor=static_cast<bridge::Descriptor*>(PyCapsule_GetPointer(value.ptr(),bridge::capsule_name));
   return bridge::acquire(*descriptor);
 }
-std::shared_ptr<vecops::memory::model::SharedBacking> import_backing_bridge(py::handle value) {
+static std::shared_ptr<vecops::memory::model::SharedBacking> import_backing_bridge(py::handle value) {
   namespace bridge=vecops::memory::bridge;
   if(!PyCapsule_IsValid(value.ptr(),bridge::backing_capsule_name))
     throw py::type_error("expected a shared backing bridge capsule");
   auto* descriptor=static_cast<bridge::Descriptor*>(PyCapsule_GetPointer(value.ptr(),bridge::backing_capsule_name));
   return bridge::acquire_backing(*descriptor);
 }
-std::vector<vc::SharedWorkspaceRange> import_workspace(
-    const std::vector<std::pair<py::object,size_t>>& values) {
-  std::vector<vc::SharedWorkspaceRange> ranges;
-  ranges.reserve(values.size());
-  for(const auto& [backing,offset]:values)
-    ranges.push_back({backing.is_none()?nullptr:import_backing_bridge(backing),offset});
-  return ranges;
+memory::model::BackingRange import_range(const ExportedRange& values) {
+  memory::model::BackingRange range;
+  range.reserve(values.size());
+  for(const auto& [backing,offset,bytes]:values)
+    range.push_back({import_backing_bridge(backing),offset,bytes});
+  return range;
 }
 vc::Layout layout(const at::Tensor& t) {
   TORCH_CHECK(t.device().is_cpu() || t.device().is_meta(),"vecops communication requires CPU tensors");

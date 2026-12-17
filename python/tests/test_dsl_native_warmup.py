@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: MIT
 """Compared native paths share complete warmup rounds before timing."""
 
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
-import dsl_timing
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_timing
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_warmup_finishes_a_round_and_records_actual_elapsed_time(monkeypatch):

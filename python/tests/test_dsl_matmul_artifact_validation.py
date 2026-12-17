@@ -2,17 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Incomplete writes cannot inherit another implementation's correct output."""
 
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from dsl_test_utils import load_benchmark
 
-MODULE = Path(__file__).resolve().parents[2] / "benchmarks/dsl_matmul_artifact_ab.py"
-spec = importlib.util.spec_from_file_location("artifact_validation_test", MODULE)
-ab = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ab)
+ab = load_benchmark("dsl_matmul_artifact_ab")
 
 
 def test_shared_prior_restores_mutability_without_changing_pointer_or_layout():

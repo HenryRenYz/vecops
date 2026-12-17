@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Effects and scheduling optimizations for unordered grid programs."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 from ... import ir as I
@@ -18,7 +20,7 @@ class GridPlan:
   reads: frozenset
   writes: frozenset
   opaque: bool
-  asserts: bool
+  may_fail: bool
   program_batch: int
   alias_version_budget: int
 
@@ -37,25 +39,15 @@ class ResidentGridPlan:
   join_after: frozenset[int]
   guarded: frozenset[int]
   cursors: dict[int, int]
+  capacity_inputs: dict[int, tuple[tuple[I.Expr, ...] | None, I.Expr | None]]
 
 
-def plan_resident_grid(kernel, plans, regions, catalog):
+def plan_resident_grid(kernel, plans, regions, scoped, metadata):
   """Borrow the replay team across uniform, ordered grid regions."""
   statements = kernel.body.statements
   if not statements or not isinstance(statements[-1], (I.Grid, I.If)):
     return None
-  geometry = None
-  disjoint = {}
-
-  def entry_geometry():
-    nonlocal geometry
-    if geometry is None:
-      from .workspace import ScratchGeometry
-      geometry = ScratchGeometry(kernel, catalog)
-    return geometry
-
-  def metadata(value):
-    return entry_geometry().entry_shape((value,), scalar_arguments=True) is not None
+  disjoint, capacity_inputs = {}, {}
 
   def entry_check(condition):
     if condition.op == "and":
@@ -79,47 +71,66 @@ def plan_resident_grid(kernel, plans, regions, catalog):
 
   def stable_load(value):
     view = value.data
-    return isinstance(view, I.View) and not view.shape and metadata(view.offset) and capture(view)
+    return (
+      isinstance(view, I.View) and not view.shape
+      and metadata(view.offset, scalar_arguments=True) and capture(view)
+    )
 
   def uniform(condition):
-    geometry = entry_geometry()
-    condition = expand_definitions(condition, geometry.definitions)
-    return geometry.metadata(condition, scalar_arguments=True, stable_load=stable_load)
+    return metadata(condition, scalar_arguments=True, stable_load=stable_load)
 
-  def scan(block, *, conditional=False, continuation=False):
+  def scan(block, *, conditional=False, continuation=False, captures=None):
     entry = not conditional
-    for index, statement in enumerate(block):
+    captures = {} if captures is None else dict(captures)
+    for index, statement in enumerate(block.statements):
+      definitions = scoped().at(block, index).definitions
+
+      def resolve(value, definitions=definitions):
+        return expand_definitions(expand_definitions(value, definitions), captures)
+
       if isinstance(statement, I.Grid):
         phase = id(statement)
         if phase not in plans or any(isinstance(node, (I.Grid, I.Team, I.Barrier)) for node in nodes(statement.body)):
           return False
-        if not all(uniform(value) for value in (*statement.extents, statement.workers)):
+        extents, workers = tuple(map(resolve, statement.extents)), resolve(statement.workers)
+        if not all(uniform(value) for value in (*extents, workers)):
           return False
+        if not conditional:
+          capacity_inputs[phase] = (
+            extents if all(metadata(value) for value in extents) else None,
+            workers if metadata(workers) else None,
+          )
         grids.append(statement)
         region = regions.get(phase)
-        if region and (continuation or index + len(region) < len(block)):
+        if region and (continuation or index + len(region) < len(block.statements)):
           # Fused regions already synchronize their internal hazard edges.
           join_after.add(phase)
         if conditional:
           guarded.add(phase)
         entry = False
       elif isinstance(statement, I.If):
-        future = continuation or index + 1 < len(block)
-        if not uniform(statement.condition) or not all(
-          scan(branch.statements, conditional=True, continuation=future) for branch in (statement.body, statement.otherwise)
+        future = continuation or index + 1 < len(block.statements)
+        if not uniform(resolve(statement.condition)) or not all(
+          scan(branch, conditional=True, continuation=future, captures=captures)
+          for branch in (statement.body, statement.otherwise)
         ):
           return False
         entry = False
       elif isinstance(statement, I.Assert) and entry:
         # The separate preflight has parameters but no worker-body locals.
-        condition = expand_definitions(statement.condition, entry_geometry().definitions)
+        condition = resolve(statement.condition)
         if not entry_check(condition):
           return False
         checks.append(ResidentGridCheck(statement, condition))
         continue
       elif isinstance(statement, I.Assign) and statement.declare:
-        if not uniform(statement.value):
+        value = resolve(statement.value)
+        if not uniform(value):
           return False
+        if statement.target in scoped().single_definition:
+          # This resolver also admits scalar reads that are proved stable
+          # across the resident program below. They are opaque to algebra.
+          captures[statement.target] = value
       elif isinstance(statement, I.BindTile):
         if not all(capture(load.data.view if isinstance(load.data, I.PackedView) else load.data)
                    for load in I.loads(statement.value)):
@@ -132,7 +143,7 @@ def plan_resident_grid(kernel, plans, regions, catalog):
         body.append(statement)
     return True
 
-  if not scan(statements):
+  if not scan(kernel.body):
     return None
   if not any(I.constant(grid.workers) != 1 and constant_program_count(grid) not in (0, 1) for grid in grids):
     return None
@@ -148,7 +159,9 @@ def plan_resident_grid(kernel, plans, regions, catalog):
         if root is None or not covered_by_root(view, root):
           return None
   cursors = {id(grid): index for index, grid in enumerate(g for g in grids if g.schedule == "dynamic")}
-  return ResidentGridPlan(tuple(body), tuple(grids), tuple(checks), frozenset(join_after), frozenset(guarded), cursors)
+  return ResidentGridPlan(
+    tuple(body), tuple(grids), tuple(checks), frozenset(join_after), frozenset(guarded), cursors, capacity_inputs,
+  )
 
 
 def constant_program_count(grid):
@@ -163,11 +176,11 @@ def constant_program_count(grid):
   return count
 
 
-def plan_grid(grid, environment):
+def plan_grid(grid, environment, hardware_plans=None):
   """Conservatively summarize phase effects without proving task independence."""
   reads, writes, private, expressions = [], [], set(), []
   assigns, locals_, updated_state = set(), set(), set()
-  opaque, asserts = False, False
+  opaque, may_fail = False, False
   hardware, store_count = False, 0
   for node in nodes(grid.body, skip=(I.ViewRegion,)):
     if isinstance(node, I.Allocate):
@@ -179,7 +192,7 @@ def plan_grid(grid, environment):
     elif isinstance(node, I.Assign):
       (locals_ if node.declare else assigns).add(node.target)
     elif isinstance(node, I.Assert):
-      asserts = True
+      may_fail = True
     elif isinstance(node, (I.Store, I.IndexedStore)):
       writes.append(node.destination)
       store_count += 1
@@ -187,6 +200,8 @@ def plan_grid(grid, environment):
       writes.append(node.destination.view)
     elif isinstance(node, I.HardwareRegion):
       hardware = True
+      owner = hardware_plans.get(id(node)) if hardware_plans is not None else None
+      may_fail |= bool(owner is not None and (owner.checks or owner.layouts))
     elif isinstance(node, I.ArchitectureCall):
       if node.operation in ARCH_MEMORY_READS and node.view is not None:
         reads.append(node.view)
@@ -228,7 +243,7 @@ def plan_grid(grid, environment):
       alias_version_budget = 6
     elif hardware and len(external_outputs) >= 2 and len(expressions) <= 2048:
       alias_version_budget = 24
-  return GridPlan(reads, root_writes, opaque, asserts, row_batch(grid, environment, expressions, writes, private),
+  return GridPlan(reads, root_writes, opaque, may_fail, row_batch(grid, environment, expressions, writes, private),
                   alias_version_budget)
 
 

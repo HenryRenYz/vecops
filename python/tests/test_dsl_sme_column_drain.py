@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import vecops.language as T
 from dsl_test_utils import make_compiler
-from test_dsl_sme_mixed_packed_spatial import _packer
+from sme_pack_test_utils import mixed_spatial_pack_template as _packer
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES

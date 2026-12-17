@@ -20,7 +20,7 @@ class HardwareFrontend:
 
     def scalar(value, guard_only=False):
       for expression in walk_unique(value):
-        divide = expression.op in {"floordiv", "mod"} and self.positive_extent(expression.args[1])
+        divide = expression.op in {"floordiv", "ceildiv", "mod"} and self.positive_extent(expression.args[1])
         if (
           not isinstance(expression.type, I.ScalarType)
           or expression.type.dtype not in {DT.bool_, DT.int64, DT.int32}
@@ -89,7 +89,7 @@ class HardwareFrontend:
       for value in values:
         if isinstance(value, I.SMEVector) and value.region == region:
           handles.append(value)
-          arguments.append(I.Expr(I.TileType(value.dtype, (value.extent,)), "vector_ref", data=value.name))
+          arguments.append(I.Expr(I.TileType(value.dtype, (value.extent,)), "streaming_vector_ref", data=value.name))
         elif isinstance(args[0], Body) and isinstance(value, str):
           arguments.append(value)
         else:

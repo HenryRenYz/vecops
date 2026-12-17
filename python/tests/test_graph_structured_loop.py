@@ -10,6 +10,363 @@ from vecops import graph
 torch = pytest.importorskip("torch")
 
 
+@pytest.mark.parametrize("count", (2, 48, 200))
+@torch.inference_mode()
+def test_metadata_scan_captures_one_body_and_executes_all_iterations(count):
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+  from vecops.graph._execution_weights import event_execution_weights
+
+  initial = torch.zeros(4)
+  body_calls = []
+  capture = graph.GraphCapture("scan")
+
+  def body(value):
+    body_calls.append(1)
+    return (value + 1).relu()
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(lambda value: graph.scan(body, value, length=count),
+                                   mode.from_tensor(initial))
+  assert body_calls == [1]
+  assert len(capture._torch_replay_tape.instructions) == 2
+  weights = event_execution_weights(capture._torch_execution_graph)
+  assert all(weights[op.event_id] == count for op in capture._torch_replay_tape.instructions)
+  bind_metadata(capture, (initial,))
+  replay = capture.compile_torch()
+  assert replay.ir.count("prim::Loop") == 1
+  assert replay.ir.count("aten::add") == replay.ir.count("aten::relu") == 1
+  torch.testing.assert_close(replay(initial), torch.full_like(initial, count), rtol=0, atol=0)
+  torch.testing.assert_close(initial, torch.zeros_like(initial), rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_metadata_scan_preserves_nested_loop_boundaries():
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.ones(4)
+  capture = graph.GraphCapture("nested scan")
+
+  def run(value):
+    return graph.scan(lambda carry: graph.scan(lambda item: item + 2, carry, length=3),
+                      value, length=5)
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial))
+  assert len(capture._torch_replay_tape.instructions) == 1
+  bind_metadata(capture, (initial,))
+  replay = capture.compile_torch()
+  assert replay.ir.count("prim::Loop") == 2
+  torch.testing.assert_close(replay(initial), torch.full_like(initial, 31), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+@torch.inference_mode()
+def test_metadata_scan_selects_each_packed_input_inside_the_loop(reverse):
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial, rows = torch.zeros(2), torch.arange(12, dtype=torch.float32).reshape(2, 6)
+  capture = graph.GraphCapture("scan rows")
+
+  def body(value, row):
+    return value * 2 + row["weight"]
+
+  def run(value, weight):
+    return graph.scan(body, value, {"weight": weight}, dim=1, reverse=reverse)
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial), mode.from_tensor(rows))
+  assert len(capture._torch_replay_tape.instructions) == 3
+  bind_metadata(capture, (initial, rows))
+  replay = capture.compile_torch()
+  assert replay.ir.count("prim::Loop") == replay.ir.count("aten::select") == 1
+  expected = initial
+  order = reversed(range(rows.size(1))) if reverse else range(rows.size(1))
+  changed = rows + 5
+  for index in order:
+    expected = expected * 2 + changed[:, index]
+  torch.testing.assert_close(replay(initial, changed), expected, rtol=0, atol=0)
+
+
+def test_metadata_scan_rejects_external_mutation():
+  from vecops.graph._metadata import metadata_mode
+
+  with metadata_mode() as mode:
+    initial = mode.from_tensor(torch.zeros(2))
+    with pytest.raises(ValueError, match="writes to storage owned by its caller"):
+      graph.GraphCapture().capture_torch_metadata(
+          lambda value: graph.scan(lambda carry: carry.add_(1), value, length=2), initial)
+
+
+def test_metadata_scan_rejects_a_python_index_before_tracing_the_body():
+  from vecops.graph._metadata import metadata_mode
+
+  def body(index, carry):
+    pytest.fail("an unsupported scan should fail before tracing its body")
+
+  with metadata_mode() as mode:
+    initial = mode.from_tensor(torch.zeros(2))
+    with pytest.raises(ValueError, match="indices must be supplied as a Tensor"):
+      graph.GraphCapture().capture_torch_metadata(
+          lambda value: graph.scan(body, value, length=2, indexed=True), initial)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@torch.inference_mode()
+def test_metadata_scan_writes_through_each_independent_row(reverse):
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.zeros(4)
+  rows = tuple(torch.full((4,), float(i)) for i in range(4))
+
+  def run(initial, rows):
+    def update(carry, row):
+      tail = row[1:]
+      tail.add_(2)
+      tail.sub_(1)
+      return carry + row
+    return graph.scan(update, initial, graph.ScanRows(rows), reverse=reverse)
+
+  capture = graph.GraphCapture()
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial), tuple(map(mode.from_tensor, rows)))
+  bind_metadata(capture, (initial, rows))
+  event, = (event for event in capture.events if event.kind == 'loop_write')
+  assert len(event.uses) == len(rows) - 1
+  assert all(use.version_after - use.version_before == 2 for use in event.uses)
+  replay = capture.compile_torch()
+  for repeat in range(1, 3):
+    expected = torch.tensor([6., 6. + 4 * repeat, 6. + 4 * repeat, 6. + 4 * repeat])
+    torch.testing.assert_close(replay(initial, rows), expected, rtol=0, atol=0)
+    for i, row in enumerate(rows):
+      torch.testing.assert_close(row, torch.tensor([i, i + repeat, i + repeat, i + repeat], dtype=row.dtype))
+
+
+@torch.inference_mode()
+def test_metadata_scan_binds_boolean_scalar_overloads():
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.zeros(2, dtype=torch.bool)
+  rows = tuple(torch.ones((), dtype=torch.bool) for _ in range(3))
+
+  def run(carry, states):
+    def update(value, state):
+      state.fill_(False)
+      return torch.ops.aten.add.Scalar(value, True)
+
+    return graph.scan(update, carry, graph.ScanRows(states))
+
+  capture = graph.GraphCapture()
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial), tuple(map(mode.from_tensor, rows)))
+  bind_metadata(capture, (initial, rows))
+  replay = capture.compile_torch()
+  assert replay.ir.count('prim::Loop') == 1
+  torch.testing.assert_close(replay(initial, rows), torch.ones_like(initial))
+  for state in rows:
+    torch.testing.assert_close(state, torch.zeros_like(state))
+
+
+@pytest.mark.parametrize('alias_invariant', [False, True])
+@torch.inference_mode()
+def test_metadata_scan_rejects_writable_rows_that_alias_other_bindings(alias_invariant):
+  from vecops.graph._metadata import metadata_mode
+
+  def run(initial, row0, row1):
+    def update(carry, row):
+      row.add_(1)
+      return carry + (row1 if alias_invariant else row)
+    rows = (row0, row1) if alias_invariant else (row0, row0.view_as(row0))
+    return graph.scan(update, initial, graph.ScanRows(rows))
+
+  with metadata_mode():
+    with pytest.raises(ValueError, match='writable scan rows require independent'):
+      graph.GraphCapture().capture_torch_metadata(run, torch.ones(4), torch.zeros(4), torch.zeros(4))
+
+
+@torch.inference_mode()
+def test_metadata_scan_rejects_writing_through_a_read_only_parameter_view():
+  from vecops.graph._metadata import metadata_mode
+
+  class Model(torch.nn.Module):
+    def __init__(self):
+      super().__init__()
+      self.weight = torch.nn.Parameter(torch.ones(4))
+
+    def forward(self, carry):
+      def step(value, row):
+        row.add_(1)
+        return value + row
+      return graph.scan(step, carry, graph.ScanRows((self.weight.view_as(self.weight),)))
+
+  model = Model()
+  with metadata_mode():
+    with pytest.raises(ValueError, match='writable scan rows require independent'):
+      graph.GraphCapture().capture_torch_metadata(model, torch.zeros(4))
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+@torch.inference_mode()
+def test_metadata_scan_captures_independent_rows_as_iteration_bindings(reverse):
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.ones(2)
+  rows = tuple(torch.full_like(initial, i) for i in range(5))
+  capture = graph.GraphCapture("row table")
+  visits = []
+
+  def body(carry, weight):
+    visits.append(1)
+    return carry * 2 + weight
+
+  def run(carry, weights):
+    return graph.scan(body, carry, graph.ScanRows(weights), reverse=reverse)
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial),
+                                   tuple(mode.from_tensor(value) for value in rows))
+  assert visits == [1]
+  assert len(capture._torch_replay_tape.instructions) == 3
+  bind_metadata(capture, (initial, rows))
+  replay = capture.compile_torch()
+  assert replay.ir.count("prim::Loop") == replay.ir.count("aten::__getitem__") == 1
+  expected = initial
+  changed = tuple(value + 1 for value in rows)
+  for weight in reversed(changed) if reverse else changed:
+    expected = expected * 2 + weight
+  torch.testing.assert_close(replay(initial, changed), expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_metadata_scan_template_restores_current_module_state():
+  import json
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+  from vecops.graph._template import export_capture, restore_metadata_capture
+
+  class Layer(torch.nn.Module):
+    def __init__(self, value):
+      super().__init__()
+      self.weight = torch.nn.Parameter(torch.full((2,), value), requires_grad=False)
+      self.register_buffer('bias', torch.full((2,), -value // 2))
+
+    def forward(self, value):
+      return value + self.weight + self.bias
+
+  class Model(torch.nn.Module):
+    def __init__(self, rows):
+      super().__init__()
+      self.layers = torch.nn.ModuleList([Layer(row) for row in rows])
+
+    def forward(self, value):
+      prototype = self.layers[0]
+      state = graph.ScanRows(tuple({'weight': layer.weight, 'bias': layer.bias} for layer in self.layers))
+      return graph.scan(lambda carry, row: torch.func.functional_call(prototype, row, (carry,)), value, state)
+
+  value = torch.ones(2, dtype=torch.int64)
+  source = Model([1, 2, 3])
+  capture = graph.GraphCapture("rows")
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(source, mode.from_tensor(value))
+  bind_metadata(capture, (value,))
+  payload = json.loads(json.dumps(export_capture(capture, source, (value,))))
+
+  target = Model([4, 5, 6])
+  expected = value
+  for layer in target.layers:
+    expected = layer(expected)
+  restored = graph.GraphCapture("restored rows")
+  with metadata_mode() as mode:
+    restore_metadata_capture(restored, payload, target, (mode.from_tensor(value),))
+  bind_metadata(restored, (value,))
+  restored._executor_recipe_enabled = True
+  restored._torch_replay_tape.resource_output_prototypes = torch.empty_like(value)
+  for warm in (False, True):
+    replay = restored.compile_torch()
+    try:
+      assert restored._executor_recipe_hit is warm
+      assert replay.ir.count("prim::Loop") == 1
+      assert replay.allocator_policy['structured_scans'][0]['iterations'] == 3
+      torch.testing.assert_close(replay(value), expected, rtol=0, atol=0)
+    finally:
+      replay.close()
+
+
+@pytest.mark.parametrize("steps", (3, 4))
+@torch.inference_mode()
+def test_metadata_scan_managed_outputs_have_two_carry_banks(steps):
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.arange(32, dtype=torch.float32)
+  capture = graph.GraphCapture("managed scan")
+
+  def body(value):
+    output = torch.empty_like(value)
+    torch.add(value, 2., out=output)
+    return output
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(lambda value: graph.scan(body, value, length=steps),
+                                   mode.from_tensor(initial))
+  bind_metadata(capture, (initial,))
+  plan = capture.prepare_torch(borrow_outputs=True)
+  assert sum(req.id.startswith("scan:") for req in plan.memory_requirements()) == 1
+  replay = plan.compile()
+  assert replay.ir.count("prim::Loop") == 1
+  result = replay(initial)
+  prototype = replay.metadata_outputs
+  assert result.data_ptr() == prototype.data_ptr()
+  torch.testing.assert_close(result, torch.arange(32, dtype=torch.float32) + 2 * steps, rtol=0, atol=0)
+  torch.testing.assert_close(initial, torch.arange(32, dtype=torch.float32), rtol=0, atol=0)
+  changed = initial * 3
+  torch.testing.assert_close(replay(changed), changed + 2 * steps, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_metadata_scan_keeps_every_row_and_invariant_live_through_exit():
+  from vecops.graph._metadata import metadata_mode
+
+  initial = torch.ones(4)
+  capture = graph.GraphCapture('scan storage lifetime')
+  invariant_id = None
+
+  def run(value):
+    nonlocal invariant_id
+    invariant = value.clone()
+    invariant_id = capture.tensor_id(invariant)
+    rows = graph.ScanRows(tuple(value * index for index in range(4)))
+    return graph.scan(lambda carry, row: carry + row + invariant, value, rows)
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial))
+  recorded = capture._torch_execution_graph
+  loop, = recorded.loops
+  loop_exit = next(event.index for event in recorded.events if event.id == loop.end_event)
+  row_ids, = loop.attributes['scan_rows']
+  for ident in [*row_ids, invariant_id]:
+    storage = recorded.storages[recorded.tensors[ident].storage_id]
+    assert storage.lifetime_end >= loop_exit
+
+
+@torch.inference_mode()
+def test_metadata_scan_keeps_repeated_carry_leaves_aliased():
+  from vecops.graph._metadata import bind_metadata, metadata_mode
+
+  initial = torch.arange(4, dtype=torch.float32)
+  capture = graph.GraphCapture('alias in scan carry')
+
+  def run(value):
+    def update(pair):
+      output = pair[0] + pair[1]
+      return output, output
+    return graph.scan(update, (value, value), length=3)
+
+  with metadata_mode() as mode:
+    capture.capture_torch_metadata(run, mode.from_tensor(initial))
+  bind_metadata(capture, (initial,))
+  first, second = capture.compile_torch()(initial)
+  assert first.data_ptr() == second.data_ptr()
+  torch.testing.assert_close(first, initial * 8, rtol=0, atol=0)
+
+
 def _fragment(function, *inputs):
   capture = graph.GraphCapture()
   capture.capture_torch(function, *inputs)
@@ -78,152 +435,6 @@ def test_structured_scan_rejects_fragment_with_borrowed_carry_output():
                                   inputs=(initial,))
 
 
-@torch.inference_mode()
-def test_replay_scan_preserves_arena_outputs_resident_islands_and_row_writes():
-  layers = 4
-  initial = torch.arange(8, dtype=torch.float32)
-  weights = tuple(torch.full_like(initial, i / 4) for i in range(layers))
-
-  def compile_variant(structured, with_boundary=True):
-    maps = tuple(torch.zeros_like(initial) for _ in weights)
-    capture = graph.GraphCapture()
-
-    def run(value, *slots):
-      def step(carry, row):
-        weight, cache_slot = row
-        result = (carry + weight).mul_(1.25)
-        cache_slot.copy_(result)
-        return result.sin() if with_boundary else result
-
-      return graph.scan(step, value, graph.ScanRows(tuple(zip(weights, slots))),
-                        structured_replay=structured)
-
-    capture.capture_torch(run, initial, *maps)
-    return capture.compile_torch(native_pointwise=True, borrow_outputs=True)
-
-  ordinary, folded = (compile_variant(structured) for structured in (False, True))
-  scans = folded.allocator_policy["structured_scans"]
-  assert scans[0]["iterations"] == layers, scans
-  assert folded.ir.count("prim::Loop") == 1
-  assert folded.ir.count("vecops_scan_plan_addresses") >= 2
-  assert "vecops_scan_fixed_table" in folded.ir
-  ordinary_islands = ordinary.allocator_policy["resident_island_sizes"]
-  assert ordinary_islands
-  assert folded.allocator_policy["resident_island_sizes"] == ordinary_islands
-  old_maps = tuple(torch.empty_like(initial) for _ in weights)
-  new_maps = tuple(torch.empty_like(initial) for _ in weights)
-  old = ordinary(initial, *old_maps)
-  new = folded(initial, *new_maps)
-  torch.testing.assert_close(new, old, rtol=0, atol=0)
-  for left, right in zip(old_maps, new_maps, strict=True):
-    torch.testing.assert_close(left, right, rtol=0, atol=0)
-  fused = compile_variant(True, with_boundary=False)
-  assert fused.ir.count("vecops_scan_resident") == 1
-  assert fused.allocator_policy["structured_scans"][0]["iterations"] == layers
-  assert fused.allocator_policy["resident_island_sizes"] == [3 * layers]
-
-
-@torch.inference_mode()
-def test_replay_scan_keeps_heterogeneous_body_linear():
-  capture = graph.GraphCapture()
-  initial = torch.ones(4)
-
-  def run(x):
-    return graph.scan(lambda i, carry: carry.cos() if i == 2 else carry.sin(),
-                      x, length=4, indexed=True,
-                      structured_replay=True)
-
-  expected = capture.capture_torch(run, initial)
-  replay = capture.compile_torch()
-  assert "prim::Loop" not in replay.ir
-  assert replay.allocator_policy["structured_scans"][0]["fallback"]
-  torch.testing.assert_close(replay(initial), expected, rtol=0, atol=0)
-
-
-@torch.inference_mode()
-def test_replay_scan_binds_per_iteration_scalars():
-  initial = torch.ones(4)
-  capture = graph.GraphCapture()
-
-  def run(x):
-    return graph.scan(lambda i, value: value * 2 + i, x, length=4,
-                      indexed=True, reverse=True, structured_replay=True)
-
-  expected = capture.capture_torch(run, initial)
-  replay = capture.compile_torch()
-  assert replay.allocator_policy["structured_scans"][0]["iterations"] == 4
-  torch.testing.assert_close(replay(initial), expected, rtol=0, atol=0)
-
-
-@torch.inference_mode()
-def test_replay_scan_rotates_native_islands_across_iteration_boundaries():
-  initial = torch.arange(8, dtype=torch.float32)
-  weights = tuple(torch.full_like(initial, i / 4) for i in range(4))
-
-  def compile_variant(structured):
-    capture = graph.GraphCapture()
-    slots = tuple(torch.zeros_like(initial) for _ in weights)
-
-    def run(value, *maps):
-      def step(carry, row):
-        weight, slot = row
-        result = (carry + weight).sin().mul_(1.25)
-        slot.copy_(result)
-        return result
-
-      return graph.scan(step, value, graph.ScanRows(tuple(zip(weights, maps))),
-                        structured_replay=structured)
-
-    capture.capture_torch(run, initial, *slots)
-    return capture.compile_torch(native_pointwise=True, borrow_outputs=True)
-
-  ordinary, folded = (compile_variant(structured) for structured in (False, True))
-  scans = folded.allocator_policy["structured_scans"]
-  assert scans[0]["iterations"] == 4, scans
-  assert folded.ir.count("prim::Loop") == folded.ir.count("aten::sin") == 1
-  expected = Counter({3: 3, 2: 1})
-  for replay in (ordinary, folded):
-    assert Counter(replay.allocator_policy["resident_island_sizes"]) == expected
-  maps = [tuple(torch.empty_like(initial) for _ in weights) for _ in range(2)]
-  old = ordinary(initial, *maps[0])
-  new = folded(initial, *maps[1])
-  torch.testing.assert_close(new, old, rtol=0, atol=0)
-  for left, right in zip(*maps, strict=True):
-    torch.testing.assert_close(left, right, rtol=0, atol=0)
-  boundary = folded.allocator_policy["resident_island_sizes"].index(3)
-  output, profile = folded.run_tensors((initial, *maps[1]), profile_native_island=boundary)
-  torch.testing.assert_close(output, old, rtol=0, atol=0)
-  assert {row[0] for row in profile} == {0, 1, 2}
-
-
-@torch.inference_mode()
-def test_resident_scan_preserves_owned_final_iteration_output():
-  initial = torch.arange(8, dtype=torch.float32)
-  weights = torch.arange(4, dtype=torch.float32).view(4,1).expand(4,8).clone()
-  rows = tuple(weights[index].clone() for index in range(len(weights)))
-  capture = graph.GraphCapture()
-
-  def run(x):
-    def step(index, carry, weight):
-      value = (carry + weight).mul_(1.25)
-      if index == len(rows) - 1:
-        return torch.empty_like(value).copy_(value)
-      return value
-
-    return graph.scan(step, x, graph.ScanRows(rows), indexed=True, structured_replay=True)
-
-  expected = capture.capture_torch(run, initial)
-  replay = capture.compile_torch(native_pointwise=True)
-  scans = replay.allocator_policy["structured_scans"]
-  assert scans[0]["iterations"] == 3, scans
-  assert scans[0]["fallback"] == "final iteration retains its output allocations"
-  result = replay(initial)
-  other = replay(initial + 1)
-  torch.testing.assert_close(result, expected, rtol=0, atol=0)
-  torch.testing.assert_close(other, run(initial + 1), rtol=0, atol=0)
-  assert result.untyped_storage()._cdata != other.untyped_storage()._cdata
-
-
 def test_eager_scan_slices_tensor_tree_and_records_actual_indexes():
   xs = {"value": torch.arange(12).reshape(2, 3, 2)}
   initial = torch.zeros(2, 2, dtype=torch.long)
@@ -233,10 +444,13 @@ def test_eager_scan_slices_tensor_tree_and_records_actual_indexes():
     return graph.scan(lambda i, acc, row: 2 * acc + row["value"] + i,
                       carry, values, dim=1, reverse=True, indexed=True, sample_limit=2)
 
-  result = capture.capture_torch(run, initial, xs)
+  with capture:
+    result = run(initial, xs)
   torch.testing.assert_close(result, 2 * (xs["value"][:, 2] + 2) + xs["value"][:, 1] + 1)
   assert capture.loops[0].trip_count == 3
   assert capture.loops[0].observed_iterations == [2, 1]
+  with pytest.raises(ValueError, match='executable scan requires metadata capture'):
+    graph.GraphCapture("numeric scan").capture_torch(run, initial, xs)
   assert graph.scan(lambda value: value + 1, initial, length=0) is initial
 
 
@@ -248,19 +462,20 @@ def test_structured_scan_binds_independent_layer_weights_once(layers):
     linear = _fragment(torch.nn.functional.linear, carry, weights[0])
     staging_calls = []
 
-    def build(p, initial, *rows):
+    def build(p, initial, rows):
       def layer(state, row):
         staging_calls.append(row)
         value, = p.call(linear, state["value"], row["weight"])
         return {"value": value}
 
-      values = graph.ScanRows(tuple({"weight": weight} for weight in rows))
-      return (graph.scan(layer, {"value": initial}, values)["value"],)
+      return (graph.scan(layer, {"value": initial}, rows)["value"],)
 
-    replay = graph.compile_structured_loop(build, inputs=(carry, *weights))
+    row_inputs = graph.ScanRows(tuple({"weight": weight} for weight in weights))
+    replay = graph.compile_structured_loop(build, inputs=(carry, row_inputs))
     assert len(staging_calls) == 1
     assert replay.ir.count("prim::Loop") == replay.ir.count("prim::CallMethod") == 1
-    result, = replay(carry, *weights)
+    assert "prim::ListConstruct" not in replay.ir.split("prim::Loop", 1)[0]
+    result, = replay(carry, row_inputs)
     expected = carry
     for weight in weights:
       expected = torch.nn.functional.linear(expected, weight)
@@ -269,6 +484,78 @@ def test_structured_scan_binds_independent_layer_weights_once(layers):
 
 def _scripted_linear(carry: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
   return torch.nn.functional.linear(carry, weight)
+
+
+def _scripted_mixed_rows(carry: torch.Tensor, row: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+  return carry * row[0] + row[1]
+
+
+@torch.inference_mode()
+def test_structured_scan_binds_packed_and_independent_rows_together():
+  carry = torch.ones(4)
+  rows = tuple(torch.full_like(carry, value) for value in (1, 2, 3))
+  pack = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+  body = torch.jit.script(_scripted_mixed_rows)
+
+  def build(_builder, carry, source):
+    return (graph.scan(body, carry, source, reverse=True),)
+
+  source = graph.ScanRows(rows, packed=pack)
+  replay = graph.compile_structured_loop(build, inputs=(carry, source))
+  assert replay.ir.count('prim::Loop') == replay.ir.count('aten::select') == 1
+  expected = carry
+  changed = pack + 5
+  for row, addition in reversed(tuple(zip(rows, changed, strict=True))):
+    expected = expected * row + addition
+  result, = replay(carry, graph.ScanRows(rows, packed=changed))
+  torch.testing.assert_close(result, expected, rtol=0, atol=0)
+  with pytest.raises(ValueError, match='packed scan input changed'):
+    replay(carry, graph.ScanRows(rows, packed=changed[:-1]))
+
+
+@torch.inference_mode()
+def test_structured_scan_runtime_rows_keep_the_graph_size_constant():
+  initial = torch.tensor([[2., 3.]])
+  linear = torch.jit.script(_scripted_linear)
+
+  def build(_builder, carry, table):
+    return (graph.scan(linear, carry, table),)
+
+  sizes = []
+  for length in (2, 48, 200):
+    staging_bank = torch.eye(2).repeat(length, 1, 1)
+    runtime_bank = staging_bank.clone()
+    staging_rows = graph.ScanRows(tuple(staging_bank.unbind()))
+    runtime_rows = graph.ScanRows(tuple(runtime_bank.unbind()))
+    replay = graph.compile_structured_loop(build, inputs=(initial, staging_rows))
+    assert replay.ir.count("prim::Loop") == replay.ir.count("aten::linear") == 1
+    assert "aten::clone" not in replay.ir and "prim::ListConstruct" not in replay.ir
+    sizes.append(len(replay.ir.splitlines()))
+
+    runtime_bank[:, 0, 1] = 0.125
+    expected = initial
+    for weight in runtime_rows.rows:
+      expected = torch.nn.functional.linear(expected, weight)
+    result, = replay(initial, runtime_rows)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert all(row.untyped_storage()._cdata == runtime_bank.untyped_storage()._cdata
+               for row in runtime_rows.rows)
+  assert sizes[0] == sizes[1] == sizes[2]
+
+
+@torch.inference_mode()
+def test_structured_scan_checks_every_rebound_row_before_execution():
+  initial = torch.tensor([[2., 3.]])
+  bank = torch.eye(2).repeat(2, 1, 1)
+  rows = graph.ScanRows(tuple(bank.unbind()))
+  linear = torch.jit.script(_scripted_linear)
+  replay = graph.compile_structured_loop(
+      lambda _, carry, table: (graph.scan(linear, carry, table),), inputs=(initial, rows))
+
+  with pytest.raises(ValueError, match="row 1"):
+    replay(initial, graph.ScanRows((rows.rows[0], rows.rows[1].clone())))
+  with pytest.raises(ValueError, match="requires 2 ScanRows entries"):
+    replay(initial, graph.ScanRows(rows.rows[:1]))
 
 
 @pytest.mark.parametrize("fixed", (False, True))

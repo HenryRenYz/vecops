@@ -2,17 +2,21 @@
 # SPDX-License-Identifier: MIT
 """The paired ARM benchmark must audit every rank-two fusion/orientation schema."""
 
-import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks"))
 
-import dsl_matmul_fusion_catalog as runner
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_fusion_catalog as runner
 from vecops.language._compiler.frontend.parser import lower
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def unique_scenarios(catalog, *, batched=False):

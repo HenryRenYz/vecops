@@ -4,18 +4,25 @@
 from functools import lru_cache
 import os
 
-from ._lane_artifact import resolve_artifact, resolve_lane
+from . import _build_session
+from ._lane_artifact import export_lane, resolve_artifact, resolve_lane
 
 _COPY_GRAIN = 65536
 _affine_full_writes = set()
 
 
-@lru_cache(None)
 def byte_copy_kernel(vector_token):
+  from ._installation import preparation_compiler
+
+  return _byte_copy_kernel(vector_token, preparation_compiler(), _build_session.kernel_binding_scope())
+
+
+@lru_cache(maxsize=64)
+def _byte_copy_kernel(vector_token, compiler, generation):
   # A team/ISA artifact covers all row layouts, worker grants and grains.
   from vecops import language as T
 
-  @T.jit(out_idx=[1])
+  @T.jit(out_idx=[1], compiler=compiler)
   def factory():
     Rows, Width = T.dynamic(lower=0), T.dynamic(lower=0)
     SourceStride, TargetStride = T.dynamic(lower=0), T.dynamic(lower=0)
@@ -35,7 +42,7 @@ def prepare_byte_copy_lane(vector_token=None):
   if vector_token is None:
     from vecops._arm_vector_state import get_vector_state
     vector_token = get_vector_state().env_token
-  return _prepare_byte_copy_lane(vector_token, byte_copy_parallelism())
+  return _prepare_byte_copy_lane(vector_token, byte_copy_parallelism(), _build_session.kernel_binding_scope())
 
 
 def byte_copy_arguments():
@@ -46,20 +53,50 @@ def byte_copy_arguments():
           vecops.TensorMeta((1,), dtype='int64'), _COPY_GRAIN)
 
 
-def _copy_call(compiled, arguments):
+def collect_byte_copy(*, record_graph=True):
+  """Request the same row artifact used by weight publication and replay."""
+  from ._arm_vector_state import get_vector_state
+  from ._installed_kernels import installed_kernel
+  from ._precompile import maybe_collect_call
+
+  token = get_vector_state().env_token
+  if installed := installed_kernel('byte_rows', token, copy_workers=byte_copy_parallelism()):
+    maybe_collect_call(installed.operator, installed.definition, byte_copy_arguments(), {}, record_graph=record_graph)
+  else:
+    compiled = byte_copy_kernel(token)
+    maybe_collect_call(compiled.operator.native, compiled.kernel_def._native(),
+                       byte_copy_arguments(), compiled._core.specialization_values,
+                       source=str(compiled.operator.source), record_graph=record_graph)
+
+
+def _copy_call(arguments, values=None):
   from vecops import _C
 
   *tensors, grain = arguments
   return _C.KernelCall([*(tensor._native() for tensor in tensors),
-                        _C.Scalar.signed_integer(grain, _C.DType.int64)],
-                       compiled._core.specialization_values)
+                        _C.Scalar.signed_integer(grain, _C.DType.int64)], values or {})
 
 
-@lru_cache(None)
-def _prepare_byte_copy_lane(vector_token, parallelism):
+def record_byte_copy(root, worker_counts):
+  from ._arm_vector_state import get_vector_state
+  from ._installed_kernels import record_kernel
+
+  compiled = byte_copy_kernel(get_vector_state().env_token)
+  return record_kernel(root, compiled, _copy_call(byte_copy_arguments(), compiled._core.specialization_values),
+                       worker_counts)
+
+
+@lru_cache(maxsize=64)
+def _prepare_byte_copy_lane(vector_token, parallelism, generation):
+  from ._installed_kernels import installed_kernel
+
+  symbol = 'vecops_graph_byte_copy_lane_v1'
+  arguments = byte_copy_arguments()
+  if installed := installed_kernel('byte_rows', vector_token, copy_workers=parallelism):
+    return export_lane(installed.operator._resolve_artifact(_copy_call(arguments), parallelism), symbol)
   compiled = byte_copy_kernel(vector_token)
-  call = _copy_call(compiled, byte_copy_arguments())
-  return resolve_lane(compiled.operator, call, parallelism, 'vecops_graph_byte_copy_lane_v1')
+  call = _copy_call(arguments, compiled._core.specialization_values)
+  return resolve_lane(compiled.operator, call, parallelism, symbol)
 
 
 def byte_copy_parallelism():
@@ -68,8 +105,17 @@ def byte_copy_parallelism():
   return min(torch.get_num_threads(), int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads())))
 
 
-@lru_cache(None)
-def _byte_row_operation(vector_token, parallelism, provider):
+@lru_cache(maxsize=64)
+def _byte_row_operation(vector_token, parallelism, provider, generation):
+  from ._installed_kernels import installed_kernel
+  from ._schema_bridge import _load_pending_torch_bridges
+
+  if installed := installed_kernel('byte_rows', vector_token, copy_workers=parallelism):
+    name = f"copy_{installed.digest[:24]}_{provider.replace('-', '_')}_{parallelism}"
+    operation = installed.register_torch(name, 'vecops_graph_transfer')
+    installed.operator._resolve_artifact(_copy_call(byte_copy_arguments()), parallelism)
+    _load_pending_torch_bridges()
+    return operation._vecops_torch_op_holder[0]
   return _copy_operation(byte_copy_kernel(vector_token), byte_copy_arguments(), parallelism, provider)
 
 
@@ -84,13 +130,13 @@ def _copy_operation(compiled, arguments, parallelism, provider):
   name = f"copy_{compiled._core.cache_digest[:24]}_{provider.replace('-', '_')}_{parallelism}"
   operation = register_torch_operator('vecops_graph_transfer', name, operator,
       compiled.kernel_def._native(), compiler=operator.compiler, source=str(operator.source))
-  resolve_artifact(operator, _copy_call(compiled, arguments), parallelism)
+  resolve_artifact(operator, _copy_call(arguments, compiled._core.specialization_values), parallelism)
   compile_pending_torch_bridges()
   return operation._vecops_torch_op_holder[0]
 
 
-@lru_cache(None)
-def _affine_copy_operation(rank, dtype, vector_token, parallelism, provider):
+@lru_cache(maxsize=64)
+def _affine_copy_operation(rank, dtype, vector_token, parallelism, provider, generation):
   import vecops
   from vecops import language as T
 
@@ -138,7 +184,8 @@ def prepare_affine_byte_copy(source, target=None):
   parallelism = byte_copy_parallelism()
   provider = os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch'
   operation = _affine_copy_operation(source.ndim, normalize_dtype(str(source.dtype).removeprefix('torch.')),
-                                     get_vector_state().env_token, parallelism, provider)
+                                     get_vector_state().env_token, parallelism, provider,
+                                     _build_session.kernel_binding_scope())
   lanes = torch.full((1,), _copy_lanes(source.nbytes, parallelism, _COPY_GRAIN), dtype=torch.int64, device='cpu')
 
   def copy(source, target):
@@ -159,7 +206,8 @@ def prepare_byte_rows(*, grain=_COPY_GRAIN, bytes_per_lane=None, payload_bytes=N
 
   parallelism = byte_copy_parallelism()
   operation = _byte_row_operation(get_vector_state().env_token, parallelism,
-                                  os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch')
+                                  os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch',
+                                  _build_session.kernel_binding_scope())
   if bytes_per_lane is None or payload_bytes is not None:
     count = parallelism if bytes_per_lane is None else _copy_lanes(payload_bytes, parallelism, bytes_per_lane)
     lanes = torch.full((1,), count, dtype=torch.int64, device='cpu')

@@ -5,17 +5,17 @@ import gc
 
 import pytest
 import torch
+from graph_test_utils import committed_after_collection as committed
+from graph_test_utils import graph_resource_runtime as runtime  # noqa: F401 - shared pytest fixture
 
-from test_graph_resource_program import runtime, committed
 
-
-def test_eager_registration_uses_planned_addresses_and_rejects_unbound_replay(runtime,tmp_path):
+def test_eager_registration_uses_planned_addresses_and_rejects_unbound_replay(runtime,tmp_path,torch_threads):
   import vecops.language as T
+  from dsl_test_utils import make_compiler
   from vecops import _schema_bridge
   from vecops.graph.torch import tensor_metadata
-  from vecops.planner.compiler import GraphMemoryCompiler, native_workspace_requirements, activate_native_buffers
   from vecops.memory import native
-  from dsl_test_utils import make_compiler
+  from vecops.planner.compiler import GraphMemoryCompiler, activate_native_buffers, native_workspace_requirements
   source=tmp_path/'managed-eager.cpp'
   source.write_text('''
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
@@ -45,7 +45,7 @@ void __kernel__(execution::KernelBuilder& b,auto x,auto y,auto address) {
     return kernel
   kernel=factory()
   function=kernel.explicit_torch_function()
-  torch.set_num_threads(1)
+  torch_threads(1)
   x=torch.ones(64); out=torch.empty_like(x); address=torch.empty(1,dtype=torch.int64)
   function(x,out,address)  # Materialize the source specialization and bridge.
   assert committed(runtime)==0
@@ -75,14 +75,15 @@ void __kernel__(execution::KernelBuilder& b,auto x,auto y,auto address) {
   assert committed(runtime)==0
 
 
-def test_scoped_eager_retained_factory_reinitializes_after_alias_reuse(runtime,tmp_path):
+def test_scoped_eager_retained_factory_reinitializes_after_alias_reuse(runtime,tmp_path,torch_threads):
   import ctypes
+
   import vecops.language as T
+  from dsl_test_utils import make_compiler
   from vecops import _schema_bridge
   from vecops.graph.torch import tensor_metadata
-  from vecops.planner.compiler import GraphMemoryCompiler,ScopedNativeLease
   from vecops.memory import native
-  from dsl_test_utils import make_compiler
+  from vecops.planner.compiler import GraphMemoryCompiler, ScopedNativeLease
   source=tmp_path/'scoped-retained.cpp'
   source.write_text('''
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
@@ -111,7 +112,7 @@ void __kernel__(execution::KernelBuilder& b,auto x,auto y,auto address) {
                address:T.Tensor((1,),(1,),T.int64)):pass
     return kernel
   kernel=factory();function=kernel.explicit_torch_function()
-  torch.set_num_threads(1)
+  torch_threads(1)
   x=torch.arange(64,dtype=torch.float32);out=torch.empty_like(x);address=torch.empty(1,dtype=torch.int64)
   function(x,out,address)
   operation,specs=kernel.explicit_torch_binding()

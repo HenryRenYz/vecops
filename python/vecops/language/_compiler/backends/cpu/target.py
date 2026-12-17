@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 from ..... import _C
 from ....._cache_lock import file_lock
-from ....._compiler import _sdk, _tool
+from ....._compiler import _sdk
 from ....._identity import digest
 from .cost import resolve_target
 
@@ -50,15 +50,29 @@ def compiler_target(compiler, build_identity):
   target = resolve_target(compiler.target)
   if target.architecture not in {"x86", "arm"}:
     return target
+  from ....._build_session import snapshot_value
+
   key = digest(("dsl-matrix-capabilities-v1", build_identity))
-  path = compiler.cache_dir / "target-capabilities" / f"{key}.json"
+  features = snapshot_value('target-capabilities', (str(compiler.cache_dir), key, compiler.cache_mode,
+                            _C._artifact_read_only(), compiler.vector_state.env_token),
+                            lambda: _target_capabilities(compiler, key))
+  return replace(target, matrix_features=features)
+
+
+def _target_capabilities(compiler, key):
+  relative = Path("target-capabilities") / f"{key}.json"
+  from ....._installation import installed_compiler_artifacts
+  installed = installed_compiler_artifacts(compiler.vector_state.env_token)
+  if installed is not None and (path := installed / relative).is_file():
+    return tuple(json.loads(path.read_text()))
+  path = compiler.cache_dir / relative
   if compiler.cache_mode == _C.ArtifactCacheMode.cache_only or _C._artifact_read_only():
     if not path.is_file():
       raise ImportError("cache-only DSL execution has no matching target capability attestation")
-    return replace(target, matrix_features=tuple(json.loads(path.read_text())))
+    return tuple(json.loads(path.read_text()))
   path.parent.mkdir(parents=True, exist_ok=True)
-  with file_lock(path.with_suffix(".lock")):
-    if path.is_file():
+  with file_lock(path.with_suffix(".lock"), ready=path.is_file) as write:
+    if not write:
       features = json.loads(path.read_text())
     else:
       with TemporaryDirectory(prefix="probe-", dir=path.parent) as temporary:
@@ -66,7 +80,7 @@ def compiler_target(compiler, build_identity):
         pending = Path(temporary) / "features.json"
         pending.write_text(json.dumps(features))
         pending.replace(path)
-  return replace(target, matrix_features=tuple(features))
+  return tuple(features)
 
 
 def _probe(compiler, directory):
@@ -103,16 +117,15 @@ def _probe(compiler, directory):
     "#if defined(HAS_FIXED_SVE_BITS) && (!defined(HAS_FIXED_STREAMING_SVE_BITS) || FIXED_SVE_BITS != FIXED_STREAMING_SVE_BITS)\n"
     "#undef HAS_SME_FA64\n#endif\n"
   )
-  cc = _tool(compiler.cc, "CC", ("clang", "gcc"))
-  cxx = _tool(compiler.cxx, "CXX", ("clang++", "g++"))
-  cmake = _tool(compiler.cmake, "CMAKE", ("cmake",))
-  environment = {**os.environ, **compiler.environment}
+  environment = compiler._effective_environment()
+  cc, cxx, cmake = compiler._build_tools(environment)
   configure = [
     str(cmake), "-S", str(directory), "-B", str(directory / "build"),
     "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={cc}", f"-DCMAKE_CXX_COMPILER={cxx}", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
   ]
-  if generator := compiler._cmake_generator():
-    configure.extend(("-G", generator))
+  configure.extend(("-G", compiler._cmake_generator(environment)))
+  if toolchain := environment.get("CMAKE_TOOLCHAIN_FILE"):
+    configure.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain}")
 
   _run_probe_command(configure, environment, compiler.definition_cwd)
   entry, = json.loads((directory / "build/compile_commands.json").read_text())

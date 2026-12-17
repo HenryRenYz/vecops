@@ -209,12 +209,6 @@ def test_runtime_recursion_is_diagnosed():
     CPUBackend().lower(kernel.ir, ())
 
 
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-register-library")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
-
-
 @pytest.mark.parametrize("size", [4, 12, 16, 128])
 def test_native_register_geometry(compiler, size):
   @T.template

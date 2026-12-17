@@ -13,7 +13,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import arm_cross_cxx_include_flags, assert_no_vec_mask_arrays, make_compiler
-from test_dsl_pointwise_register_layout import MARKER, library_template, linear_pointwise_loops, restore_ordered_options
+from pointwise_layout_test_utils import MARKER, library_template, linear_pointwise_loops, restore_ordered_options
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cost import CPUTarget

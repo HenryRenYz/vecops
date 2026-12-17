@@ -17,14 +17,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from dsl_test_utils import arm_cross_cxx_include_flags, cpp_compile_command
-from test_dsl_arm_vector_state_native import (
+from arm_sme_asm_utils import assembly_body as _body
+from arm_test_utils import (
+  PR_SME_GET_VL,
   PR_SME_SET_VL,
+  PR_SVE_GET_VL,
   PR_SVE_SET_VL,
-  arm_vector_control,  # noqa: F401 - Shared safe state fixture.
 )
-from test_dsl_ordered_f16_pair_store import _body
-from vecops._arm_vector_state import PR_SME_GET_VL, PR_SVE_GET_VL
+from dsl_test_utils import arm_cross_cxx_include_flags, cpp_compile_command
 
 CPP = r"""
 #include "vecops/vec/Vec.h"

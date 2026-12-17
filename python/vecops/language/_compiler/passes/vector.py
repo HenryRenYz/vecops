@@ -5,7 +5,7 @@
 import math
 from dataclasses import replace
 
-from ... import _dtype as DT
+from ... import _dtype as DT, fp
 from .. import ir as I
 from ..ir import vector as V
 from ..operations import register_intrinsics
@@ -48,7 +48,10 @@ def pair_vector_trig(region, context):
     # select a different polynomial or round the other component differently.
     # All native backends share the principal case over these closed ranges.
     bound = 0.25 if name == "sincospi" else math.pi / 4
-    if not any(isinstance(fact, tuple) and -bound <= fact[0] <= fact[1] <= bound for fact in options.assumptions):
+    if not any(
+      isinstance(fact, fp.Interval) and -bound <= fact.lower_value <= fact.upper_value <= bound
+      for fact in options.assumptions
+    ):
       continue
     operands = tuple(map(_trig_operand, value.args))
     key = (name, value.type.dtype, operands, options)
@@ -100,7 +103,11 @@ def legalize_types(region, context):
   # A U8 grouped dot has four input lanes per I32 result: an FP32 producer
   # behind that U8 cast needs four times the result register bytes. Merely
   # taking the largest dtype in the DAG misses this intermediate geometry.
-  maximum = int(math.log2(base))
+  # A scalar root fills a vector with its result dtype before the store.
+  # Reserve that rebind in a fused traversal. Intermediate scalar arithmetic
+  # still executes on scalars and does not consume vector register words.
+  root_bytes = max((value.type.dtype.itemsize for value in region.roots), default=base)
+  maximum = int(math.log2(max(base, root_bytes)))
   pending = [(root, 0) for root in region.roots]
   seen = set()
   while pending:
@@ -118,7 +125,7 @@ def legalize_types(region, context):
         shift += int(math.log2(value.data[0]))
       elif value.op in {"even", "odd", "concat_even", "concat_odd"}:
         shift += 1
-      elif value.op == "convert_lane":
+      elif value.op == "convert_lane" and index == 0:
         shift += int(math.log2(value.type.dtype.itemsize)) - int(math.log2(argument.type.dtype.itemsize))
       elif value.op == "bitreinterpret":
         shift += int(math.log2(value.type.dtype.itemsize)) - int(math.log2(argument.type.dtype.itemsize))

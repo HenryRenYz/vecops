@@ -7,6 +7,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from normalization_test_utils import normalization_reference, streaming_guard
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
@@ -35,7 +36,7 @@ def streaming_template(kind="moments", *, affine=False, boundary="none"):
     else:
       y = T.library.softmax(x, accuracy=kind)
     if affine:
-      y = T.fma(y, T.load(G), T.load(B))
+      y = T.fmadd(y, T.load(G), T.load(B))
     if boundary == "multiple":
       T.store(D, y)
     elif boundary == "write":
@@ -45,18 +46,6 @@ def streaming_template(kind="moments", *, affine=False, boundary="none"):
     T.store(C, y)
 
   return kernel
-
-
-def streaming_guard(kernel):
-  return next(
-    (
-      node
-      for node in nodes(kernel.body)
-      if isinstance(node, I.If)
-      and any(isinstance(child, I.For) and child.target.startswith("dsl_o_map_stream_") for child in nodes(node.body))
-    ),
-    None,
-  )
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -73,6 +62,20 @@ def test_streamed_row_statistics_and_epilogue_share_a_guarded_ir_region(kind, af
   assert next(node for node in nodes(guard.condition) if isinstance(node, I.Expr) and node.op == "view_nonoverlap")
   assert_no_vec_mask_arrays(lowered.source)
   assert "vecops::ops::" not in lowered.source
+
+
+@pytest.mark.parametrize("kind", ("centered", "moments", "rmsnorm"))
+def test_streamed_inverse_std_is_scalar(kind):
+  lowered = CPUBackend().lower(streaming_template(kind).ir, (), target="SVE")
+  guard = streaming_guard(lowered.kernel)
+  assert guard is not None
+  operations = [
+    node for node in nodes(guard.body)
+    if isinstance(node, I.Expr) and node.op == "rsqrt"
+  ]
+  assert operations
+  assert all(isinstance(node.type, I.ScalarType) for node in operations)
+  assert any(isinstance(node, I.Assign) and node.value.op == "rsqrt" for node in nodes(guard.body))
 
 
 @pytest.mark.parametrize("boundary", ("multiple", "write", "transpose"))
@@ -104,6 +107,26 @@ def test_streaming_pass_is_registered_and_independently_disabled():
     < lowered.kernel.pass_trace.index("stream-row-maps")
     < lowered.kernel.pass_trace.index("decompose-row-maps")
   )
+
+
+def test_clipped_owned_rows_stream_without_a_layout_fallback():
+  rows, width, block = 37, 19, 16
+  matrix = T.Tensor((rows, width), dtype=T.float32)
+  output = T.Tensor((rows, width), dtype=T.float32, access="output")
+
+  @T.template
+  def kernel(A: matrix, C: output):
+    for tile in T.grid(T.ceildiv(rows, block)):
+      begin = tile * block
+      end = T.min(begin + block, rows)
+      temp = T.alloc((block, width), dtype=T.float32)
+      active = temp[:end - begin, :]
+      T.store(active, T.library.layernorm(A[begin:end, :]))
+      T.copy(active, C[begin:end, :])
+
+  lowered = CPUBackend().lower(kernel.ir, (), target="SVE")
+  assert "dsl_o_map_stream_" in lowered.source
+  assert not any(isinstance(node, I.Allocate) and "map" in node.view.storage for node in nodes(lowered.kernel.body))
 
 
 @pytest.mark.parametrize("packed", (False, True))
@@ -187,17 +210,6 @@ def test_effectful_row_program_is_rejected_at_its_source_site():
     CPUBackend().lower(kernel.ir, (), target="Native")
 
 
-def reference(inputs, kind):
-  x = inputs.astype(np.float64)
-  if kind in {"centered", "moments"}:
-    centered = x - x.mean(axis=-1, keepdims=True)
-    return centered / np.sqrt((centered * centered).mean(axis=-1, keepdims=True) + 1e-5)
-  if kind == "rmsnorm":
-    return x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + 1e-5)
-  exponential = np.exp(x - x.max(axis=-1, keepdims=True))
-  return exponential / exponential.sum(axis=-1, keepdims=True)
-
-
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("affine", (False, True))
 def test_native_streaming_fast_path_and_full_alias_fallback(native_streaming_kernels, kind, affine):
@@ -221,7 +233,7 @@ def test_native_streaming_fast_path_and_full_alias_fallback(native_streaming_ker
       elif alias == "beta":
         beta = output[0]
         beta[:] = rng.normal(size=width)
-      expected = reference(inputs, kind)
+      expected = normalization_reference(inputs, kind)
       if affine:
         expected = expected * gamma.astype(np.float64) + beta.astype(np.float64)
       compiled(inputs, gamma, beta, output, np.empty_like(inputs))

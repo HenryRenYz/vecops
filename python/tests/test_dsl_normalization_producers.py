@@ -7,11 +7,11 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
-from test_dsl_normalization_streaming import streaming_guard
+from normalization_test_utils import streaming_guard
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
-from vecops.language._library.math import masked_softmax_row
+from vecops.language._library.math import _softmax_row
 
 
 def producer_template(dtype="float32", *, masked=False, accuracy="estimate", boundary="none"):
@@ -30,10 +30,11 @@ def producer_template(dtype="float32", *, masked=False, accuracy="estimate", bou
   ):
     x = T.load(A, dtype=Compute)
     if boundary == "helper":
-      y = T.library.masked_softmax(x, T.load(Mask), accuracy=accuracy)
+      y = T.library.softmax(x, T.load(Mask), accuracy=accuracy)
     elif masked:
       scores = T.where(T.load(Mask), x, T.cast(NegativeInfinity, Compute))
-      y = T.map_rows(masked_softmax_row, scores, accuracy=accuracy)
+      y = T.map_rows(_softmax_row, scores, exp_accuracy=accuracy, inverse_accuracy=accuracy,
+                     unroll=2, all_masked_zero=True)
     else:
       y = T.library.softmax(x, accuracy=accuracy)
     if boundary == "multiple":
@@ -59,14 +60,16 @@ def test_same_row_producer_identity_is_visible_to_generic_reuse(dtype, masked, a
   guard = streaming_guard(lowered.kernel)
   assert guard is not None
   reductions = [node for node in expressions(guard.body) if node.op == "reduce_add"]
-  assert len(reductions) == 1
-  producer = reductions[0].args[0]
   stores = [node for node in nodes(guard.body) if isinstance(node, I.Store)]
-  assert len(stores) == 1
-  assert any(node is producer for node in expressions(stores[0].value))
-  cache = lowered.kernel.materializations[id(producer)]
-  assert cache.dtype == ("float64" if dtype == "float64" else "float32")
-  assert len(cache.shape) == 1
+  assert reductions
+  assert len(reductions) == len(stores)
+  # Unrolled row bodies each own their own producer and materialization.
+  for reduction, store in zip(reductions, stores, strict=True):
+    producer = reduction.args[0]
+    assert any(node is producer for node in expressions(store.value))
+    cache = lowered.kernel.materializations[id(producer)]
+    assert cache.dtype == (T.float64 if dtype == "float64" else T.float32)
+    assert len(cache.shape) == 1
   assert "norm_stream_1_tail" not in lowered.source
   assert_no_vec_mask_arrays(lowered.source)
 
@@ -92,29 +95,21 @@ def test_nonstreaming_boundary_does_not_export_a_row_local_producer(boundary):
   ]
   assert {sink.destination.storage for sink in sinks} == ({"C", "D"} if boundary == "multiple" else {"C"})
   assert all(id(node) not in producers for sink in sinks for node in expressions(sink.value))
-  assert all(any(node.op in {"exp_neg", "fma"} for node in expressions(sink.value)) for sink in sinks)
+  assert all(any(node.op in {"exp", "fmadd"} for node in expressions(sink.value)) for sink in sinks)
   assert_no_vec_mask_arrays(lowered.source)
 
 
-def test_public_helper_scalar_capture_boundary_keeps_existing_nonstreaming_schedule():
+def test_public_masked_helper_streams_the_negative_infinity_fill():
   from vecops.language._compiler.frontend.parser import lower
 
   template = producer_template(masked=True, boundary="helper")
   frontend = lower(template.ir)
-  assignments = [node for node in frontend.body.statements if isinstance(node, I.Assign)]
-  negative = next(
-    node
-    for node in assignments
-    if node.value.op == "cast" and node.value.args[0].op == "literal" and node.value.args[0].data == float("-inf")
-  )
-  captured = next(node for node in assignments if node.value.op == "local" and node.value.data == negative.target)
   normalization = next(node for node in expressions(frontend.body) if node.op == "map_rows")
-  assert any(node.op == "frozen" and node.data == captured.target for node in expressions(normalization.args[0]))
+  assert any(node.op == "literal" and node.data == float("-inf")
+             for node in expressions(normalization.args[0]))
   lowered = CPUBackend().lower(template.ir, (), target="SVE")
-  # The helper captures a scalar after its lazy input bindings. Keep the
-  # existing conservative barrier rather than move producers across it.
-  assert streaming_guard(lowered.kernel) is None
-  assert any(isinstance(node, I.Allocate) and "map" in node.view.storage for node in nodes(lowered.kernel.body))
+  assert streaming_guard(lowered.kernel) is not None
+  assert_no_vec_mask_arrays(lowered.source)
 
 
 def test_shared_identity_does_not_override_the_generic_cost_policy():
@@ -160,7 +155,7 @@ def native_shared_producers(tmp_path_factory):
   return kernels
 
 
-def reference(source, mask, masked):
+def normalization_reference(source, mask, masked):
   values = source.astype(np.float64)
   if not values.shape[-1]:
     return values
@@ -212,7 +207,7 @@ def test_native_shared_producer_tail_layouts_aliases_and_row_refresh(native_shar
         if width:
           source[2, 0] = 100  # Exercise native exp underflow and tail masks.
         before = source.copy()
-        expected = reference(before, mask, masked)
+        expected = normalization_reference(before, mask, masked)
         compiled(source, mask, output, other)
         # Match the published Estimate contract, including unrefined SVE
         # reciprocal estimates; do not silently switch to strict math here.
@@ -226,7 +221,7 @@ def test_native_shared_producer_tail_layouts_aliases_and_row_refresh(native_shar
           np.testing.assert_array_equal(output_storage[:, 2 : 2 * width + 1 : 2], -73)
   # The cached producer must match the existing materialized schedule for
   # special values. Masked softmax specifies finite valid logits, and native
-  # exp_neg keeps backend NaN behavior; neither promises a NumPy-style whole
+  # exp keeps backend NaN behavior; neither promises a NumPy-style whole
   # NaN row. The native math backend owns NaN and underflow behavior.
   special = np.zeros((3, 129), dtype=dtype)
   special[0, 127] = np.nan
@@ -236,7 +231,7 @@ def test_native_shared_producer_tail_layouts_aliases_and_row_refresh(native_shar
     mask[2] = 0
   output = np.empty_like(special)
   with np.errstate(invalid="ignore", over="ignore"):
-    expected = reference(special, mask, masked)
+    expected = normalization_reference(special, mask, masked)
   compiled(special, mask, output, np.empty_like(special))
   baseline = special.copy()
   compiled(baseline, mask, baseline, np.empty_like(special))

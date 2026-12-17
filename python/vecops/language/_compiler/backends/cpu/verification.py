@@ -50,10 +50,25 @@ def verify_prepared(prepared):
   verify_private_captures(prepared)
   resident_grid = getattr(prepared, "resident_grid", None)
   if resident_grid is not None:
+    from ...analysis.scoped_geometry import ScopedGeometry
     from .grid import plan_resident_grid
+    from .invariants import EntryGeometry
 
+    kernel = prepared.vectors.kernel
     operations = prepared.vectors.manager.options["_compiler_environment"].operations
-    confirmed_grid = plan_resident_grid(prepared.vectors.kernel, prepared.grids, prepared.grid_regions, operations)
+    scope, entry = ScopedGeometry(kernel), EntryGeometry(kernel, operations)
+    confirmed_grid = plan_resident_grid(kernel, prepared.grids, prepared.grid_regions, lambda: scope, entry.metadata)
+
+    def same_launch(actual, expected):
+      shape, workers = actual
+      expected_shape, expected_workers = expected
+      return (
+        (shape is expected_shape or shape is not None and expected_shape is not None
+         and len(shape) == len(expected_shape) and all(map(I.same_expr, shape, expected_shape)))
+        and (workers is expected_workers or workers is not None and expected_workers is not None
+             and I.same_expr(workers, expected_workers))
+      )
+
     require(
       confirmed_grid is not None
       and tuple(map(id, resident_grid.statements)) == tuple(map(id, confirmed_grid.statements))
@@ -63,7 +78,10 @@ def verify_prepared(prepared):
               for actual, expected in zip(resident_grid.preflight, confirmed_grid.preflight, strict=True))
       and resident_grid.join_after == confirmed_grid.join_after
       and resident_grid.guarded == confirmed_grid.guarded
-      and resident_grid.cursors == confirmed_grid.cursors,
+      and resident_grid.cursors == confirmed_grid.cursors
+      and resident_grid.capacity_inputs.keys() == confirmed_grid.capacity_inputs.keys()
+      and all(same_launch(launch, confirmed_grid.capacity_inputs[grid])
+              for grid, launch in resident_grid.capacity_inputs.items()),
       "detached resident grid or preflight",
     )
   entry = getattr(prepared, "entry_geometry", None)

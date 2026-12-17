@@ -2168,10 +2168,11 @@ bool DistributedPlan::GraphTransfer::supports_direct_source() const noexcept {
   return state.context->mixed() && is_gather(state.kind);
 }
 
-bool DistributedPlan::GraphTransfer::accepts_producer_pool(const std::string& pool) const {
+std::vector<std::string> DistributedPlan::GraphTransfer::producer_pools(
+    std::span<const std::string> candidates) const {
   const auto& state=binding_->invocation->state;
-  return state.local_schedule &&
-      state.local_schedule->accepts_producer_pool(state.direct_source_slots,pool);
+  if (!state.local_schedule) return {};
+  return state.local_schedule->producer_pools(state.direct_source_slots,candidates);
 }
 
 std::size_t DistributedPlan::GraphTransfer::direct_source_bytes() const noexcept {
@@ -2182,7 +2183,7 @@ std::size_t DistributedPlan::GraphTransfer::direct_source_bytes() const noexcept
   return state.inputs.front().bytes;
 }
 
-void DistributedPlan::GraphTransfer::bind_direct_source(const SharedWorkspaceRange& range,void* address) {
+void DistributedPlan::GraphTransfer::bind_direct_source(const memory::model::BackingRange& range,void* address) {
   auto& operation=*binding_->invocation;
   const auto bytes=direct_source_bytes();
   TORCH_CHECK(bytes && !binding_->submitted && !operation.producers,

@@ -8,13 +8,6 @@ import vecops.language as T
 from dsl_test_utils import make_compiler, x86_target_available_for_test
 
 
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  path = tmp_path_factory.mktemp("dsl")
-  return make_compiler(target="Native", jobs=4,
-                       cache_dir=path / "cache", build_dir=path / "build")
-
-
 def test_predicate_numeric_comparison_with_vector_tail(compiler):
   @T.template
   def kernel(
@@ -50,9 +43,9 @@ def normalization(compiler, which, dtype="float32", output_dtype="float32"):
       for row in T.serial(M):
         x = T.load(A[row, :], dtype=T.float32)
         if which == "layernorm":
-          y = T.layernorm(x)
+          y = T.library.layernorm(x)
         else:
-          y = T.softmax(x)
+          y = T.library.softmax(x)
         T.store(C[row, :], y)
     return kernel
   return factory()
@@ -344,9 +337,9 @@ def test_float64_compute_and_numerical_edges(compiler, which):
       for row in range(3):
         x = T.load(A[row, :])
         if which == "layernorm":
-          T.store(C[row, :], T.layernorm(x))
+          T.store(C[row, :], T.library.layernorm(x))
         else:
-          T.store(C[row, :], T.softmax(x))
+          T.store(C[row, :], T.library.softmax(x))
     return kernel
   kernel = factory()
   a = np.stack([np.ones(37) * 1e9, np.linspace(-700, 700, 37), 1e5 + np.linspace(-0.01, 0.01, 37)])
@@ -573,7 +566,7 @@ def test_reshape_preserves_unchanged_pitched_rows(compiler):
 def test_portable_cpu_targets_and_cache_only_hit(tmp_path, target):
   @T.template
   def kernel(A: T.Tensor((37,), dtype=T.float32), C: T.Tensor((37,), dtype=T.float32, access="output")):
-    T.store(C, T.softmax(T.load(A)))
+    T.store(C, T.library.softmax(T.load(A)))
   builder = make_compiler(target=target, jobs=4,
                           cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   first = T.compile(kernel, out_idx=[-1], compiler=builder)
@@ -629,7 +622,7 @@ def test_layernorm_moments_is_visible_and_fused(compiler, fused):
     @T.template
     def kernel(A: T.Tensor((257,), dtype=T.float32), C: T.Tensor((257,), dtype=T.float32)):
       x = T.load(A)
-      T.store(C, T.layernorm(x, variance="moments", fused_moments=fused))
+      T.store(C, T.library.layernorm(x, variance="moments", fused_moments=fused))
     return kernel
   kernel = factory()
   a = np.linspace(-3, 3, 257, dtype=np.float32)

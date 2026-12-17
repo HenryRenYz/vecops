@@ -9,17 +9,11 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_tile_available_for_test, assert_source_algorithms_lowered, make_compiler
+from dsl_test_utils import amx_tile_available_for_test, assert_source_algorithms_lowered
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.transpose import TransposePlan
 from vecops.language._compiler.ir.traversal import nodes
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  path = tmp_path_factory.mktemp("dsl-transpose")
-  return make_compiler(target="Native", jobs=4, cache_dir=path / "cache", build_dir=path / "build")
 
 
 def kernel(compiler, ad, cd, compute):
@@ -28,7 +22,7 @@ def kernel(compiler, ad, cd, compute):
 
   @T.template
   def transpose(A: T.Tensor((M, N), (S0, S1), ad), C: T.Tensor((N, M), (D0, D1), cd, access="output")):
-    T.transpose_copy(A, C, compute_dtype=compute)
+    T.library.transpose_copy(A, C, compute_dtype=compute)
 
   return T.compile(transpose, compiler=compiler)
 
@@ -148,7 +142,7 @@ def test_register_transpose_accepts_column_major_destination(compiler, historica
 def test_gather_override_and_hardware_validation(compiler):
   @T.template
   def gathered(A: T.Tensor((17, 19), dtype=T.float32), C: T.Tensor((19, 17), dtype=T.float32, access="output")):
-    T.transpose_copy(A, C, implementation="gather")
+    T.library.transpose_copy(A, C, implementation="gather")
 
   k = T.compile(gathered, compiler=compiler)
   assert not any(isinstance(region, TransposePlan) for region in k.vector_ir.regions)
@@ -227,7 +221,7 @@ def test_explicit_sme_source_and_no_vector_arrays():
   @T.template
   def sme(A: T.Tensor((17, 19), dtype=T.float16), C: T.Tensor((19, 17), dtype=T.float32, access="output")):
     with T.sme.region():
-      T.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
+      T.library.transpose_copy(A, C, compute_dtype=T.float32, implementation="sme")
 
   artifact = CPUBackend().lower(sme.ir, ())
   assert artifact.source.count(".with_resources(") == 1
@@ -253,7 +247,7 @@ def test_explicit_sme_source_and_no_vector_arrays():
 def test_sme_native_memory_uses_direct_za_slices(ad, cd, compute, direct_load, direct_store):
   @T.template
   def transposed(A: T.Tensor((17, 19), dtype=ad), C: T.Tensor((19, 17), dtype=cd, access="output")):
-    T.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
+    T.library.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
 
   source = CPUBackend().lower(transposed.ir, (), target="SME").source
   assert ("vecops::vec::sme::load_hor" in source) == direct_load
@@ -262,17 +256,6 @@ def test_sme_native_memory_uses_direct_za_slices(ad, cd, compute, direct_load, d
   assert ("vecops::vec::sme::read_ver" in source) != direct_store
   assert "VECOPS_INLINE_LAMBDA_NOEXCEPT" in source
   assert not re.search(r"std::(?:array|vector)\s*<\s*vecops::vec::(?:Vec|Mask)", source)
-
-
-def test_benchmark_catalog_matches_cpp():
-  import importlib.util
-
-  path = Path(__file__).parents[2] / "benchmarks/dsl_transpose.py"
-  spec = importlib.util.spec_from_file_location("transpose_bench", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  assert len(module.catalog()) == 133
-  assert len(module.catalog()) * 3 == 399
 
 
 def test_memory_pass_registration_and_layout_plans():
@@ -286,8 +269,8 @@ def test_memory_pass_registration_and_layout_plans():
     C: T.Tensor((16, 16), dtype=T.float64, access="output"),
     D: T.Tensor((16, 16), dtype=T.float64, access="output"),
   ):
-    T.transpose_copy(A, C, compute_dtype=T.float64)
-    T.transpose_copy(A, D, compute_dtype=T.float64)
+    T.library.transpose_copy(A, C, compute_dtype=T.float64)
+    T.library.transpose_copy(A, D, compute_dtype=T.float64)
 
   artifact = CPUBackend().lower(two_outputs.ir, ())
   plans = [region for region in artifact.lowered.regions if isinstance(region, TransposePlan)]

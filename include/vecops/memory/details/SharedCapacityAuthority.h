@@ -13,6 +13,11 @@ struct SharedCapacityGroup {
   std::uint64_t hard_limit_bytes;
   std::uint64_t min_free_bytes = 0;
 };
+struct SharedPhysicalShortfall {
+  std::string group;
+  std::uint64_t requested = 0;
+  std::uint64_t available = 0;
+};
 enum class SharedCapacityOwnerState { alive, owner_dead, unknown };
 struct SharedCapacityOwner {
   std::string participant;
@@ -55,6 +60,9 @@ struct SharedCapacitySnapshot {
   std::vector<SharedCapacityConstraintSnapshot> constraints;
   std::vector<SharedCapacityGrantReceipt> grants;
   std::vector<SharedCapacityRootReceipt> roots;
+  std::map<std::uint64_t, std::uint64_t> ordinary_pending_by_pid;
+  std::optional<std::uint64_t> cgroup_remaining_bytes;
+
 };
 struct SharedCapacityState;
 struct SharedCapacityBatchState;
@@ -162,11 +170,21 @@ public:
   Result<std::unique_ptr<SharedCapacityBatch>> reserve_batch(
       const std::string& group, std::uint64_t required, std::uint64_t preferred,
       const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler,
-      std::uint64_t physical_page = 0);
+      std::uint64_t physical_page = 0, SharedPhysicalShortfall* shortfall = nullptr);
+  using Amounts = std::map<std::string, std::uint64_t>;
+  using Placement = std::function<Result<Amounts>(const SharedCapacitySnapshot&, const Amounts&)>;
+  /** Choose and admit a complete allocation from one protected sample.
+   * Placement may reserve local quota, but must not enter this authority.
+   * All group, physical, shared and cgroup checks still apply to its result.
+   */
+  Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> reserve_planned_batches(
+      const Placement&, std::optional<std::uint64_t> expected_epoch,
+      const std::function<Result<Amounts>()>& physical_free_sampler,
+      std::span<SharedCapacityBatch* const> releasable = {}, SharedPhysicalShortfall* shortfall = nullptr);
   Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> reserve_exact_batches(
-      const std::map<std::string, std::uint64_t>& bytes, std::uint64_t expected_epoch,
+      const std::map<std::string, std::uint64_t>& bytes, std::optional<std::uint64_t> expected_epoch,
       const std::function<Result<std::map<std::string, std::uint64_t>>()>& physical_free_sampler,
-      std::span<SharedCapacityBatch* const> releasable = {});
+      std::span<SharedCapacityBatch* const> releasable = {}, SharedPhysicalShortfall* shortfall = nullptr);
   const std::string& participant() const noexcept;
   /** Host/boot and certified lock-inode identity; identical for participants
    * using the same coordinator through different filesystem path aliases. */

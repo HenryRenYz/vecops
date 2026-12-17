@@ -32,7 +32,7 @@ def _query_cached(kind):
       catalog = current()
       token = None
       if state is None or state["catalog"] is not catalog:
-        state = {"catalog": catalog, "interval": {}, "ordered": {}, "canonical": {}}
+        state = {"catalog": catalog, "interval": {}, "ordered": {}, "order": {}, "canonical": {}}
         token = _metadata_query.set(state)
       try:
         endpoints = tuple((name, pair[0], pair[1]) for name, pair in bounds.items())
@@ -222,7 +222,7 @@ def interval(value, bounds, *, _ordered=True):
   from ..operations import current
 
   catalog = current()
-  state = {"catalog": catalog, "interval": {}, "ordered": {}, "canonical": {}}
+  state = {"catalog": catalog, "interval": {}, "ordered": {}, "order": {}, "canonical": {}}
   token = _metadata_query.set(state)
   try:
     lo = interval_endpoint(value, bounds, upper=False, _ordered=_ordered)
@@ -237,35 +237,77 @@ def interval(value, bounds, *, _ordered=True):
   return None if hi is None else (lo, hi)
 
 
+def _unit_changes(value, name, memo):
+  """Bounds on f(x + 1) - f(x), with all other coordinates fixed."""
+  if value in memo:
+    return memo[value]
+  changes = None
+  if metadata_reference(value) == name or value.op == "frozen" and value.data == name:
+    changes = (1, 1)
+  elif not affine_contains(value, {name}, {}):
+    changes = (0, 0)
+  elif value.op in {"add", "sub", "min", "max"}:
+    left, right = (_unit_changes(arg, name, memo) for arg in value.args)
+    if left is not None and right is not None:
+      if value.op == "add":
+        changes = left[0] + right[0], left[1] + right[1]
+      elif value.op == "sub":
+        changes = left[0] - right[1], left[1] - right[0]
+      else:
+        # Both a minimum and a maximum move by at least the least change
+        # and at most the greatest change among their arms.
+        changes = min(left[0], right[0]), max(left[1], right[1])
+  elif value.op == "mul":
+    for factor, arg in (value.args, value.args[::-1]):
+      multiplier = I.constant(factor)
+      if type(multiplier) is int:
+        inner = _unit_changes(arg, name, memo)
+        if inner is not None:
+          changes = tuple(sorted((multiplier * inner[0], multiplier * inner[1])))
+        break
+  elif value.op in {"floordiv", "ceildiv"}:
+    numerator, denominator = value.args
+    divisor = I.constant(denominator)
+    if type(divisor) is int and divisor > 0:
+      inner = _unit_changes(numerator, name, memo)
+      if inner is not None:
+        # A quotient may cross a remainder boundary. When the numerator's
+        # change is a multiple of the divisor the change is exact.
+        changes = inner[0] // divisor, -(-inner[1] // divisor)
+    elif not affine_contains(denominator, {name}, {}):
+      from ..operations import current
+
+      if positive_extent(denominator, current()):
+        inner = _unit_changes(numerator, name, memo)
+        if inner is not None:
+          changes = min(0, inner[0]), max(0, inner[1])
+  memo[value] = changes
+  return changes
+
+
+def _replace_coordinate(value, name, endpoint, memo):
+  if value not in memo:
+    if metadata_reference(value) == name or value.op == "frozen" and value.data == name:
+      result = endpoint
+    else:
+      args = tuple(_replace_coordinate(arg, name, endpoint, memo) for arg in value.args)
+      result = value if all(a is b for a, b in zip(args, value.args)) else replace(value, args=args)
+    memo[value] = result
+  return memo[value]
+
+
 @_query_cached("interval")
 def interval_endpoint(value, bounds, *, upper, _ordered=True):
   """Prove one endpoint, eliminating nested induction variables in scope order."""
-  value = canonical_integer(simplify_ordered(value, bounds) if _ordered else value)
+  # Simplify the input ordering once. During projection, keep a clamp as one
+  # term so substituting a nested bound cannot duplicate both of its arms at
+  # every level. Canonicalization still cancels matching affine terms.
+  value = canonical_integer(simplify_ordered(value, bounds) if _ordered else value, distribute=False)
   if not bounds or not affine_contains(value, bounds, {}):
     return value
 
   def bound(operand, ranges=bounds, *, high=upper):
-    return interval_endpoint(operand, ranges, upper=high, _ordered=_ordered)
-
-  # Distribute through a clip only if both operands may vary. Translating a
-  # bound by an invariant and scaling by a constant (handled below) are exact
-  # monotone transforms on an endpoint. Distributing them before taking the
-  # bound duplicates the clamp at every nested loop substitution.
-  if value.op in {"add", "sub"}:
-    for index, operand in enumerate(value.args):
-      if (operand.op not in {"min", "max"}
-          or not affine_contains(operand, bounds, {})
-          or not affine_contains(value.args[1 - index], bounds, {})):
-        continue
-      operation = operand.op
-      if value.op == "sub" and index == 1:
-        operation = "max" if operation == "min" else "min"
-      alternatives = []
-      for arm in operand.args:
-        arguments = list(value.args)
-        arguments[index] = arm
-        alternatives.append(bound(I.binary(value.op, *arguments)))
-      return None if any(v is None for v in alternatives) else I.binary(operation, *alternatives)
+    return interval_endpoint(operand, ranges, upper=high, _ordered=False)
 
   # A linear form over independent intervals needs one substitution per
   # coefficient. Correlated endpoints must be substituted from inner to
@@ -278,21 +320,25 @@ def interval_endpoint(value, bounds, *, upper, _ordered=True):
         result = I.binary("add", result, I.binary("mul", I.literal(factor), bounds[name][upper != (factor < 0)]))
       return result
   for name in reversed(bounds):
-    if linear is None:
+    if not affine_contains(value, {name}, {}):
+      continue
+    if linear is not None:
       partial = affine(value, {name}, {})
-      if partial is None or name not in partial[0]:
-        continue
-      coefficient, rest = partial[0][name], partial[1]
+      coefficient, rest = partial[0].get(name, 0), partial[1]
+      endpoint = bounds[name][upper != (coefficient < 0)]
+      result = I.binary("add", rest, I.binary("mul", I.literal(coefficient), endpoint))
     else:
-      if name not in linear[0]:
-        continue
-      coefficient = linear[0][name]
-      _, rest = affine(value, {name}, {})
-    endpoint = bounds[name][upper != (coefficient < 0)]
-    scopes = {key: pair for key, pair in bounds.items() if key != name}
-    return bound(I.binary("add", rest, I.binary("mul", I.literal(coefficient), endpoint)), scopes)
-  if linear is not None:
-    return linear[1]
+      changes = _unit_changes(value, name, {})
+      if changes is None or changes[0] < 0 < changes[1]:
+        # An unresolved inner coordinate can reintroduce an outer name
+        # through its bounds. Preserve the scope when decomposing below.
+        break
+      endpoint = bounds[name][upper != (changes[0] < 0)]
+      result = _replace_coordinate(value, name, endpoint, {})
+    remaining = {key: pair for key, pair in bounds.items() if key != name}
+    if affine_contains(result, {name}, {}):
+      return None
+    return bound(result, remaining)
 
   if value.op == "where":
     endpoints = tuple(bound(arm) for arm in value.args[1:])
@@ -325,6 +371,126 @@ def interval_endpoint(value, bounds, *, upper, _ordered=True):
   return None
 
 
+def logical_join(op, left, right):
+  identity = op == "and"
+  for constant, other in ((left, right), (right, left)):
+    value = I.constant(constant)
+    if type(value) is bool:
+      return other if value == identity else constant
+  return I.binary(op, left, right)
+
+
+_DIRECTION_REVERSED = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
+
+
+def compare_zero(value, op, *, distribute=True):
+  """Compare a normalized signed bound with zero, retaining lattice facts."""
+  value = canonical_integer(value, distribute=distribute)
+
+  def compare(operand, relation):
+    if relation in _DIRECTION_REVERSED:
+      if operand.op in {"min", "max"}:
+        both = (operand.op == "min") == (relation in {"ge", "gt"})
+        return logical_join("and" if both else "or", *(compare(arm, relation) for arm in operand.args))
+      if operand.op == "mul":
+        for factor, term in (operand.args, operand.args[::-1]):
+          coefficient = I.constant(factor)
+          if type(coefficient) is int and coefficient:
+            direction = _DIRECTION_REVERSED[relation] if coefficient < 0 else relation
+            proof = compare(term, direction)
+            # Keep potential checked multiplication in a residual predicate.
+            # A proved sign does not need to evaluate the product.
+            if type(I.constant(proof)) is bool:
+              return proof
+            break
+    return I.binary(relation, operand, I.literal(0))
+
+  return compare(value, op)
+
+
+def _one_sided_limits(value, upper, budget):
+  # An upper endpoint min(a, b) can be replaced by either a or b. The
+  # dual rule applies to a lower endpoint. Traverse only affine contexts
+  # so these alternatives remain valid bounds on the original endpoint.
+  if budget[0] == 0:
+    return
+  budget[0] -= 1
+  if value.op == ("min" if upper else "max"):
+    yield from reversed(value.args)
+  elif value.op in {"add", "sub"}:
+    lhs, rhs = value.args
+    yield from (I.binary(value.op, arm, rhs) for arm in _one_sided_limits(lhs, upper, budget))
+    yield from (I.binary(value.op, lhs, arm) for arm in _one_sided_limits(rhs, upper != (value.op == "sub"), budget))
+  elif value.op == "mul":
+    for factor, operand in (value.args, value.args[::-1]):
+      coefficient = I.constant(factor)
+      if type(coefficient) is int and coefficient:
+        yield from (
+          I.binary("mul", factor, arm) for arm in _one_sided_limits(operand, upper != (coefficient < 0), budget)
+        )
+        break
+
+
+def _prove_correlated_sign(value, op, bounds):
+  """Prove a signed comparison by choosing a sufficient endpoint facet.
+
+  Cancel the selected facet against the objective before eliminating an
+  outer variable. Flattening every clamp first can split an invariant
+  clipped extent into several terms and hide identical occurrences.
+  """
+  upper = op in {"lt", "le"}
+  attempts, terms_budget = 16, [64]
+
+  def prove(expression, ranges, *, projected=False):
+    nonlocal attempts
+    if attempts == 0:
+      return False
+    attempts -= 1
+    if projected:
+      # Keep both occurrences of a shared clipped extent intact until the
+      # selected facet cancels them. Distributing the clamp here can hide
+      # that equality before the next outer coordinate is eliminated.
+      known = I.constant(compare_zero(expression, op, distribute=False))
+      if type(known) is bool:
+        return known
+    for name in reversed(ranges):
+      if not affine_contains(expression, {name}, {}):
+        continue
+      partial = affine(expression, {name}, {})
+      if partial is None:
+        return False
+      terms, rest = partial
+      coefficient = terms.get(name, 0)
+      remaining = {key: pair for key, pair in ranges.items() if key != name}
+      if not coefficient:
+        return prove(rest, remaining, projected=projected)
+      direction = upper != (coefficient < 0)
+      endpoint = ranges[name][direction]
+      if affine_contains(endpoint, bounds.keys() - remaining.keys(), {}):
+        return False
+      for edge in _one_sided_limits(endpoint, direction, terms_budget):
+        candidate = I.binary("add", rest, I.binary("mul", I.literal(coefficient), edge))
+        if prove(candidate, remaining, projected=True):
+          return True
+        if attempts == 0:
+          return False
+      candidate = I.binary("add", rest, I.binary("mul", I.literal(coefficient), endpoint))
+      return prove(candidate, remaining, projected=projected)
+    return False
+
+  return prove(value, bounds)
+
+
+@_query_cached("order")
+def prove_order(value, bounds, *, op, correlated=True):
+  """Prove one direction without invoking ordered simplification recursively."""
+  upper = op in {"lt", "le"}
+  endpoint = interval_endpoint(value, bounds, upper=upper, _ordered=False)
+  if endpoint is not None and I.constant(compare_zero(endpoint, op)) is True:
+    return True
+  return correlated and bool(bounds) and _prove_correlated_sign(value, op, bounds)
+
+
 @_query_cached("ordered")
 def simplify_ordered(value, bounds):
   """Remove metadata clamps already implied by an induction domain.
@@ -340,13 +506,11 @@ def simplify_ordered(value, bounds):
   if value.op not in {"min", "max"} or not bounds:
     return value
   difference = I.binary("sub", *value.args)
-  # Test one direction at a time. Successful ordering proofs do not need
-  # the opposite endpoint, and share the same directional solver as ranges.
-  for high in (True, False):
-    endpoint = interval_endpoint(difference, bounds, upper=high, _ordered=False)
-    limit = I.constant(canonical_integer(endpoint)) if endpoint is not None else None
-    if type(limit) is int and (limit <= 0 if high else limit >= 0):
-      return value.args[value.op == ("max" if high else "min")]
+  # Test each direction independently: a proven result needs only one bound.
+  if prove_order(difference, bounds, op="le", correlated=False):
+    return value.args[value.op == "max"]
+  if prove_order(difference, bounds, op="ge", correlated=False):
+    return value.args[value.op == "min"]
   return value
 
 
@@ -387,18 +551,40 @@ class _IntegerTermKeys:
     return number
 
 
-def canonical_integer(value, *, _memo=None):
-  """Normalize pure integer metadata sums without touching floating DAGs."""
+def ordered_select(value):
+  """Recognize a scalar integer selection of its two comparison operands."""
+  if value.op != 'where' or type(value.type) is not I.ScalarType or not value.type.dtype.is_signed_integer:
+    return value
+  predicate, yes, no = value.args
+  if predicate.op not in {'lt', 'le', 'gt', 'ge'}:
+    return value
+  left, right = predicate.args
+  if any(arg.type != value.type for arg in (left, right, yes, no)):
+    return value
+  direct = I.same_expr(left, yes) and I.same_expr(right, no)
+  reverse = I.same_expr(left, no) and I.same_expr(right, yes)
+  if direct or reverse:
+    return I.binary('min' if (predicate.op in {'lt', 'le'}) == direct else 'max', yes, no)
+  return value
+
+
+def canonical_integer(value, *, distribute=True, _memo=None):
+  """Normalize pure integer metadata sums without touching floating DAGs.
+
+  Proofs can keep clamps as terms to cancel repeated operands before
+  distributing an additive expression into separate lattice arms.
+  """
   shared = None
   identity = id(value)
+  shared_key = identity, distribute
   if _memo is None:
     from ..operations import current
 
     state = _metadata_query.get()
     if state is not None and state["catalog"] is current():
       shared = state["canonical"]
-      if identity in shared:
-        return shared[identity][1]
+      if shared_key in shared:
+        return shared[shared_key][1]
   # Each traversal has its own recursive memo. Canonicalization is not
   # idempotent: a returned expression may simplify further on a later call.
   # Only exact top-level inputs may be shared across traversals; recursive
@@ -406,22 +592,24 @@ def canonical_integer(value, *, _memo=None):
   memo = {} if _memo is None else _memo
   if identity in memo:
     return memo[identity][1]
-  result = _canonical_integer(value, memo)
+  result = _canonical_integer(value, memo, distribute)
   # Retain the original too: synthesized temporary Exprs can otherwise lose
   # their last reference and have an id reused during this same traversal.
   memo[identity] = value, result
   memo[id(result)] = result, result
   if shared is not None and len(shared) < 65536:
-    shared[identity] = value, result
+    shared[shared_key] = value, result
   return result
 
 
-def _canonical_integer(value, memo):
+def _canonical_integer(value, memo, distribute):
   if not isinstance(value.type, I.ScalarType) or not (value.type.dtype.is_signed_integer or value.type.dtype == DT.bool_):
     return value
-  arguments = tuple(canonical_integer(a, _memo=memo) for a in value.args)
+  arguments = tuple(canonical_integer(a, distribute=distribute, _memo=memo) for a in value.args)
   if any(a is not b for a, b in zip(arguments, value.args)):
     value = replace(value, args=arguments)
+  if value.op == 'where':
+    return ordered_select(value)
   if len(arguments) == 2 and all(a.op == "literal" for a in arguments):
     from ..operations import current
 
@@ -445,7 +633,7 @@ def _canonical_integer(value, memo):
         pass
   if value.type.dtype == DT.bool_:
     return value
-  if value.op == "sub" and value.args[0].op in {"min", "max"}:
+  if distribute and value.op == "sub" and value.args[0].op in {"min", "max"}:
     first, second = value.args
     for index, operand in enumerate(first.args):
       if I.same_expr(operand, second):
@@ -510,7 +698,7 @@ def _canonical_integer(value, memo):
   # arms, exponential in nested slicing depth. Retain exact arithmetic when
   # more than one clamp survives cancellation; one-clamp affine rewrites
   # still preserve the origin/tail relationships needed by interval proofs.
-  distribute = sum(bool(factor) and expression.op in {"min", "max"} for expression, factor in terms.values()) <= 1
+  distribute &= sum(bool(factor) and expression.op in {"min", "max"} for expression, factor in terms.values()) <= 1
   for expression, factor in sorted(terms.values(), key=lambda term: term[0].op in {"min", "max"}):
     if factor:
       if distribute and expression.op in {"min", "max"}:

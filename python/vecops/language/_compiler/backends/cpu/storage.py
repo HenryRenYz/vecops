@@ -16,10 +16,11 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
+from ...analysis.effects import ValueEffects
 from ...ir.traversal import children, nodes
 from ...operations import Trait
 from ...passes.manager import register_pass
+from .workspace import ScratchGeometry
 
 
 def branch_buffer_scopes(block):
@@ -341,6 +342,8 @@ class StoragePlan:
   intervals: tuple[ScratchInterval, ...]
   snapshot_scopes: object = field(default_factory=lambda: MappingProxyType({}))
   referenced: frozenset | None = None
+  scratch: object = field(default_factory=lambda: MappingProxyType({}))
+  scratch_geometry: ScratchGeometry | None = None
 
 
 def color_scratch(intervals, reuse):
@@ -371,10 +374,10 @@ def color_scratch(intervals, reuse):
   return slots
 
 
-def scratch_interval(view, bounds, scope=None):
-  dimensions = tuple(I.constant(extent) for extent in view.shape)
+def scratch_interval(view, bounds, scope, shape):
+  dimensions = tuple(I.constant(extent) for extent in shape)
   capacity = math.prod(dimensions) if all(type(v) is int and v >= 0 for v in dimensions) else None
-  return ScratchInterval(view.storage, view.dtype, *bounds, scope, capacity, view.shape)
+  return ScratchInterval(view.storage, view.dtype, *bounds, scope, capacity, shape)
 
 
 @register_pass("cpu-plan-storage", stage="cpu-memory", after=("cpu-plan-hardware", "cpu-plan-grids"))
@@ -391,8 +394,14 @@ def plan_storage(prepared, context):
   kernel = prepared.vectors.kernel
   scopes = branch_buffer_scopes(kernel.body) if local else {}
   intervals = []
-  effects = ValueEffects(context.environment.operations)
-  assigned = assigned_scalars(kernel.body)
+  catalog = context.environment.operations
+  referenced = referenced_storage(kernel.body, catalog)
+  geometry = ScratchGeometry(kernel, catalog)
+  capacities = {
+    id(node): geometry.allocation(node)
+    for node in nodes(kernel.body, skip=(I.Expr, I.View))
+    if isinstance(node, I.Allocate) and node.view.owned and node.view.storage in referenced
+  }
   fences = (I.Grid, I.Team, I.HardwareRegion)
 
   def color_owner(block, scope=None):
@@ -400,20 +409,16 @@ def plan_storage(prepared, context):
     for index, statement in enumerate(block.statements):
       for node in nodes(statement, stop=fences):
         if isinstance(node, I.Allocate):
-          allocations.setdefault(node.view.storage, node.view)
+          allocations.setdefault(node.view.storage, node)
       for node in nodes(statement):
         if isinstance(node, I.View):
           first, _ = references.get(node.storage, (index, index))
           references[node.storage] = first, index
-    for name, view in allocations.items():
-      if not view.owned or name not in references:
+    for name, node in allocations.items():
+      capacity = capacities.get(id(node))
+      if capacity is None or name not in references:
         continue
-      interval = scratch_interval(view, references[name], scopes.get(name, scope))
-      if interval.capacity is None and any(
-        not effects.speculatable(extent) or scalar_references(extent) & assigned for extent in view.shape
-      ):
-        continue
-      intervals.append(interval)
+      intervals.append(scratch_interval(node.view, references[name], scopes.get(name, scope), capacity.shape))
 
   color_owner(kernel.body)
   for owner in nodes(kernel.body, skip=(I.Expr, I.View)):
@@ -425,13 +430,14 @@ def plan_storage(prepared, context):
     kernel.diagnostics.append(
       f"scratch lifetime reuse: {len(slots)} logical allocations in {len(set(slots.values()))} slots"
     )
-  snapshot_scopes = snapshot_lifetime_scopes(kernel, context.environment.operations) if snapshots else {}
-  referenced = referenced_storage(kernel.body, context.environment.operations)
+  snapshot_scopes = snapshot_lifetime_scopes(kernel, catalog) if snapshots else {}
   plan = StoragePlan(
     MappingProxyType(scopes),
     MappingProxyType(slots),
     tuple(intervals),
     MappingProxyType(snapshot_scopes),
     referenced,
+    MappingProxyType(capacities),
+    geometry,
   )
   return replace(prepared, storage=plan)

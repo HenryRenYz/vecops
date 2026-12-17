@@ -13,12 +13,12 @@ using namespace shm;
 
 Communicator::State::~State() {
     if(!closed && payload) {
-      if(p2p.eager_root.backing)eager.roots.push_back(std::move(p2p.eager_root));
+      if(!p2p.eager_root.backing.empty())eager.roots.push_back(std::move(p2p.eager_root));
       for(auto& message:p2p.dynamic_message_roots)eager.roots.push_back(std::move(message.root));
       for(auto& [edge,message]:p2p.paired_messages)if(message.root.allocation)
         eager.roots.push_back(std::move(message.root));
       for(auto& [epoch,root]:eager.retired_roots){(void)epoch;eager.roots.push_back(std::move(root));}
-      std::erase_if(eager.roots,[](const auto& root){return !root.backing;});
+      std::erase_if(eager.roots,[](const auto& root){return root.backing.empty();});
       if(!eager.roots.empty())retain_unproven(std::move(eager.roots),payload->runtime);
     }
     if(executor && executor->release)executor->release(executor->context);
@@ -111,7 +111,7 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
       isolation.line_bytes < sizeof(Header::Publication))
     throw std::invalid_argument("invalid shared communication control geometry");
   s->barrier_plan=rank_barrier_plan(s->options,size,alignof(barriers::Epoch),s->control_stride);
-  auto geometry = "vecops-control/5:" + std::to_string(s->control_stride) + ":" +
+  auto geometry = "vecops-control/7:" + std::to_string(s->control_stride) + ":" +
                   std::to_string(s->barrier_plan->lane_bytes()) + ":" +
                   std::to_string(s->options.eager_point_to_point);
   for(const auto& level:s->options.replica_levels) {
@@ -178,12 +178,10 @@ std::shared_ptr<Communicator> Communicator::create(int rank,int size,Options opt
   }
   if(!__atomic_is_lock_free(sizeof(uint64_t),&s->peers[rank].header.epochs().arrived))
     throw std::runtime_error("vecops comm requires lock-free shared uint64 atomics");
-  s->collective.barrier.bind(s->barrier_plan,s->peers,rank,2+s->relay_phases());
-  // All peers own an fd before names are unlinked. No named SHM remains after bootstrap.
-  exchange("mapped");
-  s->reserve(std::max<size_t>(1,s->options.initial_capacity));
-  exchange("allocated");
-  for(auto& peer:s->peers)peer.map_data(*s->payload,load(&peer.header.publication().capacity),size+1);
+  s->collective.barrier.bind(s->barrier_plan,s->peers,rank,3+s->relay_phases());
+  // Certify that every rank has opened the control window before unlinking it.
+  // Payload ranges are acquired only when a plan actually asks for them.
+  exchange("control-mapped");
   if(size>1 && s->options.eager_point_to_point) {
     const auto control=s->paired_message_offset();
     const auto small=std::max(s->payload->base_page,control+size_t{256})-control;
@@ -230,7 +228,7 @@ bool Communicator::provision_registered_capacity(bool allow_growth) {
     const auto target=std::max(cap,c.eager.registered_required);
     auto needed=c.eager.registered_relays;
     if(needed.empty())needed.assign(c.size,0);
-    bool rebuild=target>cap || !cap;
+    bool rebuild=target>cap;
     for(int source=0;source<c.size;++source) {
       const size_t existing=payloads(own.header)[source+1].bytes;
       rebuild|=needed[source]>existing;
@@ -254,7 +252,7 @@ bool Communicator::provision_registered_capacity(bool allow_growth) {
         store(&own.header.publication().payload_generation,load(&own.header.publication().payload_generation)+1);
         // This boundary already knows the complete registered requirement.
         // Geometric growth is only useful for incremental eager requests.
-        c.reserve(std::max<size_t>(1,target),needed,/*exact_capacity=*/true);
+        c.reserve(target,needed,/*exact_capacity=*/true);
       }
     });
     const bool grew=checkpoint("published",allocation_error,c.stats.capacity_growths!=growths);
@@ -294,6 +292,11 @@ void Communicator::record_collective_copies(uint64_t bytes) {
 
 void Communicator::seal(){std::lock_guard lock(state_->mutex);state_->sealed=true;}
 void Communicator::abort() noexcept {if(state_ && !state_->peers.empty())store(&state_->peers[state_->rank].header.termination().aborted,1);}
+void Communicator::abandon_close() noexcept {
+  abort();
+  if(state_ && !state_->peers.empty())
+    store(&state_->peers[state_->rank].header.termination().close_failed,1);
+}
 int Communicator::rank()const noexcept{return state_->rank;}
 int Communicator::size()const noexcept{return state_->size;}
 
@@ -313,9 +316,13 @@ void Communicator::close() {
   for(auto& peer:c.peers){peer.window.reset();peer.data=nullptr;peer.mapped=0;}
   store(&c.peers[c.rank].header.termination().stopped,1);
   c.collective.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(c.options.timeout_ms);
-  for(auto& peer:c.peers)wait_stopped(&peer.header.termination().stopped,c.collective.deadline);
+  for(auto& peer:c.peers) {
+    auto& status=peer.header.termination();
+    wait_stopped(&status.stopped,c.collective.deadline,&status.close_failed);
+  }
   c.eager.retired_roots.clear();c.eager.roots.clear();c.p2p.eager_root={};c.p2p.dynamic_message_roots.clear();
   c.p2p.paired_messages.clear();c.closed=true;
+  poll_retired_backings();
 }
 
 } // namespace vecops::comm

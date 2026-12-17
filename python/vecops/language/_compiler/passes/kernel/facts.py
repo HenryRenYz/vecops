@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Fold total integer predicates with sequential, lexical value facts.
+"""Fold integer predicates and specialize math with lexical input facts.
 
 Facts never move evaluation, change memory/state identities, or escape a loop
 or branch. Each fact environment owns its expression memo: one DAG node may
@@ -10,13 +10,18 @@ denote different local values at different use sites.
 from dataclasses import fields, replace
 
 from .... import _dtype as DT
+from .... import fp
 from ... import ir as I
 from ...analysis.affine import canonical_integer
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ScalarAliases, ValueFacts, induction_facts, type_range
+from ...analysis.floating_facts import predicate_facts as floating_predicate_facts, scalar_name
+from ...analysis.scoped_geometry import ScopedGeometry
 from ...ir.iteration import AxisFold, AxisResult, FoldLoop, IterationDomain, LoopSchedule, ReductionSpec
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
+from ...operations.pointwise import PointwiseOptions
+from ...operations.register_intrinsics import RegisterCall, RegisterIntrinsic, RegisterResult
 from ..manager import PassResult, register_pass
 
 
@@ -60,6 +65,7 @@ def propagate_value_facts(ir, context):
   catalog = context.environment.operations
   base = ValueFacts.from_kernel(ir).bindings
   changed = False
+  lexical = None
   single_definitions = _single_definitions(ir.body)
   opaque_effects = ValueEffects(catalog)
   opaque_memo = {}
@@ -84,15 +90,18 @@ def propagate_value_facts(ir, context):
                           I.TileState, I.FormattedText, I.RowMap, I.AMXTile, I.SMEVector,
                           I.SMEMask, FoldLoop, AxisFold, AxisResult, IterationDomain,
                           LoopSchedule, ReductionSpec))
+  known_option_types = frozenset({
+    PointwiseOptions, fp.Dyadic, fp.Interval, fp.OrNaN, RegisterCall, RegisterIntrinsic, RegisterResult,
+  })
 
   def unknown_metadata(value):
-    if type(value) is I.Expr or type(value) in (type(None), bool, int, float, str, bytes, DT.DType):
+    if type(value) is I.Expr or type(value) in (type(None), bool, int, float, str, bytes, DT.DType, fp.Special):
       return False
     identity = id(value)
     if identity in metadata_containers:
       return metadata_containers[identity][1]
     metadata_containers[identity] = value, True
-    if type(value) in owned_nodes:
+    if type(value) in owned_nodes or type(value) in known_option_types:
       items = (getattr(value, field.name) for field in fields(value))
     elif type(value) in (tuple, list):
       items = iter(value)
@@ -190,7 +199,10 @@ def propagate_value_facts(ir, context):
         assignment_targets.setdefault(value.value, set()).add(value.target)
       for field in fields(value):
         scan(getattr(value, field.name))
-    elif type(value) not in (type(None), bool, int, float, str, bytes, DT.DType):
+    elif type(value) in known_option_types:
+      for field in fields(value):
+        scan(getattr(value, field.name))
+    elif type(value) not in (type(None), bool, int, float, str, bytes, DT.DType, fp.Special):
       # A plugin descriptor/container can hide a selector that this pass
       # cannot enumerate. Preserve allocation predicates before reaching its
       # use; do not execute arbitrary iteration or attribute access to inspect
@@ -235,15 +247,17 @@ def propagate_value_facts(ir, context):
     ) or any(opaque(child) for child in children(value))
 
   class Scope:
-    def __init__(self, bindings, aliases=None):
+    def __init__(self, bindings, aliases=None, floating=None):
       self.facts = ValueFacts(bindings)
       self.effects = ValueEffects(catalog, self.facts)
       self.memo, self.total = {}, {}
       self.cached_memo = {}
       self.aliases = aliases or ScalarAliases()
+      self.floating = {} if floating is None else floating.copy()
+      self.floating_memo = {}
 
     def copy(self):
-      return Scope(self.facts.bindings, self.aliases.copy())
+      return Scope(self.facts.bindings, self.aliases.copy(), self.floating)
 
     def invalidate(self, keys=(), alias_keys=()):
       # All range-dependent expression/effect proofs query ValueFacts.infer.
@@ -266,6 +280,10 @@ def propagate_value_facts(ir, context):
         for key in keys:
           del self.facts.bindings[key]
       self.invalidate(keys, alias_keys)
+      if not self.floating.keys().isdisjoint(names):
+        for name in names:
+          self.floating.pop(name, None)
+        self.floating_memo.clear()
       return self
 
     def aliasable(self, value):
@@ -333,6 +351,61 @@ def propagate_value_facts(ir, context):
           self.facts.bindings[key] = value
       self.invalidate(keys)
       return self
+
+    def refine(self, condition, *, taken=True):
+      for name, fact in floating_predicate_facts(condition, taken):
+        previous = self.floating.get(name, ())
+        if fact not in previous:
+          self.bind_floating(name, (*previous, fact))
+      if blocked_predicate(condition) or not self.safe(condition):
+        return self
+      changed = self.facts.refinement(condition, taken=taken)
+      self.facts.bindings.update(changed)
+      self.invalidate(changed)
+      return self
+
+    def input_facts(self, value):
+      if value.op == "assumed_value":
+        return value.data
+      return self.floating.get(scalar_name(value), ())
+
+    def bind_floating(self, name, facts):
+      if self.floating.get(name, ()) != facts:
+        if facts:
+          self.floating[name] = facts
+        else:
+          self.floating.pop(name, None)
+        self.floating_memo.clear()
+
+    def specialize_math(self, value):
+      """Attach an input fact only to this executed use of an operand."""
+      nonlocal changed
+      if not self.floating or type(value) is not I.Expr or not value.args or not transparent(value):
+        return value
+      if value in self.floating_memo:
+        return self.floating_memo[value]
+      arguments = tuple(self.specialize_math(argument) for argument in value.args)
+      result = value if all(a is b for a, b in zip(arguments, value.args)) else replace(value, args=arguments)
+      facts = self.input_facts(arguments[0])
+      if facts:
+        contract = catalog.get(value).pointwise
+        if contract is not None and contract.assumptions:
+          options = value.data if type(value.data) is PointwiseOptions else PointwiseOptions(accuracy=value.data or "strict")
+          assumptions = tuple(dict.fromkeys((*options.assumptions, *facts)))
+          if assumptions != options.assumptions:
+            result = replace(result, data=replace(options, assumptions=assumptions))
+        elif value.op == "intrinsic_result":
+          projection = value.data
+          call = projection.call
+          if "assume" in call.signature.keywords:
+            options = call.options
+            assumptions = tuple(dict.fromkeys((*options.assumptions, *facts)))
+            if assumptions != options.assumptions:
+              specialized = replace(call, options=replace(options, assumptions=assumptions))
+              result = replace(result, data=replace(projection, call=specialized))
+      self.floating_memo[value] = result
+      changed |= result is not value
+      return result
 
     def safe(self, value):
       if type(value) is not I.Expr:
@@ -434,31 +507,46 @@ def propagate_value_facts(ir, context):
     }
 
   def block(body, scope):
+    nonlocal changed, lexical
     output = []
-    for statement in body.statements:
+    for ordinal, statement in enumerate(body.statements):
       if isinstance(statement, I.Assign):
         original = statement.value
-        value = scope.expression(statement.value)
+        value = scope.specialize_math(scope.expression(original))
         statement = statement if value is statement.value else replace(statement, value=value)
         fact = scope.facts.infer(value) if scope.safe(value) else None
         if isinstance(value.type, I.ScalarType) and fact == type_range(value.type.dtype):
           fact = None
+        floating = scope.input_facts(value) if isinstance(value.type, I.ScalarType) else ()
         if opaque(value):
           scope = Scope(base)
         scope.assign_alias(statement, original, value, fact)
         scope = scope.bind(statement.target, fact)
+        scope.bind_floating(statement.target, floating)
       elif isinstance(statement, I.Assert):
         condition = scope.expression(statement.condition)
+        if I.constant(condition) is None and scope.safe(condition) and any(
+          arg.op in {"local", "frozen"} for arg in walk_unique(condition)
+        ):
+          if lexical is None:
+            lexical = ScopedGeometry(ir, base)
+          point = lexical.at(body, ordinal)
+          predicate = point.predicate(condition) if point.bounds else None
+          if predicate is not None and point.constraints.predicate(predicate) is True:
+            condition = I.literal(True)
+            changed = True
         statement = statement if condition is statement.condition else replace(statement, condition=condition)
         if opaque(condition):
           scope = Scope(base)
+        else:
+          scope.refine(condition)
       elif isinstance(statement, I.If):
         condition = scope.expression(statement.condition)
         statement = statement if condition is statement.condition else replace(statement, condition=condition)
         if opaque(condition):
           scope = Scope(base)
-        block(statement.body, scope.copy())
-        block(statement.otherwise, scope.copy())
+        block(statement.body, scope.copy().refine(condition))
+        block(statement.otherwise, scope.copy().refine(condition, taken=False))
         scope = Scope(base) if opaque(statement) else scope.forget(_writes(statement))
       elif isinstance(statement, I.For):
         written = _writes(statement.body)
@@ -482,7 +570,7 @@ def propagate_value_facts(ir, context):
         incoming = (Scope(base) if unknown else scope.copy()).forget(written)
         condition = incoming.expression(statement.condition)
         statement = statement if condition is statement.condition else replace(statement, condition=condition)
-        block(statement.body, incoming)
+        block(statement.body, incoming.refine(condition))
         scope = Scope(base) if unknown else scope.forget(written)
       elif tuple(children(statement)):
         # Owners, teams, grids and unrolled/pipelined wrappers do not export
@@ -495,7 +583,7 @@ def propagate_value_facts(ir, context):
         if opaque(statement):
           scope = Scope(base)
         else:
-          value = scope.expression(statement.value)
+          value = scope.specialize_math(scope.expression(statement.value))
           statement = statement if value is statement.value else replace(statement, value=value)
       elif isinstance(statement, I.BindTile):
         if opaque(statement):

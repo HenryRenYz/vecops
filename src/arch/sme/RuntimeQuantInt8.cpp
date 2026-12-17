@@ -16,7 +16,7 @@
 
 namespace vecops::kernel::matmul_details::sme {
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 
 template <bool Dequantize>
 VECOPS_ALWAYS_INLINE void runtime_quant_int8_packed_b_gemv_core(

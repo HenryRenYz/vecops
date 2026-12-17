@@ -38,7 +38,7 @@ def templates(s, k, mode, kind, side, transform):
         value = T.load(A, dtype=T.float32) * 2 + 1
       else:
         value = T.load(A)
-      T.pack(value, O, side=side, format=format_, dtype=native)
+      T.pack_into(value, O, side=side, format=format_, dtype=native)
       T.compiler_fence()
 
   Native, SideB, Transform = T.DType(getattr(vecops, native)), T.Const(side == "B"), T.Const(transform)

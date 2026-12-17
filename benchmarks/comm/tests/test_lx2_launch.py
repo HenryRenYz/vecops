@@ -28,7 +28,7 @@ def request(tmp_path, *extra):
     return subprocess.run(
         [sys.executable, str(LAUNCHER), "submit", "--dry-run",
          "--suite", str(BENCH / "commbench/fixtures/suite.toml"), "--profile", "lx2",
-         "--machine", str(REPO / "configs/memory/hardware/920f-lx.toml"),
+         "--machine", str(REPO / "configs/memory/hardware/920f-lx-flat.toml"),
          "--output", str(tmp_path / "result"), *extra],
         capture_output=True, text=True,
     )

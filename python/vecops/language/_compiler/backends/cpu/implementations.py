@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from ....._build_session import invalidate_kernel_bindings
 from ...operations import OpDef, Trait, register_operation, unregister_operation
 from ...operations import snapshot as operation_snapshot
 from ...operations.pointwise import Pointwise
@@ -28,8 +29,6 @@ class CPUImplementation:
   # the result domain; nonnegative entries refer to operand domains.
   half_domains: tuple[int, ...] = ()
   version: str = "1"
-  nonpositive_or_nan: bool = False
-  static_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,6 +52,7 @@ def register_implementation(implementation):
       raise ValueError(f"CPU implementation {implementation.operation!r} already registered")
     _registry[implementation.operation] = implementation
     _snapshot = None
+    invalidate_kernel_bindings()
 
 
 def unregister_implementation(name):
@@ -60,6 +60,7 @@ def unregister_implementation(name):
   with _lock:
     del _registry[name]
     _snapshot = None
+    invalidate_kernel_bindings()
 
 
 def snapshot():
@@ -127,18 +128,14 @@ _VECTOR = {
   "ge": "cmpge",
   "eq": "cmpeq",
   "ne": "cmpne",
-  "fma": "fmadd",
   "and": "mask_and",
   "or": "mask_or",
   "not": "mask_not",
-  "saturating_add": "add",
-  "saturating_sub": "sub",
 }
 _HALF_DOMAINS = {
   **dict.fromkeys(("lower", "upper", "even", "odd"), (0,)),
   **dict.fromkeys(("concat", "interleave", "concat_even", "concat_odd", "interleave_even", "interleave_odd"), (-1,)),
 }
-_NONPOSITIVE_EXP = {"exp_neg": "exp", "exp2_neg": "exp2"}
 for name, definition in operation_snapshot().definitions.items():
   kind, spelling = "special", None
   if name in _INFIX:
@@ -146,7 +143,7 @@ for name, definition in operation_snapshot().definitions.items():
   elif name in _PREFIX:
     kind, spelling = "prefix", _PREFIX[name]
   elif definition.traits & Trait.UNARY_MATH:
-    kind, spelling = ("reciprocal", name) if name in {"rcp", "rsqrt"} else ("std_math", name.removesuffix("_neg"))
+    kind, spelling = ("reciprocal", name) if name in {"rcp", "rsqrt"} else ("std_math", name)
   elif name in {"min", "max"}:
     kind, spelling = "std_binary", name
   elif definition.pointwise is not None:
@@ -155,13 +152,11 @@ for name, definition in operation_snapshot().definitions.items():
   register_implementation(
     CPUImplementation(
       name,
-      _VECTOR.get(name, _NONPOSITIVE_EXP.get(name, name)) if definition.traits & Trait.ELEMENTWISE else None,
+      _VECTOR.get(name, name) if definition.traits & Trait.ELEMENTWISE else None,
       kind,
       spelling,
       bool(definition.traits & Trait.ACCURACY),
       lane_fallback,
       _HALF_DOMAINS.get(name, ()),
-      nonpositive_or_nan=name in _NONPOSITIVE_EXP,
-      static_options=("saturate",) if name in {"saturating_add", "saturating_sub"} else (),
     )
   )

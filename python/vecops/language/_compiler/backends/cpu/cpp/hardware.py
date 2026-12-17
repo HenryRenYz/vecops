@@ -10,6 +10,7 @@ from ..... import _dtype as DT
 from .... import ir as I
 from ....analysis.facts import ValueFacts
 from ....ir.traversal import nodes, walk_unique
+from ..hardware import ExactHardwareCheck, ExactHardwareLayout
 from .geometry import GeometryEmission
 from .hardware_sme import SMEInstructionEmitter
 
@@ -181,23 +182,40 @@ class HardwareEmitter(SMEInstructionEmitter):
                                ValueFacts(plan.bindings))
     self.line(f"// {len(checked.dag.nodes)} unique geometry expressions")
     checked.share_total()
-    for _, group in groupby(plan.checks, key=lambda check: checked.dag.number(check[0])):
+    exact_checks, exact_layouts = {}, {}
+    for statement in nodes(plan.fallback):
+      if isinstance(statement, ExactHardwareCheck):
+        exact_checks[statement.index] = self.unique("hardware_check")
+      elif isinstance(statement, ExactHardwareLayout):
+        exact_layouts[statement.index] = self.unique("hardware_layout")
+    for _, group in groupby(enumerate(plan.checks), key=lambda item: checked.dag.number(item[1][0])):
       checks = tuple(group)
-      active = checks[0][0]
+      active = checks[0][1][0]
+      for index, _ in checks:
+        if index in exact_checks:
+          self.line(f"bool {exact_checks[index]} = false;")
       guarded = I.constant(active) is not True
       if guarded:
         self.opening(f"if ({checked.emit(active)})")
       available = dict(checked.available) if guarded else checked.available
-      for _, condition, message in checks:
+      for index, (_, condition, message) in checks:
         predicate = checked.emit(condition, available)
-        self.line(f"if (!({predicate})) throw std::invalid_argument({json.dumps(message)});")
+        if index in exact_checks:
+          self.line(f"{exact_checks[index]} = !({predicate});")
+        else:
+          self.line(f"if (!({predicate})) throw std::invalid_argument({json.dumps(message)});")
       if guarded:
         self.close()
-    for view, active in plan.layouts:
-      self.opening(f"if ({self.scalar(active)})")
-      self.line(
-        f"vecops_dsl::check_writable<{len(view.shape)}>({{{', '.join(self.scalar(v) for v in view.shape)}}}, {{{', '.join(self.scalar(v) for v in view.strides)}}});"
-      )
+    for index, (view, active) in enumerate(plan.layouts):
+      if index in exact_layouts:
+        self.line(f"bool {exact_layouts[index]} = {self.scalar(active)};")
+      else:
+        self.opening(f"if ({self.scalar(active)})")
+        self.hardware_writable_layout(view)
+        self.close()
+    if plan.fallback is not None:
+      self.opening(f"if ({' || '.join((*exact_checks.values(), *exact_layouts.values()))})")
+      self.hardware_fallback(plan.fallback, plan, exact_checks, exact_layouts)
       self.close()
     self.close()
     self.lines[-1] += " /* end hardware preflight */"
@@ -207,6 +225,48 @@ class HardwareEmitter(SMEInstructionEmitter):
         for identity in self.live_loads(future):
           self.snapshot(self.active_loads[identity], root, True)
     return plan
+
+  def hardware_writable_layout(self, view):
+    shape = ", ".join(self.scalar(value) for value in view.shape)
+    strides = ", ".join(self.scalar(value) for value in view.strides)
+    self.line(f"vecops_dsl::check_writable<{len(view.shape)}>({{{shape}}}, {{{strides}}});")
+
+  def open_instruction_loop(self, statement):
+    step = I.constant(statement.step)
+    comparison = "<" if step is None or step > 0 else ">"
+    self.opening(
+      f"for (vecops::nint_t {statement.target} = {self.scalar(statement.start)}; "
+      f"{statement.target} {comparison} ({self.scalar(statement.stop)}); "
+      f"{statement.target} += {self.scalar(statement.step)})"
+    )
+
+  def hardware_fallback(self, block, plan, exact_checks, exact_layouts):
+    for statement in block.statements:
+      if isinstance(statement, I.For):
+        self.open_instruction_loop(statement)
+        self.hardware_fallback(statement.body, plan, exact_checks, exact_layouts)
+        self.close()
+      elif isinstance(statement, I.If):
+        self.opening(f"if ({self.scalar(statement.condition)})")
+        self.hardware_fallback(statement.body, plan, exact_checks, exact_layouts)
+        self.close()
+        if statement.otherwise.statements:
+          self.opening("else")
+          self.hardware_fallback(statement.otherwise, plan, exact_checks, exact_layouts)
+          self.close()
+      elif isinstance(statement, ExactHardwareCheck):
+        predicate = self.scalar(statement.condition)
+        message = plan.checks[statement.index][2]
+        self.line(
+          f"if ({exact_checks[statement.index]} && !({predicate})) throw std::invalid_argument({json.dumps(message)});"
+        )
+      elif isinstance(statement, ExactHardwareLayout):
+        pending = exact_layouts[statement.index]
+        self.opening(f"if ({pending})")
+        self.hardware_writable_layout(plan.layouts[statement.index][0])
+        if statement.once:
+          self.line(f"{pending} = false;")
+        self.close()
 
   def close_hardware_guard(self, kind):
     guard = "HAS_SME_FA64" if kind == "sme" else "HAS_AMX_TILE"
@@ -310,16 +370,12 @@ class HardwareEmitter(SMEInstructionEmitter):
     """Print already-validated loops without ordinary memory preparation."""
     for statement in block.statements:
       if isinstance(statement, I.For):
-        step = I.constant(statement.step)
-        comparison = "<" if step is None or step > 0 else ">"
         self.line("#if defined(__clang__)")
         self.line(f"#pragma clang loop unroll_count({statement.unroll})")
         self.line("#elif defined(__GNUC__)")
         self.line(f"#pragma GCC unroll {statement.unroll}")
         self.line("#endif")
-        self.opening(
-          f"for (vecops::nint_t {statement.target} = {self.scalar(statement.start)}; {statement.target} {comparison} ({self.scalar(statement.stop)}); {statement.target} += {self.scalar(statement.step)})"
-        )
+        self.open_instruction_loop(statement)
         self.hardware_block(statement.body, instruction_views)
         self.close()
       elif isinstance(statement, I.If):

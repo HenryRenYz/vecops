@@ -87,12 +87,20 @@ def consumer_requests(captures):
   return tuple(result)
 
 
-def runtime_signature():
+def _frequency_policy():
   policy={}
   for path in sorted(Path('/sys/devices/system/cpu/cpufreq').glob('policy*')):
     policy[path.name]={key:(path/key).read_text().strip() for key in
         ('scaling_min_freq','scaling_max_freq','scaling_governor') if (path/key).exists()}
-  return {'boot':Path('/proc/sys/kernel/random/boot_id').read_text().strip(), 'frequency_policy':policy,
+  return policy
+
+
+def runtime_signature(*, host=None, frequency_policy=None):
+  if host is None:
+    host = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+  if frequency_policy is None:
+    frequency_policy = _frequency_policy()
+  return {'boot':host, 'frequency_policy':frequency_policy,
           'user_tag':os.environ.get('VECOPS_COMM_TUNING_TAG', '')}
 
 
@@ -103,7 +111,8 @@ def context(policy, members, threads, binary):
   return {'policy':policy.fingerprint,
           'members':[{k:v for k,v in member.items() if k not in {
               'threads','runtime','calibration','shared_page_profile','shared_page_error',
-              'shared_page_audit','shared_page_measure','shared_page_measure_kinds','shared_page_filter'}} for member in members],
+              'shared_page_audit','shared_page_measure','shared_page_measure_kinds','shared_page_filter',
+              'performance_placement','host_observation','packing_vectors'}} for member in members],
           'threads':[member.get('threads',threads) for member in members],
           'binary':binary,
           'runtime':[member['runtime'] if 'runtime' in member else runtime_signature() for member in members]}
@@ -161,7 +170,7 @@ def _cpu_list(text):
   return result
 
 
-def _local_performance_facts(runtime, threads):
+def _local_performance_placement(runtime, threads):
   # OpenMP can narrow the caller to one CPU after a larger team was created.
   # Prefer the explicit native-team list or the runtime's discovered CPU grant.
   configured=os.environ.get('VECOPS_THREAD_POOL_CPU_LIST','').strip()
@@ -178,8 +187,12 @@ def _local_performance_facts(runtime, threads):
   # Native teams may share CPUs in a known grant; a narrowed caller mask alone
   # cannot prove that it describes the complete team's configured placement.
   if not authoritative and len(grant)<threads:grant=[]
-  return {'hardware':_hardware_identity(),'cpu_grant':grant,
+  return {'cpu_grant':grant,
           'worker_binding':{'provider':os.environ.get('VECOPS_THREAD_POOL','native')}}
+
+
+def _local_performance_facts(runtime, threads):
+  return {'hardware':_hardware_identity(), **_local_performance_placement(runtime, threads)}
 
 
 def _performance_context(live, facts):
@@ -194,14 +207,15 @@ def _performance_context(live, facts):
   return result
 
 
-def bind_profile_context(backend, live, runtime):
+def bind_profile_context(backend, live, runtime, *, facts=None):
   """Cold all-rank evidence, retained by the existing native-lifetime registry."""
   from ._routing import for_backend
   planner=for_backend(backend)
-  local=_local_performance_facts(runtime,live['threads'][planner.rank])
-  prefix='vecops/performance-identity/'
-  planner.store.set(prefix+str(planner.rank),json.dumps(local,sort_keys=True))
-  facts=[json.loads(planner.store.get(prefix+str(rank)).decode()) for rank in range(planner.size)]
+  if facts is None:
+    local=_local_performance_facts(runtime,live['threads'][planner.rank])
+    prefix='vecops/performance-identity/'
+    planner.store.set(prefix+str(planner.rank),json.dumps(local,sort_keys=True))
+    facts=[json.loads(planner.store.get(prefix+str(rank)).decode()) for rank in range(planner.size)]
   performance=_performance_context(live,facts)
   # Mode positions refer to these exact generated cuts, not just their count.
   performance['generated_topology']=asdict(planner.compiler.topology)

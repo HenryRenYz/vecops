@@ -3,25 +3,18 @@
 """Cache experiments preserve exact catalog coverage and arithmetic oracles."""
 
 import csv
-import importlib.util
-import sys
 from collections import Counter
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.fixture(scope="module")
 def benchmark():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_matmul_cache_ab.py"
-  sys.path.insert(0, str(path.parent))
-  spec = importlib.util.spec_from_file_location("vecops_matmul_cache_test", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  try:
-    yield module
-  finally:
-    sys.path.remove(str(path.parent))
+  return load_benchmark("dsl_matmul_cache_ab")
 
 
 def test_position_and_directed_neighbor_balance(benchmark):

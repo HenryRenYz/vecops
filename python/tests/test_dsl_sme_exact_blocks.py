@@ -6,66 +6,20 @@ The optional cross tests compile real-pointer wrappers with SME FA64 enabled;
 they are instruction/codegen checks, not substitutes for target execution.
 """
 
-import os
-from pathlib import Path
 
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import sme_fa64_available as _sme_available
 from dsl_test_utils import make_compiler
+from sme_matmul_test_utils import exact_block_template as _template
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
 
 
-def _template(dtype="bfloat16", output="float32", *, packed=True, column_major=False, pipeline="relu"):
-  M, N, K, PSA, PSB = (T.dynamic(lower=0) for _ in range(5))
-  acc = "float64" if dtype == "float64" else "int32" if dtype in {"int8", "uint8"} else "float32"
-  strides = (1, M) if column_major else (N, 1)
-
-  @T.template
-  def kernel(
-    A: T.Tensor((M, K), dtype=dtype),
-    B: T.Tensor((K, N), (1, K), dtype),
-    D: T.Tensor((M, N), strides, acc),
-    C: T.Tensor((M, N), strides, output, access="output"),
-    AP: T.Tensor((PSA,), dtype=dtype),
-    BP: T.Tensor((PSB,), dtype=dtype),
-  ):
-    a = T.packed_view(AP, (M, K), side="A", format="sme") if packed else T.load(A)
-    b = T.packed_view(BP, (K, N), side="B", format="sme") if packed else T.load(B)
-    result = T.dot(a, b, acc=T.load(D), implementation="sme")
-    if pipeline == "relu":
-      result = T.max(result, 0)
-    elif pipeline == "affine":
-      result = result * 0.5 + 1
-    T.store(C, result)
-
-  return kernel
-
-
 def _lower(**kwargs):
   return CPUBackend().lower(_template(**kwargs).ir, (), target="SME", options={"cpu_matmul_pipeline": "off"}).source
-
-
-def _body(source, marker):
-  start = source.index("{", source.index(marker) + len(marker))
-  depth = 1
-  for position in range(start + 1, len(source)):
-    depth += (source[position] == "{") - (source[position] == "}")
-    if depth == 0:
-      return source[start + 1 : position]
-  raise AssertionError(f"unclosed block following {marker}")
-
-
-def _sme_available():
-  if os.uname().machine.lower() not in {"aarch64", "arm64"}:
-    return False
-  try:
-    features = Path("/proc/cpuinfo").read_text(encoding="utf-8").split()
-  except OSError:
-    return False
-  return "sme" in features and any(flag in features for flag in ("smefa64", "sme_fa64"))
 
 
 def _runtime_metadata(dtype, output, *, column_major):

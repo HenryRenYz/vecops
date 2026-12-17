@@ -265,7 +265,53 @@ TEST(SharedCapacityAuthority, CoordinatorIdentityUsesTheSameLockInodeAcrossPathA
   EXPECT_EQ(first->namespace_id(), alias->namespace_id());
   EXPECT_NE(first->namespace_id(), independent->namespace_id());
 }
-TEST(SharedCapacityAuthority, CurrentAdmissionSerializesSamplingWithMaterializationCommit) {
+TEST(SharedCapacityAuthority, SplitPlacementUsesTheAdmissionSampleAndRetainsEveryCharge) {
+  Fixture f;
+  auto first = f.open(), second = f.open("rank-1");
+  auto pending = f.reserve(first, {{"uma", 20}});
+  using Amounts = SharedCapacityAuthority::Amounts;
+  auto sample = []() -> Result<Amounts> { return {Amounts{{"uma", 30}, {"other", 45}}}; };
+  auto plan = [](const SharedCapacitySnapshot& state, const Amounts& free) -> Result<Amounts> {
+    const U local = free.at("uma") - group(state, "uma").pending_bytes;
+    return {Amounts{{"uma", local}, {"other", 50 - local}}};
+  };
+  auto held = take(second->reserve_planned_batches(plan, std::nullopt, sample));
+  EXPECT_EQ(held.at("uma")->available(), 10u);
+  EXPECT_EQ(held.at("other")->available(), 40u);
+  auto excessive = [](const auto&, const auto&) -> Result<Amounts> {
+    return {Amounts{{"other", 6}}};
+  };
+  EXPECT_FALSE(first->reserve_planned_batches(excessive, std::nullopt, sample));
+  EXPECT_EQ(group(take(first->snapshot()), "other").pending_bytes, 40u);
+  held.clear();
+  EXPECT_EQ(group(take(first->snapshot()), "uma").pending_bytes, 20u);
+  EXPECT_EQ(group(take(first->snapshot()), "other").pending_bytes, 0u);
+}
+
+TEST(SharedCapacityAuthority, PhysicalShortfallReportsTheRejectingGroupAndNetFree) {
+  Fixture f;
+  auto first = f.open(), second = f.open("rank-1");
+  auto pending = f.reserve(first, {{"uma", 20}});
+  auto sampler = []() -> Result<std::map<std::string, U>> {
+    return {std::map<std::string, U>{{"uma", 30}}};
+  };
+  SharedPhysicalShortfall feedback;
+  auto batch = second->reserve_batch("uma", 16, 16, sampler, 0, &feedback);
+  ASSERT_FALSE(batch);
+  EXPECT_EQ(feedback.group, "uma");
+  EXPECT_EQ(feedback.requested, 16u);
+  EXPECT_EQ(feedback.available, 10u);
+
+  feedback = {};
+  auto exact = second->reserve_exact_batches({{"uma", 16}}, std::nullopt, sampler, {}, &feedback);
+  ASSERT_FALSE(exact);
+  EXPECT_EQ(feedback.group, "uma");
+  EXPECT_EQ(feedback.requested, 16u);
+  EXPECT_EQ(feedback.available, 10u);
+  EXPECT_EQ(group(take(second->snapshot()), "uma").pending_bytes, 20u);
+}
+
+TEST(SharedCapacityAuthority, CurrentAdmissionRetainsPendingChargeWhileCommitCanProceed) {
   using namespace std::chrono_literals;
   Fixture f;
   auto first = f.open(), second = f.open("rank-1");
@@ -276,8 +322,8 @@ TEST(SharedCapacityAuthority, CurrentAdmissionSerializesSamplingWithMaterializat
     return second->reserve_current({{"uma", 50}}, [&]() -> Result<std::map<std::string, U>> {
       sampling.set_value();
       release.wait();
-      // The pending owner's physical pages already exist, but its commit is
-      // blocked until sampling/admission complete: conservative double counting.
+      // The pending owner's physical pages already exist. The pre-sample
+      // pending charge still covers them if the owner commits during sampling.
       return {std::map<std::string, U>{{"uma", 70}}};
     });
   });
@@ -287,9 +333,9 @@ TEST(SharedCapacityAuthority, CurrentAdmissionSerializesSamplingWithMaterializat
     return pending->commit("uma", 30, "materializing-root");
   });
   committing.get_future().wait();
-  const auto blocked = commit.wait_for(30ms);
+  const auto commit_state = commit.wait_for(1s);
   release_sample.set_value(); // always release before assertions/future cleanup
-  EXPECT_EQ(blocked, std::future_status::timeout);
+  EXPECT_EQ(commit_state, std::future_status::ready);
   auto rejected = admission.get();
   ASSERT_FALSE(rejected);
   EXPECT_EQ(std::get<Error>(rejected.state).code, "shared_capacity.physical_free");
@@ -308,6 +354,39 @@ TEST(SharedCapacityAuthority, CurrentAdmissionSerializesSamplingWithMaterializat
   }));
   EXPECT_EQ(group(take(second->snapshot()), "uma").pending_bytes, 50u);
 }
+TEST(SharedCapacityAuthority, NewGrantsWaitForSamplingButReadersCanProgress) {
+  using namespace std::chrono_literals;
+  Fixture f;
+  auto first = f.open(), second = f.open("rank-1");
+  std::promise<void> sampling, release_sample, competing;
+  auto release = release_sample.get_future().share();
+  auto pending = std::async(std::launch::async, [&] {
+    return first->reserve_batch("uma", 60, 60, [&]() -> Result<std::map<std::string, U>> {
+      sampling.set_value();
+      release.wait();
+      return {f.free};
+    });
+  });
+  sampling.get_future().wait();
+  auto reader = std::async(std::launch::async, [&] { return second->snapshot(); });
+  auto competitor = std::async(std::launch::async, [&] {
+    competing.set_value();
+    return second->reserve_batch("uma", 60, 60, [&]() -> Result<std::map<std::string, U>> {
+      return {f.free};
+    });
+  });
+  competing.get_future().wait();
+  const auto reader_state = reader.wait_for(1s);
+  const auto competitor_state = competitor.wait_for(30ms);
+  release_sample.set_value();
+  EXPECT_EQ(reader_state, std::future_status::ready);
+  EXPECT_EQ(competitor_state, std::future_status::timeout);
+  EXPECT_TRUE(reader.get());
+  const auto accepted = pending.get();
+  EXPECT_TRUE(accepted);
+  EXPECT_FALSE(competitor.get());
+}
+
 TEST(SharedCapacityAuthority, CurrentAdmissionPropagatesSamplerFailureWithoutMutationOrRetry) {
   Fixture f;
   auto a = f.open();

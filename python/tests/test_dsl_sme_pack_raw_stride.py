@@ -20,7 +20,7 @@ def template(side, shape=None, strides=None):
   @T.template
   def kernel(X: T.Tensor(shape, strides, dtype=T.int8),
              P: T.Tensor((capacity,), dtype=T.int8, access="output")):
-    T.pack(T.load(X), P, side=side, format="sme")
+    T.pack_into(T.load(X), P, side=side, format="sme")
   return kernel
 
 
@@ -43,7 +43,7 @@ def test_pack_borrows_current_view_across_known_hardware_effects(historical):
       value = T.sme.load(X[0, :16])
       T.sme.store(value, X[1, :16])
     source = old if historical else T.load(X)
-    T.pack(source, P, side="A", format="sme")
+    T.pack_into(source, P, side="A", format="sme")
 
   artifact = CPUBackend().lower(kernel.ir, (1,), target="SME", options={"_vector_state": VectorState(64, 64)})
   assert any(

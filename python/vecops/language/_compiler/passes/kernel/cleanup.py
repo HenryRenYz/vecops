@@ -15,9 +15,57 @@ from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts, type_range
 from ...ir.matmul import packed_contract
-from ...ir.traversal import children, nodes
+from ...ir.traversal import children, node_fields, nodes
 from ...operations import Trait
 from ..manager import PassResult, register_pass
+
+
+class _StableBlocks:
+  """Reuse local cleanup only while a block and its nested inputs are stable."""
+
+  def __init__(self):
+    self.statements = {}
+    self.nested = {}
+    self.assumptions = None
+
+  def nested_blocks(self, statement):
+    key = id(statement)
+    if key not in self.nested:
+      # Matching simplify_ir's ownership walk: an Expr and its owned
+      # metadata are handled as one value, not as lexical cleanup blocks.
+      blocks = tuple(node for node in nodes(statement, skip=(I.Expr,), stop=(I.Block,))
+                     if isinstance(node, I.Block))
+      self.nested[key] = statement, blocks
+    return self.nested[key][1]
+
+  def unchanged(self, body):
+    entry = self.statements.get(id(body))
+    if entry is None:
+      return False
+    _, previous = entry
+    return self.same_statements(previous, body.statements) and all(
+      self.unchanged(child) for statement in previous for child in self.nested_blocks(statement)
+    )
+
+  @staticmethod
+  def same_statements(first, second):
+    return len(first) == len(second) and all(a is b for a, b in zip(first, second))
+
+  def finish(self, body, output):
+    if self.same_statements(body.statements, output):
+      self.statements[id(body)] = body, tuple(output)
+    else:
+      self.statements.pop(id(body), None)
+    body.statements = output
+
+
+def _stable_blocks(context, assumptions=None):
+  cache = getattr(context, "iteration_cache", None)
+  state = _StableBlocks() if cache is None else cache.setdefault("stable-blocks", _StableBlocks())
+  if state.assumptions != assumptions:
+    state.statements.clear()
+    state.assumptions = assumptions
+  return state
 
 
 @register_pass("simplify-ir", stage="kernel-cleanup")
@@ -25,6 +73,7 @@ def simplify_ir(ir, context):
   changed = False
   memo = {}
   effects = ValueEffects(context.environment.operations)
+  blocks = _stable_blocks(context)
 
   def expression(value):
     nonlocal changed
@@ -100,12 +149,14 @@ def simplify_ir(ir, context):
       result = tuple(visit(item) for item in value)
       return value if all(a is b for a, b in zip(value, result)) else result
     if isinstance(value, I.Node):
-      updates = {field.name: visit(getattr(value, field.name)) for field in fields(value)}
+      updates = {name: visit(getattr(value, name)) for name in node_fields(type(value))}
       return value if all(item is getattr(value, key) for key, item in updates.items()) else replace(value, **updates)
     return value
 
   def block(body):
     nonlocal changed
+    if blocks.unchanged(body):
+      return
     output = []
     for statement in body.statements:
       if isinstance(statement, I.If):
@@ -121,7 +172,7 @@ def simplify_ir(ir, context):
         changed = True
         continue
       output.append(statement)
-    body.statements = output
+    blocks.finish(body, output)
 
   block(ir.body)
   return PassResult(ir, changed=changed)
@@ -137,8 +188,11 @@ def dead_store_elimination(ir, context):
   fences, partial writes and state owners keep their original order.
   """
   catalog = context.environment.operations
-  effects = ValueEffects(catalog, ValueFacts.from_kernel(ir))
-  private = {value.view.storage for value in nodes(ir.body) if isinstance(value, I.Allocate) and value.view.owned}
+  facts = ValueFacts.from_kernel(ir)
+  effects = ValueEffects(catalog, facts)
+  private = frozenset(value.view.storage for value in nodes(ir.body)
+                      if isinstance(value, I.Allocate) and value.view.owned)
+  blocks = _stable_blocks(context, (private, facts.bindings))
   changed = False
 
   def overwritten(previous, current):
@@ -166,6 +220,8 @@ def dead_store_elimination(ir, context):
 
   def visit(body):
     nonlocal changed
+    if blocks.unchanged(body):
+      return
     output = []
     for statement in body.statements:
       for child in children(statement):
@@ -174,7 +230,7 @@ def dead_store_elimination(ir, context):
         output.pop()
         changed = True
       output.append(statement)
-    body.statements = output
+    blocks.finish(body, output)
 
   visit(ir.body)
   return PassResult(ir, changed=changed)

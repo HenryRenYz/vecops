@@ -100,7 +100,8 @@ def _block_content_hash(path, workers):
     return f"unreadable:open:{error.errno}"
 
 
-def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False):
+def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False,
+              file_digests=None):
   root = Path(root).absolute()
   try:
     root.resolve()
@@ -137,6 +138,9 @@ def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False
           pending.append(entry.path)
         elif entry.is_file():
           if suffixes is not None and Path(entry.name).suffix not in suffixes:
+            continue
+          if not block_hash and file_digests is not None and entry.path in file_digests:
+            records.append((entry.path, file_digests[entry.path]))
             continue
           # scandir already classified the leaf. A fresh open follows a file
           # symlink and reads its current target without another metadata probe.
@@ -186,4 +190,6 @@ def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False
       with ThreadPoolExecutor(max_workers=min(parallelism, len(large_files)),
                               initializer=initialize, thread_name_prefix="vecops-hash") as pool:
         records.extend(pool.map(read, large_files))
+  if not block_hash and file_digests is not None:
+    file_digests.update((path, value) for path, value in records if len(value) == 64)
   return tuple(sorted(records))

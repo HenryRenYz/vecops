@@ -76,7 +76,7 @@
 
 #include "vecops/matmul/Workspace.h"
 #include "vecops/Assertion.h"
-#include "vecops/execution/details/x86/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/Packing.h"
 #include "vecops/matmul/details/kernel/RuntimeDispatch.h"
 #include "vecops/matmul/details/kernel/amx/Atoms.h"
@@ -194,9 +194,6 @@ inline constexpr bool SmallVectorI8Available = false;
 template <::vecops::matmul::Atom Atom, typename A, typename B,
           typename CInput, typename COutput>
 inline constexpr bool small_vector_candidate_v =
-#if defined(VECOPS_DISABLE_AMX_SMALL_VECTOR)
-    false;
-#else
     direct_row_major_input_v<A> && direct_row_major_input_v<B> &&
     direct_row_major_output_v<COutput> &&
     IsZeroTransform<TransformOf<CInput>>::value &&
@@ -207,7 +204,6 @@ inline constexpr bool small_vector_candidate_v =
        std::same_as<typename Atom::TA, uint8_t>) &&
       (std::same_as<typename Atom::TB, int8_t> ||
        std::same_as<typename Atom::TB, uint8_t>)));
-#endif
 
 /// Accumulating form used by split-K middle/last phases: direct native
 /// accumulator input/output with no transforms.  The vector dot core adds the
@@ -215,9 +211,6 @@ inline constexpr bool small_vector_candidate_v =
 template <::vecops::matmul::Atom Atom, typename A, typename B,
           typename CInput, typename COutput>
 inline constexpr bool small_vector_accumulate_candidate_v =
-#if defined(VECOPS_DISABLE_AMX_SMALL_VECTOR)
-    false;
-#else
     direct_row_major_input_v<A> && direct_row_major_input_v<B> &&
     direct_row_major_input_v<CInput> && direct_row_major_output_v<COutput> &&
     std::same_as<TransformOf<CInput>, tensor::NoTransform> &&
@@ -231,7 +224,6 @@ inline constexpr bool small_vector_accumulate_candidate_v =
        std::same_as<typename Atom::TA, uint8_t>) &&
       (std::same_as<typename Atom::TB, int8_t> ||
        std::same_as<typename Atom::TB, uint8_t>)));
-#endif
 
 /// Static preconditions of the fused BF16 small leaf: like
 /// small_vector_candidate_v but the C transforms only need to be
@@ -239,10 +231,6 @@ inline constexpr bool small_vector_accumulate_candidate_v =
 template <::vecops::matmul::Atom Atom, typename A, typename B,
           typename CInput, typename COutput>
 inline constexpr bool fused_small_bf16_candidate_v =
-#if defined(VECOPS_DISABLE_AMX_SMALL_VECTOR) || \
-    defined(VECOPS_DISABLE_AMX_FUSED_SMALL_BF16)
-    false;
-#else
     SmallVectorBF16Available &&
     std::same_as<Atom, ::vecops::matmul::AMX_BF16F32> &&
     generic::RawDirectAccess<A> &&
@@ -252,15 +240,12 @@ inline constexpr bool fused_small_bf16_candidate_v =
     CInput::Rank == 2 && COutput::Rank == 2 &&
     TransformOf<CInput>::is_elementwise &&
     TransformOf<COutput>::is_elementwise
-#if !defined(VECOPS_DISABLE_AMX_FUSED_SMALL_DEDUP)
     // A direct zero-C/output type that can use the plain vector leaf already
     // routes every M*N<=16 problem there.  The fused predicate tests exactly
     // that area later, so instantiating its second compute/store leaf for the
     // overlapping type is unreachable and only multiplies code.
     && !small_vector_candidate_v<Atom, A, B, CInput, COutput>
-#endif
     ;
-#endif
 
 /// Static preconditions of the residual-split traversal.  Operand packing,
 /// dtypes, and C prologue/epilogue remain properties of the ordinary tile
@@ -1139,7 +1124,7 @@ VECOPS_ALWAYS_INLINE void run_fused_small_bf16(
 }
 
 /** One TILECFG image spans a traversal; decode may shorten its active rows. */
-struct Configuration : execution::details::x86::TileConfiguration {
+struct Configuration : execution::amx::TileConfiguration {
   Configuration() {
     for (int i = 0; i < 8; ++i) {
       column_bytes[i] = 64;
@@ -2444,8 +2429,7 @@ namespace vecops::kernel::matmul_details {
 /// configured tile traversal.
 template <>
 struct Backend<matmul_implementation::AMX> {
-  using ResourceRequirements = execution::details::ResourceSet<
-      execution::details::x86::Tiles>;
+  using ResourceRequirements = execution::amx::Region::ResourceRequirements;
   template <::vecops::matmul::Atom Atom, typename Policy,
             meta::ValueType M, meta::ValueType N, meta::ValueType K,
             typename A, typename B, typename CInput, typename COutput>
@@ -2483,7 +2467,7 @@ struct Backend<matmul_implementation::AMX> {
       Scope& scope, M m, N n, Fn&& fn) {
     static_assert(std::same_as<typename Atom::KernelKind, ::vecops::matmul::AMXKernelKind>);
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     amx::Configuration configuration;
     using MV = std::remove_cvref_t<M>;
     using NV = std::remove_cvref_t<N>;
@@ -2519,7 +2503,7 @@ struct Backend<matmul_implementation::AMX> {
       void* scratch) {
     static_assert(std::same_as<typename Atom::KernelKind, ::vecops::matmul::AMXKernelKind>);
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     static_assert(std::same_as<
         typename std::remove_cvref_t<Scope>::ActiveConfiguration,
         amx::Configuration>);
@@ -2542,7 +2526,7 @@ struct Backend<matmul_implementation::AMX> {
       void* scratch) {
     static_assert(std::same_as<typename Atom::KernelKind, ::vecops::matmul::AMXKernelKind>);
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     static_assert(std::same_as<
         typename std::remove_cvref_t<Scope>::ActiveConfiguration,
         amx::Configuration>);
@@ -2568,7 +2552,7 @@ struct Backend<matmul_implementation::AMX> {
     static_assert(std::same_as<
         typename Atom::KernelKind, ::vecops::matmul::AMXKernelKind>);
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     static_assert(std::same_as<
         typename std::remove_cvref_t<Scope>::ActiveConfiguration,
         amx::Configuration>);
@@ -2630,7 +2614,7 @@ struct Backend<matmul_implementation::AMX> {
       Scope&, M m, N n, K k, const A& a, const B& b,
       const CInput& c_input, COutput& c_output, void* scratch) {
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     VECOPS_ASSERT(scratch != nullptr, "AMX matmul scratch is null");
     matmul_details::run_tiles_n_major<Backend, Atom, Policy>(
         m, n, k, a, b, c_input, c_output, scratch);
@@ -2648,7 +2632,7 @@ struct Backend<matmul_implementation::AMX> {
       const A& a, const B& b, const CInput& c_input, COutput& c_output,
       void* scratch) {
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     VECOPS_ASSERT(scratch != nullptr, "AMX matmul scratch is null");
     matmul_details::run_tiles_region_n_major<Backend, Atom, Policy>(
         traversal_m, traversal_n, k, logical_m, logical_n,
@@ -2666,7 +2650,7 @@ struct Backend<matmul_implementation::AMX> {
       const AccInput& acc_input, AccOutput& acc_output,
       Route route, void* scratch) {
     static_assert(execution::has_resource_v<
-        execution::details::x86::Tiles, Scope>);
+        execution::amx::Tiles, Scope>);
     VECOPS_ASSERT(scratch != nullptr, "AMX matmul scratch is null");
     matmul_details::run_tiles_phased_n_major<Backend, Atom, Policy>(
         m, n, k, a, b, c_input, c_output,

@@ -13,16 +13,22 @@ import json
 import weakref
 
 _plans = {}
-COLLECTIVE_TEMPLATE_VERSION = 2
+COLLECTIVE_TEMPLATE_VERSION = 3
 
 
 @lru_cache(maxsize=16)
 def _template_context(tuning_context):
   signature = json.loads(tuning_context)
-  # The live backend still validates its job-local capacity authority.
-  # Its lock identity has no bearing on a relocatable metadata recipe.
+  # Keep the host partition while discarding its per-boot labels. The live
+  # backend still validates locality and the job-local capacity authority.
+  hosts = {}
   for member in signature['members']:
     member.pop('capacity_authority', None)
+    if 'host' in member:
+      host = member['host']
+      member['host'] = hosts.setdefault(host, len(hosts))
+  for runtime in signature['runtime']:
+    runtime.pop('boot', None)
   return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
@@ -37,14 +43,10 @@ def group_contract(group=None):
   if name == 'vecops':
     from . import backend
     native = backend(group)
-    snapshot = getattr(native, '_template_context_snapshot', None)
-    if snapshot is None:
-      context = _template_context(native.tuning_context)
-    else:
-      revision, context, raw = snapshot()
-      if context is None:
-        context = _template_context(raw)
-        native._remember_template_context(revision, context)
+    revision, context, raw = native._template_context_snapshot()
+    if context is None:
+      context = _template_context(raw)
+      native._remember_template_context(revision, context)
   return dict(ranks=dist.get_process_group_ranks(group), backend=name,
               default=group is dist.distributed_c10d._get_default_group(), context=context)
 
@@ -53,6 +55,10 @@ def remember(operation, handle, group, **recipe):
   import torch.distributed as dist
   group = group or dist.distributed_c10d._get_default_group()
   _plans[(operation, int(handle))] = (weakref.ref(group), recipe)
+
+
+def forget(operation, handle):
+  _plans.pop((operation, int(handle)), None)
 
 
 def live_group(operation, handle):
@@ -202,9 +208,10 @@ def rebind(tape, execution):
       levels = options.pop('copy_levels')
       if levels is None:
         handle = backend(group).prepare(recipe['kind'], outputs, inputs,
-            options['output_splits'], options['input_splits'], options['root'], options['gather_receivers'])
+            options['output_splits'], options['input_splits'], options['root'], options['gather_receivers'],
+            graph_backing=True)
       else:
-        handle = backend(group).prepare_routed(recipe['kind'], outputs, inputs, levels)
+        handle = backend(group).prepare_routed(recipe['kind'], outputs, inputs, levels, graph_backing=True)
       remember('vecops_comm::run', handle, group, kind=recipe['kind'], options=recipe['options'])
       if split:
         publications[str(index)] = (handle, group)
@@ -218,7 +225,8 @@ def rebind(tape, execution):
       if registration is None or not registration.materialized:
         raise ValueError('collective consumer native registration is unavailable')
       handle = backend(group).prepare_consumer(meta(arguments[2]), meta(arguments[1]),
-                                               name, recipe['specs'], recipe.get('read_passes', 0))
+                                               name, recipe['specs'], recipe.get('read_passes', 0),
+                                               graph_backing=True)
       remember(operation, handle, group, operator_name=name, specs=recipe['specs'],
                read_passes=recipe.get('read_passes', 0))
       tape.native_operators[operation] = (load_communication(), group, registration)

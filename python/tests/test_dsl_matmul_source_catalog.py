@@ -3,7 +3,6 @@
 """A source registration is executed exactly, never replaced by a shape list."""
 
 import json
-import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,10 +10,12 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks"))
 
-import dsl_matmul_source_catalog as runner
-from dsl_matmul_artifact_ab import adapter_contract, template_contract
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_source_catalog as runner
+  from dsl_matmul_artifact_ab import adapter_contract, template_contract
 from vecops.language._compiler.frontend.parser import lower
 
 CASES = runner.load_cases(svl_bytes=64)
@@ -23,6 +24,9 @@ SCHEMAS = {}
 for _scenario in EXECUTIONS:
   if _scenario.mode == "Dynamic" or _scenario.case.catalog == "MatmulOrientation":
     SCHEMAS.setdefault(_scenario.compilation_key, _scenario)
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_artifact_contract_distinguishes_const_dynamic_dtype_access_and_relations():

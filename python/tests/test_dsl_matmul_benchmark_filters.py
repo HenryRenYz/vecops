@@ -2,24 +2,18 @@
 # SPDX-License-Identifier: MIT
 """A benchmark must not report success when its requested cases do not exist."""
 
-import importlib.util
 import sys
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.fixture(scope="module")
 def benchmark():
-  directory = Path(__file__).parents[2] / "benchmarks"
-  sys.path.insert(0, str(directory))
-  try:
-    spec = importlib.util.spec_from_file_location("vecops_test_raw_matmul_filters", directory / "dsl_matmul.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    yield module
-  finally:
-    sys.path.remove(str(directory))
+  return load_benchmark("dsl_matmul")
 
 
 @pytest.mark.parametrize("shapes", [("19x23x17",), ("16x16x128", "19x23x17")])

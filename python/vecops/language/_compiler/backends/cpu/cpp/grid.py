@@ -63,7 +63,8 @@ class GridEmitter:
     self.parameter_metadata = {}
     try:
       self.opening(f"vecops::nint_t __vecops_dsl_resident_capacity__({', '.join(parameters)})")
-      budget = "dsl_workspace.parallelism()"
+      budget = "dsl_entry_worker_capacity"
+      self.line(f"const auto {budget} = dsl_workspace.parallelism();")
       bounds = ["1"]
       for statement in plan.grids:
         if id(statement) in plan.guarded:
@@ -74,11 +75,10 @@ class GridEmitter:
           count = str(known) if known is not None else budget
           limit = str(workers) if type(workers) is int and workers >= 0 else "0"
         else:
-          shape = self.scratch_geometry.entry_shape(statement.extents)
-          cap = self.scratch_geometry.entry_shape((statement.workers,))
+          shape, cap = plan.capacity_inputs[id(statement)]
           extents = ", ".join(self.scalar(extent) for extent in shape) if shape is not None else None
           count = f"vecops_dsl::grid_count({{{extents}}})" if extents is not None else budget
-          limit = "0" if cap is None else self.scalar(cap[0])
+          limit = "0" if cap is None else self.scalar(cap)
         bounds.append(f"vecops_dsl::grid_workers({count}, {budget}, {limit})")
       self.line(f"return std::max<vecops::nint_t>({{{', '.join(bounds)}}});")
       self.close()
@@ -189,12 +189,19 @@ class GridEmitter:
   def grid_program(self, statement, program, worker, body):
     self.trace_grid_program()
     remainder = program
+    unit_axes = tuple(I.constant(extent) == 1 for extent in statement.extents)
+    outer = next((axis for axis, unit in enumerate(unit_axes) if not unit), None)
     for axis in reversed(range(len(statement.targets))):
-      extent = self.scalar_inline(statement.extents[axis])
       name = statement.targets[axis]
-      coordinate = remainder if axis == 0 else f"({remainder}) % ({extent})"
+      if unit_axes[axis]:
+        coordinate = "0"
+      elif axis == outer:
+        coordinate = remainder
+      else:
+        divisor = self.scalar_inline(statement.extents[axis])
+        coordinate = f"({remainder}) % ({divisor})"
+        remainder = f"(({remainder}) / ({divisor}))"
       self.line(f"const vecops::nint_t {name}=({coordinate});")
-      remainder = f"(({remainder}) / ({extent}))"
     if body is None:
       self.emit_program_body(statement, worker)
     else:
@@ -360,8 +367,11 @@ class GridEmitter:
                 hazards.append(f"!({self.try_disjoint_roots(*roots)})")
               else:
                 hazards.append(f"!{check[1]}")
-      if pending_assertion or "true" in hazards:
-        reason = "assertion completion" if pending_assertion else "RAW/WAR/WAW phase edge"
+      pending_checked_phase = plan.may_fail and bool(pending_write)
+      if pending_assertion or pending_checked_phase or "true" in hazards:
+        reason = "assertion completion" if pending_assertion else (
+          "before a checked phase" if pending_checked_phase else "RAW/WAR/WAW phase edge"
+        )
         self.line(f"{team}.barrier(); /* {reason} */")
         # A definite barrier completes every earlier phase. Keeping their
         # effects pending would add redundant edges for later read-only reuse.
@@ -385,7 +395,7 @@ class GridEmitter:
         self.close()
       pending_read.update(plan.reads)
       pending_write.update(plan.writes)
-      pending_assertion = plan.asserts
+      pending_assertion = plan.may_fail
     self.worker_buffers(insertion)
     self.buffer_declarations = old
     self.indent -= 1

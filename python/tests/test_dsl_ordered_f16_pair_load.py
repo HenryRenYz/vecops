@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_sme_asm_utils import assembly_body as _body
 from dsl_test_utils import (
   arm_cross_cxx_include_flags,
   assert_full_sve_memory_words,
@@ -21,7 +22,6 @@ from dsl_test_utils import (
   cpp_compile_command,
   make_compiler,
 )
-from test_dsl_ordered_f16_pair_store import _body
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 

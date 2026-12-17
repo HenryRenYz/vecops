@@ -14,7 +14,7 @@
 
 namespace vecops::kernel::matmul_details::sme {
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 
 template <typename T>
 VECOPS_ALWAYS_INLINE auto load_mixed_sign_input(

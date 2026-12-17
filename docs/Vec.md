@@ -138,6 +138,7 @@ Related queries (all take `Tag{}` and are `constexpr`):
 | `memory_alignment(tag)` | Base-address promise made by `mem::aligned`. It uses one physical word and does not specify allocation or cache isolation. |
 | `is_fixed_tag_v` / `is_scalable_tag_v` / `fixed_lanes_v` / `scale_power_v` | Compile-time Tag introspection. |
 | `is_runtime_size_v<Tag>` | True only for scalable Tags whose size depends on runtime SVE vector length. |
+| `requires_vla_split_v<Tag>` | Checks the sizeless SVE extent before constructing a Vec or Mask. Fixed extents must fit the minimum VL and scalable extents must fit the available word tuples. |
 
 ### Vec and Mask Representations
 
@@ -1189,23 +1190,17 @@ values with `from_words(tag, ...)` / `concat`, and let the option system
 hold references rather than copies. Portable code that follows the patterns
 above needs no `#ifdef`.
 
-**Clang + VLA + multi-word masks: out-of-line word accessors without
-SVE2.1.** In a vector-length-agnostic build, a multi-word `Mask` is stored
-as an architectural predicate tuple (`svboolx2_t` / `svboolx4_t`), and its
-per-word accessors go through `svget2`/`svset2`/`svget4`/`svset4`. Clang
-gates these builtins behind the SVE2.1 target feature even though they only
-describe predicate-register grouping, so when compiling with Clang without
-SVE2.1 enabled the library marks those accessors
-`__attribute__((target("sve2p1")))` to keep the code correct — and calls
-across a target-attribute boundary cannot be inlined. The result is real
-function-call overhead on multi-word Mask word access, and a measurable
-slowdown in kernels that use masked multi-word SVE vectors. Single-word
-masks (`svbool_t`) and data-vector tuples are unaffected. Remedies, in
-order of preference: compile with SVE2.1 enabled (e.g. `-msve2p1` or a
-newer baseline), use GCC 13+ (which accepts the tuple operations under base
-SVE and keeps the accessors always-inline), or build vector-length-specific
-(`-msve-vector-bits=<N>`), where masks use sized array storage and the
-tuple path is bypassed entirely.
+**Clang VLA multi-word masks.** On base SVE, Clang gates the ACLE
+predicate-tuple accessors behind a higher target feature. Clang 19 uses
+scalable extract and insert intrinsics for its wide-vector tuple representation.
+Clang 20 changed tuples to aggregates. With Clang 21 and later, the base-SVE
+implementation stores each predicate word as bytes in an ACLE data-vector
+tuple and rebuilds the predicate when a word is read. This uses base SVE
+instructions and keeps word access inline. Clang 20 supports fixed-length SVE
+masks through their sized array representation. GCC 15 and later use ACLE
+predicate tuples on base SVE. Older GCC versions can use sized masks by
+choosing fixed-length SVE. Clang can use the predicate-tuple accessors
+with SVE2.1, and Clang 21 and later can also use them with SME2.
 
 **Store to inactive lanes never happens.** With `masked`/`first`, inactive
 addresses are not touched — safe for tails, but it also means a masked store
@@ -1224,6 +1219,11 @@ outside the module (shared option traits live at the end of the public
 `Options.h`).
 
 ## Architecture-specific instruction and state APIs
+
+`vecops/platform/Features.h` reports compiler target features used by the
+backends. Build the intended target with compiler flags. The selected backend,
+element type, vector shape and operation options together determine which
+native specialization or shared fallback executes.
 
 `vecops/vec/SVE.h` publishes ordinary-SVE single-register segment primitives:
 `join_k_groups`, `broadcast_segment<Index>`, `row_pair<Row>`, and `mmla`.
@@ -1290,9 +1290,7 @@ Uncaptured VLA uses this bridge even when the machine currently has equal
 lengths. Instrumented or LTO builds are not supported by this manual contract.
 The disassembly gate checks every CFG return, scalar-only outer frames,
 the exact bound internal call and no outlined calls in the compute body.
-Base-SVE Clang predicate tuples use the representation layer's exact LLVM
-extract/insert intrinsics; grouping requires neither SVE2.1 instructions nor
-an outlined higher-ISA helper, and introduces no LLVM runtime dependency.
+Base-SVE multi-word mask access stays inline in the representation layer.
 For vector math inside such an owner, define
 `VECOPS_SVE_INLINE_MATH_SPECIALS=1` before any vecops header, consistently
 across translation units sharing inline/template definitions. This forces

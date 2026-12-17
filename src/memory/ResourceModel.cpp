@@ -343,6 +343,14 @@ Result<ResourceView> ResourceModel::view(const Scope& scope, U epoch) const {
     v.allocatable_pools = scope.allocatable_pools;
     v.accessible_pools.assign(visible.begin(), visible.end());
     v.execution_slots = scope.execution_slots;
+    for (const auto& [pool,tier] : scope.allocation_tiers) {
+      require(allocate.contains(pool), "allocation tier outside scope");
+      v.allocation_tiers.emplace(pool,tier);
+    }
+    for (const auto& pool : scope.borrow_pools) {
+      require(allocate.contains(pool), "borrow pool outside scope");
+      v.borrow_pools.push_back(pool);
+    }
     auto& g = v.graph;
     for (const auto& a : graph_.agents)
       if (selected.contains(a.id))

@@ -5,6 +5,7 @@ from copy import copy
 from dataclasses import asdict
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -85,18 +86,23 @@ def test_session_probe_reuse_and_content_checkpoint(tmp_path, monkeypatch, edite
   wrapper.write_text('wrapper v1')
   installed = tmp_path / 'clang'
   installed.write_text('driver v1')
-  monkeypatch.setattr('vecops._compiler._tool', lambda *_args: wrapper)
+  monkeypatch.setattr('vecops._compiler._tool', lambda *_args, environ: wrapper)
   calls = []
 
   def run(command, **kwargs):
     calls.append(command)
+    if '-P' in command:
+      directory = Path(command[4])
+      (directory/'result.json').write_text('{"base_exit":0,"fixed_exit":null,"flags":[]}')
+      (directory/'base.stderr').write_text('')
     return SimpleNamespace(returncode=0, stderr='', stdout=(
       f'clang version test\nInstalledDir: {tmp_path}\n' if '--version' in command else ''))
 
   monkeypatch.setattr(compat.subprocess, 'run', run)
-  compiler = SimpleNamespace(target='Native', cxx=str(wrapper), cflags=(), environment={},
+  compiler = SimpleNamespace(target='Native', cxx=str(wrapper), cmake=str(wrapper), cflags=(), environment={},
       vector_state=SimpleNamespace(sve_bytes=64, env_token='64:64'),
       cache_dir=tmp_path/'cache', definition_cwd=tmp_path, cache_mode=_C.ArtifactCacheMode.read_write)
+  compiler._effective_environment = compiler.environment.copy
   # Probe once, then reuse for all equivalent snapshots. Both wrapper and
   # actual driver are byte leaves: an edit rejects before publication.
   with pytest.raises(RuntimeError, match='build inputs changed'):

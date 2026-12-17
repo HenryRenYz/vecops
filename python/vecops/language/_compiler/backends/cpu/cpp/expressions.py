@@ -9,14 +9,12 @@ import math
 from ..... import _dtype as DT
 from .... import ir as I
 from ....operations import Trait
+from ....operations.pointwise import FUSED_SIGNS, PointwiseOptions
 from ..capabilities import CPP_TYPES
-from .pointwise import basic_options, scalar_call
+from .pointwise import fused_scalar, scalar_call
 
 
 class ExpressionsEmitter:
-  def math_options(self, implementation, accuracy):
-    return basic_options(implementation, accuracy)
-
   def checked_shape(self, dimensions):
     """Use value-based rank checks where outlined list iteration was measured.
 
@@ -47,7 +45,8 @@ class ExpressionsEmitter:
   def scalar_has_statements(self, value):
     """Whether a scalar expression needs structured statements, not just text."""
     if (
-      self.environment.operations.has(value, Trait.SCALAR_REDUCTION | Trait.MASK_REDUCTION) or value.op == "element_at"
+      self.environment.operations.has(value, Trait.SCALAR_REDUCTION | Trait.MASK_REDUCTION)
+      or value.op in {"element_at", "intrinsic_result"}
     ):
       return True
     if value.op == "load":
@@ -106,7 +105,8 @@ class ExpressionsEmitter:
       source = value.args[0]
       return f"vecops::bitcast<{CPP_TYPES[value.type.dtype]}>(static_cast<{CPP_TYPES[source.type.dtype]}>({self.scalar(source)}))"
     if value.op == "checked_shape":
-      return self.checked_shape(", ".join(self.scalar(v) for v in value.args))
+      count = self.checked_shape(", ".join(self.scalar(v) for v in value.args))
+      return f"static_cast<std::int64_t>({count})" if value.type.dtype == DT.int64 else count
     if value.op == "worker_capacity":
       return "dsl_entry_worker_capacity"
     if value.op == "view_disjoint":
@@ -124,6 +124,15 @@ class ExpressionsEmitter:
       return self.mask_query(value)
     if value.op == "element_at":
       return self.element_at(value)
+    if value.op == "scratch_arithmetic_fits":
+      operands = ', '.join(self.scalar(arg) for arg in value.args)
+      return f"vecops_dsl::scratch_{value.data}_fits({operands})"
+    if value.op == "scratch_packing_fits":
+      from .packed_memory import FORMATS
+
+      dtype, format_ = value.data
+      operands = ', '.join(self.scalar(arg) for arg in value.args)
+      return f"vecops_dsl::pack_size_fits<{CPP_TYPES[dtype]}, {FORMATS[format_]}>({operands})"
     if value.op == "packing_size":
       from .packed_memory import FORMATS
 
@@ -199,6 +208,8 @@ class ExpressionsEmitter:
         if value.op == "and"
         else self.scalar_select(left, lambda: "true", selected, value.type.dtype)
       )
+    if value.op == "intrinsic_result":
+      return self.scalar_register_result(value)
     arguments = [self.scalar(a) for a in value.args]
     if (
       getattr(self, "describing_scratch", False)
@@ -209,24 +220,33 @@ class ExpressionsEmitter:
       return f"vecops_dsl::scratch_{value.op}({', '.join(arguments)})"
     if getattr(self, "hardware_scope", None) is not None:
       # Instruction-region validation proves these strictly positive divisors.
-      # The ordinary floor/remainder helpers may throw or outline; metadata
-      # here is nonnegative (clipped view sizes), so native integer arithmetic
-      # has the same result and needs no call within the manual owner.
+      # Keep signed rounding semantics without a potentially throwing call
+      # inside the architectural owner.
+      if value.op == "ceildiv":
+        numerator, divisor = arguments
+        return f"((({numerator}) / ({divisor})) + ((({numerator}) % ({divisor})) > 0))"
       if value.op in {"floordiv", "mod"}:
         operator = "/" if value.op == "floordiv" else "%"
         quotient = f"({arguments[0]} {operator} {arguments[1]})"
-        # General signed metadata retains Python floor/remainder semantics.
         if value.op == "floordiv":
           return f"({quotient} - (({arguments[0]}) % ({arguments[1]}) < 0))"
         return f"({quotient} + ({quotient} < 0 ? ({arguments[1]}) : 0))"
       if value.op in {"min", "max"} and self.hardware_scope[0] == "sme":
         return f"vecops::vec::sme::{value.op}_value<{CPP_TYPES[value.type.dtype]}>({', '.join(arguments)})"
-    implementation = self.environment.implementations.get(value.op)
-    definition = self.environment.operations.get(value)
-    if definition.pointwise is not None:
+    operation, data = (value.data.operation, value.data.options) if value.op == "pointwise_call" else (value.op, value.data)
+    implementation = self.environment.implementations.get(operation)
+    definition = self.environment.operations.get(operation)
+    if operation in FUSED_SIGNS and value.type.dtype in {DT.float32, DT.float64}:
+      return fused_scalar(operation, value, arguments, data)
+    if definition.pointwise is not None and (
+      isinstance(data, PointwiseOptions)
+      or implementation.scalar_kind in {"std_math", "reciprocal"}
+      or implementation.scalar_kind == "vec_cpo"
+      or value.op in {"min", "max"} and value.type.dtype.is_floating
+    ):
       if implementation.vector_name is None:
         raise TypeError(f"no CPU scalar implementation registered for {value.op}")
-      return scalar_call(definition, implementation, value, arguments)
+      return scalar_call(definition, implementation, value, arguments, data)
     if self.environment.operations.has(value, Trait.ELEMENTWISE) and value.op != "cast":
       # Small-float scalar operators have competing conversion overloads.
       # Computation uses float, matching the IR scalar promotion; explicit
@@ -263,17 +283,25 @@ class ExpressionsEmitter:
       ):
         return f"static_cast<{cpp}>(vecops_dsl::{value.op}_positive<{divisor}>(static_cast<{cpp}>({arguments[0]})))"
       return f"static_cast<{cpp}>(vecops_dsl::{value.op}({', '.join(f'static_cast<{cpp}>({a})' for a in arguments)}))"
+    if value.op == "assumed_value":
+      return arguments[0]
     if value.op == "convert_policy":
+      if value.data.unordered:
+        raise TypeError("unordered conversion must execute as one complete Vec")
       source = CPP_TYPES[value.args[0].type.dtype]
       target = CPP_TYPES[value.type.dtype]
-      if value.data.wrap:
+      if value.data.wrap and len(arguments) == 1:
         return f"vecops::wrap_convert<{target}>({arguments[0]})"
       to, from_ = f"vecops::vec::FixedTag<{target}, 1>", f"vecops::vec::FixedTag<{source}, 1>"
       options = self.conversion_options(value.data)
-      return (
+      converted = (
         f"vecops::vec::get({to}{{}}, vecops::vec::convert({to}{{}}, {from_}{{}}, "
         f"vecops::vec::fill({from_}{{}}, static_cast<{source}>({arguments[0]})){options}), 0)"
       )
+      if len(arguments) > 1:
+        inactive = arguments[2] if len(arguments) == 3 else f"{target}{{}}"
+        return f"({arguments[1]} ? {converted} : {inactive})"
+      return converted
     if value.op == "cast":
       return self.scalar_convert(value.type.dtype, arguments[0], value.args[0].type.dtype)
     if implementation.scalar_kind == "prefix":
@@ -281,21 +309,4 @@ class ExpressionsEmitter:
       return f"({operator}({arguments[0]}))"
     if value.op == "where":
       return f"({arguments[0]} ? {arguments[1]} : {arguments[2]})"
-    if value.op == "fma":
-      return f"std::fma({', '.join(arguments)})"
-    if implementation.scalar_kind in {"std_math", "reciprocal"}:
-      # Row statistics are scalar, but their math contract is the same as
-      # vector math. Broadcasting into one native word lets each backend
-      # select the requested math accuracy (as C++ LayerNorm does) instead
-      # of silently routing scalar exp/log/reciprocals through libm.
-      # A single get extracts the result; no closure or register array is
-      # introduced, including the sizeless SVE representation.
-      cpp = CPP_TYPES[value.type.dtype]
-      tag = f"vecops::vec::ScalableTag<{cpp}, 0>"
-      operation = implementation.vector_name
-      options = "".join(f", {option}" for option in self.math_options(implementation, value.data))
-      return (
-        f"vecops::vec::get({tag}{{}}, vecops::vec::{operation}({tag}{{}}, "
-        f"vecops::vec::fill({tag}{{}}, static_cast<{cpp}>({arguments[0]})){options}), 0)"
-      )
     raise TypeError(f"no scalar lowering for {value.op}")

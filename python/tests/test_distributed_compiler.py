@@ -43,7 +43,7 @@ def _worker(rank,size,store):
     pool_available_bytes={p.id:64<<20 for p in pools})
   runtime=memory.Runtime(m.make_linux_runtime(discovery,value('LinuxRuntimeOptions',participant=f'rank-{rank}',
     capacity_directory=os.environ['VECOPS_MEMORY_CAPACITY_DIRECTORY'])))
-  def physical_facts(comm_cpu, resources):
+  def physical_facts(comm_cpu, resources, *, inventory=None):
     return {'location':(rank//2,0,rank%2),'ports':[],'scoped_ports':False}
   _transfer_topology.local_transfer_facts=physical_facts
   with memory.use_runtime(runtime):
@@ -71,13 +71,14 @@ def _worker(rank,size,store):
         programs={'test':requirements}
         calls=[ProgramCall('test','test',bindings={item.id:item.id for item in requirements})]
         consensus=vd.backend().preparation_consensus
-        workspace=CollectiveWorkspaces((('test',capture_plan),),programs,calls,consensus)
+        workspace=CollectiveWorkspaces((('test',capture_plan),),programs,calls,consensus,
+                                      consumers=())
         def configure(program):
           capture_plan.configure_communication_placements(
               program,memory_call='test',runtime=runtime.native,view=view)
         def provision(_program,*,allow_growth):
           changed=provision_communication_capacity(
-              (capture_plan,),allow_growth=allow_growth,planned=workspace.ids)
+              (capture_plan,),allow_growth=allow_growth)
           if not changed:capture_plan.finalize_communication_contract()
           return changed
         prepared=GraphMemoryCompiler(runtime,view,runtime.snapshot(view)).prepare_model(
@@ -178,3 +179,100 @@ def test_resource_generated_graph_route_is_native_and_stable(tmp_path):
   store=str(tmp_path/'store')
   Path(store+'.toml').write_text('schema="communication-policy/0.1"\n[communication]\nrelay_threshold_bytes=0\nsync_warmup=1\nsync_rounds=3\n')
   mp.spawn(_worker,args=(4,store),nprocs=4,join=True)
+
+
+def _preparation_worker(rank, store):
+  from unittest.mock import patch
+
+  import pytest
+  import torch
+  import torch.distributed as dist
+  import vecops.distributed as vd
+  from vecops import memory
+  from vecops.graph import GraphCapture
+  from vecops.planner import PreparedProgram
+
+  torch.set_num_threads(1)
+  vd.register_backend()
+  dist.init_process_group('vecops', init_method='file://' + store, rank=rank, world_size=2,
+                         pg_options=vd.Options(threads=1, timeout_ms=10000))
+  try:
+    runtime = memory.default_runtime().native
+    view = runtime.view(runtime.current_scope())
+    source = torch.arange(64, dtype=torch.float32)
+
+    def body(x):
+      if rank == 0:
+        return x
+      out = torch.empty_like(x)
+      torch.add(x, 1, out=out)
+      return out
+
+    def compile_capture():
+      capture = GraphCapture('collective-with-zero-local-storage')
+      capture.capture_torch(body, source)
+      return capture.compile_torch(runtime=runtime, view=view, borrow_outputs=True,
+                                   native_operators=vd.native_operators())
+
+    def pending():
+      return sum(group.unbacked_reserved_bytes for group in runtime.snapshot(view).groups)
+
+    active = compile_capture()
+    try:
+      assert bool(active.memory_program.recipe.backings) == bool(rank)
+      assert pending() == 0
+      materialize = PreparedProgram.materialize
+
+      def fail_one_peer(program, **kwargs):
+        if rank == 0:
+          raise RuntimeError('injected zero-demand rank materialization failure')
+        return materialize(program, **kwargs)
+
+      with patch.object(PreparedProgram, 'materialize', fail_one_peer):
+        with pytest.raises(RuntimeError, match='injected zero-demand|peer communication workspace binding failed'):
+          compile_capture()
+      dist.barrier()
+      assert pending() == 0
+      torch.testing.assert_close(active.run_tensors((source,)), source + rank)
+
+      retried = compile_capture()
+      try:
+        torch.testing.assert_close(retried.run_tensors((source,)), source + rank)
+      finally:
+        retried.close()
+    finally:
+      active.close()
+  finally:
+    dist.destroy_process_group()
+
+
+def test_preparation_agrees_and_recovers_when_one_rank_uses_no_backing(tmp_path):
+  import torch.multiprocessing as mp
+  from vecops.distributed._build import load
+
+  load()
+  mp.spawn(_preparation_worker, args=(str(tmp_path/'store'),), nprocs=2, join=True)
+
+
+def test_workspace_aliases_only_fence_reuse_outside_their_communicator():
+  from types import SimpleNamespace as NS
+  from vecops.distributed._workspace import CollectiveWorkspaces
+
+  workspaces = CollectiveWorkspaces((), {}, (), None, consumers=())
+  workspaces.bindings = (
+      ((None, ('w0',)), (None, ('w1',)), (None, ('w2',))),
+      ((None, ('w3',)),),
+  )
+  q = 4096
+  offsets = {'w0': 0, 'w1': q, 'w2': q, 'w3': 2*q, 'tensor': 2*q, 'other': 0}
+  slots = [NS(id=name, region='different-root' if name == 'other' else 'shared',
+              offset_bytes=offset) for name, offset in offsets.items()]
+  mappings = [NS(region=region, virtual_offset_bytes=0, size_bytes=3*q,
+                 backing_offset_bytes=0, backing=region)
+              for region in ('shared', 'different-root')]
+  bindings = {name: NS(slot=name, view_offset_bytes=0, size_bytes=q) for name in offsets}
+  program = NS(recipe=NS(addresses=NS(slots=slots), mappings=mappings),
+               program=NS(bindings=bindings))
+  assert workspaces._retirement_fences(program) == ((False, False, False), (True,))
+  slots[-2].offset_bytes = 0
+  assert workspaces._retirement_fences(program) == ((True, False, False), (False,))

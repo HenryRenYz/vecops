@@ -2,15 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Interpretation boundaries for the full-suite result tables."""
 
-import importlib.util
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
 
-_path = Path(__file__).resolve().parents[2] / "benchmarks/dsl_matmul_explain_groups.py"
-_spec = importlib.util.spec_from_file_location("matmul_explain_groups", _path)
-explain = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(explain)
+explain = load_benchmark("dsl_matmul_explain_groups")
 
 
 def row(**changes):

@@ -790,40 +790,6 @@ consteval bool can_transform_chunk_with_memory() {
 template <typename Tag>
 consteval bool can_split_tag();
 
-template <typename Request>
-VECOPS_ALWAYS_INLINE vec::Vec<typename Request::TagType>
-execute_resolved_load_convert(
-    typename Request::TagType tag,
-    const typename Request::FromElement* pointer,
-    const Request& request) {
-  if constexpr (std::same_as<
-                    typename Request::FromElement,
-                    vec::ElementOf<typename Request::TagType>>) {
-    return vec::details::execute_load_request(
-        vec::LoadOp{}, tag, pointer, request);
-  } else {
-    return vec::details::execute_load_convert_request(
-        vec::LoadConvertOp{}, tag, pointer, request);
-  }
-}
-
-template <typename Request>
-VECOPS_ALWAYS_INLINE void execute_resolved_store_convert(
-    typename Request::TagType tag,
-    typename Request::ToElement* pointer,
-    vec::Vec<typename Request::TagType> value,
-    const Request& request) {
-  if constexpr (std::same_as<
-                    typename Request::ToElement,
-                    vec::ElementOf<typename Request::TagType>>) {
-    vec::details::execute_store_request(
-        vec::StoreOp{}, tag, pointer, value, request);
-  } else {
-    vec::details::execute_store_convert_request(
-        vec::StoreConvertOp{}, tag, pointer, value, request);
-  }
-}
-
 // ============================================================================
 // Scalable-SVE transform chunk lowering (per-lane reference path).
 //
@@ -1155,7 +1121,7 @@ load_transform_vector(
       if constexpr (AddrKind == 2) {
         request.indices = &physical;
       }
-      transform_input = execute_resolved_load_convert(
+      transform_input = vec::load_convert(
           TransformInTag{}, chunk_base, request);
     } else {
       transform_input = vec::zeros(TransformInTag{});
@@ -1231,8 +1197,7 @@ VECOPS_ALWAYS_INLINE vec::Vec<RootTag> load_transform_chunks(
       std::forward<Options>(options)...);
   return result;
 #else
-  const auto request = vec::details::resolve_load_request<RootTag>(
-      std::forward<Options>(options)...);
+  const auto request = vec::load.request<RootTag>(options...);
   using KernelRequest = decltype(request);
   constexpr bool HasActive =
       KernelRequest::active_kind != vec::Active::Unmasked;
@@ -1396,7 +1361,7 @@ VECOPS_ALWAYS_INLINE void store_transform_vector(
     if constexpr (AddrKind == 2) {
       request.indices = &physical;
     }
-    execute_resolved_store_convert(
+    vec::store_convert(
         TransformOutTag{}, chunk_base, transformed, request);
   } else {
     static_assert(
@@ -1459,8 +1424,7 @@ VECOPS_ALWAYS_INLINE void store_transform_chunks(
       static_cast<nint_t>(tensor_axis_stride), transform, context, 0,
       std::forward<Options>(options)...);
 #else
-  const auto request = vec::details::resolve_store_request<RootTag>(
-      std::forward<Options>(options)...);
+  const auto request = vec::store.request<RootTag>(options...);
   using KernelRequest = decltype(request);
   constexpr bool HasActive =
       KernelRequest::active_kind != vec::Active::Unmasked;
@@ -1689,10 +1653,9 @@ VECOPS_ALWAYS_INLINE vec::Vec<Tag> load_memory(
 
   if constexpr (
       std::same_as<MemoryElement, vec::ElementOf<Tag>> ||
-      vec::details::memory_rebind_supported<Tag, MemoryElement>()) {
-    const auto request = vec::details::resolve_load_request<
-        Tag, typename Policy::ActiveResources>(
-        std::forward<Options>(options)...);
+      vec::supports_memory_rebind<Tag, MemoryElement>()) {
+    const auto request = vec::load.request<
+        Tag, typename Policy::ActiveResources>(options...);
     using KernelRequest = decltype(request);
 
     if constexpr (
@@ -1716,7 +1679,7 @@ VECOPS_ALWAYS_INLINE vec::Vec<Tag> load_memory(
           out{};
       copy_memory_request_fields(out, request);
       out.indices = &physical;
-      return execute_resolved_load_convert(tag, pointer, out);
+      return vec::load_convert(tag, pointer, out);
     } else if constexpr (
         KernelRequest::addressing_kind ==
             vec::Addressing::Contiguous &&
@@ -1728,7 +1691,7 @@ VECOPS_ALWAYS_INLINE vec::Vec<Tag> load_memory(
           vec::Mask<Tag>, typename Policy::ActiveResources>
           out{};
       copy_memory_request_fields(out, request);
-      return execute_resolved_load_convert(tag, pointer, out);
+      return vec::load_convert(tag, pointer, out);
     } else {
       nint_t physical_stride = static_cast<nint_t>(tensor_axis_stride);
       if constexpr (
@@ -1744,7 +1707,7 @@ VECOPS_ALWAYS_INLINE vec::Vec<Tag> load_memory(
           out{};
       copy_memory_request_fields(out, request);
       out.stride = physical_stride;
-      return execute_resolved_load_convert(tag, pointer, out);
+      return vec::load_convert(tag, pointer, out);
     }
   } else {
     return load_memory_options<Tag, Pointer, Policy>(
@@ -1776,10 +1739,9 @@ VECOPS_ALWAYS_INLINE void store_memory(
 
   if constexpr (
       std::same_as<MemoryElement, vec::ElementOf<Tag>> ||
-      vec::details::memory_rebind_supported<Tag, MemoryElement>()) {
-    const auto request = vec::details::resolve_store_request<
-        Tag, typename Policy::ActiveResources>(
-        std::forward<Options>(options)...);
+      vec::supports_memory_rebind<Tag, MemoryElement>()) {
+    const auto request = vec::store.request<
+        Tag, typename Policy::ActiveResources>(options...);
     using KernelRequest = decltype(request);
 
     if constexpr (
@@ -1803,7 +1765,7 @@ VECOPS_ALWAYS_INLINE void store_memory(
           out{};
       copy_memory_request_fields(out, request);
       out.indices = &physical;
-      execute_resolved_store_convert(tag, pointer, value, out);
+      vec::store_convert(tag, pointer, value, out);
     } else if constexpr (
         KernelRequest::addressing_kind ==
             vec::Addressing::Contiguous &&
@@ -1816,7 +1778,7 @@ VECOPS_ALWAYS_INLINE void store_memory(
           typename Policy::ActiveResources>
           out{};
       copy_memory_request_fields(out, request);
-      execute_resolved_store_convert(tag, pointer, value, out);
+      vec::store_convert(tag, pointer, value, out);
     } else {
       nint_t physical_stride = static_cast<nint_t>(tensor_axis_stride);
       if constexpr (
@@ -1832,7 +1794,7 @@ VECOPS_ALWAYS_INLINE void store_memory(
           out{};
       copy_memory_request_fields(out, request);
       out.stride = physical_stride;
-      execute_resolved_store_convert(tag, pointer, value, out);
+      vec::store_convert(tag, pointer, value, out);
     }
   } else {
     store_memory_options<Tag, Pointer, Policy>(

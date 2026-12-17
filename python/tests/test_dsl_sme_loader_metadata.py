@@ -13,18 +13,18 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_sme_asm_utils import SME_OWNER_ENTRY_PATTERN
+from dsl_test_utils import cpp_block as _body
 from dsl_test_utils import make_compiler
-from test_dsl_sme_exact_blocks import _body
-from test_dsl_sme_family_owners import _OWNER
 
 
-def _owners(source):
-  return [_body(source, match[0]) for match in re.finditer(_OWNER, source)]
+def matrix_owner_bodies(source):
+  return [_body(source, match[0])[0] for match in re.finditer(SME_OWNER_ENTRY_PATTERN, source)]
 
 
 def _k_bodies(owner):
   return [
-    _body(owner[match.start() :], match[0])
+    _body(owner, match[0], start=match.start())[0]
     for match in re.finditer(r"/\* (?:full K groups: no per-element tail tests|one partial K group) \*/", owner)
   ]
 

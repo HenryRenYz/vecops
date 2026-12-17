@@ -5,6 +5,7 @@
 #include "vecops/runtime/CallAbi.h"
 #include "vecops/runtime/detail/Barrier.h"
 
+#include <cstddef>
 #include <memory>
 
 namespace vecops::runtime::detail {
@@ -16,7 +17,8 @@ class AtomicWait32;
  * retires the entire binding. */
 class ResidentBarrier {
 public:
-    explicit ResidentBarrier(std::span<const int> cpus);
+    // The Torch provider can use a different C++ standard library from the SDK.
+    ResidentBarrier(const int* cpus, std::size_t count);
     ~ResidentBarrier();
     ResidentBarrier(const ResidentBarrier&) = delete;
     ResidentBarrier& operator=(const ResidentBarrier&) = delete;

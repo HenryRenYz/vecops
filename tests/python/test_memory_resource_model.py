@@ -1,36 +1,15 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""C++ resource-model binding contracts; missing bindings are a test failure.
-
-Use VECOPS_MEMORY_TEST_MODULE only to exercise the same bindings in an isolated
-extension before they are linked into vecops._C.memory. No hardware probe or
-physical memory allocation is involved in these tests.
-"""
+"""C++ resource-model binding contracts for the installed VecOps SDK."""
 
 from collections import Counter
-import importlib
-import os
 
 import pytest
 
+from memory_runtime_fixtures import m as memory, make
 
-MODULE_NAME = os.environ.get("VECOPS_MEMORY_TEST_MODULE", "vecops._C.memory")
-memory = importlib.import_module(MODULE_NAME)
 PAGE = 4096
 UINT64_MAX = (1 << 64) - 1
-
-
-def make(name, **fields):
-    value = getattr(memory, name)()
-    for field, item in fields.items():
-        setattr(value, field, item)
-    return value
-
-
-@pytest.fixture(scope="module", autouse=True)
-def report_binding_origin():
-    print(f"memory binding module: {MODULE_NAME}")
-    print(f"memory binding origin: {getattr(memory, '__file__', '<extension submodule>')}")
 
 
 @pytest.fixture
@@ -238,7 +217,7 @@ def test_invalid_recipe_and_aliasing_command_report_cpp_errors(hardware):
 
 
 def test_opaque_hardware_template_names_and_boolean_requirement_binding():
-    text = '''schema = "memory-model/0.3"
+    text = '''schema = "memory-model/0.4"
 name = "user-defined topology"
 [units]
 bandwidth = "GiB/s"

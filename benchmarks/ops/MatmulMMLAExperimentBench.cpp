@@ -18,11 +18,11 @@
 
 #include "vecops/matmul/details/kernel/sme/Atoms.h"
 
-#if !defined(__ARM_FEATURE_SVE_BF16)
+#if !defined(HAS_SVE_BF16)
 #error "MatmulMMLAExperimentBench requires SVE BF16 matrix multiply"
 #endif
 
-#if !defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if !defined(HAS_SVE_MATMUL_INT8)
 #error "MatmulMMLAExperimentBench requires SVE I8MM"
 #endif
 
@@ -199,9 +199,9 @@ struct Traits<U8U8> {
   }
 };
 
-// TODO: If the experiment wins end-to-end, move only the stabilized operation
-// shape into a backend-local helper.  Keep widening/MMLA semantics out of the
-// public vec API until mixed-sign and variable-VL behavior are settled.
+// The direct instruction loop is the benchmark control for the public
+// Automatic selector. It consumes the same packed panels and validates each
+// result against the scalar reference before collecting timings.
 template <typename Atom>
 VECOPS_NOINLINE VECOPS_FUNCTION_ALIGN(64) void packed_ab_mmla(
     const typename Atom::TA* packed_a,

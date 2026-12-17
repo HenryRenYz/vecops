@@ -2,16 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Coverage and weighting checks for the full paired benchmark report."""
 
-import importlib.util
 import json
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
 
-_path = Path(__file__).resolve().parents[2] / "benchmarks/dsl_matmul_full_summary.py"
-_spec = importlib.util.spec_from_file_location("matmul_full_summary", _path)
-summary = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(summary)
+summary = load_benchmark("dsl_matmul_full_summary")
 
 
 def test_unmeasured_and_registration_aliases_are_explicit():

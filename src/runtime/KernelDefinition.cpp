@@ -11,6 +11,7 @@
  * without making parameter order a semantic constraint.
  */
 
+#include "DimensionArithmetic.h"
 #include "vecops/runtime/KernelDefinition.h"
 
 #include <algorithm>
@@ -194,6 +195,7 @@ Status validate_dimension_expr(const KernelDef& definition, const DimensionExpr&
     case DimensionExpr::Op::Sub:
     case DimensionExpr::Op::Mul:
     case DimensionExpr::Op::FloorDiv:
+    case DimensionExpr::Op::CeilDiv:
     case DimensionExpr::Op::Mod:
     case DimensionExpr::Op::Min:
     case DimensionExpr::Op::Max:
@@ -213,26 +215,6 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
                                              const BindingLocation& location) {
   std::vector<std::int64_t> stack;
   stack.reserve(expression.nodes().size());
-  constexpr auto minimum = std::numeric_limits<std::int64_t>::min();
-  constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
-  auto checked_add = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
-    if ((right > 0 && left > maximum - right) || (right < 0 && left < minimum - right))
-      return invalid(location.text() + " overflows int64");
-    return left + right;
-  };
-  auto checked_sub = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
-    if ((right > 0 && left < minimum + right) || (right < 0 && left > maximum + right))
-      return invalid(location.text() + " overflows int64");
-    return left - right;
-  };
-  auto checked_mul = [&](const std::int64_t left, const std::int64_t right) -> Result<std::int64_t> {
-    const auto overflow =
-      (left > 0 && ((right > 0 && left > maximum / right) || (right < 0 && right < minimum / left))) ||
-      (left < 0 && ((right > 0 && left < minimum / right) || (right < 0 && left < maximum / right)));
-    if (overflow)
-      return invalid(location.text() + " overflows int64");
-    return left * right;
-  };
   for (const auto& node : expression.nodes()) {
     if (node.op == DimensionExpr::Op::Literal) {
       stack.push_back(node.value);
@@ -258,50 +240,9 @@ Result<std::int64_t> evaluate_dimension_expr(const DimensionExpr& expression, co
     stack.pop_back();
     const auto left = stack.back();
     stack.pop_back();
-    Result<std::int64_t> result = invalid("invalid dimension expression operation");
-    switch (node.op) {
-    case DimensionExpr::Op::Add:
-      result = checked_add(left, right);
-      break;
-    case DimensionExpr::Op::Sub:
-      result = checked_sub(left, right);
-      break;
-    case DimensionExpr::Op::Mul:
-      result = checked_mul(left, right);
-      break;
-    case DimensionExpr::Op::FloorDiv:
-      if (right == 0)
-        return invalid(location.text() + " divides by zero");
-      if (left == minimum && right == -1)
-        return invalid(location.text() + " overflows int64");
-      result = left / right;
-      if (left % right != 0 && ((left < 0) != (right < 0)))
-        result = result.value() - 1;
-      break;
-    case DimensionExpr::Op::Mod:
-      if (right == 0)
-        return invalid(location.text() + " takes modulo zero");
-      if (left == minimum && right == -1) {
-        result = std::int64_t{0};
-        break;
-      }
-      result = left % right;
-      if (result.value() != 0 && ((result.value() < 0) != (right < 0)))
-        result = result.value() + right;
-      break;
-    case DimensionExpr::Op::Min:
-      result = std::min(left, right);
-      break;
-    case DimensionExpr::Op::Max:
-      result = std::max(left, right);
-      break;
-    case DimensionExpr::Op::Literal:
-    case DimensionExpr::Op::ConstSymbol:
-    case DimensionExpr::Op::RuntimeSymbol:
-      break;
-    }
+    auto result = detail::dimension_binary(static_cast<std::uint32_t>(node.op), left, right, "");
     if (!result)
-      return result.status();
+      return invalid(location.text() + std::string(result.status().message()));
     stack.push_back(result.value());
   }
   if (stack.size() != 1)

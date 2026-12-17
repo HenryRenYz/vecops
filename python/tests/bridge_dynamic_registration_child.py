@@ -8,6 +8,7 @@ import json
 import os
 import runpy
 import sys
+import weakref
 from pathlib import Path
 
 
@@ -28,6 +29,10 @@ def main() -> None:
   import vecops
   import vecops.language as T
   from vecops._compiler import _sdk
+  from vecops import _schema_bridge, _torch_bridge_build
+
+  # Exercise the cached JIT runtime even when the test SDK has an AOT runtime.
+  _torch_bridge_build.installed_extension = lambda *args: None
 
   sdk, layout = _sdk()
   actual = {
@@ -40,6 +45,11 @@ def main() -> None:
     raise RuntimeError(f"child distribution differs from parent: expected {expected}, got {actual}")
 
   mode = os.environ["VECOPS_BRIDGE_MODE"]
+  if mode == "cache-only":
+    def reject_process(event, args):
+      if event == "subprocess.Popen":
+        raise AssertionError(f"cache-only bridge started a child process: {args[0]}")
+    sys.addaudithook(reject_process)
   torch.set_num_threads(2)
   compiler = vecops.Compiler(
     target="Native",
@@ -60,8 +70,24 @@ def main() -> None:
     return copy
 
   values = torch.arange(4, dtype=torch.float32)
+  assert _schema_bridge._tensor_metadata_guard(torch, (values,)) is None
   with vecops.BuildSession(parallelism=1, concurrent=False):
     torch.testing.assert_close(factory()(values), values)
+
+  guarded = torch.empty_strided((3, 5), (9, 1))
+  reference = weakref.ref(guarded)
+  guard = _schema_bridge._tensor_metadata_guard(torch, (guarded,))
+  del guarded
+  assert reference() is None
+  assert guard((torch.empty_strided((3, 5), (9, 1)),))
+  assert not guard((torch.empty((3, 5)),))
+  assert not guard((torch.empty_strided((3, 5), (9, 1), dtype=torch.bfloat16),))
+  assert not guard((torch.empty_strided((3, 5), (9, 1), requires_grad=True),))
+  assert not guard((torch.empty((3, 5), device="meta"),))
+  from torch._subclasses.fake_tensor import FakeTensorMode
+
+  with FakeTensorMode():
+    assert not guard((torch.empty_strided((3, 5), (9, 1)),))
   print(factory()._core.torch().__name__)
 
 

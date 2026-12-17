@@ -63,17 +63,27 @@
  */
 namespace vecops::vec {
 
+/** Whether a resolved conversion can represent a memory-element rebind.
+ * Larger requests use the option interface so the backend can split them
+ * before constructing their working vectors or predicates.
+ */
+template <VectorTag LogicalTag, Element Other>
+consteval bool supports_memory_rebind() {
+  using MemoryTag = Rebind<Other, LogicalTag>;
+  if constexpr (is_fixed_tag_v<MemoryTag>)
+    return !requires_vla_split_v<MemoryTag>;
+  else
+    return scale_power_v<MemoryTag> <= VEC_MAX_POW;
+}
+
 namespace details {
 template <VectorTag ToTag, Element From, bool IsStore, typename... Options>
 consteval bool valid_memory_conversion_options();
 
-template <VectorTag LogicalTag, Element Other>
-consteval bool memory_rebind_supported();
-
 template <VectorTag Tag, Element Other, typename... Options>
 using BroadcastConversionMaskTag = std::conditional_t<
     option_count_v<IsUnorderedOption, Options...> == 1 &&
-        memory_rebind_supported<Tag, Other>(),
+        supports_memory_rebind<Tag, Other>(),
     Rebind<Other, Tag>, Tag>;
 
 
@@ -119,7 +129,7 @@ struct LoadConvertOp {
             int IndexScale, VectorValue IndexVector, typename Layout,
             typename ValuePolicy, MaskValue MaskVector, typename Resources>
     requires (std::same_as<From, ElementOf<ToTag>> ||
-              details::memory_rebind_supported<ToTag, From>())
+              supports_memory_rebind<ToTag, From>())
   VECOPS_ALWAYS_INLINE Vec<ToTag> operator()(
       ToTag to, const From* pointer,
       LoadConvertRequest<
@@ -152,7 +162,7 @@ struct StoreConvertOp {
             VectorValue IndexVector, typename Layout, typename ValuePolicy,
             typename Packing, MaskValue MaskVector, typename Resources>
     requires (std::same_as<To, ElementOf<FromTag>> ||
-              details::memory_rebind_supported<FromTag, To>())
+              supports_memory_rebind<FromTag, To>())
   VECOPS_ALWAYS_INLINE void operator()(
       FromTag from, To* pointer, Vec<FromTag> value,
       StoreConvertRequest<
@@ -226,10 +236,10 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> LoadConvertOp::operator()(
     return details::apply_identity_memory_options<false, ToTag>(
         invoke, std::forward<Options>(options)...);
   } else if constexpr (
-      details::memory_rebind_supported<ToTag, From>() ||
+      supports_memory_rebind<ToTag, From>() ||
       details::has_oversized_memory_conversion_lowering_v<
           details::CurrentBackend, LoadConvertOp, ToTag, From, Options...>) {
-    if constexpr (details::memory_rebind_supported<ToTag, From>()) {
+    if constexpr (supports_memory_rebind<ToTag, From>()) {
       return details::execute_load_convert_request(
           *this, to, pointer,
           details::resolve_load_convert_request<ToTag, From>(
@@ -249,7 +259,7 @@ template <VectorTag ToTag, Element From, Active A, Addressing Addr,
           int IndexScale, VectorValue IndexVector, typename Layout,
           typename ValuePolicy, MaskValue MaskVector, typename Resources>
   requires (std::same_as<From, ElementOf<ToTag>> ||
-            details::memory_rebind_supported<ToTag, From>())
+            supports_memory_rebind<ToTag, From>())
 VECOPS_ALWAYS_INLINE Vec<ToTag> LoadConvertOp::operator()(
     ToTag to, const From* pointer,
     LoadConvertRequest<
@@ -313,10 +323,10 @@ VECOPS_ALWAYS_INLINE void StoreConvertOp::operator()(
     details::apply_identity_memory_options<true, FromTag>(
         invoke, std::forward<Options>(options)...);
   } else if constexpr (
-      details::memory_rebind_supported<FromTag, To>() ||
+      supports_memory_rebind<FromTag, To>() ||
       details::has_oversized_memory_conversion_lowering_v<
           details::CurrentBackend, StoreConvertOp, FromTag, To, Options...>) {
-    if constexpr (details::memory_rebind_supported<FromTag, To>()) {
+    if constexpr (supports_memory_rebind<FromTag, To>()) {
       details::execute_store_convert_request(
           *this, from, pointer, value,
           details::resolve_store_convert_request<FromTag, To>(
@@ -337,7 +347,7 @@ template <VectorTag FromTag, Element To, Active A, Addressing Addr,
           VectorValue IndexVector, typename Layout, typename ValuePolicy,
           typename Packing, MaskValue MaskVector, typename Resources>
   requires (std::same_as<To, ElementOf<FromTag>> ||
-            details::memory_rebind_supported<FromTag, To>())
+            supports_memory_rebind<FromTag, To>())
 VECOPS_ALWAYS_INLINE void StoreConvertOp::operator()(
     FromTag from, To* pointer, Vec<FromTag> value,
     StoreConvertRequest<

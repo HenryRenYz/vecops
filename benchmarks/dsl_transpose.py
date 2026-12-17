@@ -117,7 +117,7 @@ def templates(m, n, mode, input_dtype, output_dtype, compute_dtype, implementati
     repeat: int,
   ):
     for iteration in T.serial(repeat, unroll=1):
-      T.transpose_copy(A, C, compute_dtype=compute_dtype, implementation=implementation)
+      T.library.transpose_copy(A, C, compute_dtype=compute_dtype, implementation=implementation)
       T.compiler_fence()
 
   Compute = T.DType(getattr(vecops, compute_dtype))

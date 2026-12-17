@@ -16,6 +16,8 @@ import json
 import os
 import re
 import shutil
+import struct
+import sys
 import tempfile
 import threading
 import types
@@ -168,10 +170,23 @@ def _code_digest(code):
 
 def file_identity(path):
   path = Path(path)
-  from ._build_session import snapshot_value
+  from ._build_session import current_build_session, snapshot_value
   from ._watch import content_hash
-  return snapshot_value('file', str(path.absolute()),
-                        lambda: (str(path.absolute()), content_hash(path)), leaf=True)
+  name = str(path.absolute())
+
+  def observe():
+    session = current_build_session()
+    if session is None or not session._validating:
+      return name, content_hash(path)
+    seen = session._validation_file_digests
+    if name not in seen:
+      value = content_hash(path)
+      if len(value) == 64:
+        seen[name] = value
+      return name, value
+    return name, seen[name]
+
+  return snapshot_value('file', name, observe, leaf=True)
 
 
 def tree_identity(path, suffixes=None, *, block_hash=False):
@@ -185,13 +200,20 @@ def tree_identity(path, suffixes=None, *, block_hash=False):
   key = (str(path), suffixes)
   if block_hash:
     key += ('sha256-blocks-v1',)
+  def observe():
+    validation = session._validation_file_digests if session is not None and session._validating else None
+    return tree_hash(path, suffixes, parallelism=parallelism, cpus=cpus,
+                     block_hash=block_hash, file_digests=validation)
   return snapshot_value('tree', key,
-      lambda: tree_hash(path, suffixes, parallelism=parallelism, cpus=cpus,
-                        block_hash=block_hash), leaf=True)
+                        observe, leaf=True)
 
 
 def implementation_identity():
-  from ._build_session import snapshot_value
+  from ._build_session import current_build_session, snapshot_value
+
+  session = current_build_session()
+  if session is not None and session.manifest_implementation is not None:
+    return session.manifest_implementation
   return snapshot_value('implementation', None, _implementation_identity)
 
 
@@ -200,17 +222,17 @@ def binary_implementation_identity():
 
   Frontend/tape caches retain implementation_identity(). Native artifacts still
   attest all generators, schemas, compiled SDK code/headers and toolchains.
-  Unknown/new Python modules are conservative binary dependencies. Even for
-  excluded runtime modules, adding/removing paths changes the inventory.
+  Unknown Python modules enter the binary inventory. The frontend identity
+  covers the complete Python package, including runtime-only modules.
   """
   from ._build_session import snapshot_value
   return snapshot_value('binary-implementation', None, lambda:_implementation_identity(binary=True))
 
 
 _RUNTIME_ONLY_PYTHON = frozenset({
-    'graph/_replay.py', 'graph/_replay_scratch.py', 'graph/_replay_arena.py',
+    'graph/_replay.py', 'graph/_replay_scratch.py', 'graph/_resources.py',
     'graph/_metadata.py', 'graph/_template.py', 'graph/_pointwise_recipe.py', 'graph/_donation.py',
-    'planner/runtime.py', 'memory/_buffers.py', '_prepare_cache.py',
+    '_prepare_cache.py',
     'distributed/_template.py', '_installed_torch.py', '_schema_bridge.py',
     '_torch_bridge_build.py', '_torch_openmp.py', '_torch_pool.py', 'workspace_observer.py',
 })
@@ -255,16 +277,15 @@ def _callable_source_identity(function):
     source=inspect.getsourcefile(function)
     return file_identity(source) if source else None
   return snapshot_value('callable-source',
-      (id(function),id(function.__code__),function.__module__),compute,leaf=True)
+      (id(function),id(function.__code__),function.__module__),compute,leaf=True,
+      late_observation=True)
 
 
-def callable_identity(function, *, include_state=True):
+def callable_identity(function, *, include_state=True, global_names=None):
   """Actual callback bytecode as well as inspectable source; no qualname-only key."""
   code = getattr(function, "__code__", None)
   if code is None:
     if inspect.isbuiltin(function):
-      import sys
-
       return (function.__module__, function.__qualname__, sys.version)
     token = getattr(function, "__vecops_cache_token__", None)
     if token is None:
@@ -272,21 +293,27 @@ def callable_identity(function, *, include_state=True):
       return (type(function).__module__, type(function).__qualname__, os.urandom(16).hex())
     return (type(function).__qualname__, token)
 
-  def freeze(value):
-    if value is None or isinstance(value, (str, bool, int, float, bytes)):
+  def capture_error(value, name, origin):
+    raise TypeError(f"T.jit factory {function.__qualname__} reads mutable {origin} {name!r} "
+                    f"of type {type(value).__qualname__}; pass its immutable specialization value as an argument")
+
+  def freeze(value, name=None, origin="capture"):
+    scalar_types = (str, bool, int, float, bytes)
+    if value is None or type(value) in scalar_types or include_state and isinstance(value, scalar_types):
+      if not include_state:
+        return (type(value), struct.pack(">d", value) if type(value) is float else value)
       return value
-    if isinstance(value, tuple):
-      return tuple(freeze(v) for v in value)
+    if type(value) is tuple or include_state and isinstance(value, tuple):
+      items = tuple(freeze(v, name, origin) for v in value)
+      return items if include_state else (tuple, items)
+    if not include_state and isinstance(value, (list, dict, set, bytearray)):
+      capture_error(value, name, origin)
     if isinstance(value, list):
-      return tuple(freeze(v) for v in value) if include_state else ("host-list",)
+      return tuple(freeze(v) for v in value)
     if isinstance(value, dict):
-      return (
-        tuple((freeze(k), freeze(v)) for k, v in sorted(value.items(), key=lambda pair: repr(pair[0])))
-        if include_state
-        else ("host-dict",)
-      )
+      return tuple((freeze(k), freeze(v)) for k, v in sorted(value.items(), key=lambda pair: repr(pair[0])))
     if isinstance(value, (set, frozenset)):
-      return tuple(sorted((freeze(v) for v in value), key=repr))
+      return tuple(sorted((freeze(v, name, origin) for v in value), key=repr))
     if isinstance(value, Path):
       return file_identity(value)
     if hasattr(value, "canonical"):
@@ -296,7 +323,13 @@ def callable_identity(function, *, include_state=True):
     if inspect.ismodule(value):
       return (value.__name__, getattr(value, "__version__", None))
     if inspect.isfunction(value):
-      return (_code_digest(value.__code__), _callable_source_identity(value))
+      implementation = (_code_digest(value.__code__), _callable_source_identity(value))
+      if include_state:
+        return implementation
+      # A rebind can change closure/default values while retaining bytecode.
+      # Keep the binding alive in this process-local key rather than walking
+      # the helper's graph or relying on a recyclable integer identity.
+      return (value, implementation, freeze(getattr(value, "__vecops_cache_token__", None), name, origin))
     if inspect.isbuiltin(value):
       return (value.__module__, value.__qualname__)
     if type(value).__module__ == "vecops.language.dsl" and hasattr(value, "function"):
@@ -316,24 +349,45 @@ def callable_identity(function, *, include_state=True):
       )
     token = getattr(value, "__vecops_cache_token__", None)
     if token is not None:
-      return token
+      return token if include_state else (type(value), freeze(token, name, origin))
     # DTypes/enums are immutable; a mutable closure without an explicit plugin
     # token disables memoization instead of silently caching a changing pass.
     import enum
 
-    if isinstance(value, enum.Enum) or type(value).__module__ in ("torch", "vecops._C"):
+    kind = type(value)
+    if isinstance(value, enum.Enum) or include_state and kind.__module__ in ("torch", "vecops._C"):
       return (type(value).__qualname__, str(value))
-    return (type(value).__qualname__, os.urandom(16).hex() if include_state else "host-object")
+    if not include_state:
+      from ._dtype import is_native_dtype
 
-  variables = inspect.getclosurevars(function)
-  captures = tuple((k, freeze(v)) for k, v in sorted({**variables.globals, **variables.nonlocals}.items()))
+      torch = sys.modules.get("torch")
+      numpy = sys.modules.get("numpy")
+      if (is_native_dtype(value) or torch is not None and kind is torch.dtype
+          or numpy is not None and isinstance(value, numpy.dtype)):
+        return (kind, str(value))
+      capture_error(value, name, origin)
+    return (kind.__qualname__, os.urandom(16).hex())
+
+  if global_names is None:
+    variables = inspect.getclosurevars(function)
+    captures = tuple((name, freeze(value)) for name, value in sorted({**variables.globals, **variables.nonlocals}.items()))
+  else:
+    # JIT supplies actual global loads, excluding coincidentally named attributes.
+    namespace = function.__globals__
+    globals_key = tuple((name, freeze(namespace[name], name, "global")) for name in global_names if name in namespace)
+    nonlocals_key = tuple((name, freeze(cell.cell_contents, name, "nonlocal"))
+                         for name, cell in zip(code.co_freevars, function.__closure__ or ()))
+    captures = (globals_key, nonlocals_key)
+  keywords = function.__kwdefaults__
+  if not include_state and keywords is not None:
+    keywords = tuple(keywords.items())
   return (
     _code_digest(code),
     _callable_source_identity(function),
     getattr(function, "__vecops_cache_token__", None),
     captures,
     freeze(function.__defaults__),
-    freeze(function.__kwdefaults__),
+    freeze(keywords),
   )
 
 
@@ -485,18 +539,84 @@ def _include_roots(base, directories, flags, cxxflags, environment_paths):
 def compiler_identity(compiler):
   """Persist the full build policy; output/jobs/build paths are presentation only."""
   from ._build_session import snapshot_value
+  from ._compiler import _toolchain_environment_key
   from .language._compiler.cache import _compiler_key
+  environment = compiler._effective_environment()
+  build_environment = _toolchain_environment_key(environment, compiler.environment)
+  custom_environment = digest(sorted(environment.items())) if environment.get('CMAKE_TOOLCHAIN_FILE') else None
   key = (_compiler_key(compiler), str(compiler.definition_cwd), compiler.cache_mode,
-         tuple((name, os.environ.get(name)) for name in (
-             'CC', 'CXX', 'CMAKE', 'PATH', 'CMAKE_GENERATOR', 'CPATH', 'CPLUS_INCLUDE_PATH',
-             'C_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'LDFLAGS', 'SDKROOT')))
-  return snapshot_value('compiler', key, lambda: _compiler_identity(compiler))
+         build_environment, custom_environment, tuple(environment.get(name) for name in ('CC', 'CXX', 'CMAKE')))
+  return snapshot_value('compiler', key, lambda: _compiler_identity(compiler, environment, build_environment))
 
 
-def _compiler_identity(compiler):
+def cmake_toolchain_inputs(compiler, environment, tools):
+  """Attest the input files CMake loads for an explicit toolchain."""
   from . import _C
-  from ._compiler import _tool
+  from ._cache_lock import file_lock
+  import subprocess
 
+  toolchain = environment.get('CMAKE_TOOLCHAIN_FILE')
+  if not toolchain:
+    return None
+  # A custom script can read environment variables beyond CMake's own
+  # conventions. Keep only the digest of those values on disk.
+  seed = digest((file_identity(toolchain), tuple(map(file_identity, tools)), compiler._cmake_generator(environment),
+                 sorted(environment.items())))
+  store = compiler.cache_dir / 'identities' / 'cmake-toolchain'
+  receipt = store / f'{seed}.json'
+
+  def read():
+    try:
+      recorded = tuple(tuple(item) for item in json.loads(receipt.read_text()))
+      if recorded and all(file_identity(path)[1] == checksum for path, checksum in recorded):
+        return recorded
+    except (OSError, ValueError, TypeError):
+      pass
+    return None
+
+  if records := read():
+    return seed, records
+  if compiler.cache_mode == _C.ArtifactCacheMode.cache_only or _C._artifact_read_only():
+    raise ImportError('cache-only execution has no current CMake toolchain input receipt')
+  store.mkdir(parents=True, exist_ok=True)
+  with file_lock(receipt.with_suffix('.lock'), ready=read):
+    if records := read():
+      return seed, records
+    cc, cxx, cmake = tools
+    with tempfile.TemporaryDirectory(prefix='configure-', dir=store) as temporary:
+      project = Path(temporary)
+      build = project / 'build'
+      query = build / '.cmake/api/v1/query'
+      query.mkdir(parents=True)
+      (query / 'cmakeFiles-v1').touch()
+      (project / 'CMakeLists.txt').write_text(
+          'cmake_minimum_required(VERSION 3.22)\nproject(VecOpsToolchain LANGUAGES C CXX)\n')
+      command = [str(cmake), '-S', str(project), '-B', str(build), '-G', compiler._cmake_generator(environment),
+                 '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_C_COMPILER={cc}', f'-DCMAKE_CXX_COMPILER={cxx}',
+                 f'-DCMAKE_TOOLCHAIN_FILE={toolchain}']
+      result = subprocess.run(command, env=environment, cwd=compiler.definition_cwd, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+      if result.returncode:
+        raise RuntimeError(f'CMake toolchain input attestation failed:\n{result.stdout}')
+      response, = (build / '.cmake/api/v1/reply').glob('cmakeFiles-v1-*.json')
+      inputs = {Path(toolchain)}
+      for item in json.loads(response.read_text())['inputs']:
+        path = (project / item['path']).absolute()
+        if not item.get('isGenerated') and not path.is_relative_to(project):
+          inputs.add(path)
+      records = tuple(file_identity(path) for path in sorted(inputs))
+      pending = project / 'toolchain.json'
+      pending.write_text(json.dumps(records))
+      pending.replace(receipt)
+    return seed, records
+
+
+def _compiler_identity(compiler, environment, build_environment):
+  from . import _C
+
+  generator = compiler._cmake_generator(environment)
+  tools_for_configure = compiler._build_tools(environment) if environment.get("CMAKE_TOOLCHAIN_FILE") else None
+  toolchain_file = cmake_toolchain_inputs(compiler, environment, tools_for_configure)
   policy = (
     compiler.target,
     compiler.vector_state.env_token,
@@ -506,21 +626,9 @@ def _compiler_identity(compiler):
     tuple(map(str, compiler.library_dirs)),
     compiler.libraries,
     compiler.ldflags,
-    compiler.generator or os.environ.get("CMAKE_GENERATOR") or "auto",
-    tuple(sorted(compiler.environment.items())),
-    tuple(
-      (k, compiler.environment.get(k, os.environ.get(k)))
-      for k in (
-        "CPATH",
-        "CPLUS_INCLUDE_PATH",
-        "C_INCLUDE_PATH",
-        "LIBRARY_PATH",
-        "CFLAGS",
-        "CXXFLAGS",
-        "LDFLAGS",
-        "SDKROOT",
-      )
-    ),
+    generator,
+    build_environment,
+    toolchain_file,
   )
   sdk_identity = binary_implementation_identity()
   libraries = []
@@ -543,60 +651,30 @@ def _compiler_identity(compiler):
     if len(records) != 1:
       raise ImportError("cache-only build identity is ambiguous across toolchains; select a unique cache namespace")
     return records[0]["identity"]
-  tools = tuple(
-    file_identity(_tool(getattr(compiler, attribute), variable, choices))
-    for attribute, variable, choices in (
-      ("cc", "CC", ("clang", "gcc")),
-      ("cxx", "CXX", ("clang++", "g++")),
-      ("cmake", "CMAKE", ("cmake",)),
-    )
-  )
-  # Include the compiler's actual standard-library search roots. No source is
-  # compiled here. This catches toolchain headers being updated in-place.
+  cc, cxx, cmake = tools_for_configure or compiler._build_tools(environment)
+  tools = tuple(map(file_identity, (cc, cxx, cmake)))
+  if ninja := shutil.which("ninja", path=environment.get("PATH", os.defpath)):
+    tools += (file_identity(ninja),)
+  if pkg_config := shutil.which(environment.get("PKG_CONFIG", "pkg-config"),
+                                 path=environment.get("PATH", os.defpath)):
+    tools += (file_identity(pkg_config),)
   import shlex
-  import subprocess
+  from ._build_session import snapshot_value
 
-  environment = {**os.environ, **compiler.environment}
-  # CMake initializes CMAKE_CXX_FLAGS from CXXFLAGS. Compiler drivers do not
-  # consume that variable themselves: pass it explicitly when attesting the
-  # actual headers/runtime (e.g. a private --gcc-toolchain or -stdlib choice).
+  # Share the driver observations across operators that differ only in their
+  # source/include roots or linked libraries. Each compiler still projects
+  # those observations through its own include and link policy.
   flags = (*shlex.split(environment.get("CXXFLAGS", "")), *compiler.cflags)
-  command = [tools[1][0], *flags, "-E", "-x", "c++", "-v", "-"]
-  search = subprocess.run(
-    command, input="", text=True, capture_output=True, check=True, env=environment, cwd=compiler.definition_cwd
-  ).stderr
-  match = re.search(r"#include <\.\.\.> search starts here:\n(.*?)End of search list", search, re.DOTALL)
-  user_roots = {str(root) for root in include_roots(compiler)}
   definition_cwd = compiler.definition_cwd
-  system_roots = (
-    tuple(
-      (
-        line.strip(),
-        tree_identity(Path(line.strip()) if Path(line.strip()).is_absolute() else definition_cwd / line.strip()),
-      )
-      for line in match.group(1).splitlines()
-      if str((Path(line.strip()) if Path(line.strip()).is_absolute() else definition_cwd / line.strip()).resolve())
-      not in user_roots
-    )
-    if match
-    else ()
-  )
+  driver_key = (str(cxx), flags, str(definition_cwd), tuple(sorted(environment.items())))
+  search_paths, runtime_paths, program_paths = snapshot_value('compiler-driver', driver_key,
+      lambda: _driver_inputs(cxx, flags, definition_cwd, environment))
+  user_roots = {str(root) for root in include_roots(compiler)}
+  system_roots = tuple((line, tree_identity(definition_cwd / line))
+      for line in search_paths if str((definition_cwd / line).resolve()) not in user_roots)
   system = tuple(records for _, records in system_roots)
-  linked_runtime = []
-  for name in ("libstdc++.so", "libgcc_s.so", "libc.so"):
-    location = subprocess.run(
-      [tools[1][0], *flags, f"-print-file-name={name}"],
-      capture_output=True,
-      text=True,
-      check=True,
-      env=environment,
-      cwd=compiler.definition_cwd,
-    ).stdout.strip()
-    runtime_path = Path(location)
-    if not runtime_path.is_absolute():
-      runtime_path = compiler.definition_cwd / runtime_path
-    if runtime_path.is_file():
-      linked_runtime.append(file_identity(runtime_path))
+  linked_runtime = [file_identity(path) for path in runtime_paths]
+  driver_tools = [file_identity(path) for path in program_paths]
   import platform
 
   hardware = platform.machine()
@@ -612,11 +690,11 @@ def _compiler_identity(compiler):
       tools,
       system,
       linked_runtime,
+      driver_tools,
       hardware,
-      compiler.generator or os.environ.get("CMAKE_GENERATOR") or ("Ninja" if shutil.which("ninja") else None),
+      generator,
     )
   )
-  generator = compiler.generator or os.environ.get("CMAKE_GENERATOR") or ("Ninja" if shutil.which("ninja") else None)
   components = {
     "config_key": config_key,
     "tools": [{"path": path, "content": content} for path, content in tools],
@@ -633,8 +711,10 @@ def _compiler_identity(compiler):
       for root, records in system_roots
     ],
     "linked_runtime": [{"path": path, "content": content} for path, content in linked_runtime],
+    "driver_tools": [{"path": path, "content": content} for path, content in driver_tools],
     "hardware_digest": digest(hardware),
     "generator": generator,
+    "toolchain_file": toolchain_file,
   }
   _write_build_input_trace(
     {"event": "compiler_identity", "identity": identity, "components": components}, compiler=compiler
@@ -644,6 +724,25 @@ def _compiler_identity(compiler):
     compiler._build_identity = identity
   _publish_compiler_attestation(attestation, identity, tools, components)
   return identity
+
+
+
+def _driver_inputs(cxx, flags, cwd, environment):
+  import subprocess
+
+  def output(*arguments):
+    return subprocess.run([str(cxx), *flags, *arguments], input="", text=True,
+                          capture_output=True, check=True, env=environment, cwd=cwd)
+
+  search = output("-E", "-x", "c++", "-v", "-").stderr
+  match = re.search(r"#include <\.\.\.> search starts here:\n(.*?)End of search list", search, re.DOTALL)
+  search_paths = tuple(line.strip() for line in match[1].splitlines()) if match else ()
+  runtime_paths = tuple(path for name in ("libstdc++.so", "libgcc_s.so", "libc.so")
+      if (path := cwd / output(f"-print-file-name={name}").stdout.strip()).is_file())
+  program_paths = tuple(resolved for name in ("ld", "as")
+      if (path := output(f"-print-prog-name={name}").stdout.strip())
+      and (resolved := shutil.which(path, path=environment.get("PATH", os.defpath))))
+  return search_paths, runtime_paths, program_paths
 
 
 def _read_attestation(path):
@@ -657,11 +756,14 @@ def _publish_compiler_attestation(attestation, identity, tools, components):
   from ._cache_lock import file_lock
 
   # Readers see a complete old or new record because writers use atomic replace.
-  if any(record["identity"] == identity and "components" in record
-         for record in _read_attestation(attestation)):
+  def ready():
+    return any(record["identity"] == identity and "components" in record
+               for record in _read_attestation(attestation))
+
+  if ready():
     return
   attestation.parent.mkdir(parents=True, exist_ok=True)
-  with file_lock(attestation.with_suffix(".lock")):
+  with file_lock(attestation.with_suffix(".lock"), ready=ready):
     records = _read_attestation(attestation)
     matching = next((record for record in records if record["identity"] == identity), None)
     if matching is None:

@@ -69,13 +69,13 @@ ResidentBarrier::SignalStorage::SignalStorage(const barrier::Plan& plan, std::si
 
 ResidentBarrier::SignalStorage::~SignalStorage() { ::operator delete(data, alignment); }
 
-ResidentBarrier::ResidentBarrier(std::span<const int> cpus)
-    : plan_(make_plan(cpus)), signals_(*plan_, page_bytes()),
+ResidentBarrier::ResidentBarrier(const int* cpus, std::size_t count)
+    : plan_(make_plan(std::span{cpus, count})), signals_(*plan_, page_bytes()),
       binding_(plan_, std::span{signals_.data, plan_->bytes()}),
-      first_touch_remaining_(std::make_unique<AtomicWait32>(static_cast<std::uint32_t>(cpus.size()))),
-      wait_control_{this, failed, share_cpu(cpus)} {
-    lanes_.reserve(cpus.size());
-    for (unsigned lane = 0; lane < cpus.size(); ++lane) lanes_.push_back({binding_.lane(lane), this});
+      first_touch_remaining_(std::make_unique<AtomicWait32>(static_cast<std::uint32_t>(count))),
+      wait_control_{this, failed, share_cpu(std::span{cpus, count})} {
+    lanes_.reserve(count);
+    for (unsigned lane = 0; lane < count; ++lane) lanes_.push_back({binding_.lane(lane), this});
 }
 ResidentBarrier::~ResidentBarrier() = default;
 

@@ -1,11 +1,105 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-FileCopyrightText: 2026 HenryRenYz and af3-torchneo contributors
 # SPDX-License-Identifier: MIT
 """SDPA composed from dot and reductions with bounded score storage."""
 
 from .. import dsl as T
-from .packing import packed_b_panel_span
 
-NEGATIVE_INFINITY = float("-inf")
+
+def plan_shared_attention_kv(*, batches, heads, queries, query_tile, keys, key_dim,
+                             value_dim, storage, workers, workspace_bytes=None):
+  """Choose how many writer tasks each K/V pair needs and its backing bytes.
+
+  Query tasks that fit in one worker wave consume their sources directly.
+  A single tile per head also has no reuse. When an execution supplies an
+  explicit workspace limit, account for complete packed K and V
+  panels across every batch and head before enabling sharing. The caller
+  supplies the resolved packed B format used by the attention kernel.
+  """
+  from ...packing import packed_b_layout
+
+  if min(batches, heads, keys, key_dim, value_dim, workers, query_tile) <= 0 or queries <= query_tile:
+    return 0, 0
+  tiles = (queries + query_tile - 1) // query_tile
+  if batches * heads * tiles <= workers:
+    return 0, 0
+  key_bytes = packed_b_layout(keys, key_dim, storage).bytes
+  value_bytes = packed_b_layout(value_dim, keys, storage).bytes
+  backing_bytes = batches * heads * (key_bytes + value_bytes)
+  # Compare bytes against repeated reads of the same logical operands. Skip
+  # sharing when the padded backing alone costs more than those avoided reads.
+  logical_bytes = batches * heads * keys * (key_dim + value_dim) * storage.dtype.itemsize
+  if backing_bytes > (tiles - 1) * logical_bytes:
+    return 0, backing_bytes
+  if workspace_bytes is not None and backing_bytes > workspace_bytes:
+    return 0, backing_bytes
+  # With few heads, split the two independent panel writes to use idle workers.
+  writers_per_head = 1 if workers <= batches * heads else 2
+  return writers_per_head, backing_bytes
+
+
+@T.func
+def alloc_attention_kv(batches, heads, key_shape, value_shape, key_dtype, value_dtype, *, format):
+  """Allocate whole K/V backing for one attention kernel's lifetime."""
+  key_size = T.packed_size((key_shape[1], key_shape[0]), dtype=key_dtype, side="B", format=format)
+  value_size = T.packed_size(value_shape, dtype=value_dtype, side="B", format=format)
+  return (T.alloc((batches, heads, key_size), dtype=key_dtype),
+          T.alloc((batches, heads, value_size), dtype=value_dtype))
+
+
+@T.func
+def pack_shared_attention_kv(key, value, *, format, groups):
+  """Pack immutable [batch, head, token, dim] K/V once for all query tiles."""
+  T.static_assert(len(key.shape) == 4 and len(value.shape) == 4)
+  T.static_assert(groups == 1 or groups == 2)
+  batches, heads, keys, key_dim = key.shape
+  assert batches == value.shape[0] and heads == value.shape[1] and keys == value.shape[2]
+  packed_key, packed_value = alloc_attention_kv(
+    batches, heads, (keys, key_dim), (keys, value.shape[3]), key.dtype, value.dtype, format=format,
+  )
+  for batch, head, group in T.grid(batches, heads, groups):
+    if groups == 1 or group == 0:
+      T.pack_into(T.transpose(key[batch, head, :, :]), packed_key[batch, head, :], side="B", format=format)
+    if groups == 1 or group == 1:
+      T.pack_into(value[batch, head, :, :], packed_value[batch, head, :], side="B", format=format)
+  return packed_key, packed_value
+
+
+@T.func
+def shared_attention_kv_views(backings, key_shape, value_shape, batch, head, *, format):
+  """Read one head's packed operands after all producer tasks finish."""
+  packed_key, packed_value = backings
+  return (
+    T.packed_view(packed_key[batch, head, :], (key_shape[1], key_shape[0]), side="B", format=format),
+    T.packed_view(packed_value[batch, head, :], value_shape, side="B", format=format),
+  )
+
+
+@T.func
+def pack_attention_kv_tile(key, value, packed_key, packed_value, *,
+                           tile, tile_rows, keys, panel, k_tile, format):
+  """Write one tile of a disjoint, panel-aligned projection directly to K/V backing."""
+  key_dim, value_dim = key.shape[1], value.shape[1]
+  active = key.shape[0]
+  T.static_assert(tile_rows > 0 and panel > 0 and k_tile > 0)
+  T.static_assert(tile_rows % panel == 0 and tile_rows % k_tile == 0)
+  begin = tile * tile_rows
+  assert tile >= 0 and begin < keys and active == T.min(tile_rows, keys - begin)
+  assert value.shape[0] == active
+  key_pitch = T.packed_size((key_dim, tile_rows), dtype=key.dtype, side="B", format=format)
+  key_length = T.packed_size((key_dim, active), dtype=key.dtype, side="B", format=format)
+  start = tile * key_pitch
+  T.pack_into(T.transpose(key), packed_key[start:start + key_length], side="B", format=format)
+
+  # V tiles own disjoint reduction intervals within each spatial panel.
+  full_pitch = T.packed_size((keys, panel), dtype=value.dtype, side="B", format=format)
+  tile_pitch = T.packed_size((tile_rows, panel), dtype=value.dtype, side="B", format=format)
+  length = T.packed_size((active, panel), dtype=value.dtype, side="B", format=format)
+  for column_panel in T.serial(T.ceildiv(value_dim, panel), unroll=1):
+    first = column_panel * panel
+    last = T.min(first + panel, value_dim)
+    offset = column_panel * full_pitch + tile * tile_pitch
+    T.pack_into(value[:, first:last], packed_value[offset:offset + length], side="B", format=format)
 
 
 @T.func
@@ -15,7 +109,7 @@ def prepare_attention_key_mask(mask):
   The returned view is for read-only use as `key_mask`. Targets with
   costly byte-to-predicate conversion may cache a word per Boolean lane.
   """
-  if mask is not None and mask.dtype == T.bool_ and T._schedule_policy("attention_widen_reused_key_mask"):
+  if mask is not None and mask.dtype == T.bool_ and T._attention_schedule().widen_reused_key_mask:
     T.static_assert(len(mask.shape) == 1)
     words = T.alloc(mask.shape, dtype=T.int32)
     T.store(words, T.cast(T.load(mask), T.int32))
@@ -41,29 +135,34 @@ def pack_attention_blocks(key, value, *, block_k, format="auto", lazy=False):
   if lazy:
     ready = T.alloc((count,), dtype=T.bool_)
     T.store(ready, False)
-    return packed_key, packed_value, ready
+    return T._attention_blocks(key, value, packed_key, packed_value, ready, block_k, format)
   for block in T.serial(count):
     start = block * block_k
     end = start + block_k
-    T.pack(T.transpose(key[start:end, :]), packed_key[block, :], side="B", format=format)
-    T.pack(value[start:end, :], packed_value[block, :], side="B", format=format)
-  return packed_key, packed_value
+    T.pack_into(T.transpose(key[start:end, :]), packed_key[block, :], side="B", format=format)
+    T.pack_into(value[start:end, :], packed_value[block, :], side="B", format=format)
+  return T._attention_blocks(key, value, packed_key, packed_value, None, block_k, format)
 
 
 @T.func
-def _attention_score_row(score, row, key_mask, query_mask, *, causal, query_offset, key_offset):
+def _attention_score_row(score, row, key_mask, query_mask, *, attention_mask, causal, query_offset, key_offset):
   scores = T.load(score[row, :])
   if key_mask is None:
     valid = scores == scores
   else:
-    keep = T.load(key_mask)
-    valid = keep if key_mask.dtype == T.bool_ else keep != 0
+    valid = _attention_keep(key_mask)
   if query_mask is not None:
-    keep_row = T.load(query_mask[row])
-    valid = valid & (keep_row if query_mask.dtype == T.bool_ else keep_row != 0)
+    valid = valid & _attention_keep(query_mask[row])
+  if attention_mask is not None:
+    valid = valid & _attention_keep(attention_mask[row, :])
   if causal:
     valid = valid & (T.indices(scores.shape, axis=0) + key_offset <= row + query_offset)
   return scores, valid
+
+
+@T.func
+def _attention_keep(mask):
+  return T.as_predicate(T.load(mask))
 
 
 @T.func
@@ -74,10 +173,10 @@ def _attention_maximum(previous, block, negative_infinity, zero):
 
 @T.func
 def _materialized_probabilities(score, probability, denominator, *, accuracy,
-                               scale=None, bias=None, key_mask=None, query_mask=None,
+                               scale=None, bias=None, key_mask=None, query_mask=None, attention_mask=None,
                                causal=False, query_offset=0, key_offset=0):
   """Normalize a complete score row before rounding its probabilities."""
-  negative_infinity = T.cast(NEGATIVE_INFINITY, score.dtype)
+  negative_infinity = T.cast(-score.dtype.inf, score.dtype)
   zero = T.cast(0, score.dtype)
   one = T.cast(1, score.dtype)
   for row in T.serial(score.shape[0], unroll=1):
@@ -85,22 +184,22 @@ def _materialized_probabilities(score, probability, denominator, *, accuracy,
       logits = T.load(score[row, :])
     else:
       logits, valid = _attention_score_row(
-        score, row, key_mask, query_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
+        score, row, key_mask, query_mask, attention_mask=attention_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
       )
       if bias is None:
         logits = logits * scale
       else:
-        logits = T.fma(logits, scale, T.load(bias[row, :], dtype=score.dtype))
+        logits = T.fmadd(logits, scale, T.load(bias[row, :], dtype=score.dtype))
       logits = T.where(valid, logits, negative_infinity)
     maximum = T.reduce_max(logits, axis=0)
-    weights = T.exp_neg(logits - T.where(maximum == negative_infinity, zero, maximum), accuracy=accuracy)
+    weights = T.exp(logits - T.where(maximum == negative_infinity, zero, maximum), accuracy=accuracy, assume=T.fp.nonpositive_or_nan)
     total = T.reduce_add(weights, axis=0)
     T.store(probability[row, :], weights)
     T.store(denominator[row], T.where(total > zero, total, one))
 
 
 @T.func
-def _dense_materialized_attention(query, key, value, result, *, scale, bias, key_mask, query_mask,
+def _dense_materialized_attention(query, key, value, result, *, scale, bias, key_mask, query_mask, attention_mask,
                                   causal, query_offset, key_offset, acc_dtype, probability_dtype,
                                   accuracy, implementation, packed_kv):
   rows, keys = query.shape[0], key.shape[0]
@@ -111,7 +210,7 @@ def _dense_materialized_attention(query, key, value, result, *, scale, bias, key
   v = value if packed_kv is None else packed_kv[1]
   T.store(score, T.dot(query, k, acc_dtype=acc_dtype, implementation=implementation))
   _materialized_probabilities(score, probability, denominator, accuracy=accuracy, scale=scale,
-                              bias=bias, key_mask=key_mask, query_mask=query_mask,
+                              bias=bias, key_mask=key_mask, query_mask=query_mask, attention_mask=attention_mask,
                               causal=causal, query_offset=query_offset, key_offset=key_offset)
   update = T.dot(probability, v, acc_dtype=acc_dtype, implementation=implementation)
   T.store(result, update / T.expand_dims(T.load(denominator), 1))
@@ -119,19 +218,19 @@ def _dense_materialized_attention(query, key, value, result, *, scale, bias, key
 
 @T.func
 def _update_attention_rows(score, probability, maximum, denominator, correction, *,
-                           scale, bias, key_mask, query_mask, causal, query_offset, key_offset, accuracy):
+                           scale, bias, key_mask, query_mask, causal, query_offset, key_offset, accuracy, attention_mask=None):
   """Decorate QK scores where the maximum and probability consume them."""
   dtype = score.dtype
   zero = T.cast(0, dtype)
-  negative_infinity = T.cast(NEGATIVE_INFINITY, dtype)
+  negative_infinity = T.cast(-dtype.inf, dtype)
   for row in T.serial(score.shape[0], unroll=1):
     scores, valid = _attention_score_row(
-      score, row, key_mask, query_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
+      score, row, key_mask, query_mask, attention_mask=attention_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
     )
     if bias is None:
       scores = scores * scale
     else:
-      scores = T.fma(scores, scale, T.load(bias[row, :], dtype=dtype))
+      scores = T.fmadd(scores, scale, T.load(bias[row, :], dtype=dtype))
     block_maximum = T.reduce_max(T.where(valid, scores, negative_infinity), axis=0)
     previous_maximum = T.load(maximum[row])
     next_maximum, safe_maximum = _attention_maximum(previous_maximum, block_maximum, negative_infinity, zero)
@@ -139,27 +238,27 @@ def _update_attention_rows(score, probability, maximum, denominator, correction,
     # An unchanged maximum gives the recurrence's exact multiplicative identity.
     rescale = T.where(
       previous_maximum == negative_infinity, zero,
-      T.where(delta == zero, T.cast(1, dtype), T.exp_neg(delta, accuracy=accuracy)),
+      T.where(delta == zero, T.cast(1, dtype), T.exp(delta, accuracy=accuracy, assume=T.fp.nonpositive_or_nan)),
     )
-    weights = T.where(valid, T.exp_neg(scores - safe_maximum, accuracy=accuracy), zero)
+    weights = T.exp(scores - safe_maximum, accuracy=accuracy, assume=T.fp.nonpositive_or_nan, mask=valid, zero=True)
     # Both sinks consume the FP score vector before probability is rounded.
     total = T.reduce_add(weights, axis=0)
     T.store(probability[row, :], weights)
     T.store(correction[row], rescale)
-    T.store(denominator[row], T.fma(T.load(denominator[row]), rescale, total))
+    T.store(denominator[row], T.fmadd(T.load(denominator[row]), rescale, total))
     T.store(maximum[row], next_maximum)
 
 
 @T.func
 def _update_attention_block(score, probability, maximum, denominator, correction, *,
-                           scale, bias, key_mask, query_mask, causal, query_offset, key_offset, accuracy):
+                           scale, bias, key_mask, query_mask, causal, query_offset, key_offset, accuracy, attention_mask=None):
   """Decorate one QK row while folding its maximum, then form probabilities."""
   dtype = score.dtype
   zero = T.cast(0, dtype)
-  negative_infinity = T.cast(NEGATIVE_INFINITY, dtype)
+  negative_infinity = T.cast(-dtype.inf, dtype)
   for row in T.serial(score.shape[0], unroll=1):
     scores, valid = _attention_score_row(
-      score, row, key_mask, query_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
+      score, row, key_mask, query_mask, attention_mask=attention_mask, causal=causal, query_offset=query_offset, key_offset=key_offset,
     )
     scores = scores * scale
     if bias is not None:
@@ -176,12 +275,12 @@ def _update_attention_block(score, probability, maximum, denominator, correction
     T.store(maximum[row], next_maximum)
   # The recurrence is independent across query rows. Evaluate the exponent
   # over the whole row block so the native vector lanes do independent work.
-  T.store(correction, T.exp_neg(T.load(correction), accuracy=accuracy))
+  T.store(correction, T.exp(T.load(correction), accuracy=accuracy, assume=T.fp.nonpositive_or_nan))
   for row in T.serial(score.shape[0], unroll=1):
     scores = T.load(score[row, :])
     next_row_maximum = T.load(maximum[row])
     safe_row_maximum = T.where(next_row_maximum == negative_infinity, zero, next_row_maximum)
-    weights = T.exp_neg(scores - safe_row_maximum, accuracy=accuracy)
+    weights = T.exp(scores - safe_row_maximum, accuracy=accuracy, assume=T.fp.nonpositive_or_nan)
     # Both sinks consume the FP score vector before probability is rounded.
     total = T.reduce_add(weights, axis=0)
     T.store(probability[row, :], weights)
@@ -195,15 +294,15 @@ def _attention_panels(query, key_tile, value_tile, packed_blocks, packed_query, 
     return query, packed_kv[0][:, begin:end], packed_kv[1][begin:end, :]
   if packed_blocks is None:
     return query, T.transpose(key_tile), value_tile
-  packed_key, packed_value = packed_blocks[0], packed_blocks[1]
+  packed_key, packed_value = packed_blocks.packed_key, packed_blocks.packed_value
   left = query
   if packed_query is not None:
     if slot == 0:
-      T.pack(query, packed_query, side="A", format=format)
-    ready = packed_blocks[2]
+      T.pack_into(query, packed_query, side="A", format=format)
+    ready = packed_blocks.ready
     if not T.load(ready[block]):
-      T.pack(T.transpose(key_tile), packed_key[block, :], side="B", format=format)
-      T.pack(value_tile, packed_value[block, :], side="B", format=format)
+      T.pack_into(T.transpose(key_tile), packed_key[block, :], side="B", format=format)
+      T.pack_into(value_tile, packed_value[block, :], side="B", format=format)
       T.store(ready[block], True)
     left = T.packed_view(packed_query, query.shape, side="A", format=format)
   key_panel = T.packed_view(packed_key[block, :], (key_tile.shape[1], key_tile.shape[0]),
@@ -227,7 +326,7 @@ def _finish_assembled_attention(score, probability, denominator, selected, resul
 
 @T.func
 def _assembled_attention(query, key, value, result, block_indices, packed_blocks, packed_query, packed_kv, *,
-                         capacity, block_k, scale, bias, query_mask, key_mask, causal, query_offset,
+                         capacity, block_k, scale, bias, query_mask, key_mask, attention_mask, causal, query_offset,
                          key_offset, packed_format, acc_dtype, probability_dtype, accuracy, implementation,
                          assemble_packed):
   """Normalize a bounded set of sparse scores before a single PV product."""
@@ -244,10 +343,10 @@ def _assembled_attention(query, key, value, result, block_indices, packed_blocks
       assert index < blocks, "attention block index out of range"
       used += 1
     slots = used
-    span = packed_b_panel_span(value.dtype, "sme")
+    span = T.packed_panel_width(value.dtype, format=packed_format)
     panels = T.ceildiv(value.shape[1], span)
     block_pitch = T.packed_size((block_k, span), dtype=value.dtype, side="B", format=packed_format)
-    cached_values = packed_blocks[1]
+    cached_values = packed_blocks.packed_value
     source_capacity = T.packed_size((T.min(block_k, key.shape[0]), span), dtype=value.dtype,
                                     side="B", format=packed_format)
     if slots > 0:
@@ -265,7 +364,7 @@ def _assembled_attention(query, key, value, result, block_indices, packed_blocks
   score = T.alloc((query.shape[0], capacity), dtype=acc_dtype)
   probability = T.alloc(score.shape, dtype=probability_dtype)
   denominator = T.alloc((query.shape[0],), dtype=acc_dtype)
-  negative_infinity = T.cast(NEGATIVE_INFINITY, acc_dtype)
+  negative_infinity = T.cast(-acc_dtype.inf, acc_dtype)
   cursor = 0
   for slot in T.serial(slots, unroll=1):
     block = T.cast(T.load(block_indices[slot]), T.int64)
@@ -289,18 +388,18 @@ def _assembled_attention(query, key, value, result, block_indices, packed_blocks
     if key_mask is None:
       valid = logits == logits
     else:
-      keep = T.load(key_mask[begin:end])
-      valid = T.expand_dims(keep if key_mask.dtype == T.bool_ else keep != 0, 0)
+      valid = T.expand_dims(_attention_keep(key_mask[begin:end]), 0)
     if query_mask is not None:
-      keep_query = T.load(query_mask)
-      valid = valid & T.expand_dims(keep_query if query_mask.dtype == T.bool_ else keep_query != 0, 1)
+      valid = valid & T.expand_dims(_attention_keep(query_mask), 1)
+    if attention_mask is not None:
+      valid = valid & _attention_keep(attention_mask[:, begin:end])
     if causal:
       valid = valid & (T.indices(logits.shape, axis=1) + key_offset + begin
                        <= T.indices(logits.shape, axis=0) + query_offset)
     if bias is None:
       decorated = logits * scale
     else:
-      decorated = T.fma(logits, scale, T.load(bias[:, begin:end], dtype=acc_dtype))
+      decorated = T.fmadd(logits, scale, T.load(bias[:, begin:end], dtype=acc_dtype))
     T.store(part, T.where(valid, decorated, negative_infinity))
     if assemble_packed:
       # A short source block can have a smaller K pitch in every panel.
@@ -351,6 +450,7 @@ def scaled_dot_product_attention(
   bias=None,
   query_mask=None,
   key_mask=None,
+  attention_mask=None,
   block_indices=None,
   packed_blocks=None,
   packed_format="auto",
@@ -363,6 +463,7 @@ def scaled_dot_product_attention(
   probability_dtype=None,
   accuracy="fast",
   implementation="auto",
+  strategy="auto",
   epilogue=None,
   epilogue_operands=(),
 ):
@@ -372,6 +473,9 @@ def scaled_dot_product_attention(
   Optional operands are specialized in the outer factory, not nullable runtime
   tensors. All-masked/zero-key rows return zero. Low-dtype probability rounding
   defaults to V.dtype to permit AMX/SME; request float32 explicitly to avoid it.
+  attention_mask optionally provides a [queries, keys] keep mask and composes
+  with the per-axis and causal masks. strategy selects streaming, materialized
+  scores, or automatic cache-bounded scheduling.
   An optional epilogue(result, epilogue_operands) transforms the normalized
   accumulator at its output store, before conversion to output.dtype. The
   returned value is the normalized accumulator before this transformation.
@@ -385,22 +489,21 @@ def scaled_dot_product_attention(
   the same block length and storage format.
   Alternatively, packed_kv supplies two read-only B-packed views of the
   complete K.T and V matrices. The reduction schedule can borrow the whole
-  operands or project individual blocks. Do not combine it with packed_blocks.
+  operands or project individual blocks. With automatic scheduling, a
+  separate packed copy of a dense input retains the input's working-set
+  charge. Views of the packed input itself do not add a second charge.
+  Do not combine packed_kv with packed_blocks.
   """
-  T.static_assert(len(query.shape) == 2)
-  T.static_assert(len(key.shape) == 2)
-  T.static_assert(len(value.shape) == 2)
-  T.static_assert(len(output.shape) == 2)
-  T.static_assert(block_k > 0)
-  T.static_assert(query.dtype.is_floating)
-  T.static_assert(key.dtype.is_floating)
-  T.static_assert(value.dtype.is_floating)
-  T.static_assert(output.dtype.is_floating)
+  T.static_assert(len(query.shape) == 2 and query.dtype.is_floating, "attention Q must be a rank-two float view")
+  T.static_assert(len(key.shape) == 2 and key.dtype.is_floating, "attention K must be a rank-two float view")
+  T.static_assert(len(value.shape) == 2 and value.dtype.is_floating, "attention V must be a rank-two float view")
+  T.static_assert(len(output.shape) == 2 and output.dtype.is_floating, "attention output must be a rank-two float view")
+  T.static_assert(block_k > 0, "attention block size must be positive")
   acc_dtype = T.DType(acc_dtype)
-  T.static_assert(acc_dtype == T.float32 or acc_dtype == T.float64)
-  assert query.shape[1] == key.shape[1]
-  assert key.shape[0] == value.shape[0]
-  assert output.shape[0] == query.shape[0] and output.shape[1] == value.shape[1]
+  T.static_assert(acc_dtype == T.float32 or acc_dtype == T.float64, "invalid attention accumulation dtype")
+  assert query.shape[1] == key.shape[1], "attention Q/K feature dimensions differ"
+  assert key.shape[0] == value.shape[0], "attention K/V sequence lengths differ"
+  assert output.shape[0] == query.shape[0] and output.shape[1] == value.shape[1], "attention output shape mismatch"
   if bias is not None:
     T.static_assert(len(bias.shape) == 2)
     assert bias.shape[0] == query.shape[0] and bias.shape[1] == key.shape[0]
@@ -410,6 +513,10 @@ def scaled_dot_product_attention(
   if key_mask is not None:
     T.static_assert(len(key_mask.shape) == 1)
     assert key_mask.shape[0] == key.shape[0]
+  if attention_mask is not None:
+    T.static_assert(len(attention_mask.shape) == 2)
+    assert attention_mask.shape[0] == query.shape[0] and attention_mask.shape[1] == key.shape[0]
+  T.static_assert(strategy == "auto" or strategy == "materialized" or strategy == "streaming")
   if block_indices is not None:
     T.static_assert(len(block_indices.shape) == 1)
     T.static_assert(block_indices.dtype == T.int32 or block_indices.dtype == T.int64)
@@ -429,39 +536,34 @@ def scaled_dot_product_attention(
     assert whole_key.shape[0] == key.shape[1] and whole_key.shape[1] == key.shape[0]
     assert whole_value.shape[0] == value.shape[0] and whole_value.shape[1] == value.shape[1]
   if packed_blocks is not None:
-    T.static_assert(len(packed_blocks) == 2 or len(packed_blocks) == 3)
-    packed_key, packed_value = packed_blocks[0], packed_blocks[1]
-    T.static_assert(len(packed_key.shape) == 2 and len(packed_value.shape) == 2)
-    T.static_assert(packed_key.dtype == key.dtype and packed_value.dtype == value.dtype)
-    assert blocks == packed_key.shape[0] and blocks == packed_value.shape[0]
-    if len(packed_blocks) == 3:
-      ready = packed_blocks[2]
-      T.static_assert(len(ready.shape) == 1 and ready.dtype == T.bool_)
-      assert ready.shape[0] == blocks
+    T._validate_attention_blocks(packed_blocks, key, value, block_k, packed_format)
+    assert T.view_disjoint(output, key) and T.view_disjoint(output, value), "attention output aliases cached K/V"
+    if packed_blocks.ready is not None:
       query_size = T.packed_size(query.shape, dtype=query.dtype, side="A", format=packed_format)
       packed_query = T.alloc((query_size,), dtype=query.dtype)
-  assemble_packed = (T._schedule_policy("attention_assemble_packed") and packed_blocks is not None
+  schedule = T._attention_schedule()
+  assemble_packed = (schedule.assemble_packed and packed_blocks is not None
                      and (packed_format == "auto" or packed_format == "sme")
                      and (implementation == "auto" or implementation == "sme"))
-  assemble_sparse = (T._schedule_policy("attention_assemble_sparse")
-                     and (implementation == "auto" or implementation == "amx"))
-  materialize_dense = (T._schedule_policy("attention_materialize_dense") and implementation == "auto"
+  assemble_sparse = schedule.assemble_sparse and (implementation == "auto" or implementation == "amx")
+  materialize_dense = (schedule.materialize_dense and implementation == "auto"
                        and block_indices is None and packed_blocks is None)
-  if ((materialize_dense or ((assemble_sparse or assemble_packed) and block_indices is not None))
+  if strategy == "materialized" or (strategy == "auto"
+      and (materialize_dense or ((assemble_sparse or assemble_packed) and block_indices is not None))
       and accuracy != "strict"
       and query.dtype == key.dtype == value.dtype == probability_dtype == T.bfloat16
       and acc_dtype == T.float32):
     result = _cache_bounded_attention(
       query, key, value, block_indices, packed_blocks, packed_query, packed_kv, blocks=blocks, block_k=block_k,
-      scale=T.cast(scale, acc_dtype), bias=bias, query_mask=query_mask, key_mask=key_mask,
+      scale=T.cast(scale, acc_dtype), bias=bias, query_mask=query_mask, key_mask=key_mask, attention_mask=attention_mask,
       causal=causal, query_offset=query_offset, key_offset=key_offset, packed_format=packed_format,
       acc_dtype=acc_dtype, probability_dtype=probability_dtype, accuracy=accuracy, implementation=implementation,
-      assemble_packed=assemble_packed,
+      assemble_packed=assemble_packed and strategy == "auto", force_materialized=strategy == "materialized",
     )
   else:
     result = _online_attention(
       query, key, value, block_indices, packed_blocks, packed_query, packed_kv, blocks=blocks, block_k=block_k,
-      scale=T.cast(scale, acc_dtype), bias=bias, query_mask=query_mask, key_mask=key_mask,
+      scale=T.cast(scale, acc_dtype), bias=bias, query_mask=query_mask, key_mask=key_mask, attention_mask=attention_mask,
       causal=causal, query_offset=query_offset, key_offset=key_offset, packed_format=packed_format,
       acc_dtype=acc_dtype, probability_dtype=probability_dtype, accuracy=accuracy, implementation=implementation,
     )
@@ -471,25 +573,31 @@ def scaled_dot_product_attention(
 
 @T.func
 def _cache_bounded_attention(query, key, value, block_indices, packed_blocks, packed_query, packed_kv, *,
-                              blocks, block_k, scale, bias, query_mask, key_mask, causal, query_offset,
+                              blocks, block_k, scale, bias, query_mask, key_mask, attention_mask, causal, query_offset,
                               key_offset, packed_format, acc_dtype, probability_dtype, accuracy, implementation,
-                              assemble_packed):
+                              assemble_packed, force_materialized=False):
   # Count score/probability storage, selected V and their packed copies.
   # The divisions prove that the capacity product fits before we form it.
   budget = T.cache_bytes("L2") // 4
   rows, columns = query.shape[0], value.shape[1]
   slots = blocks if block_indices is None else block_indices.shape[0]
   assembled = False
-  if block_indices is None:
-    # Budget the full score/probability rows and the packed K/V copies.
+  if force_materialized:
+    assembled = True
+  elif block_indices is None:
+    # Budget full score/probability rows and each independently stored K/V
+    # operand. Sharing a panel across workers preserves the dense schedule.
     width = key.shape[1]
     if 0 < rows and rows <= budget and columns <= budget and width <= budget and slots > 1:
       bytes_per_key = rows * (acc_dtype.itemsize + 2 * probability_dtype.itemsize)
       if packed_kv is None:
-        bytes_per_key += key.dtype.itemsize * (width + columns)
+        bytes_per_key += key.dtype.itemsize * width + value.dtype.itemsize * columns
+      else:
+        bytes_per_key += T.cast(T.view_disjoint(key, packed_kv[0]), T.int64) * key.dtype.itemsize * width
+        bytes_per_key += T.cast(T.view_disjoint(value, packed_kv[1]), T.int64) * value.dtype.itemsize * columns
       assembled = key.shape[0] <= budget // bytes_per_key
   elif rows > 0 and columns > 0 and rows <= budget and columns <= budget and slots > 1:
-    span = packed_b_panel_span(value.dtype, "sme" if assemble_packed else "amx")
+    span = T.packed_panel_width(value.dtype, format=packed_format if assemble_packed else "amx")
     bytes_per_key = rows * (acc_dtype.itemsize + 2 * probability_dtype.itemsize)
     value_copies = 1 if assemble_packed else 3
     bytes_per_key += value_copies * T.ceildiv(columns, span) * span * value.dtype.itemsize
@@ -502,14 +610,14 @@ def _cache_bounded_attention(query, key, value, block_indices, packed_blocks, pa
   if assembled:
     if block_indices is None:
       _dense_materialized_attention(
-        query, key, value, result, scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask,
+        query, key, value, result, scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask, attention_mask=attention_mask,
         causal=causal, query_offset=query_offset, key_offset=key_offset, acc_dtype=acc_dtype,
         probability_dtype=probability_dtype, accuracy=accuracy, implementation=implementation, packed_kv=packed_kv,
       )
     else:
       _assembled_attention(
         query, key, value, result, block_indices, packed_blocks, packed_query, packed_kv, capacity=slots * block_k,
-        block_k=block_k, scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask, causal=causal,
+        block_k=block_k, scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask, attention_mask=attention_mask, causal=causal,
         query_offset=query_offset, key_offset=key_offset, packed_format=packed_format, acc_dtype=acc_dtype,
         probability_dtype=probability_dtype, accuracy=accuracy, implementation=implementation,
         assemble_packed=assemble_packed,
@@ -517,7 +625,7 @@ def _cache_bounded_attention(query, key, value, block_indices, packed_blocks, pa
   else:
     T.store(result, _online_attention(
       query, key, value, block_indices, packed_blocks, packed_query, packed_kv, blocks=blocks, block_k=block_k,
-      scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask, causal=causal,
+      scale=scale, bias=bias, query_mask=query_mask, key_mask=key_mask, attention_mask=attention_mask, causal=causal,
       query_offset=query_offset, key_offset=key_offset, packed_format=packed_format, acc_dtype=acc_dtype,
       probability_dtype=probability_dtype, accuracy=accuracy, implementation=implementation,
     ))
@@ -526,10 +634,10 @@ def _cache_bounded_attention(query, key, value, block_indices, packed_blocks, pa
 
 @T.func
 def _online_attention(query, key, value, block_indices, packed_blocks, packed_query, packed_kv, *,
-                      blocks, block_k, scale, bias, query_mask, key_mask, causal, query_offset,
+                      blocks, block_k, scale, bias, query_mask, key_mask, attention_mask, causal, query_offset,
                       key_offset, packed_format, acc_dtype, probability_dtype, accuracy, implementation):
   slots = blocks if block_indices is None else block_indices.shape[0]
-  negative_infinity = T.cast(NEGATIVE_INFINITY, acc_dtype)
+  negative_infinity = T.cast(-acc_dtype.inf, acc_dtype)
   maximum = T.alloc((query.shape[0],), dtype=acc_dtype)
   denominator = T.alloc((query.shape[0],), dtype=acc_dtype)
   correction = T.alloc((query.shape[0],), dtype=acc_dtype)
@@ -555,23 +663,23 @@ def _online_attention(query, key, value, block_indices, packed_blocks, packed_qu
       query, key_tile, value[begin:end, :], packed_blocks, packed_query, packed_kv,
       slot=slot, block=block, begin=begin, end=end, format=packed_format,
     )
-    scores = T.dot(query_operand, key_operand, acc_dtype=acc_dtype, implementation=implementation)
-    if T._schedule_policy("attention_blocked_rescale"):
-      T.store(score_tile, scores)
+    T.store(score_tile, T.dot(query_operand, key_operand, acc_dtype=acc_dtype, implementation=implementation))
+    if T._attention_schedule().blocked_rescale:
       _update_attention_block(
         score_tile, probability_tile, maximum, denominator, correction,
         scale=T.cast(scale, acc_dtype), bias=None if bias is None else bias[:, begin:end],
         key_mask=None if key_mask is None else key_mask[begin:end],
-        query_mask=query_mask, causal=causal, query_offset=query_offset,
+        query_mask=query_mask, attention_mask=None if attention_mask is None else attention_mask[:, begin:end],
+        causal=causal, query_offset=query_offset,
         key_offset=begin + key_offset, accuracy=accuracy,
       )
     else:
-      T.store(score_tile, scores)
       _update_attention_rows(
         score_tile, probability_tile, maximum, denominator, correction,
         scale=T.cast(scale, acc_dtype), bias=None if bias is None else bias[:, begin:end],
         key_mask=None if key_mask is None else key_mask[begin:end],
-        query_mask=query_mask, causal=causal, query_offset=query_offset,
+        query_mask=query_mask, attention_mask=None if attention_mask is None else attention_mask[:, begin:end],
+        causal=causal, query_offset=query_offset,
         key_offset=begin + key_offset, accuracy=accuracy,
       )
     accumulator = T.dot(

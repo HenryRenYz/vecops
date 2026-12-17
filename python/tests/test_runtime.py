@@ -131,8 +131,6 @@ def test_invalid_dimension_dsl_is_rejected(declaration: str) -> None:
 def test_access_modes_lower_to_native_flags() -> None:
   output = vecops.TensorDef("out", ["N"], [1], access=vecops.TensorAccess.output)
   inout = vecops.TensorDef("state", ["N"], [1], access=vecops.TensorAccess.inout)
-  assert output.output
-  assert inout.output
   assert output._native().access == vecops._C.TensorAccess.output
   assert inout._native().access == vecops._C.TensorAccess.inout
   with pytest.raises(ValueError, match="writable tensors cannot be optional"):
@@ -459,7 +457,6 @@ def test_torch_bridge_uses_mutable_out_schema() -> None:
   schema = _torch_schema("run", definition)
   assert "Tensor(a!) output" in schema
   assert schema.endswith("-> ()")
-  assert _torch_schema("run", definition, return_outputs=True).endswith("-> Tensor")
 
 
 def test_cache_only_torch_bridge_miss_is_import_error_without_creation(monkeypatch, tmp_path):
@@ -468,16 +465,28 @@ def test_cache_only_torch_bridge_miss_is_import_error_without_creation(monkeypat
 
   cache = tmp_path / "not-created"
   registration = _schema_bridge._BridgeRegistration(
-    "lib", "missing", object(), object(), vecops.Compiler(cache_mode="cache-only"), False
+    "lib", "missing", object(), object(), vecops.Compiler(cache_mode="cache-only")
   )
   monkeypatch.setenv("VECOPS_CACHE_DIR", str(cache))
   monkeypatch.setattr(_schema_bridge, "_adapter", None)
+  monkeypatch.setattr(_torch_bridge_build, "installed_extension", lambda *_args: None)
   monkeypatch.setattr(_schema_bridge, "_registrations", {("lib", "missing"): registration})
   monkeypatch.setattr(_torch_bridge_build.subprocess, "run",
                       lambda *_args, **_kwargs: pytest.fail("cache-only must never compile a missing bridge"))
   with pytest.raises(ImportError, match="cache-only Torch bridge.*not found"):
     _schema_bridge.compile_pending_torch_bridges()
   assert not cache.exists()
+
+
+def test_matching_old_torch_runtime_receipt_requires_an_updated_adapter(monkeypatch, tmp_path):
+  torch = pytest.importorskip("torch")
+  from vecops import _torch_bridge_build
+
+  runtime = tmp_path / "libvecops_torch_rt.so"
+  monkeypatch.setattr(_torch_bridge_build, "installed_extension",
+                      lambda *_args: (runtime, {"bridge_abi": 5, "direct_gomp": False}))
+  with pytest.raises(ImportError, match="tensor metadata ABI v1"):
+    _torch_bridge_build.runtime_artifact(torch, build=False)
 
 
 def test_explicit_thread_pool_modes(monkeypatch) -> None:

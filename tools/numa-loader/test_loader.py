@@ -137,7 +137,7 @@ return v.a!=42||v.b!=43||v.c!=44;}
     self.assertNotEqual((a.st_dev, a.st_ino), (b.st_dev, b.st_ino))
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
-    self.assertTrue(path.relative_to(self.cache).parts[3].endswith('-'+digest))
+    self.assertEqual(b.st_mode & 0o777, 0o500)
 
   def test_struct_return_plt_and_old_audit_fallback(self):
     for eager in (False, True):
@@ -157,6 +157,7 @@ return v.a!=42||v.b!=43||v.c!=44;}
     other, log = self.run_probe()
     self.assertEqual(path, other)
     self.assertIn('hit source=', log)
+    self.assertIn('sha256=' + hashlib.sha256(self.lib.read_bytes()).hexdigest(), log)
 
   def test_group_normalization(self):
     reordered = ', '.join(map(str, reversed(self.nodes)))
@@ -219,11 +220,27 @@ return v.a!=42||v.b!=43||v.c!=44;}
 
   def test_cache_corruption(self):
     path, _ = self.run_probe()
+    original = path.stat()
+    data = path.read_bytes()
     path.chmod(0o700)
-    path.write_bytes(b'broken')
-    other, _ = self.run_probe()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    path.chmod(0o500)
+    other, log = self.run_probe()
     self.assertEqual(path, other)
+    self.assertIn('publish source=', log)
     self.assert_copy(other)
+
+  def test_missing_receipt_revalidates_existing_copy(self):
+    path, _ = self.run_probe()
+    before = path.stat()
+    receipt, = self.cache.rglob('.verified-*')
+    receipt.unlink()
+    other, log = self.run_probe()
+    self.assertEqual(path, other)
+    self.assertEqual(before.st_ino, other.stat().st_ino)
+    self.assertIn('verify source=', log)
+    self.assertTrue(receipt.is_file())
 
   def test_cache_failures(self):
     for path in ('relative', str(self.lib), '/proc/vecops-nonexistent'):

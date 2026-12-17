@@ -6,73 +6,14 @@ Cross compilation checks real ISA routes; target execution remains required
 for correctness/performance conclusions. Register values are never arrays.
 """
 
-import os
-from pathlib import Path
 
 import pytest
 import vecops.language as T
+from arm_test_utils import sme_available
 from dsl_test_utils import make_compiler
-from vecops._arm_vector_state import VectorState, get_vector_state
-from vecops.language._compiler.backends.cpu.backend import CPUBackend
+from sve_packed_test_utils import packed_mmla_template
+from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
-
-
-def _template(
-  dtype="bfloat16", output=None, *, shape=None, seed=True, pipeline="bias_relu", scope=False, bm=None, bn=None, bk=None
-):
-  output = output or ("float32" if dtype in {"bfloat16", "float16"} else "int32")
-  acc = "float32" if dtype in {"bfloat16", "float16"} else "int32"
-  M, N, K = tuple(T.Const(v) for v in shape) if shape else tuple(T.dynamic(lower=0) for _ in range(3))
-  PSA, PSB = T.dynamic(lower=0), T.dynamic(lower=0)
-  C0, C1, D0, D1 = (T.dynamic() for _ in range(4))
-  blocked = any(v is not None for v in (bm, bn, bk))
-
-  @T.func
-  def compute(AP, BP, D, C, Bias):
-    a = T.packed_view(AP, (M, K), side="A", format="sme")
-    b = T.packed_view(BP, (K, N), side="B", format="sme")
-    initial = T.load(D) if seed else None
-    result = (
-      T.matmul(a, b, acc=initial, BM=bm, BN=bn, BK=bk)
-      if blocked
-      else T.dot(a, b, acc=initial)
-    )
-    if pipeline == "bias_relu":
-      T.store(C, T.max(result + T.load(Bias), 0))
-    elif pipeline == "affine":
-      T.store(C, result * 0.5 + 1)
-    else:
-      T.store(C, result)
-
-  @T.template
-  def kernel(
-    A: T.Tensor((M, K), dtype=dtype),
-    AP: T.Tensor((PSA,), dtype=dtype),
-    BP: T.Tensor((PSB,), dtype=dtype),
-    D: T.Tensor((M, N), (D0, D1), acc),
-    C: T.Tensor((M, N), (C0, C1), output, access="output"),
-    Bias: T.Tensor((1, N), dtype=acc),
-  ):
-    if scope:
-      with T.sme.region():
-        compute(AP, BP, D, C, Bias)
-    else:
-      compute(AP, BP, D, C, Bias)
-
-  return kernel
-
-
-def _lower(*, vl=None, svl=None, **kwargs):
-  return (
-    CPUBackend()
-    .lower(
-      _template(**kwargs).ir,
-      (),
-      target="SME",
-      options={"cpu_matmul_pipeline": "off", "_vector_state": VectorState(vl, svl)},
-    )
-    .source
-  )
 
 
 def _body(source, marker):
@@ -113,16 +54,7 @@ def _cross_wrapper(source, dtype, output):
   return "\n".join(definitions)
 
 
-def _sme_available():
-  if os.uname().machine.lower() not in {"aarch64", "arm64"}:
-    return False
-  try:
-    return "sme" in Path("/proc/cpuinfo").read_text(encoding="utf-8").split()
-  except OSError:
-    return False
-
-
-@pytest.mark.skipif(not _sme_available(), reason="target ordinary-SVE/SME packing geometry required")
+@pytest.mark.skipif(not sme_available(), reason="target ordinary-SVE/SME packing geometry required")
 @pytest.mark.parametrize(
   "dtype,output", (("bfloat16", "float32"), ("bfloat16", "bfloat16"), ("int8", "int32"), ("uint8", "int32"))
 )
@@ -136,7 +68,7 @@ def test_mmla_arm_native_shapes_tails_fusion_and_strides(dtype, output, tmp_path
   acc = "float32" if dtype == "bfloat16" else "int32"
   kp, panel = (2 if dtype == "bfloat16" else 4), state.sme_bytes // 2
   compiler = make_compiler(target="Native", jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
-  kernel = T.compile(_template(dtype, output), compiler=compiler)
+  kernel = T.compile(packed_mmla_template(dtype, output), compiler=compiler)
   rng = np.random.default_rng(194)
 
   def pack(array):

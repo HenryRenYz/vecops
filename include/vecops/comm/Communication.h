@@ -9,6 +9,7 @@
  * published before outputs are materialized. Instances are serialized
  * per communicator, and an error poisons the communicator before storage reuse.
  */
+#include "vecops/memory/Model.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -72,7 +73,7 @@ struct Options {
   std::vector<std::vector<int>> replica_levels;
   std::vector<int> copy_levels; // 0 share, 1 copy; one per replica level
   std::optional<AllToAllCalibration> all_to_all_calibration;
-  size_t initial_capacity = 1 << 20;
+  size_t initial_capacity = 1 << 20; // Minimum for the first non-empty eager publication.
   // Ordinary eager messages use a small pre-mapped rank-owned staging pool.
   // Control-only groups can omit this pool. Explicit preparation also works
   // on a group that did not request the default.
@@ -149,14 +150,11 @@ struct Mailbox {
 class Plan;
 class ExchangeBuffer;
 class CollectiveWorkspace;
-struct SharedWorkspaceRange {
-  std::shared_ptr<memory::model::SharedBacking> backing;
-  size_t offset = 0;
-};
 struct CollectiveWorkspaceSite {
   std::shared_ptr<Plan> plan;
   uint64_t logical_site = 0;
-  std::vector<SharedWorkspaceRange> ranges;
+  std::vector<memory::model::BackingRange> ranges;
+  bool retire_before_reuse = false;
 };
 struct PointToPointEdge {
   int source, destination, tag;
@@ -197,10 +195,12 @@ public:
   static std::shared_ptr<Communicator> create(int rank, int size, Options options,
       Exchange exchange, const VecopsThreadPoolV1* executor = nullptr, Mailbox mailbox = {});
   ~Communicator();
+  enum class CollectiveBacking { eager, deferred, graph };
   /** A deferred plan registers demand without growing backing, even before
    * the first invocation. The cold provisioner must close its capacity before
    * a sealed execution. */
-  std::shared_ptr<Plan> prepare(Specification specification, bool defer_capacity = false);
+  std::shared_ptr<Plan> prepare(Specification specification,
+                                CollectiveBacking backing = CollectiveBacking::eager);
   /** Collectively provision the maximum publication size and the maximum
    * relayed payload for each registered source, rounded to the backing page
    * size. The embedding first stops submissions and drains its local queue.
@@ -252,7 +252,7 @@ public:
   std::shared_ptr<ExchangeBuffer> prepare_exchange(size_t block_bytes,
       uint32_t slots = 1, PagePlacement placement = PagePlacement::Destination,
       PageExchangeKind kind = PageExchangeKind::AllToAll, PageExchangeLayout layout = {},
-      SharedWorkspaceRange workspace = {});
+      memory::model::BackingRange workspace = {});
   Statistics statistics() const;
   /** Account for a completed staged collective run by an embedding. */
   void record_collective_copies(uint64_t bytes);
@@ -308,6 +308,9 @@ public:
    * producer/consumer tensors must not be used after process-group shutdown.
    */
   void close();
+  /** Report a terminal failure to close. Wake peers without certifying
+   * stopped or releasing unproven roots. Never use for a recoverable abort. */
+  void abandon_close() noexcept;
   void abort() noexcept;
   int rank() const noexcept;
   int size() const noexcept;
@@ -328,8 +331,8 @@ private:
 class CollectiveWorkspace {
 public:
   ~CollectiveWorkspace();
-  /** Drop the local aliases and wait for peer unbinding before releasing
-   * physical owners. The owning executable has stopped submissions. */
+  /** Drop local aliases after submissions stop. Retain physical owners until
+   * the retirement service observes that every peer unmapped its aliases. */
   void close();
 private:
   struct State;

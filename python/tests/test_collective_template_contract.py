@@ -23,6 +23,7 @@ def test_collective_recipe_retains_membership_not_handle(monkeypatch):
   monkeypatch.setattr(dist.distributed_c10d,'_get_default_group',lambda:world)
   monkeypatch.setattr(dist.distributed_c10d,'_world',SimpleNamespace(pg_group_ranks=groups))
   monkeypatch.setattr(vd,'backend',lambda group=None:SimpleNamespace(tuning_context=json.dumps({
+      'runtime':[{'boot':context['authority']}],
       'members':[{'platform':context['platform'],'capacity_authority':context['authority']}]})))
   _template.remember('vecops_comm::run',123456789,world,kind='all_gather',options={})
   recipe=json.loads(json.dumps(_template.describe('vecops_comm::run',123456789)))
@@ -53,7 +54,8 @@ def test_canonical_json_keeps_live_collective_preparation_order(monkeypatch):
   input_prototypes=[]
   resolved=[]
   group=object()
-  def prepare(kind, outputs, inputs, out_splits, in_splits, root):
+  def prepare(kind, outputs, inputs, out_splits, in_splits, root, receivers, *, graph_backing):
+    assert not receivers and graph_backing
     prepared.append(outputs[0].shape[0])
     input_prototypes.append(inputs[0])
     return 900+len(prepared)
@@ -76,9 +78,9 @@ def test_canonical_json_keeps_live_collective_preparation_order(monkeypatch):
     tensors[source.id]=SimpleNamespace(metadata=TensorMetadata(
         shape=(2,),strides=(1,),dtype=str(torch.float32),device='cpu'))
     instructions[index]=_Instruction(str(index),operation,(None,[ref],[source]),None,None)
-    recipes[str(index)]=dict(version=1,backend='vecops',ranks=[0,1],default=True,context='platform',
+    recipes[str(index)]=dict(version=_template.COLLECTIVE_TEMPLATE_VERSION,backend='vecops',ranks=[0,1],default=True,context='platform',
         operation='vecops_comm::run',kind='all_gather',
-        options=dict(copy_levels=None,output_splits=[],input_splits=[],root=0))
+        options=dict(copy_levels=None,gather_receivers=[],output_splits=[],input_splits=[],root=0))
   tape=SimpleNamespace(instructions=instructions,native_operators={},
       _collective_relocations=json.loads(json.dumps(recipes,sort_keys=True)))
   _template.rebind(tape,SimpleNamespace(tensors=tensors))

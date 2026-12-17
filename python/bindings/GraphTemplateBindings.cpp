@@ -78,7 +78,7 @@ py::object materialize(py::dict packet, py::handle metadata, py::handle scopes,
     for (std::size_t i = 0; i < tensor_rows.size; ++i) {
         const Row row(tensor_rows[i]);
         std::array<PyObject*, 14> fields;
-        if (row.size < 5 || row.size > fields.size())
+        if (row.size != fields.size())
             throw std::invalid_argument("invalid packed replay tensor row");
         std::copy_n(row.values, row.size, fields.data());
         const Row geometry(table_entry(geometry_table, row[1]));
@@ -98,7 +98,7 @@ py::object materialize(py::dict packet, py::handle metadata, py::handle scopes,
         for (std::size_t j = 0; j < use_rows.size; ++j) {
             const Row use(use_rows[j]);
             std::array<PyObject*, 5> fields;
-            if (use.size < 2 || use.size > fields.size())
+            if (use.size != fields.size())
                 throw std::invalid_argument("invalid packed replay tensor use row");
             std::copy_n(use.values, use.size, fields.data());
             fields[1] = table_entry(access_table, use[1]);
@@ -111,7 +111,7 @@ py::object materialize(py::dict packet, py::handle metadata, py::handle scopes,
     }
     for (std::size_t i = 0; i < storage_rows.size; ++i) {
         const Row row(storage_rows[i]);
-        if (row.size == 0)
+        if (row.size != 9)
             throw std::invalid_argument("invalid packed replay storage row");
         add_unique(storages, row[0], make(storage_value, row.values, row.size));
     }
@@ -125,14 +125,13 @@ public:
     py::object materialize(PyObject* value, unsigned depth = 0) {
         // Guard malformed packets before descending through native frames.
         if (depth == 128)
-            throw std::invalid_argument("replay operand nesting is too deep for native decode");
+            throw std::invalid_argument("replay operand nesting is too deep");
         if (PyUnicode_CheckExact(value))
             return cached(refs_, value, [&]{ return make(ref_, &value, 1); });
-        if (!PyList_CheckExact(value)) {
-            if (PyUnicode_Check(value) || PyList_Check(value))
-                throw std::invalid_argument("nonstandard replay operand");
+        if (value == Py_None || PyBool_Check(value) || PyLong_CheckExact(value) || PyFloat_CheckExact(value))
             return py::reinterpret_borrow<py::object>(value);
-        }
+        if (!PyList_CheckExact(value))
+            throw std::invalid_argument("invalid compact replay operand");
         const Row row(value);
         if (!row.size || !PyLong_CheckExact(row[0]))
             throw std::invalid_argument("invalid compact replay operand");
@@ -164,6 +163,11 @@ public:
                 if (pair.size != 2)
                     throw std::invalid_argument("invalid replay dictionary item");
                 auto item = materialize(pair[1], depth + 1);
+                const int exists = PyDict_Contains(result.ptr(), pair[0]);
+                if (exists < 0)
+                    throw py::error_already_set();
+                if (exists)
+                    throw std::invalid_argument("duplicate replay dictionary key");
                 if (PyDict_SetItem(result.ptr(), pair[0], item.ptr()) < 0)
                     throw py::error_already_set();
             }

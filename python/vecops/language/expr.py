@@ -6,10 +6,11 @@ from __future__ import annotations
 
 import enum
 import operator
+import struct
+import sys
 from typing import Any as TypingAny
 
 from .. import _C
-from .._dtype import is_dtype_name
 from ._dtype import DType
 
 _INT64_MIN = -(2**63)
@@ -269,7 +270,7 @@ class IntExpr(SymbolicInt):
   __slots__ = ("left", "op", "right")
 
   def __init__(self, op: str, left: SymbolicInt, right: SymbolicInt) -> None:
-    if op in {"floordiv", "mod"} and right.compile_value == 0:
+    if op in {"floordiv", "ceildiv", "mod"} and right.compile_value == 0:
       raise ZeroDivisionError("symbolic dimension expression divides by zero")
     self.op = op
     self.left = left
@@ -298,6 +299,7 @@ class IntExpr(SymbolicInt):
       "sub": "sub",
       "mul": "mul",
       "floordiv": "floordiv",
+      "ceildiv": "ceildiv",
       "mod": "mod",
       "min": "minimum",
       "max": "maximum",
@@ -341,6 +343,7 @@ def _evaluate(op: str, left: int, right: int) -> int:
     "sub": lambda: left - right,
     "mul": lambda: left * right,
     "floordiv": lambda: left // right,
+    "ceildiv": lambda: -(-left // right),
     "mod": lambda: left % right,
     "min": lambda: min(left, right),
     "max": lambda: max(left, right),
@@ -382,64 +385,71 @@ def maximum(left, right) -> SymbolicInt:
   return IntExpr("max", _as_symbolic_int(left), _as_symbolic_int(right))
 
 
-def normalize_value(value: TypingAny, *, name: str | None = None):
-  """Normalize one immutable outer-JIT value; mutable containers are rejected."""
-  # A normalized value may be forwarded into another T.jit function. Give the
-  # callee a fresh leaf named for its own parameter instead of mutating or
-  # retaining the caller's specialization name.
-  if isinstance(value, Const):
+def _float_bits(value: float) -> bytes:
+  """Encode a Python float as big-endian IEEE 754 binary64."""
+  return struct.pack(">d", value)
+
+
+def _copy_jit_symbol(value, name=None):
+  if type(value) is Const:
+    if type(value.value) not in (int, bool):
+      raise TypeError("T.jit requires a built-in int or bool inside T.Const")
     return Const(value.value, name or value.name)
-  if isinstance(value, Dynamic):
-    return Dynamic(
-      value.alignment,
-      value.lower,
-      value.upper,
-      observed=value.observed,
-      name=name or value.name,
-    )
-  if isinstance(value, DType):
-    return value
-  if isinstance(value, IntExpr):
-    return value
-  if isinstance(value, bool):
-    return Const(value, name)
-  if isinstance(value, int):
-    return Const(value, name)
-  if value is None:
-    return None
-  if isinstance(value, tuple):
-    return tuple(normalize_value(item, name=f"{name}_{index}" if name else None) for index, item in enumerate(value))
-  if isinstance(value, (list, dict, set, bytearray)):
-    raise TypeError(f"T.jit does not support mutable argument type {type(value).__name__}")
-  if isinstance(value, _C.DType):
-    return DType(value)
-  if is_dtype_name(value):
-    return DType(value)
-  module = getattr(value, "__module__", type(value).__module__).split(".", 1)[0]
-  if module in {"torch", "numpy", "ml_dtypes"}:
-    try:
-      return DType(value)
-    except TypeError:
-      pass
-  if isinstance(value, (str, bytes, float, enum.Enum)):
-    return value
-  try:
-    hash(value)
-  except TypeError as error:
-    raise TypeError(f"T.jit argument {type(value).__name__} is not immutable/hashable") from error
-  raise TypeError(f"T.jit does not know how to normalize {type(value).__name__}")
+  if type(value) is Dynamic:
+    constraints = []
+    for item in (value.alignment, value.lower, value.upper):
+      if type(item) is Const:
+        item = _copy_jit_symbol(item)
+      elif type(item) is not int:
+        raise TypeError("T.jit Dynamic constraints require built-in int or T.Const values")
+      constraints.append(item)
+    return Dynamic(*constraints, name=name or value.name)
+  if type(value) is IntExpr:
+    return IntExpr(value.op, _copy_jit_symbol(value.left), _copy_jit_symbol(value.right))
+  raise TypeError(f"unsupported T.jit symbolic value {type(value).__name__}")
 
 
-def cache_key(value: TypingAny):
-  if isinstance(value, (Const, Dynamic, DType, IntExpr)):
-    return value.canonical()
-  if isinstance(value, tuple):
-    return ("tuple", tuple(cache_key(item) for item in value))
-  if value is None:
-    return ("none",)
+class _TorchTensorSpecialization(tuple):
+  """Concrete tensor fields taken from Torch's ordinary tensor descriptors."""
+
+  __slots__ = ()
+
+
+def _jit_value(value: TypingAny, name: str, *, dtype: bool = False):
+  """Return the factory value and its exact immutable identity together."""
+  if dtype:
+    value = DType(value)
+  kind = type(value)
+  if kind is int or kind is bool:
+    value = Const(value, name)
+    return value, value.canonical()
+  if kind is Const or kind is Dynamic or kind is IntExpr:
+    value = _copy_jit_symbol(value, name)
+    return value, value.canonical()
+  if kind is DType:
+    return value, value.canonical()
+  if kind is tuple or kind is _TorchTensorSpecialization:
+    items = tuple(_jit_value(item, f"{name}_{index}") for index, item in enumerate(value))
+    return tuple(item for item, _ in items), (tuple, tuple(key for _, key in items))
+  if kind is float:
+    return value, (float, _float_bits(value))
+  if value is None or kind is str or kind is bytes:
+    return value, (kind, value)
+  # Concrete dtype objects declare their own kind, including inside tuples.
+  # Check explicit framework types so strings and scalar instances do not
+  # enter NumPy's broad dtype conversion protocol here.
+  torch = sys.modules.get("torch")
+  numpy = sys.modules.get("numpy")
+  if (kind is _C.DType or (torch is not None and kind is torch.dtype)
+      or (numpy is not None and (isinstance(value, numpy.dtype)
+                                 or (isinstance(value, type) and issubclass(value, numpy.generic))))):
+    value = DType(value)
+    return value, value.canonical()
   if isinstance(value, enum.Enum):
-    return ("enum", type(value).__module__, type(value).__qualname__, value.name)
-  return (type(value).__module__, type(value).__qualname__, value)
+    return value, (enum.Enum, kind, value.name)
+  if isinstance(value, (list, dict, set, bytearray)):
+    raise TypeError(f"T.jit does not support mutable argument type {kind.__name__}")
+  raise TypeError(f"unsupported T.jit argument {name!r} of type {kind.__name__}")
 
 
 __all__ = [
@@ -450,10 +460,8 @@ __all__ = [
   "Predicate",
   "SymbolicInt",
   "any",
-  "cache_key",
   "dynamic",
   "is_value",
   "maximum",
   "minimum",
-  "normalize_value",
 ]

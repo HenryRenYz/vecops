@@ -76,7 +76,7 @@ def main():
                       B: T.Tensor((4096,), dtype=DType),
                       C: T.Tensor(Shape, dtype=DType, access="output"), repeat: int):
             for i in T.serial(repeat, unroll=1):
-              T.store(C, T.library.sigmoid(T.load(A), accuracy=Mode))
+              T.store(C, T.library.sigmoid(T.load(A), exp_accuracy=Mode))
               T.compiler_fence()
 
           kernel = T.compile(sigmoid, compiler=compiler)

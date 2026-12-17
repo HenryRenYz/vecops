@@ -164,6 +164,25 @@ void move_anonymous(void* source, void* target, U bytes) {
     void* placeholder = ::mmap(target, bytes, PROT_NONE,
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (placeholder != target) std::terminate();
+    // Registration or advice can split a live root into multiple VMAs.
+    // Kernels requiring a single source VMA reject a spanning move with
+    // EFAULT. Keep the common one-call path and bisect only that failure.
+    // The caller holds both ranges quiescent for the entire transaction.
+    if (error == EFAULT && bytes > system_page()) {
+      const U prefix = (bytes / system_page() / 2) * system_page();
+      move_anonymous(source, target, prefix);
+      try {
+        move_anonymous(static_cast<char*>(source) + prefix,
+                       static_cast<char*>(target) + prefix, bytes - prefix);
+      } catch (...) {
+        // Restore the original pages and permissions and make the
+        // partially populated target inaccessible again before returning.
+        try { move_anonymous(target, source, prefix); }
+        catch (...) { std::terminate(); }
+        throw;
+      }
+      return;
+    }
     throw std::system_error(error, std::generic_category(), "move private_movable backing");
   }
   if (moved != target || ::mprotect(source, bytes, PROT_NONE)) std::terminate();
@@ -541,6 +560,12 @@ public:
     return allocation;
   }
   ~Backing() override;
+  Result<PhysicalBackingLocation> physical_location() const override {
+    return checked([&] {
+      if (anonymous) same_process(*anonymous);
+      return PhysicalBackingLocation{identity, file_offset};
+    });
+  }
   Result<std::any> export_handle() const override;
   Result<void> withdraw_export() const override;
 };
@@ -1242,21 +1267,6 @@ Result<void> discard_idle_file_mapping(MappedRange& source, U offset, U bytes) {
 }
 } // namespace details
 
-Result<std::string> LinuxPageStore::physical_identity(const SharedBacking& backing) {
-  return checked([&] {
-#if defined(__linux__)
-    const auto* b = dynamic_cast<const Backing*>(&backing);
-    require(b != nullptr, "backing belongs to different backend");
-    if (b->anonymous) same_process(*b->anonymous);
-    return b->identity;
-#else
-    (void)backing;
-    throw std::invalid_argument("Linux page store unavailable on this platform");
-    return std::string{};
-#endif
-  });
-}
-
 Result<std::shared_ptr<SharedBacking>> LinuxPageStore::slice(std::shared_ptr<SharedBacking> owner, U offset, U bytes,
                                                              const std::string& id,
                                                              std::shared_ptr<void> lifetime) const {
@@ -1292,19 +1302,6 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::slice(std::shared_ptr<Sha
     (void)bytes;
     (void)id;
     (void)lifetime;
-    throw std::invalid_argument("Linux page store unavailable");
-#endif
-  });
-}
-Result<U> LinuxPageStore::physical_offset(const SharedBacking& backing) {
-  return checked([&]() -> U {
-#if defined(__linux__)
-    const auto* b = dynamic_cast<const Backing*>(&backing);
-    require(b != nullptr, "backing belongs to a different backend");
-    if (b->anonymous) same_process(*b->anonymous);
-    return b->file_offset;
-#else
-    (void)backing;
     throw std::invalid_argument("Linux page store unavailable");
 #endif
   });

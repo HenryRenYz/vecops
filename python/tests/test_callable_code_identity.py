@@ -162,6 +162,47 @@ def test_build_session_reuses_location_but_reads_live_callable_state(tmp_path, m
     source.write_text('def callback(x=1): return state + x\n')
 
 
+@pytest.mark.parametrize('change', [None, 'callback-source', 'new-input', 'preparation'])
+def test_late_callable_observation_preserves_build_session_seal(tmp_path, change):
+    from vecops import BuildSession
+    from vecops._build_session import build_frontier
+
+    source = tmp_path / 'callback.py'
+    text = 'def first(): return 1\ndef second(): return 2\n'
+    source.write_text(text)
+    scope = {}
+    exec(compile(text, str(source), 'exec'), scope)
+    other = tmp_path / 'other.h'
+    other.write_text('original')
+    with BuildSession(reuse_sdk=False, concurrent=False) as session:
+        identity.callable_identity(scope['first'])
+        identity.file_identity(other)
+        session.seal()
+        identity.callable_identity(scope['second'])
+        if change is None:
+            session.seal()
+        else:
+            if change == 'callback-source':
+                source.write_text(text.replace('return 2', 'return 3'))
+            elif change == 'new-input':
+                extra = tmp_path / 'extra.py'
+                extra.write_text(text)
+                exec(compile(text, str(extra), 'exec'), scope)
+                identity.callable_identity(scope['first'])
+                other.write_text('changed')
+            else:
+                with build_frontier('prepare-more', validate=False):
+                    pass
+                other.write_text('changed')
+            with pytest.raises(RuntimeError, match='build inputs changed'):
+                session.seal()
+            source.write_text(text)
+            other.write_text('original')
+    if change is None:
+        assert len(session.validation_events) == 2
+        assert [row['kind'] for row in session.validation_events[-1]['leaves']] == ['callable-source']
+
+
 def test_concurrent_code_lookups_match_reference():
   code = fresh_code()
   expected = identity.digest(identity._code_identity(code))

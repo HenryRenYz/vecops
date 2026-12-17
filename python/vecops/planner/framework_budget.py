@@ -6,6 +6,7 @@ The interval calculator creates no resources, addresses or physical placement.
 Incomplete clock/sequence evidence returns None so callers retain the old sum.
 """
 from collections import Counter
+from dataclasses import replace
 
 
 def _natural(value, name):
@@ -47,6 +48,44 @@ def _envelopes(rows, *, finish):
             begin, end = min(begin, old[1]), max(end, old[2])
         merged[row['id']] = (row['bytes'], begin, end)
     return merged
+
+
+def framework_call_requirements(requirements, bindings, *, call, begin, duration, repeats,
+                                asynchronous):
+    """Lift one replay's framework allocations to the model budget timeline.
+
+    For serial replays, temporaries outside asynchronous operands contribute one
+    invocation's peak. Reserve that peak anywhere in the repeated call's
+    interval so it can overlap carried allocations in any iteration. Preserve
+    full envelopes for linked identities, retained values and external outputs.
+    """
+    from .compiler import BufferRequirement
+
+    _natural(begin, 'call begin')
+    if _natural(duration, 'call duration') == 0 or _natural(repeats, 'call repeats') == 0:
+        raise ValueError('framework call must have positive duration and repeat count')
+    tail = begin + (repeats - 1) * duration
+    local = []
+    result = []
+    for req in requirements:
+        first = min(start for start, _ in req.lifetimes)
+        last = max(end for _, end in req.lifetimes)
+        if not 0 <= first < last <= duration:
+            raise ValueError('framework lifetime must be contained in its replay')
+        identity = bindings[req.id]
+        retained = req.retained or req.external_role == 'output'
+        if (req.id not in asynchronous and repeats > 1 and identity == f'{call}/{req.id}'
+                and req.boundary == 'internal' and not retained):
+            local.append((req.bytes, first, last))
+        else:
+            result.append(replace(req, id=identity, lifetimes=((begin + first, tail + last),),
+                                  retained=retained))
+    if local:
+        first = min(start for _, start, _ in local)
+        last = max(end for _, _, end in local)
+        result.append(BufferRequirement(f'{call}/framework-local-peak', _peak(local),
+                                        lifetimes=((begin + first, tail + last),)))
+    return tuple(result)
 
 
 def phase_budget_bound(captured_rows, observer_export, windows, *, observer_end,
@@ -103,6 +142,8 @@ def phase_budget_bound(captured_rows, observer_export, windows, *, observer_end,
         return None
     rows = []
     identities = {}
+    phase_allocations = {phase: [] for phase in phase_names}
+    phase_origins_complete = True
     for source in captured_rows:
         if not isinstance(source['id'], str) or not source['id']:
             raise ValueError('explicit captured allocation id required')
@@ -123,6 +164,10 @@ def phase_budget_bound(captured_rows, observer_export, windows, *, observer_end,
         row = dict(id=source['id'], bytes=size, lifetimes=spans,
                    retained=source['retained'], external_role=source.get('external_role'))
         rows.append(row)
+        if len(set(labels)) == 1:
+            phase_allocations[labels[0]].append(row)
+        else:
+            phase_origins_complete = False
         record = identities.setdefault(row['id'], dict(bytes=size, phases=set(), carry=False, rows=[]))
         if record['bytes'] != size:
             raise ValueError('same captured id changes capacity: ' + row['id'])
@@ -153,6 +198,12 @@ def phase_budget_bound(captured_rows, observer_export, windows, *, observer_end,
     carry_bytes = sum(carry.values())
     local_peaks = {phase: _peak(_envelopes(items, finish=finish).values())
                    for phase, items in local.items()}
+    # The allocator already charges live backing from earlier windows. Count
+    # allocations made in this window, including any outputs that will escape.
+    # A captured allocation that can be produced by multiple phases remains
+    # chargeable in every producing phase; borrowed inputs are not requirements.
+    produced_peaks = {phase: _peak(_envelopes(items, finish=finish).values())
+                      for phase, items in phase_allocations.items()}
     combined_windows = []
     for window in normalized_windows:
         begin, end = window['begin'], window['end']
@@ -160,8 +211,11 @@ def phase_budget_bound(captured_rows, observer_export, windows, *, observer_end,
                    if max(a, begin) < min(b, end)]
         c_peak = carry_bytes + local_peaks.get(window['phase'], 0)
         u_peak = _peak(clipped)
+        fresh = _peak((size, a, min(b, end)) for size, a, b in uncaptured if begin <= a < end)
         combined_windows.append(window | dict(captured_upper_bytes=c_peak,
-            uncaptured_peak_bytes=u_peak,combined_upper_bytes=c_peak + u_peak))
+            uncaptured_peak_bytes=u_peak,combined_upper_bytes=c_peak + u_peak,
+            new_allocation_bytes=(produced_peaks.get(window['phase'], 0) + fresh
+                                  if phase_origins_complete else None)))
     phase_upper = max((w['combined_upper_bytes'] for w in combined_windows), default=0)
     return dict(schema='common-phase-budget-bound/1',
         legacy_captured_peak_bytes=legacy_captured,

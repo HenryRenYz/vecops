@@ -8,13 +8,35 @@ The defaults match the historical test configuration. ARM test jobs can set
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import shlex
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
 
+import numpy as np
+import pytest
 import vecops
+
+BENCHMARK_DIR = Path(__file__).resolve().parents[2] / "benchmarks"
+
+
+@contextmanager
+def benchmark_imports():
+  """Resolve script-style sibling imports without changing the caller's path."""
+  with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(BENCHMARK_DIR))
+    yield
+
+
+def load_benchmark(name):
+  with benchmark_imports():
+    module = importlib.import_module(name)
+  if Path(module.__file__).resolve() != BENCHMARK_DIR / f"{name}.py":
+    raise ImportError(f"benchmark {name!r} was loaded from {module.__file__}")
+  return module
 
 
 def make_compiler(*, target="Native", **kwargs):
@@ -25,6 +47,13 @@ def make_compiler(*, target="Native", **kwargs):
   cc = os.environ.get("CC", kwargs.pop("cc", "gcc"))
   cxx = os.environ.get("CXX", kwargs.pop("cxx", "g++"))
   return vecops.Compiler(target=target, cc=cc, cxx=cxx, **kwargs)
+
+
+def strided_matrix_output(m, n, dtype, layout):
+  strides = (n, 1) if layout == "row" else (1, m) if layout == "column" else (2 * n + 3, 2)
+  backing = np.empty(max(1, (m - 1) * strides[0] + (n - 1) * strides[1] + 1), dtype=dtype)
+  result = np.ndarray((m, n), dtype=dtype, buffer=backing, strides=tuple(s * np.dtype(dtype).itemsize for s in strides))
+  return result[::-1, ::-1] if layout == "negative" else result
 
 
 def cpp_compile_command(source, output, *, cxx=None, flags=(), link_flags=()):
@@ -199,6 +228,7 @@ def assert_full_sve_memory_words(body: str, *, kind: str, words: int, bits="scal
 def matrix_test_target(name):
   """Simulate instruction capabilities for IR-only tests on either host."""
   from dataclasses import replace
+
   from vecops.language._compiler.backends.cpu.cost import resolve_target
 
   features = {
@@ -206,3 +236,44 @@ def matrix_test_target(name):
     "SME": ("HAS_SME", "HAS_SME2", "HAS_SME_F64F64", "HAS_SME_FA64", "HAS_SME_I16I64"),
   }
   return replace(resolve_target(name), matrix_features=features[name])
+
+
+def assert_hardware_preflight(reference, plan):
+  """Evaluate the metadata plan without executing SME or AMX instructions."""
+  from vecops.language._compiler import ir as I
+  from vecops.language._compiler.backends.cpu.hardware import ExactHardwareCheck
+  from vecops.language._compiler.ir.traversal import nodes
+
+  exact = {statement.index for statement in nodes(plan.fallback) if isinstance(statement, ExactHardwareCheck)}
+  pending = set()
+  for index, (active, sufficient, message) in enumerate(plan.checks):
+    if reference.value(active) and not reference.value(sufficient):
+      assert index in exact, message
+      pending.add(index)
+
+  def visit(block):
+    for statement in block.statements:
+      if isinstance(statement, I.For):
+        values = (int(reference.value(value)) for value in (statement.start, statement.stop, statement.step))
+        for i in range(*values):
+          reference.environment[statement.target] = i
+          visit(statement.body)
+        reference.environment.pop(statement.target, None)
+      elif isinstance(statement, I.If):
+        visit(statement.body if reference.value(statement.condition) else statement.otherwise)
+      elif isinstance(statement, ExactHardwareCheck) and statement.index in pending:
+        assert reference.value(statement.condition), plan.checks[statement.index][2]
+
+  if pending:
+    visit(plan.fallback)
+
+
+def cpp_block(source, marker, *, start=0):
+  position = source.index(marker, start)
+  opening = source.index("{", position + len(marker))
+  depth = 1
+  for closing in range(opening + 1, len(source)):
+    depth += (source[closing] == "{") - (source[closing] == "}")
+    if depth == 0:
+      return source[opening + 1 : closing], closing
+  raise AssertionError(f"unclosed generated region {marker!r}")

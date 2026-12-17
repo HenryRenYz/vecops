@@ -85,7 +85,9 @@ struct [[gnu::visibility("hidden")]] CollectiveWorkspace::State {
     std::vector<std::vector<std::string>> relay_pools;
     std::vector<size_t> inbox_offsets;
     bool push_waves=false;
-    bool same_payload_pool=true;
+    bool uniform_primary_pool=false;
+    bool split_payload=false;
+    bool retire_before_reuse=false;
   };
   std::shared_ptr<Communicator> owner;
   uint64_t generation=0;
@@ -100,7 +102,6 @@ struct [[gnu::visibility("hidden")]] CollectiveWorkspace::State {
     windows.clear();
     store(stops[owner->rank()].word,1);
   }
-  void finish_unbinding(bool passive=false);
   ~State();
 };
 

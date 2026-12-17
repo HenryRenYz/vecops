@@ -114,6 +114,7 @@ struct Stage {
         if (!successful)
           session.cancelled_submit_order=(session.cancelled_submit_order<<8)|(stage.row+1);
         session.row[stage.row].token_live=false;
+        session.row[stage.row].produced=0;
       }
     };
     abi.replay=[](void*,VecopsError* error)->int32_t {

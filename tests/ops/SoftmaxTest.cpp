@@ -957,7 +957,7 @@ TEST(SoftmaxOnlineOptionTest, PreservesRegularNonFiniteSemantics) {
   run_online_nonfinite_equivalence_case(true);
 }
 
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16)
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_SVE_BF16)
 TEST(SoftmaxSveBf16PackedOutputTest, CoversLargeMultiRowTensorWithTailAndGuards) {
   using ComputeT = vecops::float32_t;
   using Tag = vec::ScalableTag<ComputeT, 0>;

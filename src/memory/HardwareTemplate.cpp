@@ -228,7 +228,7 @@ private:
       source_,
       {"schema", "name", "units", "require", "groups", "agents", "pools", "domains", "resources", "paths", "transfers"},
       "root");
-    check(str(source_, "schema") == "memory-model/0.3", "unsupported hardware schema");
+    check(str(source_, "schema") == "memory-model/0.4", "unsupported hardware schema");
     result_.name = str(source_, "name");
     check(!result_.name.empty(), "empty template name");
     const auto& units = table(required(source_, "units"));
@@ -246,20 +246,22 @@ private:
               "invalid prototype/rule name");
         const auto& t = table(value);
         if (name == std::string_view("groups"))
-          fields(t, {"count", "per"}, name);
+          fields(t, {"count", "per", "bind"}, name);
         else if (name == std::string_view("agents"))
-          fields(t, {"count", "per", "bind", "capabilities"}, name);
+          fields(t, {"count", "per", "bind", "capabilities", "physical_ids", "transfer_min", "transfer_pools"}, name);
         else if (name == std::string_view("pools"))
           fields(t,
                  {"count", "per", "bind", "capacity", "granularity", "page_sizes", "service", "read_service",
-                  "write_service"},
+                  "write_service", "physical_ids", "owner", "owner_to_instance", "locality_group", "type", "ordinary",
+                  "borrowable", "priority"},
                  name);
         else if (name == std::string_view("domains"))
           fields(t, {"per", "members"}, name);
         else if (name == std::string_view("resources"))
           fields(
             t,
-            {"per", "between", "within", "topology", "edges", "bandwidth", "read", "write", "sharing", "kind", "slots"},
+            {"per", "between", "within", "topology", "edges", "bandwidth", "read", "write", "sharing", "kind", "slots",
+             "network_direction"},
             name);
         else if (name == std::string_view("paths"))
           fields(t,
@@ -625,12 +627,75 @@ private:
       result_.graph.access.push_back(std::move(edge));
     }
   }
+  HardwareBindingRule binding_rule(const Object& object, std::size_t index, std::size_t count) const {
+    const auto& spec = *object.spec;
+    HardwareBindingRule rule;
+    if (const auto* ids = spec.get("physical_ids")) {
+      const auto* physical = ids->as_array();
+      check(physical && physical->size() == count, "physical_ids must cover each instance within its root group: " + object.id);
+      rule.physical_id = integer((*physical)[index]);
+    }
+    if (spec.contains("owner")) {
+      rule.owner = object.ancestor(str(spec, "owner"));
+      check(rule.owner && objects_.at(*rule.owner).section == "agents", "owner must name an ancestor agent: " + object.id);
+    }
+    if (const auto* mapping = spec.get("owner_to_instance")) {
+      const auto* entries = mapping->as_array();
+      check(rule.owner && !rule.physical_id && entries && !entries->empty(),
+            "owner_to_instance needs an ancestor owner and no physical_ids: " + object.id);
+      for (const auto& entry : *entries) {
+        const auto* pair = entry.as_array();
+        check(pair && pair->size() == 2, "owner_to_instance entry must be a pair of physical IDs");
+        check(rule.owner_to_instance.emplace(integer((*pair)[0]), integer((*pair)[1])).second,
+              "duplicate owner in owner_to_instance");
+      }
+    }
+    if (spec.contains("locality_group")) {
+      rule.locality_group = object.ancestor(str(spec, "locality_group"));
+      check(rule.locality_group && objects_.at(*rule.locality_group).section == "groups",
+            "locality_group must name an ancestor group: " + object.id);
+    }
+    rule.memory_type = str(spec, "type", "");
+    check(!spec.contains("type") || !rule.memory_type.empty(), "memory type cannot be empty: " + object.id);
+    rule.ordinary = boolean(spec, "ordinary");
+    rule.borrowable = boolean(spec, "borrowable");
+    if (const auto* priority = spec.get("priority"))
+      rule.priority = integer(*priority);
+    if (spec.contains("transfer_min"))
+      rule.transfer_min_bytes = size_bytes(str(spec, "transfer_min"));
+    for (const auto& token : optional_strings(spec, "transfer_pools"))
+      for (const auto& id : select(token)) {
+        check(objects_.at(id).section == "pools", "transfer_pools must select pools: " + object.id);
+        if (root(objects_.at(id)) == root(object)) {
+          check(std::find(rule.transfer_pools.begin(), rule.transfer_pools.end(), id) == rule.transfer_pools.end(),
+                "overlapping transfer_pools selectors: " + object.id);
+          rule.transfer_pools.push_back(id);
+        }
+      }
+    check(rule.transfer_min_bytes.has_value() == !rule.transfer_pools.empty(),
+          "transfer_min and transfer_pools must be specified together: " + object.id);
+    return rule;
+  }
   void output() {
+    std::map<std::pair<std::string, std::string>, std::size_t> count, index;
+    for (const auto& [id, object] : objects_)
+      ++count[{object.prototype, root(object)}];
     for (const auto& id : expansion_order_) {
       const auto& o = objects_.at(id);
       const auto& spec = *o.spec;
+      if (o.section == "groups") {
+        if (spec.contains("bind")) {
+          const auto role = str(spec, "bind");
+          check(!role.empty(), "empty discovery group role");
+          result_.group_bindings.emplace(id, role);
+        }
+        continue;
+      }
+      const auto key = std::pair{o.prototype, root(o)};
+      result_.binding_rules.emplace(id, binding_rule(o, index[key]++, count.at(key)));
       if (o.section == "agents") {
         result_.graph.agents.push_back({id, optional_strings(spec, "capabilities"), {}});
+        result_.agent_ancestors[id].insert(o.ancestry.begin(), o.ancestry.end());
         const auto role = str(spec, "bind");
         check(!role.empty(), "empty discovery role");
         result_.binding_requests.emplace(id, role);
@@ -651,13 +716,28 @@ private:
         result_.graph.pools.push_back(
           {id, cap, {}, granularity, pages, memory_service(o, "read"), memory_service(o, "write"), id});
         result_.graph.capacity_groups.push_back({id, cap});
+        result_.pool_ancestors[id].insert(o.ancestry.begin(), o.ancestry.end());
         const auto role = str(spec, "bind");
         check(!role.empty(), "empty discovery role");
         result_.binding_requests.emplace(id, role);
       }
     }
-    for (const auto& r : resources_)
+    for (const auto& r : resources_) {
       result_.graph.resources.push_back(r.value);
+      const auto& spec = table(required(section("resources"), r.value.rule));
+      if (!spec.contains("network_direction"))
+        continue;
+      const auto direction = str(spec, "network_direction");
+      check((direction == "tx" || direction == "rx") && r.owner && r.value.bandwidth,
+            "network endpoint needs a direction, owner and bandwidth: " + r.value.id);
+      const auto& owner = objects_.at(*r.owner);
+      check(owner.section == "groups", "network endpoint must belong to a group: " + r.value.id);
+      auto& port = result_.network_ports[*r.owner];
+      port.ancestors.insert(owner.ancestry.begin(), owner.ancestry.end());
+      auto& bound = direction == "tx" ? port.tx_bandwidth : port.rx_bandwidth;
+      check(!bound, "duplicate network direction: " + *r.owner);
+      bound = r.value.bandwidth;
+    }
   }
   std::vector<std::string> pool_selection(const toml::node& n) const {
     std::vector<std::string> result;
@@ -810,6 +890,45 @@ Result<U> parse_memory_size(std::string_view text) {
 }
 Result<HardwareExpansion> expand_hardware_template(std::string_view text, const RuntimeCounts& counts) {
   return checked([&] { return Compiler(toml::parse(text), counts).run(); });
+}
+namespace {
+toml::table resolve_hardware_file(const std::filesystem::path& path, std::set<std::string>& chain, bool fragment) {
+  check(chain.size() < 64 && chain.insert(path.filename().string()).second,
+        "hardware fragment inclusion is cyclic or too deep: " + path.string());
+  auto source = toml::parse_file(path.string());
+  if (const auto* included = source.get("include")) {
+    check(fragment || str(source, "schema") == "memory-model/0.4",
+          "including a hardware fragment requires memory-model/0.4");
+    const auto name = string(*included);
+    static const std::regex filename(R"([A-Za-z0-9_-]+\.toml)");
+    check(std::regex_match(name, filename), "hardware fragment must be a TOML filename in the same directory");
+    source.erase("include");
+    const auto shared = resolve_hardware_file(path.parent_path() / name, chain, true);
+    for (const auto& [section, definitions] : shared) {
+      const auto& items = table(definitions);
+      if (!source.contains(section.str())) {
+        source.insert(section.str(), items);
+        continue;
+      }
+      auto* existing = source.get_as<toml::table>(section.str());
+      check(existing, "hardware template section is not a table: " + std::string(section.str()));
+      for (const auto& [key, value] : items)
+        check(existing->insert(key.str(), value).second,
+              "hardware fragment redefines " + std::string(section.str()) + "." + std::string(key.str()));
+    }
+  }
+  if (fragment)
+    fields(source, {"require", "groups", "agents", "pools", "domains", "resources", "paths", "transfers"}, "fragment");
+  return source;
+}
+} // namespace
+Result<std::string> read_hardware_template(const std::filesystem::path& path) {
+  return checked([&] {
+    std::set<std::string> chain;
+    std::ostringstream resolved;
+    resolved << resolve_hardware_file(path, chain, false);
+    return resolved.str();
+  });
 }
 Result<CalibratedHardwareExpansion> expand_calibrated_hardware_template(std::string_view hardware,
   std::string_view calibration, const RuntimeCounts& counts) {

@@ -3,11 +3,14 @@
 """Observe physical state consumers while lowering the real store programs."""
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 
+import vecops.language as T
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.cpp.control import ControlEmitter
 from vecops.language._compiler.backends.cpu.cpp.memory import MemoryEmitter
 from vecops.language._compiler.backends.cpu.cpp.state import StateEmitter
+from vecops.language._compiler.backends.cpu.state import StatePiece, StatePlan, state_view
 from vecops.language._compiler.ir.traversal import nodes
 
 
@@ -132,3 +135,62 @@ def assert_closed_store_consumers(prepared, source, records, *, efficient=False,
     assert exact or resized_reads
   if resized:
     assert resized_reads
+
+
+class ProjectionEmitter(StateEmitter):
+  """Supply printing primitives while exercising the real state emitter."""
+
+  def __init__(self, bits=512):
+    self.environment = SimpleNamespace(codegen_target=SimpleNamespace(architecture="x86", vector_bits=bits))
+    self.hardware_scope = None
+    shape = (I.Expr(I.ScalarType(T.int64), "raw", data="extent"),)
+    self.state = I.TileState("saved", I.TileType(T.uint8, shape))
+    self.value = I.Expr(self.state.type, "state_ref", data=self.state)
+    self.plan = StatePlan(self.state, state_view(self.state), (StatePiece((0,), 0, scalable=True, power=0),))
+    self.prepared = SimpleNamespace(states={"saved": self.plan})
+    self.tag = "vecops::vec::ScalableTag<std::uint8_t, 1>"
+    self.tag_dtypes = {self.tag: "uint8"}
+    self.tag_geometry = {self.tag: (True, 1)}
+    self.fixed_tag_lanes = {}
+    self.chunk_cache = {"outside": object()}
+    self.lines = []
+    self.counter = 0
+
+  def line(self, text):
+    self.lines.append(text)
+
+  def opening(self, text):
+    self.line(text + " {")
+
+  def close(self):
+    self.line("}")
+
+  def unique(self, prefix):
+    self.counter += 1
+    return f"{prefix}_{self.counter}"
+
+  def coordinates(self, shape, root_shape, coords):
+    return (f"((extent) == 1 ? 0 : ({coords[0]}))",)
+
+  def scalar(self, value):
+    return str(I.constant(value)) if I.constant(value) is not None else value.data
+
+  def vector_size(self, tag):
+    return str((self.environment.codegen_target.vector_bits // 8) << self.tag_geometry[tag][1])
+
+  def same_geometry(self, first, second):
+    return I.same_extent(first, second)
+
+  def arguments(self):
+    root = (I.literal(128),)
+    return (
+      self.plan,
+      self.value,
+      self.tag,
+      root,
+      ("origin",),
+      ("own_origin",),
+      self.state_tags(self.plan, "uint8"),
+      "active",
+      0,
+    )

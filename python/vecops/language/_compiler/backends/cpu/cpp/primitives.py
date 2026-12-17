@@ -912,7 +912,7 @@ class PrimitivesEmitter:
         tag = self.rebound_tag(statement.value.type.dtype, base)
         itag = self.rebound_tag(DT.int64, base)
         predicate = (
-          I.Expr(statement.mask.type, "vector_ref", data=roots[rank + 1][slot])
+          self.vector_reference(statement.mask.type, roots[rank + 1][slot], base)
           if statement.mask is not None
           else I.literal(True)
         )

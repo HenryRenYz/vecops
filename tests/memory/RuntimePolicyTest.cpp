@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "vecops/memory/RuntimePolicy.h"
+#include "../../src/memory/details/LinuxCgroupBudget.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
@@ -62,6 +63,154 @@ struct Fixture {
             BackingMode::shareable_remappable, {}};
   }
 };
+TEST(RuntimePolicy, QualifiedSocketDoesNotTurnPeerMappingsIntoAllocationRights) {
+  Fixture f;
+  auto d = f.discovery();
+  d.placements = {
+      {"a", {0, 0, "s0", true, true, 0}},
+      {"alias-a", {4, 4, "s0", true, true, 0}},
+      {"b", {8, 8, "s1", true, true, 0}}};
+  auto options = f.options();
+  options.home_numa = 0;
+  options.region_numa = {0, 4, 8};
+  options.borrow_numa = {8};
+  auto local = take(make_policy_linux_runtime(d, f.policy(), options));
+  auto view = f.view(*local);
+  EXPECT_EQ(view.accessible_pools, d.scope.accessible_pools);
+  EXPECT_EQ(view.allocatable_pools, (std::vector<std::string>{"a", "alias-a"}));
+  EXPECT_EQ(view.allocation_tiers.at("a"), 0);
+  EXPECT_EQ(view.allocation_tiers.at("alias-a"), 1);
+  EXPECT_TRUE(view.borrow_pools.empty());
+
+  options.region_numa = {0, 4};
+  auto widened = take(make_policy_linux_runtime(d, f.policy(), options));
+  view = f.view(*widened);
+  EXPECT_EQ(view.allocation_tiers.at("b"), 2);
+  EXPECT_EQ(view.borrow_pools, (std::vector<std::string>{"b"}));
+}
+
+TEST(RuntimePolicy, ExplicitMemoryTargetLeavesBorrowCostsOnTheComputeAgents) {
+  Fixture f;
+  auto d = f.discovery();
+  d.graph.agents.push_back({"disabled-executor", {"host_load_store"}, "host"});
+  d.placements = {
+      {"a", {9, {}, {}, true, false, 0}},
+      {"alias-a", {27, {}, {}, true, true, 0}},
+      {"b", {4, 4, {}, true, true, 0}}};
+  d.graph.resources = {
+      {"near", "path", 100., {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}},
+      {"far", "path", 10., {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}}};
+  d.graph.access[1].read_fabric = {"near"};
+  d.graph.access[2].read_fabric = {"far"};
+  for (const auto r : {1u, 2u}) {
+    auto reverse = d.graph.access[r];
+    reverse.id += "-wrong-executor";
+    reverse.agent = "disabled-executor";
+    reverse.read_fabric = {r == 1 ? "far" : "near"};
+    d.graph.access.push_back(std::move(reverse));
+  }
+  auto options = f.options();
+  options.home_numa = 9;
+  options.region_numa = {9};
+  options.borrow_numa = {4, 27};
+  auto runtime = take(make_policy_linux_runtime(d, f.policy(), options));
+  auto view = f.view(*runtime);
+  EXPECT_EQ(view.executable_agents, (std::vector<std::string>{"host-executor"}));
+  EXPECT_EQ(view.allocation_tiers.at("a"), 0);
+  EXPECT_EQ(view.allocation_tiers.at("alias-a"), 1);
+  EXPECT_EQ(view.allocation_tiers.at("b"), 2);
+  EXPECT_EQ(view.borrow_pools, (std::vector<std::string>{"alias-a", "b"}));
+
+  d.placements.at("b").borrowable = false;
+  EXPECT_FALSE(make_policy_linux_runtime(d, f.policy(), options));
+  d.placements.at("b").borrowable = true;
+
+  options.region_numa.push_back(27);
+  options.borrow_numa.clear();
+  runtime = take(make_policy_linux_runtime(d, f.policy(), options));
+  view = f.view(*runtime);
+  EXPECT_EQ(view.allocatable_pools, (std::vector<std::string>{"a", "alias-a"}));
+  EXPECT_EQ(view.accessible_pools, d.scope.accessible_pools);
+  EXPECT_TRUE(view.borrow_pools.empty());
+  options.allowed_numa = std::vector<unsigned>{9, 27};
+  runtime = take(make_policy_linux_runtime(d, f.policy(), options));
+  EXPECT_EQ(f.view(*runtime).accessible_pools, d.scope.accessible_pools);
+  EXPECT_EQ(f.view(*runtime).allocatable_pools, (std::vector<std::string>{"a", "alias-a"}));
+  options.allowed_numa = std::vector<unsigned>{9};
+  EXPECT_FALSE(make_policy_linux_runtime(d, f.policy(), options));
+  options.allowed_numa.reset();
+  options.region_numa.push_back(63);
+  EXPECT_FALSE(make_policy_linux_runtime(d, f.policy(), options));
+}
+
+TEST(RuntimePolicy, CgroupV2UsesOnlySameHierarchyPendingBytes) {
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+                    "build" / ("runtime-cgroup-v2-" + std::to_string(::getpid()));
+  struct Cleanup {
+    std::filesystem::path root;
+    ~Cleanup() { std::error_code error; std::filesystem::remove_all(root, error); }
+  } cleanup{root};
+  const auto write = [&](const auto& relative, const auto& contents) {
+    const auto path = root / relative;
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path);
+    ASSERT_TRUE(file);
+    file << contents << '\n';
+  };
+  write("proc/self/cgroup", "0::/job/a");
+  write("proc/1221/cgroup", "0::/job/b");
+  write("proc/1222/cgroup", "0::/other");
+  write("proc/self/mountinfo", "9 7 0:9 / " + (root / "cg").string() +
+                              " rw - cgroup2 cgroup2 rw");
+  write("cg/memory.max", "max");
+  write("cg/job/memory.max", "1000");
+  write("cg/job/memory.current", "700");
+  write("cg/job/a/memory.max", "450");
+  write("cg/job/a/memory.current", "200");
+  const details::LinuxCgroupBudget budget(root / "proc");
+  ASSERT_TRUE(budget.observed());
+  const auto self = static_cast<U>(::getpid());
+  // The sibling's pending claim reduces the parent headroom; it does not
+  // reduce this worker's leaf headroom. Current already includes live backing.
+  const std::map<U, U> pending{{self, 25}, {1221, 80}, {1222, 900}};
+  EXPECT_EQ(budget.remaining(pending), 195u);
+  write("cg/job/memory.current", "500");
+  EXPECT_EQ(budget.remaining(pending), 225u);
+  write("cg/job/a/memory.current", "460");
+  EXPECT_EQ(budget.remaining(pending), 0u);
+  write("proc/self/cgroup", "0::/elsewhere");
+  EXPECT_THROW(budget.remaining(pending), std::invalid_argument);
+}
+
+TEST(RuntimePolicy, CgroupV1IgnoresUnlimitedAndNonhierarchicalParents) {
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+                    "build" / ("runtime-cgroup-v1-" + std::to_string(::getpid()));
+  struct Cleanup {
+    std::filesystem::path root;
+    ~Cleanup() { std::error_code error; std::filesystem::remove_all(root, error); }
+  } cleanup{root};
+  const auto write = [&](const auto& relative, const auto& contents) {
+    const auto path = root / relative;
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path);
+    ASSERT_TRUE(file);
+    file << contents << '\n';
+  };
+  write("proc/self/cgroup", "5:memory:/namespace/job");
+  write("proc/self/mountinfo", "9 7 0:9 /namespace " + (root / "cg").string() +
+                              " rw - cgroup cgroup rw,memory");
+  write("cg/memory.use_hierarchy", "0");
+  write("cg/memory.limit_in_bytes", "100");
+  write("cg/memory.usage_in_bytes", "99");
+  write("cg/job/memory.limit_in_bytes", "9223372036854771712");
+  write("cg/job/memory.usage_in_bytes", "100");
+  EXPECT_FALSE(details::LinuxCgroupBudget(root / "proc").observed());
+  write("cg/job/memory.limit_in_bytes", "400");
+  const details::LinuxCgroupBudget budget(root / "proc");
+  ASSERT_TRUE(budget.observed());
+  EXPECT_EQ(budget.remaining({{static_cast<U>(::getpid()), 60}}), 240u);
+}
+
 TEST(RuntimePolicy, DocumentationPoliciesParseWithExplicitZeroAndEnums) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
   for (const auto* name : {"eager", "planned"}) {
@@ -329,11 +478,10 @@ TEST(RuntimePolicy, PlanEstimateCountsDiscardableBackingForAnIncompatibleMode) {
 }
 TEST(RuntimePolicy, LocalDiscoveryDefaultsArbitraryRuntimeRootAndBindsHostQueues) {
   const auto snapshot = take(probe_linux_topology());
-  U groups = 0;
+  std::vector<unsigned> ids;
   for (const auto& node : snapshot.nodes)
-    if (!node.cpus.empty())
-      ++groups;
-  ASSERT_GT(groups, 0u);
+    if (!node.cpus.empty()) ids.push_back(node.os_numa);
+  ASSERT_FALSE(ids.empty());
   const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
                     "build" / ("runtime-policy-template-" + std::to_string(::getpid()) + ".toml");
   std::filesystem::create_directories(path.parent_path());
@@ -344,19 +492,21 @@ TEST(RuntimePolicy, LocalDiscoveryDefaultsArbitraryRuntimeRootAndBindsHostQueues
   {
     std::ofstream file(path);
     ASSERT_TRUE(file);
-    file << "schema = \"memory-model/0.3\"\nname = \"local test\"\n[units]\nbandwidth = \"GiB/s\"\n"
+    file << "schema = \"memory-model/0.4\"\nname = \"local test\"\n[units]\nbandwidth = \"GiB/s\"\n"
             "[require]\n[groups]\ncustom_uma = {count = \"runtime\"}\n[agents]\ncompute = {per = \"custom_uma\", count = "
-         << groups << ", bind = \"cpu-group\"}\n[pools]\nmemory = {per = \"compute\", capacity = \"discover\", bind = \"local-ddr\"}\n"
-            "[resources]\n[paths]\n[transfers]\n";
+         << ids.size() << ", bind = \"cpu-numa\", physical_ids = [";
+    for (std::size_t i = 0; i < ids.size(); ++i) file << (i ? ", " : "") << ids[i];
+    file << "]}\n[pools]\nmemory = {per = \"compute\", capacity = \"discover\", bind = \"cpu-attached\", "
+            "owner = \"compute\", ordinary = true}\n[resources]\n[paths]\n[transfers]\n";
   }
   auto runtime = take(open_runtime(path.string()));
-  EXPECT_EQ(runtime->physical_graph().agents.size(), groups);
+  EXPECT_EQ(runtime->physical_graph().agents.size(), ids.size());
   EXPECT_FALSE(take(runtime->current_scope()).executable_agents.empty());
   LinuxRuntimeOptions invalid;
   invalid.runtime_counts = {{"not_a_group", 1}};
-  EXPECT_FALSE(discover_linux_runtime(path.string(), LinuxCpuProfile::generic_cpu, invalid));
+  EXPECT_FALSE(discover_linux_runtime(path.string(), invalid));
   invalid.runtime_counts = {{"custom_uma", 2}};
-  EXPECT_FALSE(discover_linux_runtime(path.string(), LinuxCpuProfile::generic_cpu, invalid));
+  EXPECT_FALSE(discover_linux_runtime(path.string(), invalid));
   EXPECT_TRUE(discover_linux_runtime());
 }
 } // namespace

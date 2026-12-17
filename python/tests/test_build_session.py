@@ -26,9 +26,8 @@ def test_build_cpu_list_survives_main_thread_pinning(monkeypatch):
 @pytest.mark.parametrize(("precompile", "expected"), [(None, 36), ("8-11,10-11", 4)])
 def test_requested_build_budget_is_capped_by_configuration(monkeypatch, precompile, expected):
   monkeypatch.setenv("VECOPS_BUILD_CPU_LIST", "0-35")
-  monkeypatch.delenv("VECOPS_PRECOMPILE_CPU_LIST", raising=False)
   if precompile is not None:
-    monkeypatch.setenv("VECOPS_PRECOMPILE_CPU_LIST", precompile)
+    monkeypatch.setenv("VECOPS_BUILD_CPU_LIST", precompile)
   monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
   assert build_parallelism() == min(8, expected)
   assert build_parallelism(2) == 2
@@ -40,7 +39,6 @@ def test_requested_build_budget_is_capped_by_configuration(monkeypatch, precompi
 
 def test_explicit_build_budget_without_cpu_pool_keeps_requested_ceiling(monkeypatch):
   monkeypatch.delenv("VECOPS_BUILD_CPU_LIST", raising=False)
-  monkeypatch.delenv("VECOPS_PRECOMPILE_CPU_LIST", raising=False)
   monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0})
   assert build_parallelism() == 1
   assert build_parallelism(128) == 128
@@ -115,18 +113,111 @@ def test_publication_revalidates_snapshot_before_provider_can_publish(tmp_path):
     session.validate_publication()
 
 
-def test_pointwise_factory_validates_cached_core_before_reusing_it():
-  from vecops.graph._pointwise import kernel
+def test_seal_does_not_repeat_validation_at_exit(tmp_path):
+  source = tmp_path / "kernel.cpp"
+  source.write_text("original")
+  with BuildSession(reuse_sdk=False, concurrent=False) as session:
+    identity = file_identity(source)
+    session.seal()
+    assert file_identity(source) == identity
+    session.seal()
+  assert len(session.validation_events) == 1
 
-  with BuildSession(reuse_sdk=False):
-    args = (6, (17,), (1,), "float32", (17,), (1,), "float32", (17,), (1,), "float32", 1, ())
-    old = kernel(*args)
-    original = old.debug._validate_cache
+
+@pytest.mark.parametrize("reopen", ["new-input", "frontier", "native-publication", "template-save"])
+def test_preparation_after_seal_revalidates_existing_inputs(tmp_path, reopen):
+  source = tmp_path / "kernel.cpp"
+  source.write_text("original")
+  with pytest.raises(RuntimeError, match="build inputs changed"), BuildSession(reuse_sdk=False) as session:
+    file_identity(source)
+    session.seal()
+    if reopen == "new-input":
+      file_identity(tmp_path / "added.h")
+    elif reopen == "frontier":
+      with build_frontier("next-batch", validate=False):
+        pass
+    elif reopen == "native-publication":
+      session._native_validation_required = True
+      session.validate_publication()
+    else:
+      from vecops.graph.template_cache import TemplateStore
+
+      TemplateStore(tmp_path / "graphs").save("a" * 64, {})
+    source.write_text("changed")
+
+
+def test_seal_requires_completed_frontiers():
+  from threading import Event
+
+  release = Event()
+  with BuildSession(reuse_sdk=False, concurrent=False) as session:
+    future = session.submit("pending", release.wait, 10)
     try:
-      old.debug._validate_cache = lambda: False
-      assert kernel(*args) is not old
+      with pytest.raises(RuntimeError, match="join all preparation work"):
+        session.seal()
     finally:
-      old.debug._validate_cache = original
+      release.set()
+    assert future.result()
+    session.seal()
+  assert len(session.validation_events) == 1
+
+
+def test_lowering_pool_notifies_every_worker_before_joining(monkeypatch):
+  from subprocess import TimeoutExpired
+  from vecops.language._compiler import _lowering_pool
+
+  inputs = []
+  now = 0
+
+  def monotonic():
+    return now
+
+  class Worker:
+    def __init__(self, index):
+      self.index = index
+      self.killed = False
+      self.waited = False
+      self.stdin = SimpleNamespace(close=lambda: inputs.append(index))
+      self.stdout = SimpleNamespace(close=lambda: None)
+
+    def wait(self, timeout=None):
+      nonlocal now
+      assert inputs == [0, 1]
+      if not self.killed:
+        now += timeout
+        raise TimeoutExpired("worker", timeout)
+      self.waited = True
+
+    def kill(self):
+      self.killed = True
+
+  monkeypatch.setattr(_lowering_pool.time, "monotonic", monotonic)
+  pool = _lowering_pool.LoweringPool(2)
+  workers = [Worker(0), Worker(1)]
+  pool._processes.extend(workers)
+  pool.close()
+  assert all(worker.waited for worker in workers)
+  assert now == 5
+
+
+def test_cached_factory_rechecks_source_at_session_boundary(tmp_path):
+  import vecops.language as T
+
+  source = tmp_path / "entry.cpp"
+  source.write_text("void __kernel__(auto x, auto y) { y(0) = x(0); }\n")
+
+  @T.jit(out_idx=[1])
+  def factory():
+    @T.template(source=str(source))
+    def entry(x: T.Tensor((1,), (1,), T.float32), y: T.Tensor((1,), (1,), T.float32)):
+      pass
+    return entry
+
+  with pytest.raises(RuntimeError, match="build inputs changed"), BuildSession(reuse_sdk=False) as session:
+    factory()
+    factory()
+    source.write_text("void __kernel__(auto x, auto y) { y(0) = -x(0); }\n")
+    session.checkpoint()
 
 
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -187,13 +278,12 @@ def test_ready_frontiers_share_cross_process_budget(tmp_path, monkeypatch, using
   from concurrent.futures import ThreadPoolExecutor
 
   monkeypatch.delenv('VECOPS_BUILD_CPU_LIST', raising=False)
-  monkeypatch.delenv('VECOPS_PRECOMPILE_CPU_LIST', raising=False)
   cpus = None
   if using_explicit_pool:
     cpus = sorted(os.sched_getaffinity(0))[:2] if hasattr(os, 'sched_getaffinity') else []
     if len(cpus) < 2:
       pytest.skip('two CPUs in the test process grant are required')
-    monkeypatch.setenv('VECOPS_PRECOMPILE_CPU_LIST', ','.join(map(str, cpus)))
+    monkeypatch.setenv('VECOPS_BUILD_CPU_LIST', ','.join(map(str, cpus)))
 
   with BuildSession(parallelism=128 if cpus else 2, report_path=tmp_path / 'session.json') as session:
     assert session.parallelism == 2
@@ -563,6 +653,30 @@ def test_cached_include_structure_rechecks_mmap_bytes_at_next_checkpoint(tmp_pat
     session.checkpoint()
 
 
+def test_file_and_tree_share_reads_within_each_checkpoint(tmp_path, monkeypatch):
+  from vecops import _watch
+
+  source = tmp_path / 'kernel.cpp'
+  source.write_bytes(b'// AAAA\n')
+  observed = []
+  read = _watch.content_hash
+
+  def count(path, **kwargs):
+    observed.append(path)
+    return read(path, **kwargs)
+
+  monkeypatch.setattr(_watch, 'content_hash', count)
+  with pytest.raises(RuntimeError, match='build inputs changed'), BuildSession(reuse_sdk=False) as session:
+    file_identity(source)
+    tree_identity(tmp_path, {'.cpp'})
+    observed.clear()
+    session.checkpoint()
+    assert observed == [source]
+    with source.open('r+b') as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+      mapping[:] = b'// BBBB\n'
+    session.checkpoint()
+
+
 def test_parallel_library_hash_matches_serial_and_rechecks_mmap_bytes(tmp_path):
   from vecops._watch import tree_hash
 
@@ -579,11 +693,97 @@ def test_parallel_library_hash_matches_serial_and_rechecks_mmap_bytes(tmp_path):
   assert tree_hash(tmp_path, parallelism=2, cpus=cpus) == tree_hash(tmp_path)
 
 
-def test_reserved_compiler_pool_does_not_change_execution_environment(monkeypatch):
-  monkeypatch.setenv('VECOPS_BUILD_CPU_LIST','0-3')
-  monkeypatch.setenv('VECOPS_PRECOMPILE_CPU_LIST','8-15')
-  with BuildSession(parallelism=4,reuse_sdk=False,concurrent=False)as session:
-    environment=session.compiler_environment()
-    assert environment['VECOPS_BUILD_CPU_LIST']=='8,9,10,11,12,13,14,15'
-    assert os.environ['VECOPS_BUILD_CPU_LIST']=='0-3'
-    assert session.hash_cpus()==set(range(8,16))
+def test_process_route_is_private_even_with_same_pid(tmp_path, monkeypatch):
+  import json
+  from vecops import _build_session as build
+  monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+  monkeypatch.setattr(build, '_process_route_path', None)
+  first = build._process_route()
+  first.write_text('{"root": "another-session"}')
+  monkeypatch.setattr(build, '_process_route_path', None)
+  second = build._process_route()
+  assert first != second == build._process_route()
+  assert second.parent.stat().st_mode & 0o777 == 0o700
+  assert json.loads(first.read_text())['root'] == 'another-session'
+  assert not list(tmp_path.iterdir())
+
+
+def test_publication_does_not_require_waiting_for_writer_release(tmp_path):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Event
+  from vecops._cache_lock import file_lock
+
+  lock = tmp_path / 'writer.lock'
+  receipt = tmp_path / 'ok'
+  missed = Event()
+  def reader():
+    def ready():
+      if receipt.is_file():
+        return True
+      missed.set()
+      return False
+    with file_lock(lock, ready=ready, timeout=1) as write:
+      return write
+  with ThreadPoolExecutor(max_workers=1) as pool:
+    with file_lock(lock):
+      task = pool.submit(reader)
+      assert missed.wait(timeout=2)
+      receipt.touch()
+      assert task.result(timeout=2) is False
+  lock.unlink()
+  assert reader() is False and not lock.exists()
+
+
+def test_library_writer_rejects_corruption_and_interruption(tmp_path):
+  from vecops._cache_lock import library_writer
+  library = tmp_path / 'provider.so'
+  with pytest.raises(OSError), library_writer(library) as temporary:
+    temporary.write_bytes(b'partial')
+    raise OSError('disk full')
+  assert not library.exists()
+  with library_writer(library) as temporary:
+    temporary.write_bytes(b'valid')
+  with library_writer(library) as temporary:
+    assert temporary is None
+  library.write_bytes(b'wrong')
+  with library_writer(library) as temporary:
+    temporary.write_bytes(b'repaired')
+  assert library.read_bytes() == b'repaired'
+
+
+@pytest.mark.parametrize('fail_slow', [False, True])
+def test_ready_source_can_be_built_while_independent_lowering_is_pending(monkeypatch, fail_slow):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Event, Lock
+  from vecops.language._compiler.driver import _lower_missing
+
+  published = Event()
+  built = []
+  def lower(name):
+    if name == 'slow':
+      assert published.wait(5), 'ready source blocked on the slow worker'
+      if fail_slow:
+        raise RuntimeError('failed lowering')
+    return name, SimpleNamespace(lowering_cpu_seconds=0), 0
+
+  def bind(op, *, output):
+    assert output[0] == op.kernel_def.name
+    built.append(output[0])
+    published.set()
+
+  def request(name):
+    return SimpleNamespace(
+        kernel_def=SimpleNamespace(name=name), _resolved=None, _lock=Lock(),
+        lowering=SimpleNamespace(shareable=True, inputs=lambda: name, bind=bind))
+
+  with ThreadPoolExecutor(max_workers=2) as pool, BuildSession(parallelism=2) as session:
+    worker = SimpleNamespace(submit=lambda inputs, gate: pool.submit(lower, inputs))
+    monkeypatch.setattr(session, 'lowering_pool', lambda: worker)
+    ops = [request('slow'), request('ready')]
+    if fail_slow:
+      with pytest.raises(RuntimeError, match='failed lowering'):
+        _lower_missing(ops, 2, lower)
+      assert built == ['ready']
+    else:
+      _lower_missing(ops, 2, lower)
+      assert built == ['ready', 'slow']

@@ -8,14 +8,8 @@ import numpy as np
 import pytest
 import torch
 import vecops.language as T
-from dsl_test_utils import assert_source_algorithms_lowered, make_compiler
+from dsl_test_utils import assert_source_algorithms_lowered
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-matrix-schedule")
-  return make_compiler(target="Native", jobs=4, build_dir=root / "build", cache_dir=root / "cache")
 
 
 def _pipeline_template(dtype):

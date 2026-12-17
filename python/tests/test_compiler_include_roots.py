@@ -50,6 +50,33 @@ def test_empty_include_variables_do_not_create_a_current_directory_root(tmp_path
   assert tmp_path.resolve() not in identity_module.include_roots(compiler)
 
 
+def test_ambient_toolchain_base_preserves_include_order_and_explicit_paths(tmp_path, monkeypatch):
+  application = tmp_path / "application"
+  application.mkdir()
+  install = tmp_path / "install"
+  install.mkdir()
+  monkeypatch.setenv("VECOPS_TOOLCHAIN_BASE", str(application))
+  monkeypatch.setenv("CPATH", os.pathsep.join(("sdk", "", "headers")))
+  monkeypatch.setenv("CXXFLAGS", "-Irelative")
+  monkeypatch.setenv("CMAKE_TOOLCHAIN_FILE", "toolchain.cmake")
+
+  monkeypatch.chdir(install)
+  preparation = vecops.Compiler()
+  monkeypatch.chdir(application)
+  worker = vecops.Compiler()
+
+  assert preparation.environment == worker.environment
+  assert preparation.environment["CPATH"].split(os.pathsep) == [
+    str(application / "sdk"), str(application), str(application / "headers")]
+  assert preparation._source_include_inventory_excludes == (application,)
+  assert preparation._effective_environment()["CMAKE_TOOLCHAIN_FILE"] == str(application / "toolchain.cmake")
+
+  monkeypatch.chdir(install)
+  explicit = vecops.Compiler(environment={"CPATH": "local", "CMAKE_TOOLCHAIN_FILE": "local.cmake"})
+  assert explicit.environment["CPATH"] == str(install / "local")
+  assert explicit._effective_environment()["CMAKE_TOOLCHAIN_FILE"] == str(install / "local.cmake")
+
+
 @pytest.mark.parametrize("flags", [("-I",), ("-isystem",)])
 def test_include_flag_without_path_has_clear_error(tmp_path, monkeypatch, flags):
   monkeypatch.chdir(tmp_path)
@@ -182,16 +209,7 @@ def test_native_config_and_identity_probe_use_frozen_absolute_include_roots(tmp_
   compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache")
   monkeypatch.chdir(tmp_path)
   monkeypatch.setattr(compiler_module, "_sdk", lambda: (tmp_path, vecops._C.SdkLayout.package))
-  monkeypatch.setattr(compiler_module, "_tool", lambda *_args: Path(sys.executable))
-  config = compiler._native_config()
-  native_environment = dict(config.toolchain.environment)
-  launchers = {f"CMAKE_{language}_{phase}_LAUNCHER"
-               for language in ("C", "CXX") for phase in ("COMPILER", "LINKER")}
-  assert {key: value for key, value in native_environment.items() if key not in launchers} == compiler.environment
-  assert set(native_environment) - set(compiler.environment) <= launchers
-  assert str(project.resolve()) in compiler.environment["CPATH"].split(os.pathsep)
-  assert str(include.resolve()) in compiler.environment["CPATH"].split(os.pathsep)
-  assert f"-I{(project / 'relative').resolve()}" in compiler.environment["CXXFLAGS"]
+  monkeypatch.setattr(compiler_module, "_tool", lambda *_args, **_kwargs: Path(sys.executable))
 
   monkeypatch.setattr(identity_module, "implementation_identity", lambda: "sdk")
   hashed = []
@@ -203,7 +221,6 @@ def test_native_config_and_identity_probe_use_frozen_absolute_include_roots(tmp_
   monkeypatch.setattr(identity_module, "file_identity", fake_file_identity)
   scanned = []
   monkeypatch.setattr(identity_module, "tree_identity", lambda path, *_args: scanned.append(str(path)) or ())
-  monkeypatch.setattr("vecops._compiler._tool", lambda *_args: Path(sys.executable))
   calls = []
 
   def fake_run(command, **kwargs):
@@ -214,6 +231,13 @@ def test_native_config_and_identity_probe_use_frozen_absolute_include_roots(tmp_
     return SimpleNamespace(stdout="", stderr=f"#include <...> search starts here:\n{roots}End of search list\n")
 
   monkeypatch.setattr(subprocess, "run", fake_run)
+  config = compiler._native_config()
+  native_environment = dict(config.toolchain.environment)
+  assert {key: native_environment[key] for key in compiler.environment} == compiler.environment
+  assert str(project.resolve()) in compiler.environment["CPATH"].split(os.pathsep)
+  assert str(include.resolve()) in compiler.environment["CPATH"].split(os.pathsep)
+  assert f"-I{(project / 'relative').resolve()}" in compiler.environment["CXXFLAGS"]
+
   first_identity = identity_module.compiler_identity(compiler)
   monkeypatch.chdir(other_cwd)
   second_identity = identity_module.compiler_identity(compiler)

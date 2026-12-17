@@ -5,7 +5,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
-#include <random>
 #ifdef VECOPS_HAS_MEMORY_RUNTIME
 #  include "vecops/memory/LinuxRuntime.h"
 #  include "vecops/memory/Placement.h"
@@ -35,8 +34,6 @@ class ResourceProvider final : public WorkspaceArenaProvider {
   std::shared_ptr<m::MemoryRuntime> runtime;
   m::ResourceView view;
   std::vector<std::string> pools;
-  std::string namespace_id;
-  std::atomic<std::uint64_t> next{1};
 
 public:
   ResourceProvider(std::shared_ptr<m::MemoryRuntime> r, std::vector<std::string> allowed)
@@ -78,14 +75,11 @@ public:
       pools.push_back(std::move(entry.second));
     if (pools.empty())
       throw WorkspaceArenaUnavailable("no directly host-addressable workspace pool");
-    std::random_device random;
-    namespace_id =
-      runtime->participant() + "/native-workspace/" + std::to_string(random()) + "-" + std::to_string(random());
   }
   nint_t capacity(BufferTier) const noexcept override {
     try {
-      const auto largest = runtime->capacity_hint(view, pools);
-      return static_cast<nint_t>(std::min<std::uint64_t>(largest, std::numeric_limits<nint_t>::max()));
+      const auto available = runtime->capacity_hint(view, pools);
+      return static_cast<nint_t>(std::min<std::uint64_t>(available, std::numeric_limits<nint_t>::max()));
     } catch (...) {
       return 0;
     }
@@ -99,21 +93,9 @@ public:
       throw std::invalid_argument("invalid native workspace size/alignment");
     if (!bytes)
       return {};
-    const auto request_id = namespace_id + "/" + std::to_string(next.fetch_add(1));
-    auto allocation = m::allocate_placement(pools, [&](const std::string& id) -> m::Result<m::Allocation> {
-      const auto& pool =
-        *std::find_if(view.graph.pools.begin(), view.graph.pools.end(), [&](const auto& p) { return p.id == id; });
-      auto quantum = pool.granularity_bytes.value_or(1);
-      for (auto page : pool.page_sizes_bytes)
-        quantum = std::max(quantum, page);
-      const auto size = m::page_charge(bytes, quantum);
-      if (size > static_cast<std::uint64_t>(std::numeric_limits<nint_t>::max()))
-        throw std::overflow_error("native workspace exceeds host address range");
-      m::BackingRequest request{request_id, runtime->participant(), id, size, quantum,
-                                m::BackingMode::private_memory, {}};
-      return runtime->allocate(view, request, static_cast<std::uint64_t>(alignment));
-    });
-    auto owner = std::make_shared<m::Allocation>(checked(std::move(allocation)));
+    m::AllocateRequest request{static_cast<std::uint64_t>(bytes),pools.front(),true,true,pools};
+    request.base_alignment_bytes=static_cast<std::uint64_t>(alignment);
+    auto owner=std::make_shared<m::Allocation>(checked(runtime->allocate_range(view,request,m::BackingMode::private_memory)));
     auto* address = checked(owner->data());
     return {address, static_cast<nint_t>(owner->info().mapped_bytes), std::move(owner)};
   }
@@ -236,7 +218,7 @@ std::shared_ptr<memory::model::MemoryRuntime> default_workspace_runtime() {
       throw std::invalid_argument("workspace policy/calibration requires hardware");
     auto opened = hardware
                     ? m::open_linux_runtime(*hardware, policy, calibration, std::move(options))
-                    : m::discover_linux_runtime(std::nullopt, m::LinuxCpuProfile::generic_cpu, std::move(options));
+                    : m::discover_linux_runtime(std::nullopt, std::move(options));
     state.runtime = std::shared_ptr<m::MemoryRuntime>(checked(std::move(opened)));
   }
   return state.runtime;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "vecops/memory/HardwareTemplate.h"
+#include <cstdlib>
 #include "vecops/memory/ResourceModel.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -14,7 +15,7 @@ namespace vecops::memory::model {
 namespace {
 constexpr std::uint64_t GiB = 1ULL << 30;
 const std::string custom = R"toml(
-schema = 'memory-model/0.3'
+schema = 'memory-model/0.4'
 name = 'arbitrary sparse asymmetric fabric'
 [units]
 bandwidth = 'GiB/s'
@@ -40,11 +41,10 @@ move = {from='memory', to='memory', by='source.compute', within='uma', traffic={
 )toml";
 std::string read_config(const std::string& name) {
   const auto root = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
-  std::ifstream file(root / "configs/memory/hardware" / (name + ".toml"));
-  EXPECT_TRUE(file.good());
-  std::ostringstream text;
-  text << file.rdbuf();
-  return text.str();
+  auto source = read_hardware_template(root / "configs/memory/hardware" / (name + ".toml"));
+  if (!source)
+    throw std::runtime_error(std::get<Error>(source.state).message);
+  return std::move(source).value();
 }
 std::string replace_all(std::string source, std::string_view before, std::string_view after) {
   std::size_t at = 0;
@@ -99,7 +99,7 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
     std::size_t agents, pools, resources, access, domains;
   };
   for (const auto& expected :
-       {Expected{"920f-lx", 20, 32, 42, 512, 4}, Expected{"a800", 2, 3, 8, 2, 0}, Expected{"h800", 8, 9, 42, 8, 0}}) {
+       {Expected{"920f-lx-flat", 20, 32, 42, 512, 1}, Expected{"a800", 2, 3, 8, 2, 0}, Expected{"h800", 8, 9, 42, 8, 0}}) {
     SCOPED_TRACE(expected.name);
     auto expanded = expand_hardware_template(read_config(expected.name), {{"node", 1}});
     ASSERT_TRUE(expanded) << std::get<Error>(expanded.state).message;
@@ -115,7 +115,7 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
     auto bound = bind_hardware_inventory(expanded.value(), inventory(expanded.value()));
     ASSERT_TRUE(bound) << std::get<Error>(bound.state).message;
     EXPECT_NO_THROW(ResourceModel model(bound.value()));
-    if (expected.name == "920f-lx") {
+    if (expected.name == "920f-lx-flat") {
       ASSERT_NE(method(g, "cpu_copy"), nullptr);
       EXPECT_EQ(method(g, "cpu_copy")->routes.size(), 1024u);
       EXPECT_EQ(method(g, "sdma_0")->routes.size(), 1024u);
@@ -126,7 +126,7 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
         }
       }
       for (const auto& d : g.domains)
-        EXPECT_EQ(d.members.size(), 4u);
+        EXPECT_EQ(d.members.size(), 16u);
     } else {
       EXPECT_EQ(method(g, "p2p")->routes.size(), expected.name == "a800" ? 2u : 56u);
       const auto* link = find_resource(g, "node[0]/gpu[0]/hbm");
@@ -135,8 +135,50 @@ TEST(HardwareTemplate, ThreeDocumentTemplatesExpandAndBindToResourceModel) {
     }
   }
 }
+TEST(HardwareTemplate, ResolvedNestedResourcesArePortableAndRejectConflicts) {
+  std::string pattern = (std::filesystem::current_path() / "hardware-fragments.XXXXXX").string();
+  ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+  const std::filesystem::path root(pattern);
+  struct Cleanup {
+    const std::filesystem::path& path;
+    ~Cleanup() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } cleanup{root};
+  const auto put = [](const std::filesystem::path& path, std::string_view content) {
+    std::ofstream file(path);
+    file << content;
+    ASSERT_TRUE(file);
+  };
+  const auto left = root / "left", right = root / "right";
+  std::filesystem::create_directory(left);
+  std::filesystem::create_directory(right);
+  const std::string machine = "schema='memory-model/0.4'\nname='example'\ninclude='shared.toml'\n[units]\nbandwidth='GiB/s'\n";
+  for (const auto& path : {left, right}) {
+    put(path / "machine.toml", machine);
+    put(path / "shared.toml", "include='nested.toml'\n[agents]\nagent={per='root',bind='opaque'}\n");
+    put(path / "nested.toml", "[groups]\nroot={count=1}\n");
+  }
+  auto first = read_hardware_template(left / "machine.toml");
+  auto moved = read_hardware_template(right / "machine.toml");
+  ASSERT_TRUE(first && moved);
+  EXPECT_EQ(first.value(), moved.value());
+  put(right / "nested.toml", "[groups]\nroot={count=2}\n");
+  auto changed = read_hardware_template(right / "machine.toml");
+  ASSERT_TRUE(changed);
+  EXPECT_NE(first.value(), changed.value());
+  auto expanded = expand_hardware_template(changed.value());
+  ASSERT_TRUE(expanded);
+  EXPECT_EQ(expanded.value().graph.agents.size(), 2u);
+  for (const auto* invalid : {"include='shared.toml'\n", "include='../nested.toml'\n", "typo=1\n",
+                             "[agents]\nagent={bind='conflict'}\n"}) {
+    put(right / "nested.toml", invalid);
+    EXPECT_FALSE(read_hardware_template(right / "machine.toml")) << invalid;
+  }
+}
 TEST(HardwareTemplate, DirectionalFabricAndSharedDdrService) {
-  auto result = expand_hardware_template(read_config("920f-lx"), {{"node", 1}});
+  auto result = expand_hardware_template(read_config("920f-lx-flat"), {{"node", 1}});
   ASSERT_TRUE(result);
   const auto& g = result.value().graph;
   const std::string a = "node[0]/socket[0]/die[0]/cpu[0]", b = "node[0]/socket[0]/die[1]/cpu[0]/hbm[0]";
@@ -166,7 +208,7 @@ TEST(HardwareTemplate, DirectionalFabricAndSharedDdrService) {
   }
 }
 TEST(HardwareTemplate, MultipleRootsUsePerRootSelectorsAndExplicitNetworkResources) {
-  auto expanded = expand_hardware_template(read_config("920f-lx"), {{"node", 2}});
+  auto expanded = expand_hardware_template(read_config("920f-lx-flat"), {{"node", 2}});
   ASSERT_TRUE(expanded);
   const auto& g = expanded.value().graph;
   EXPECT_EQ(g.agents.size(), 40u);
@@ -239,7 +281,7 @@ TEST(HardwareTemplate, ExactDecimalSizesAndOverflow) {
 }
 TEST(HardwareTemplate, UnknownFieldsInvalidSelectorsAndAmbiguitiesRejected) {
   for (const auto& bad : std::vector<std::string>{
-         replace_all(custom, "memory-model/0.3", "memory-model/0.2"),
+         replace_all(custom, "memory-model/0.4", "memory-model/0.2"),
          replace_all(custom, "bandwidth = 'GiB/s'", "bandwidth = 'GB/s'"),
          replace_all(custom, "count=3", "count=3, die_only=true"),
          replace_all(custom, "count=3", "count=3.0"),

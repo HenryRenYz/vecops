@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 
@@ -15,6 +16,7 @@ from ._worker import encode
 
 class LoweringPool:
   def __init__(self, workers, cpus=None, budget=None):
+    self.workers = workers
     self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vecops-lower")
     self._processes = []
     self._lock = threading.Lock()
@@ -60,8 +62,12 @@ class LoweringPool:
       with suppress(BrokenPipeError):
         process.stdin.close()
       process.stdout.close()
+    # Once exchange tasks are drained, let all workers exit concurrently.
+    deadline = time.monotonic() + 5
+    for process in self._processes:
       try:
-        process.wait(timeout=5)
+        process.wait(timeout=max(0, deadline - time.monotonic()))
       except subprocess.TimeoutExpired:
         process.kill()
-        process.wait()
+    for process in self._processes:
+      process.wait()

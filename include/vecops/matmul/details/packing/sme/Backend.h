@@ -35,7 +35,7 @@
 #ifndef VECOPS_MATMUL_DETAILS_PACK_SME_BACKEND_H
 #define VECOPS_MATMUL_DETAILS_PACK_SME_BACKEND_H
 
-#include "vecops/execution/details/arm/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/details/kernel/sme/Atoms.h"
 #include "vecops/matmul/details/packing/sme/Format.h"
 #include "vecops/matmul/details/packing/generic/Pack.h"
@@ -118,7 +118,7 @@ struct Backend<
     // the ResourceSet<> requirement above reflects that the caller needs
     // to supply nothing beyond a plain scope.
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack<Atom, Side>(
               input, spatial, k, row_stride, output);
@@ -191,7 +191,7 @@ struct Backend<
     const auto row_stride = tensor::stride<0>(layout);
     auto* output = reinterpret_cast<T*>(destination.raw_data());
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack_postprocess<Atom, Side>(
               source, spatial, k, row_stride, output);
@@ -238,7 +238,7 @@ struct Backend<
     // code; a caller already inside Streaming SVE would execute it under
     // the wrong mode (see the file header on DefaultRequirements).
     static_assert(!execution::has_resource_v<
-        execution::details::arm::StreamingZA, Scope>);
+        execution::sme::StreamingZA, Scope>);
     static_assert(generic::RawDirectAccess<Destination>);
     using Packing = ::vecops::matmul::packing_t<Atom, Side>;
     using T = typename Packing::Element;
@@ -255,7 +255,7 @@ struct Backend<
     const auto row_stride = tensor::stride<0>(layout);
     auto* output = reinterpret_cast<T*>(destination.raw_data());
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack<Atom, Side>(
               input, spatial, k, row_stride, output);
@@ -293,7 +293,7 @@ struct Backend<
   VECOPS_ALWAYS_INLINE static void run(
       Scope& scope, const Source& source, Destination& destination) {
     static_assert(!execution::has_resource_v<
-        execution::details::arm::StreamingZA, Scope>);
+        execution::sme::StreamingZA, Scope>);
     static_assert(generic::RawDirectAccess<Destination>);
     using Packing = ::vecops::matmul::packing_t<Atom, Side>;
     using T = typename Packing::Element;
@@ -312,7 +312,7 @@ struct Backend<
     // expansion walks in reverse).
     auto* temporary = reinterpret_cast<float16_t*>(output);
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack<::vecops::matmul::SME_F16F32, Side>(
               input, spatial, k, row_stride, temporary);
@@ -357,7 +357,7 @@ struct Backend<
     const auto row_stride = tensor::stride<0>(layout);
     auto* output = reinterpret_cast<float64_t*>(destination.raw_data());
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack_fp32_to_fp64(
               input, spatial, k, row_stride, output);
@@ -400,7 +400,7 @@ struct Backend<
     const auto row_stride = tensor::stride<0>(layout);
     auto* output = reinterpret_cast<float64_t*>(destination.raw_data());
     scope.with_resources(
-        execution::details::arm::StreamingZARegion{},
+        execution::sme::Region{},
         [&](auto&) VECOPS_INLINE_LAMBDA_NOEXCEPT {
           sme::pack_fp32_to_fp64_single(
               input, spatial, k, row_stride, output);

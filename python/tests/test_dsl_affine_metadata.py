@@ -6,12 +6,75 @@ import vecops.language as T
 import pytest
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import branch_bounds, canonical_integer, interval, simplify_loop_metadata
+from vecops.language._compiler.analysis.constraints import IterationConstraints, local_references
 from vecops.language._compiler.analysis.scoped_geometry import ScopedGeometry
 from vecops.language._debug.interpreter import Interpreter
 
 
 def local(name):
   return I.Expr(I.ScalarType(T.int64), "local", data=name)
+
+
+def test_dependent_minimum_proves_an_empty_body():
+  i, cap = local("i"), local("cap")
+  outer = {"i": (I.literal(0), I.literal(3))}
+  stop = I.binary("min", i, cap)
+  assert I.constant(IterationConstraints(outer).loop_activity(i, stop, ascending=True)) is False
+  inner = {**outer, "j": (i, I.binary("sub", stop, I.literal(1)))}
+  assert IterationConstraints(inner).empty()
+  assert IterationConstraints(inner).predicate(I.literal(False)) is True
+
+
+@pytest.mark.parametrize("ascending", (True, False))
+def test_loop_stop_discards_inactive_clamp_arm(ascending):
+  start, cap = local("i"), local("cap")
+  space = IterationConstraints({"i": (I.literal(0), I.literal(4))})
+  inactive = I.binary("sub" if ascending else "add", start, I.literal(1))
+  stop = I.binary("max" if ascending else "min", inactive, cap)
+  projected = space.loop_stop(start, stop, ascending=ascending)
+  assert I.same_expr(projected, cap)
+  interpreter = Interpreter(I.KernelIR(I.Block([]), {}, {}), {})
+  step = 1 if ascending else -1
+  for first in range(5):
+    interpreter.environment["i"] = first
+    for last in range(-2, 7):
+      interpreter.environment["cap"] = last
+      assert list(range(first, interpreter.value(stop), step)) == list(range(first, last, step))
+
+
+@pytest.mark.parametrize("divisor", (2, 3, 4))
+@pytest.mark.parametrize("operation", ("floordiv", "ceildiv"))
+def test_quotient_bound_preserves_the_dependent_coordinate(divisor, operation):
+  i, j, cap = local("i"), local("j"), local("cap")
+  scale = I.literal(divisor)
+  space = IterationConstraints({
+    "i": (I.literal(0), I.literal(3)),
+    "j": (I.literal(0), I.binary("sub", I.literal(4 * divisor - 1), I.binary("mul", scale, i))),
+  })
+  quotient = I.binary(operation, I.binary("add", j, cap), scale)
+  position = I.binary("add", i, quotient)
+  endpoints = [space.endpoint(position, upper=upper) for upper in (False, True)]
+  assert all(local_references(v) == {"cap"} for v in endpoints)
+  interpreter = Interpreter(I.KernelIR(I.Block([]), {}, {}), {})
+  for cutoff in range(-9, 10):
+    interpreter.environment["cap"] = cutoff
+    exact = []
+    for row in range(4):
+      interpreter.environment["i"] = row
+      for lane in range((4 - row) * divisor):
+        interpreter.environment["j"] = lane
+        exact.append(interpreter.value(position))
+    assert [interpreter.value(v) for v in endpoints] == [min(exact), max(exact)]
+
+
+def test_a_symbolic_envelope_can_certify_composed_tails():
+  i, extent = local("i"), local("extent")
+  last = I.binary("sub", extent, I.literal(1))
+  space = IterationConstraints({"i": (I.literal(0), last)})
+  stop = I.binary("min", I.binary("add", i, I.literal(32)), extent)
+  width = I.binary("sub", stop, i)
+  assert space.predicate(I.binary("le", I.binary("add", i, width), extent)) is True
+  assert space.predicate(I.binary("lt", I.binary("add", i, I.literal(1)), extent)) is None
 
 
 @pytest.mark.parametrize("operation", ("lt", "le", "gt", "ge", "eq", "ne"))
@@ -604,7 +667,7 @@ def test_query_canonical_cache_preserves_nonidempotent_traversals():
     # Cross-traversal cache records only true top-level inputs, not all
     # synthesized recursive results from those canonical traversals.
     shared = analysis._metadata_query.get()["canonical"]
-    assert set(shared) == {id(source), id(actual_first)}
+    assert set(shared) == {(id(source), True), (id(actual_first), True)}
     return actual_second
 
   assert I.same_expr(query(I.literal(0), {}), second)

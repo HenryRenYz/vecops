@@ -32,6 +32,8 @@ def test_strict_dsl_target_is_an_independent_frozen_compiler(monkeypatch, state)
   strict = driver._strict_dsl_compiler(frozen)
   assert strict is not frozen and strict.snapshot() is strict
   assert strict.cflags == ("-O3", "-ffp-contract=fast", "-ffp-contract=off")
+  assert strict._configuration_policy().cflags == frozen.cflags
+  assert strict._translation_unit_cflags == ("-ffp-contract=off",)
   assert original.cflags == frozen.cflags == ("-O3", "-ffp-contract=fast")
   assert strict.environment == frozen.environment
   assert strict.environment is not frozen.environment
@@ -59,7 +61,6 @@ def test_compile_policy_only_applies_to_generated_dsl(monkeypatch, tmp_path, gen
   source_flags = compiler.snapshot().cflags
   monkeypatch.setattr(driver, "_source_identity", lambda _ir: "fp-policy-source")
   monkeypatch.setattr(driver, "_build_definition", lambda *_args, **_kwargs: (object(), {}, ()))
-  monkeypatch.setattr(driver, "_CompiledCore", type("FakeCore", (), {"__init__": lambda self, *args: None}))
   monkeypatch.setattr(driver, "CompiledKernel", lambda _core, _template: SimpleNamespace())
   monkeypatch.setattr(driver, "Operator", lambda *_args, **_kwargs: SimpleNamespace())
   monkeypatch.setattr(
@@ -79,7 +80,7 @@ def test_compile_policy_only_applies_to_generated_dsl(monkeypatch, tmp_path, gen
   monkeypatch.setattr(identity, "include_roots", lambda _compiler: ())
   monkeypatch.setattr(identity, "source_inputs", lambda *_args, **_kwargs: (("source", "same"),))
   driver._compile_cache.clear()
-  result = driver.compile(template, compiler=compiler)
+  result = driver.compile(template, compiler=compiler, _declare=True)
   expected_flags = (*source_flags, "-ffp-contract=off") if generated else source_flags
   assert result.debug.compiler.cflags == expected_flags
   assert compiler.cflags == ("-ffp-contract=on",)
@@ -102,15 +103,15 @@ def _pointwise(*, path, fma, output):
       for i in T.serial(37, unroll=2):
         x = T.load(A[i], dtype=T.float32)
         scale, bias = T.load(Scale[i]), T.load(Bias[i])
-        C[i] = T.fma(x, scale, bias) if fma else x * scale + bias
+        C[i] = T.fmadd(x, scale, bias) if fma else x * scale + bias
     elif path == "vector":
       x = T.load(A, dtype=T.float32, vector=descriptor)
       scale = T.load(Scale, vector=descriptor)
       bias = T.load(Bias, vector=descriptor)
-      T.store(C, T.fma(x, scale, bias) if fma else x * scale + bias)
+      T.store(C, T.fmadd(x, scale, bias) if fma else x * scale + bias)
     else:
       x, scale, bias = T.load(A, dtype=T.float32), T.load(Scale), T.load(Bias)
-      T.store(C, T.fma(x, scale, bias) if fma else x * scale + bias)
+      T.store(C, T.fmadd(x, scale, bias) if fma else x * scale + bias)
 
   return kernel
 
@@ -176,3 +177,90 @@ def test_pointwise_native_strict_and_explicit_fma(pointwise_kernels, path, fma, 
   assert commands, "retain the actual per-kernel compile command, not a source-only assertion"
   assert all("-ffp-contract=off" in command["command"]["command"] for command in commands)
   assert compiled.operator.compiler.cflags[-1] == "-ffp-contract=off"
+
+
+@T.func
+def _fused_family(a, b, c, out, enabled):
+  T.store(out[0], T.fmadd(a, b, c))
+  T.store(out[1], T.fmsub(a, b, c))
+  T.store(out[2], T.fnmadd(a, b, c))
+  T.store(out[3], T.fnmsub(a, b, c))
+  T.store(out[4], T.fmadd(a, b, c, mask=enabled))
+  T.store(out[5], T.fmsub(a, b, c, mask=enabled, other=b))
+  T.store(out[6], T.fnmadd(a, b, c, mask=enabled, zero=True))
+
+
+def fused_family_template(dtype, path, extent=19):
+  @T.template
+  def kernel(
+    A: T.Tensor((extent,), dtype=dtype),
+    B: T.Tensor((extent,), dtype=dtype),
+    C: T.Tensor((extent,), dtype=dtype),
+    M: T.Tensor((extent,), dtype=T.bool_),
+    Out: T.Tensor((7, extent), dtype=dtype, access="output"),
+  ):
+    if path == "scalar":
+      for i in T.serial(extent, unroll=1):
+        _fused_family(T.load(A[i]), T.load(B[i]), T.load(C[i]), Out[:, i], T.load(M[i]))
+    else:
+      _fused_family(T.load(A), T.load(B), T.load(C), Out, T.load(M))
+
+  return kernel
+
+
+@pytest.fixture(scope="module")
+def software_fma_compiler(tmp_path_factory):
+  root = tmp_path_factory.mktemp("fused-software")
+  return make_compiler(target="Scalar", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
+
+
+@pytest.mark.parametrize("path,target", [("scalar", "Native"), ("tile", "Native"), ("tile", "Scalar")])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_fused_family_interprets_and_executes_with_single_rounding(path, target, dtype, compiler, software_fma_compiler):
+  extent = 19
+  # (1+eps)*(1-eps) is exactly 1-eps^2. An intermediate rounding
+  # would produce 1, losing the nonzero residual for each sign variant.
+  epsilon = np.finfo(dtype).eps.item()
+  residue = epsilon**2
+  midpoint_bias = -(2.0**-90) if dtype == "float32" else -(2.0**-140)
+  a = np.resize(np.array([1 + epsilon, 1 + epsilon, -0.0, 0.0, np.inf, np.nan, 1 + epsilon], dtype=dtype), extent)
+  b = np.resize(np.array([1 - epsilon, 1 - epsilon, 1, 1, 0, 1, 1.5], dtype=dtype), extent)
+  c = np.resize(np.array([-1, 1, -0.0, 0.0, 2, 1, midpoint_bias], dtype=dtype), extent)
+  midpoint_lo = 1.5 + epsilon
+  midpoint_hi = 1.5 + 2 * epsilon
+  oracle = np.array([
+    [-residue, 2, -0.0, 0.0, np.nan, np.nan, midpoint_lo],
+    [2, -residue, 0.0, 0.0, np.nan, np.nan, midpoint_hi],
+    [-2, residue, 0.0, 0.0, np.nan, np.nan, -midpoint_hi],
+    [residue, -2, 0.0, -0.0, np.nan, np.nan, -midpoint_lo],
+  ], dtype=dtype)
+  expected = oracle[:, np.arange(extent) % oracle.shape[1]]
+  enabled = np.arange(extent) % 3 != 1
+  expected = np.vstack((
+    expected,
+    np.where(enabled, expected[0], a),
+    np.where(enabled, expected[1], b),
+    np.where(enabled, expected[2], 0),
+  )).astype(dtype)
+  selected = software_fma_compiler if target == "Scalar" else compiler
+  compiled = T.compile(fused_family_template(dtype, path), compiler=selected)
+  for run in (compiled.interpret, compiled):
+    actual = np.empty((7, extent), dtype=dtype)
+    run(a, b, c, enabled, actual)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(np.signbit(actual[expected == 0]), np.signbit(expected[expected == 0]))
+
+
+@pytest.mark.parametrize("name", ["fmadd", "fmsub", "fnmadd", "fnmsub"])
+@pytest.mark.parametrize("dtype", [T.int32, T.float16, T.bfloat16, T.bool_])
+def test_fused_family_rejects_unsupported_operand_types(name, dtype):
+  operation = getattr(T, name)
+  assert not hasattr(T, "fma")
+
+  with pytest.raises(TypeError, match=rf"T\.{name} requires (float32 or float64|numeric) operands"):
+    @T.template
+    def kernel(A: T.Tensor((17,), dtype=dtype), C: T.Tensor((17,), dtype=T.float32, access="output")):
+      value = T.load(A)
+      T.store(C, operation(value, value, value))
+
+    kernel.lower()

@@ -7,7 +7,9 @@ this test only. Production extensions keep their own normal pybind settings.
 The real c10d adapter is also exercised, including a two-process collective.
 """
 import gc
+from hashlib import sha256
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shlex
@@ -32,7 +34,7 @@ struct Owner {
   Owner(const std::string& participant,const std::string& directory) {
     m::LinuxRuntimeOptions options;options.participant=participant;
     if(!directory.empty())options.capacity_directory=directory;
-    auto result=m::discover_linux_runtime(std::nullopt,m::LinuxCpuProfile::generic_cpu,options);
+    auto result=m::discover_linux_runtime(std::nullopt,options);
     if(!result)throw std::runtime_error(std::get<m::Error>(result.state).message);
     runtime=std::shared_ptr<m::MemoryRuntime>(std::move(result).value());latest=runtime;
   }
@@ -99,18 +101,29 @@ def bridge_modules():
     import torch
     from torch.utils.cpp_extension import include_paths
     from vecops import _C
+    from vecops._compiler import _sdk
+    from vecops.distributed._build import _resolve_memory_library
     root = Path(__file__).resolve().parents[2]
     directory = root/'build/memory-migration/runtime-bridge-tests'/uuid.uuid4().hex
     directory.mkdir(parents=True)
-    archive = Path(os.environ.get('VECOPS_MEMORY_LIBRARY',root/'build/python-kernel-plan/src/libvecops_memory.a'))
-    if not archive.is_file():
-        pytest.fail('set VECOPS_MEMORY_LIBRARY to the qualified memory archive')
+    sdk, _ = _sdk()
+    archive = _resolve_memory_library(sdk, _C.__file__, os.environ.get('VECOPS_MEMORY_LIBRARY'))
+    includes = next((path for path in (archive.parent.parent/'include', sdk/'include')
+                     if (path/'vecops/memory/RuntimeBridge.h').is_file()), None)
+    if includes is None:
+        pytest.fail(f'matching VecOps SDK RuntimeBridge.h is missing for {_C.__file__} and {archive}')
     compiler = shlex.split(os.environ.get('CXX','g++'))
     compiler[0] = shutil.which(compiler[0]) or compiler[0]
     extension = sysconfig.get_config_var('EXT_SUFFIX')
+    abi = int(torch.compiled_with_cxx11_abi())
+    (directory/'sdk-provenance.json').write_text(json.dumps(dict(
+        native=str(Path(_C.__file__).resolve()), include=str(includes), archive=str(archive),
+        archive_sha256=sha256(archive.read_bytes()).hexdigest(), compiler=compiler,
+        compiler_version=subprocess.check_output([*compiler, '--version'], text=True).splitlines()[0],
+        cxx11_abi=abi), indent=2)+'\n')
     flags = ['-std=c++20','-O0','-shared','-fPIC','-pthread',
-             f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
-             '-I'+str(root/'include'),'-I'+sysconfig.get_path('include')]
+             f'-D_GLIBCXX_USE_CXX11_ABI={abi}',
+             '-I'+str(includes),'-I'+sysconfig.get_path('include')]
     paths = {}
     for name,source,includes,extra in (
         ('_bridge_producer',PRODUCER,[pybind11.get_include()],[]),

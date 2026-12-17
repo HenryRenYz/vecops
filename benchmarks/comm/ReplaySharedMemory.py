@@ -173,7 +173,6 @@ def main():
     p.add_argument('--topology-profile',default='-')
     p.add_argument('--calibration',type=Path)
     p.add_argument('--hardware',type=lambda s: Path(s).resolve())
-    p.add_argument('--linux-backend',choices=('lx2_flat',))
     p.add_argument('--mode',choices=('smoke','primary','full','diffusion'),default='primary')
     p.add_argument('--case',action='append',help='run only matching case:route labels')
     p.add_argument('--blocks',type=int,default=3)
@@ -183,8 +182,6 @@ def main():
     a=p.parse_args()
     if min(a.blocks,a.workers,a.timeout,a.attempts,*a.ranks)<1 or a.rounds<3:
         p.error('positive widths, blocks and ranks and at least three rounds are required')
-    if a.linux_backend and not a.hardware:
-        p.error('--linux-backend requires --hardware')
     view={}
     if a.topology_tool:
         topo=subprocess.check_output([a.topology_tool,a.topology_profile],text=True)
@@ -201,8 +198,6 @@ def main():
     environment=os.environ.copy()
     if a.hardware:
         environment['VECOPS_BENCH_HARDWARE']=str(a.hardware)
-    if a.linux_backend:
-        environment['VECOPS_BENCH_LINUX_BACKEND']=a.linux_backend
     a.out.mkdir(parents=True,exist_ok=False)
     (a.out/'inputs.sha256').write_text(''.join(f'{sha256(f.read_bytes()).hexdigest()}  {f}\n'
         for f in (a.baseline,a.candidate,a.trace,a.calibration,a.topology_tool,a.hardware) if f is not None))

@@ -82,10 +82,19 @@ def main():
       if budget is not None:
         from ..._build_launcher import acquire_slot
 
+        queued = time.perf_counter_ns()
         slot, descriptor = acquire_slot(*budget)
+        acquired = time.perf_counter_ns()
         if cpus:
           affinity = os.sched_getaffinity(0)
+          if not set(cpus) <= affinity:
+            raise ValueError("lowering CPUs outside worker affinity grant")
           os.sched_setaffinity(0, {cpus[slot % len(cpus)]})
+          import json
+          (budget[0] / f"lower-{os.getpid()}-{acquired}.json").write_text(json.dumps({
+              "requested": cpus, "allowed": sorted(affinity), "bound": sorted(os.sched_getaffinity(0)),
+              "slot": slot, "queued_ns": queued, "started_ns": acquired,
+          }))
       if hasattr(signal, "alarm"):
         signal.alarm(2400)
       # Native batch compilation consumes source and timing only. Inspecting a

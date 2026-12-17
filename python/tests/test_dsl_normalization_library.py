@@ -4,18 +4,20 @@
 
 import importlib.util
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays, load_benchmark, make_compiler
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 ALGORITHMS = (("layernorm", "centered"), ("layernorm", "moments"), ("softmax", "n/a"))
 DTYPES = ("float32", "float64", "float16", "bfloat16")
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.mark.parametrize("target", ["AVX512", "SME"])
@@ -55,20 +57,7 @@ def direct_template(operation, variance="centered", dtype="float32"):
 
 @pytest.fixture(scope="module")
 def library_benchmark():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_norm_library.py"
-  spec = importlib.util.spec_from_file_location("vecops_test_norm_library_benchmark", path)
-  module = importlib.util.module_from_spec(spec)
-  # Keep imports as the command-line benchmark sees them, without requiring
-  # the repository's benchmarks directory to become a product package.
-  previous = list(sys.path)
-  sys.path.insert(0, str(path.parent))
-  sys.modules[spec.name] = module
-  try:
-    spec.loader.exec_module(module)
-    yield module
-  finally:
-    sys.path[:] = previous
-    sys.modules.pop(spec.name, None)
+  return load_benchmark("dsl_norm_library")
 
 
 def test_library_catalog_is_explicitly_direct_rank_two(library_benchmark):
@@ -127,16 +116,19 @@ def test_higher_rank_layernorm_lowers_to_vector_reductions(rank):
   assert "vecops::vec::rsqrt" in source
 
 
-@pytest.mark.parametrize("rank", (3, 4))
-def test_higher_rank_softmax_library_limit_is_a_located_diagnostic(rank):
+@pytest.mark.parametrize("rank,axis", [(3, -1), (4, 1)])
+def test_higher_rank_softmax_normalizes_the_requested_axis(compiler, rank, axis):
   shape = (2,) * (rank - 1) + (37,)
 
   @T.template
   def kernel(A: T.Tensor(shape, dtype=T.float32), C: T.Tensor(shape, dtype=T.float32, access="output")):
-    T.store(C, T.library.softmax(T.load(A)))
+    T.store(C, T.library.softmax(T.load(A), axis=axis))
 
-  with pytest.raises(TypeError, match=r"library.py:\d+:.*static_assert"):
-    CPUBackend().lower(kernel.ir, (), target="SVE")
+  compiled = T.compile(kernel, compiler=compiler, out_idx=[-1])
+  data = np.random.default_rng(0).standard_normal(shape).astype(np.float32)
+  exp = np.exp(data - np.max(data, axis=axis, keepdims=True))
+  expected = exp / np.sum(exp, axis=axis, keepdims=True)
+  np.testing.assert_allclose(compiled(data), expected, rtol=5e-5, atol=5e-6)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

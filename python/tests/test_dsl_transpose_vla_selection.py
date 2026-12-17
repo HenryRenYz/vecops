@@ -9,67 +9,15 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from transpose_recipe_utils import VLA_CONVERSIONS as CONVERSIONS
+from transpose_recipe_utils import lower_vla_transpose as lower
+from transpose_recipe_utils import transpose_output_store as output_store
+from transpose_recipe_utils import vla_transpose_template as transpose_template
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
-from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cost import CPUTarget
 from vecops.language._compiler.backends.cpu.transpose import plan_transpose, small_vla_conversion
 from vecops.language._compiler.environment import freeze
-from vecops.language._compiler.ir.traversal import nodes
-
-CONVERSIONS = tuple(
-  (source, output, "float64" if "float64" in (source, output) else "float32")
-  for source in ("int8", "float16", "float32", "float64")
-  for output in ("int8", "float16", "float32", "float64")
-  if source != output
-)
-
-
-def transpose_template(
-  source="float16",
-  output="float32",
-  compute="float32",
-  *,
-  shape=(16, 16),
-  implementation="auto",
-  arbitrary_strides=False,
-  expression="load",
-):
-  m, n = shape
-  source_strides = tuple(T.dynamic() for _ in range(2)) if arbitrary_strides else (n, 1)
-  output_strides = tuple(T.dynamic() for _ in range(2)) if arbitrary_strides else (m, 1)
-
-  @T.template
-  def kernel(
-    A: T.Tensor((m, n), source_strides, source),
-    C: T.Tensor((n, m), output_strides, output, access="output"),
-  ):
-    if expression == "load":
-      T.transpose_copy(A, C, compute_dtype=compute, implementation=implementation)
-    else:
-      value = T.load(T.transpose(A), dtype=compute)
-      if expression == "affine":
-        value = value * 0.5 + 1
-      elif expression == "cast":
-        value = T.cast(value, dtype=T.float16)
-      T.store(C, value, implementation=implementation)
-
-  return kernel
-
-
-def lower(template, *, vl=64, svl=64, target="SME", cost=None):
-  options = {"_vector_state": VectorState(vl, svl)}
-  if cost is not None:
-    options["cpu_cost_target"] = cost
-  return CPUBackend().lower(template.ir, (), target=target, options=options)
-
-
-def output_store(artifact):
-  return next(
-    node
-    for node in nodes(artifact.kernel.body)
-    if isinstance(node, I.Store) and node.destination.storage == "C" and len(node.destination.shape) == 2
-  )
 
 
 @pytest.mark.parametrize("source,output,compute", CONVERSIONS)

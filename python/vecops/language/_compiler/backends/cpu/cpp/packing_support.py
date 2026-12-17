@@ -55,11 +55,20 @@ template<class T, int Format> VECOPS_ALWAYS_INLINE vecops::nint_t pack_kblock() 
   if constexpr (Format == 1) return 64 / sizeof(T);
   else return pack_group<T, Format>;
 }
+VECOPS_ALWAYS_INLINE __int128 packed_element_count(vecops::nint_t s, vecops::nint_t k,
+                                                     vecops::nint_t panel, vecops::nint_t block) noexcept {
+  return ((static_cast<__int128>(s) + panel - 1) / panel) * panel
+       * ((static_cast<__int128>(k) + block - 1) / block) * block;
+}
+template<class T, int Format> VECOPS_ALWAYS_INLINE bool pack_size_fits(vecops::nint_t s, vecops::nint_t k) noexcept {
+  const auto panel = pack_panel<T, Format>(), block = pack_kblock<T, Format>();
+  return s >= 0 && k >= 0 && panel > 0 && block > 0
+      && packed_element_count(s, k, panel, block) <= highest<vecops::nint_t> / sizeof(T);
+}
 template<class T, int Format> inline vecops::nint_t pack_size(vecops::nint_t s, vecops::nint_t k) {
   const auto panel = pack_panel<T, Format>(), block = pack_kblock<T, Format>();
   if (s < 0 || k < 0 || panel <= 0 || block <= 0) throw std::invalid_argument("invalid packed matrix extents/target");
-  const __int128 count = ((static_cast<__int128>(s) + panel - 1) / panel) * panel
-                      * ((static_cast<__int128>(k) + block - 1) / block) * block;
+  const auto count = packed_element_count(s, k, panel, block);
   if (count > highest<vecops::nint_t> / sizeof(T))
     throw std::overflow_error("packed matrix extent overflow");
   return static_cast<vecops::nint_t>(count);

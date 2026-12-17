@@ -6,9 +6,11 @@ import json
 from contextlib import contextmanager
 from functools import wraps
 
+from .... import ir as I
 from ....ir.matmul import packed_contract
 from ..capabilities import CPP_TYPES
-from ..packing import packed_operands
+from ..geometry import GeometryDAG
+from ..packing import packed_operands, packed_validation_key
 
 FORMATS = {"dense": 0, "amx": 1, "sme": 2}
 
@@ -36,21 +38,58 @@ class PackedMemoryEmitter:
 
   @contextmanager
   def packed_read_scope(self, *values):
+    with self.packed_requirements(packed_operands(*values)):
+      yield
+
+  @contextmanager
+  def packed_requirements(self, requirements, active=None):
     previous = self.packed_valid
     self.packed_valid = set(previous)
     try:
-      for packed in packed_operands(*values):
-        if id(packed) not in self.packed_valid:
-          self.require_packed(packed)
-          self.packed_valid.add(id(packed))
+      if active is not None:
+        self.opening(f"if ({active})")
+      for packed in requirements:
+        key = self.require_packed(packed)
+        self.packed_valid.add(key)
+      if active is not None:
+        self.close()
       yield
     finally:
       self.packed_valid = previous
 
+  @contextmanager
+  def packed_store_scope(self, statement):
+    """A nonempty store validates once before snapshots or consumption."""
+    shape = statement.destination.shape
+    required = tuple(packed_operands(statement.value, statement.mask)) if shape and self.packed_backings else ()
+    sizes = tuple(map(I.constant, shape))
+    if not required or any(type(size) is int and size <= 0 for size in sizes):
+      yield None
+      return
+    active = None
+    dynamic = [extent for extent, size in zip(shape, sizes) if size is None]
+    if dynamic:
+      active = self.unique("packed_store_nonempty")
+      condition = " && ".join(f"({self.scalar(extent)}) > 0" for extent in dynamic)
+      self.line(f"const bool {active} = {condition};")
+    with self.packed_requirements(required, active):
+      yield active or "true"
+
   def require_packed(self, packed):
-    _, contract = packed_contract(packed)
+    if not hasattr(self, "packed_validations"):
+      self.packed_validations, self.packed_geometry = {}, GeometryDAG()
+    entry = self.packed_validations.get(id(packed))
+    if entry is None:
+      _, contract = packed_contract(packed)
+      key = packed_validation_key(contract.condition, self.packed_geometry)
+      self.packed_validations[id(packed)] = packed, key, contract
+    else:
+      _, key, contract = entry
+    if key in self.packed_valid:
+      return key
     check = self.packed_storage_valid(contract.condition)
     self.line(f"if (!{check}) throw std::invalid_argument({json.dumps(contract.message)});")
+    return key
 
   def packed_offset(self, packed, s, k):
     shape = packed.shape
@@ -62,7 +101,7 @@ class PackedMemoryEmitter:
 
   def packed_vector(self, value, tag, root_shape, coords, active, axis, *, stream=True):
     packed = value.data
-    if stream and id(packed) not in self.packed_valid:
+    if stream:
       self.require_packed(packed)
     own = self.coordinates(value.type.shape, root_shape, coords)
     own_axis = axis - (len(root_shape) - len(value.type.shape))

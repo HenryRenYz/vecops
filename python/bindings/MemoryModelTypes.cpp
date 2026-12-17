@@ -270,7 +270,9 @@ void bind_memory_model_types(py::module_& m) {
     MEMORY_FIELD(ResourceView, allocatable_pools)
     MEMORY_FIELD(ResourceView, accessible_pools)
     MEMORY_FIELD(ResourceView, execution_slots)
-    MEMORY_FIELD(ResourceView, epoch);
+    MEMORY_FIELD(ResourceView, epoch)
+    MEMORY_FIELD(ResourceView, allocation_tiers)
+    MEMORY_FIELD(ResourceView, borrow_pools);
   py::class_<AllocationInfo>(m, "AllocationInfo")
     .def(py::init<>())
     MEMORY_FIELD(AllocationInfo, id)
@@ -457,7 +459,9 @@ void bind_memory_model_types(py::module_& m) {
     MEMORY_FIELD(Scope, executable_agents)
     MEMORY_FIELD(Scope, allocatable_pools)
     MEMORY_FIELD(Scope, accessible_pools)
-    MEMORY_FIELD(Scope, execution_slots);
+    MEMORY_FIELD(Scope, execution_slots)
+    MEMORY_FIELD(Scope, allocation_tiers)
+    MEMORY_FIELD(Scope, borrow_pools);
   py::class_<BackendDescriptor>(m, "BackendDescriptor")
     .def(py::init<>())
     MEMORY_FIELD(BackendDescriptor, object)

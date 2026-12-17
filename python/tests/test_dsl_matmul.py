@@ -9,16 +9,10 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_available_for_test, assert_source_algorithms_lowered, make_compiler
+from dsl_test_utils import amx_available_for_test, assert_source_algorithms_lowered
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-matmul")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 def template(dtype="float32", *, library=False, fused=False, packed=False):
@@ -374,7 +368,7 @@ def test_packed_abi_matches_public_cpp(compiler, dtype, side):
 
   @T.template
   def dsl(A: T.Tensor(shape, dtype=dtype), P: T.Tensor((F,), dtype=dtype, access="output")):
-    T.pack(A, P, side=side, format="amx")
+    T.pack_into(A, P, side=side, format="amx")
 
   Native = T.DType(getattr(vecops, dtype))
   SideB = T.Const(side == "B")

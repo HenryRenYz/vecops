@@ -30,7 +30,7 @@ def test_generated_mutable_out_operator_and_dtype_specialization(tmp_path: Path)
       factor: float = 2.0,
       add_one: bool = False,
     ):
-      pass
+      ComputeType  # noqa: B018 - Export the type used directly by TestKernel.cpp.
     return kernel
 
   def selected(value):

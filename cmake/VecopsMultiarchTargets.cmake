@@ -201,14 +201,13 @@ function(_vecops_write_if_different PATH CONTENT)
     endif()
 endfunction()
 
-# A source can request parallel template instantiation with either the generic
-# marker below or the legacy test marker. The original source remains a small
+# A source can request parallel template instantiation with a generic or an
+# architecture-specific marker. The original source remains a small
 # registry/main translation unit; generated stubs compile the heavy shards.
 #
 #   // @vecops-target-shards: 4
 #   // @vecops-target-shards-x86: 4
 #   // @vecops-target-shards-ARM: 16
-#   // @vecops-test-shards: 4   (backward compatible)
 function(_vecops_expand_target_source OUT_VAR TARGET_NAME SOURCE)
     if(IS_ABSOLUTE "${SOURCE}")
         cmake_path(NORMAL_PATH SOURCE OUTPUT_VARIABLE _SOURCE)
@@ -224,7 +223,7 @@ function(_vecops_expand_target_source OUT_VAR TARGET_NAME SOURCE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_SOURCE}")
     file(READ "${_SOURCE}" _SOURCE_HEADER LIMIT 1024)
     string(REGEX MATCHALL
-        "(^|\n)[ \t]*//[ \t]+@vecops-(target|test)-shards:[ \t]*[1-9][0-9]*[ \t]*(\n|$)"
+        "(^|\n)[ \t]*//[ \t]+@vecops-target-shards:[ \t]*[1-9][0-9]*[ \t]*(\n|$)"
         _GENERIC_SHARD_MARKERS "${_SOURCE_HEADER}")
     string(REGEX MATCHALL
         "(^|\n)[ \t]*//[ \t]+@vecops-target-shards-(x86|ARM):[ \t]*[1-9][0-9]*[ \t]*(\n|$)"
@@ -261,7 +260,7 @@ function(_vecops_expand_target_source OUT_VAR TARGET_NAME SOURCE)
         list(GET _SELECTED_FAMILY_MARKERS 0 _SHARD_MARKER)
     endif()
     string(REGEX REPLACE
-        "^.*@vecops-(target|test)-shards(-x86|-ARM)?:[ \t]*([1-9][0-9]*).*$" "\\3"
+        "^.*@vecops-target-shards(-x86|-ARM)?:[ \t]*([1-9][0-9]*).*$" "\\2"
         _SHARD_COUNT "${_SHARD_MARKER}")
     string(STRIP "${_SHARD_COUNT}" _SHARD_COUNT)
     if(_SHARD_COUNT GREATER 512)
@@ -282,37 +281,13 @@ function(_vecops_expand_target_source OUT_VAR TARGET_NAME SOURCE)
     file(MAKE_DIRECTORY "${_SHARD_DIR}")
 
     set(_EXPANDED_SOURCES "${_SOURCE}")
-    set(_LEGACY_TEST_DEFINITIONS "")
-    if(_SHARD_MARKER MATCHES "@vecops-test-shards")
-        # The legacy test marker only makes sense for a translation unit that
-        # implements per-shard test partitioning through VECOPS_TEST_SHARD_ACTIVE
-        # (see tests/TestShard.h). A source carrying the marker without any
-        # shard logic is copied once per shard, duplicating every registered
-        # test (LogTest registered 9x its case count this way). Reject that at
-        # configure time instead of silently multiplying the suite.
-        file(READ "${_SOURCE}" _SOURCE_TEXT)
-        if(NOT _SOURCE_TEXT MATCHES "VECOPS_TEST_SHARD_ACTIVE")
-            message(FATAL_ERROR
-                "${_SOURCE} uses the legacy @vecops-test-shards marker but "
-                "never references VECOPS_TEST_SHARD_ACTIVE; add shard logic "
-                "(see tests/TestShard.h) or remove the marker")
-        endif()
-        set(_LEGACY_TEST_DEFINITIONS
-"#define VECOPS_TEST_SHARD_ACTIVE 1
-#define VECOPS_TEST_SHARD_INDEX @SHARD_INDEX@
-#define VECOPS_TEST_SHARD_COUNT ${_SHARD_COUNT}
-")
-    endif()
     math(EXPR _LAST_SHARD "${_SHARD_COUNT} - 1")
     foreach(_SHARD_INDEX RANGE 0 ${_LAST_SHARD})
         set(_STUB "${_SHARD_DIR}/shard_${_SHARD_INDEX}.cpp")
-        string(REPLACE "@SHARD_INDEX@" "${_SHARD_INDEX}"
-            _SHARD_LEGACY_DEFINITIONS "${_LEGACY_TEST_DEFINITIONS}")
         set(_STUB_CONTENT
 "#define VECOPS_TARGET_SHARD_ACTIVE 1
 #define VECOPS_TARGET_SHARD_INDEX ${_SHARD_INDEX}
 #define VECOPS_TARGET_SHARD_COUNT ${_SHARD_COUNT}
-${_SHARD_LEGACY_DEFINITIONS}
 #include \"${_SOURCE}\"
 ")
         _vecops_write_if_different("${_STUB}" "${_STUB_CONTENT}")

@@ -181,10 +181,13 @@ std::string dynamic_meta_type(const DimensionDef& definition, const BoundKernel&
   return "::vecops::meta::Dynamic<" + std::to_string(alignment) + ", " + lower_text + ", " + upper_text + ">";
 }
 
+constexpr std::string_view spec_headers = R"cpp(#include "vecops/CoreTypes.h"
+#include "vecops/Meta.h"
+)cpp";
+
 std::string generate_spec(const KernelDef& definition, const BoundKernel& binding, nint_t parallelism) {
   std::ostringstream output;
-  output << "#pragma once\n#include \"vecops/CoreTypes.h\"\n#include \"vecops/Meta.h\"\n\n"
-            "namespace vecops::spec {\n";
+  output << "#pragma once\n" << spec_headers << "\nnamespace vecops::spec {\n";
   output << "inline constexpr auto Parallelism = ::vecops::meta::cint<" << parallelism << ">;\n";
   for (const auto& [name, type] : definition.values()) {
     const auto& value = binding.values.at(name);
@@ -255,7 +258,7 @@ void emit_constraints(std::ostringstream& output, std::string_view name, std::sp
       output << "  {sizeof(VecopsDimensionConstraint), VECOPS_DIM_DYNAMIC, 0, " << lower_text << ", " << upper_text
              << ", " << resolve(definition.alignment(), binding) << "},\n";
     } else if (definition.kind() == DimensionDef::Kind::Expression) {
-      output << "  {sizeof(VecopsDimensionConstraint), VECOPS_DIM_DYNAMIC, 0, INT64_MIN, INT64_MAX, 1},\n";
+      output << "  {sizeof(VecopsDimensionConstraint), VECOPS_DIM_ANY, 0, 0, 0, 1},\n";
     } else {
       output << "  {sizeof(VecopsDimensionConstraint), VECOPS_DIM_CONST, "
              << resolved_dimension(definition, observed[axis], binding) << ", 0, 0, 1},\n";
@@ -264,16 +267,99 @@ void emit_constraints(std::ostringstream& output, std::string_view name, std::sp
   output << "};\n";
 }
 
+// Resolve symbols once when building the artifact. Runtime validation reads only
+// numeric axis references and uses the same arithmetic as definition binding.
+std::size_t emit_dimension_relations(std::ostringstream& output, const KernelDef& definition,
+                                     const BoundKernel& binding) {
+  using runtime::DimensionExpr;
+  struct Axis {
+    VecopsAxisRef reference;
+    const DimensionDef* dimension;
+  };
+  std::vector<Axis> axes;
+  std::map<std::string_view, VecopsAxisRef, std::less<>> named;
+  for (std::size_t parameter = 0; parameter < definition.parameters().size(); ++parameter) {
+    const auto* tensor = std::get_if<TensorDef>(&definition.parameters()[parameter]);
+    if (!tensor || !std::holds_alternative<TensorView>(binding.arguments[parameter]))
+      continue;
+    auto collect = [&](std::span<const DimensionDef> dimensions, bool stride) {
+      for (std::size_t axis = 0; axis < dimensions.size(); ++axis) {
+        const auto& dimension = dimensions[axis];
+        const VecopsAxisRef ref{static_cast<std::uint32_t>(parameter), static_cast<std::uint32_t>(axis), stride};
+        if (dimension.kind() == DimensionDef::Kind::Expression)
+          axes.push_back({ref, &dimension});
+        if (dimension.kind() == DimensionDef::Kind::Dynamic && !dimension.symbol().empty() &&
+            !named.try_emplace(dimension.symbol(), ref).second)
+          axes.push_back({ref, &dimension});
+      }
+    };
+    collect(tensor->shape, false);
+    collect(tensor->strides, true);
+  }
+  if (axes.empty())
+    return 0;
+
+  auto emit_ref = [&](VecopsAxisRef ref) {
+    output << '{' << ref.parameter << ", " << ref.axis << ", " << ref.stride << '}';
+  };
+  for (std::size_t index = 0; index < axes.size(); ++index) {
+    output << "static constexpr VecopsDimensionNode dimension_expr_" << index << "[] = {\n";
+    auto emit_node = [&](std::uint32_t op, VecopsAxisRef ref, std::int64_t value) {
+      output << "  {" << op << ", ";
+      emit_ref(ref);
+      output << ", " << (value == INT64_MIN ? "INT64_MIN" : std::to_string(value)) << "},\n";
+    };
+    const auto& dimension = *axes[index].dimension;
+    if (dimension.kind() == DimensionDef::Kind::Dynamic) {
+      emit_node(VECOPS_DIM_OP_AXIS, named.find(dimension.symbol())->second, 0);
+    } else {
+      for (const auto& node : dimension.expression().nodes()) {
+        if (node.op == DimensionExpr::Op::RuntimeSymbol) {
+          emit_node(VECOPS_DIM_OP_AXIS, named.at(node.symbol), 0);
+        } else if (node.op == DimensionExpr::Op::ConstSymbol) {
+          emit_node(VECOPS_DIM_OP_LITERAL, {}, std::get<std::int64_t>(binding.values.at(node.symbol)));
+        } else {
+          emit_node(static_cast<std::uint32_t>(node.op), {}, node.value);
+        }
+      }
+    }
+    output << "};\n";
+  }
+  output << "static constexpr VecopsDimensionRelation dimension_relations[] = {\n";
+  for (std::size_t index = 0; index < axes.size(); ++index) {
+    output << "  {";
+    emit_ref(axes[index].reference);
+    const auto& dimension = *axes[index].dimension;
+    const auto count = dimension.kind() == DimensionDef::Kind::Dynamic ? 1 : dimension.expression().nodes().size();
+    output << ", " << count << ", dimension_expr_" << index << "},\n";
+  }
+  output << "};\n";
+  return axes.size();
+}
+
+constexpr std::string_view adapter_headers = R"cpp(#include "vecops/runtime/KernelAbi.h"
+#include "vecops/runtime/KernelPlanAbi.h"
+#include "vecops/execution/VectorLength.h"
+#include "vecops/tensor/Tensor.h"
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+)cpp";
+
+constexpr std::string_view streaming_policy = R"cpp(#if defined(__ARM_FEATURE_SME) && !defined(VECOPS_SVE_INLINE_MATH_SPECIALS)
+#define VECOPS_SVE_INLINE_MATH_SPECIALS 1
+#endif
+)cpp";
+
 std::string generate_adapter(const fs::path& kernel_file, const KernelDef& definition, const BoundKernel& binding) {
   std::ostringstream output;
   output
-    << "#include \"vecops_spec.h\"\n"
-       "#include \"vecops/runtime/KernelAbi.h\"\n"
-       "#include \"vecops/runtime/KernelPlanAbi.h\"\n"
-       "#include \"vecops/execution/VectorLength.h\"\n"
-       "#include \"vecops/tensor/Tensor.h\"\n"
-       "#include <algorithm>\n#include <cstddef>\n#include <cstring>\n#include <exception>\n#include <limits>\n"
-       "#include <memory>\n#include <stdexcept>\n#include <utility>\n\n"
+    << "#include \"vecops_spec.h\"\n" << adapter_headers << '\n'
     << "#include " << cpp_string(fs::absolute(kernel_file).lexically_normal().string())
     << "\n#include \"vecops/execution/WorkspaceContext.h\"\n"
        "#include \"vecops/execution/SourceKernelPlan.h\"\n"
@@ -317,7 +403,8 @@ std::string generate_adapter(const fs::path& kernel_file, const KernelDef& defin
        "  ::vecops::execution::source_plan_details::launch<static_cast<::vecops::nint_t>(::vecops::spec::Parallelism)>(\n"
        "    call, prepared, [](auto& builder, auto... inputs) { __kernel__(builder, inputs...); }, args...);\n"
        "#elif defined(VECOPS_DSL_SCRATCH_PLAN)\n"
-       "  ::vecops::execution::source_plan_details::launch_workspace(call, prepared, recipe, std::forward<Setup>(setup),\n"
+       "  ::vecops::execution::source_plan_details::launch_workspace(call, prepared, recipe,\n"
+       "    vecops_dsl_inplace_contracts, std::forward<Setup>(setup),\n"
        "    [](auto& workspace, const auto&... inputs) { __vecops_dsl_scratch__(workspace, inputs...); },\n"
        "    [](auto& workspace, const auto&... inputs) { execute_workspace_kernel(workspace, inputs...); }, args...);\n"
        "#elif defined(VECOPS_KERNEL_EXECUTION_CONTEXT)\n"
@@ -384,8 +471,9 @@ std::string generate_adapter(const fs::path& kernel_file, const KernelDef& defin
              << ", {.scalar={sizeof(VecopsScalarParameter), " << runtime::dtype_bit(scalar.dtype) << "ULL}}},\n";
     }
   }
-  output << "};\n\n"
-            "int32_t workspace(const VecopsCall*, VecopsWorkspaceRequirement* requirement, VecopsError*) {\n"
+  output << "};\n\n";
+  const auto relation_count = emit_dimension_relations(output, definition, binding);
+  output << "int32_t workspace(const VecopsCall*, VecopsWorkspaceRequirement* requirement, VecopsError*) {\n"
             "  if (!requirement) return VECOPS_STATUS_INVALID_ARGUMENT; *requirement = {0, 1}; return VECOPS_STATUS_OK;\n"
             "}\n"
             "int32_t dispatch(const VecopsCall* call, VecopsError* error, VecopsPreparedKernelV1* prepared) {\n"
@@ -397,30 +485,6 @@ std::string generate_adapter(const fs::path& kernel_file, const KernelDef& defin
          << " || !call->values) { set_error(error, VECOPS_STATUS_INVALID_ARGUMENT, \"invalid call frame\"); return "
             "VECOPS_STATUS_INVALID_ARGUMENT; }\n"
             "  try {\n";
-
-  std::map<std::string, std::string, std::less<>> runtime_dimensions;
-  for (std::size_t index = 0; index < definition.parameters().size(); ++index) {
-    const auto* tensor_def = std::get_if<TensorDef>(&definition.parameters()[index]);
-    if (tensor_def == nullptr || !std::holds_alternative<TensorView>(binding.arguments[index]))
-      continue;
-    auto emit_relations = [&](std::span<const DimensionDef> dimensions, std::string_view member) {
-      for (std::size_t axis = 0; axis < dimensions.size(); ++axis) {
-        const auto& dimension = dimensions[axis];
-        if (dimension.kind() != DimensionDef::Kind::Dynamic || dimension.symbol().empty())
-          continue;
-        const auto expression = "call->values[" + std::to_string(index) + "].value.tensor." + std::string(member) +
-                                "[" + std::to_string(axis) + "]";
-        const auto [position, inserted] = runtime_dimensions.emplace(std::string(dimension.symbol()), expression);
-        if (!inserted)
-          output << "    if (" << expression << " != " << position->second
-                 << ") { set_error(error, VECOPS_STATUS_INVALID_ARGUMENT, "
-                 << cpp_string("runtime dimension '" + std::string(dimension.symbol()) + "' mismatch")
-                 << "); return VECOPS_STATUS_INVALID_ARGUMENT; }\n";
-      }
-    };
-    emit_relations(tensor_def->shape, "sizes");
-    emit_relations(tensor_def->strides, "strides");
-  }
 
   std::vector<std::string> axis_observations;
   std::set<std::string, std::less<>> observed_symbols;
@@ -530,11 +594,11 @@ std::string generate_adapter(const fs::path& kernel_file, const KernelDef& defin
     << definition.parameters().size()
     << ", sizeof(VecopsParameterDescriptor), parameters, workspace, run,\n"
        "#if defined(VECOPS_DSL_SCRATCH_PLAN)\n"
-       "  VECOPS_KERNEL_WORKSPACE_REPLAY_V1\n"
+       "  VECOPS_KERNEL_WORKSPACE_REPLAY_V1,\n"
        "#else\n"
-       "  0\n"
+       "  0,\n"
        "#endif\n"
-       "};\n"
+    << "  " << relation_count << ", " << (relation_count ? "dimension_relations" : "nullptr") << "\n};\n"
        "} // namespace\n\n"
        "extern \"C\" VECOPS_RUNTIME_EXPORT const VecopsKernelDescriptorV1* vecops_kernel_query_v1() {\n"
        "  return &descriptor;\n"
@@ -557,6 +621,18 @@ runtime::Status write_file(const fs::path& path, const std::string& contents) {
 }
 
 } // namespace
+
+std::string Compiler::dsl_header_prefix(bool streaming) {
+  std::string prefix(spec_headers);
+  prefix += adapter_headers;
+  prefix += "#include \"vecops/execution/WorkspaceContext.h\"\n";
+  // The generated source sets this policy after WorkspaceContext.h.
+  // That header can already have included the vector API.
+  if (streaming)
+    prefix += streaming_policy;
+  prefix += "#include \"vecops/execution/Atomic.h\"\n";
+  return prefix;
+}
 
 runtime::Result<std::shared_ptr<runtime::Executable>> Compiler::compile_kernel(const fs::path& kernel_file,
                                                                                const runtime::KernelDef& definition,
@@ -655,16 +731,17 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
     return fail_all(invalid("cannot allocate a unique compiler batch directory"));
 
   KernelBuildBatchRequest batch;
-  batch.generated_source_directory = attempt / "project";
   batch.build_directory = attempt / "build";
   batch.tasks.reserve(recipes.size());
+  const auto common = kernel_build_request();
   for (std::size_t index = 0; index < recipes.size(); ++index) {
     const auto& recipe = recipes[index];
     const auto& source = *recipe.source;
     std::uint64_t fingerprint = UINT64_C(14695981039346656037);
     fingerprint = hash_text(fingerprint, source.binding.specialization_key);
     fingerprint = hash_text(fingerprint, source.definition->canonical());
-    fingerprint = hash_text(fingerprint, read_file(source.kernel_file));
+    const auto source_text = read_file(source.kernel_file);
+    fingerprint = hash_text(fingerprint, source_text);
     if (!source.translation_units.empty())
       fingerprint = hash_text(fingerprint, recipe.artifact_key);
     const auto identity = hex_hash(fingerprint);
@@ -682,33 +759,26 @@ Compiler::compile_kernels(std::span<const runtime::BoundKernelRecipe> recipes, s
     if (!status.ok())
       return fail_all(std::move(status));
 
-    KernelBuildRequest request;
+    auto request = common;
     request.target_name = "vecops_kernel_" + identity + "_" + std::to_string(index);
     request.output_name = "vecops_kernel_" + identity;
-    request.target_arch = kernel_config_->target_arch;
-    request.sdk = kernel_config_->sdk;
-    request.toolchain = kernel_config_->toolchain;
     if (parallel_jobs != 0)
       request.toolchain.parallel_jobs = parallel_jobs;
     request.sources = {input_directory / "vecops_adapter.cpp"};
     request.sources.insert(request.sources.end(), source.translation_units.begin(), source.translation_units.end());
-    request.include_directories = kernel_config_->include_directories;
-    request.include_directories.push_back(input_directory);
-    request.compile_definitions = kernel_config_->compile_definitions;
+    request.generated_include_directory = input_directory;
     if (!source.translation_units.empty())
-      request.compile_definitions.emplace_back("VECOPS_SOURCE_HAS_TRANSLATION_UNITS=1");
-    request.compile_options = kernel_config_->compile_options;
+      request.generated_compile_definitions.emplace_back("VECOPS_SOURCE_HAS_TRANSLATION_UNITS=1");
     if (!source.generated_source_root.empty()) {
       // The adapter includes the generated entry by its physical path. Make
       // path macros and any debug location agree with the logical source set
       // for both the entry and all separately compiled translation units.
-      request.compile_options.push_back(
+      request.generated_compile_options.push_back(
         "-ffile-prefix-map=" + source.generated_source_root.string() + "/=/vecops/generated/");
+      if (source_text.starts_with("// compiler environment: ") &&
+          source_text.find("#define VECOPS_DSL_SCRATCH_PLAN 1\n") != std::string::npos)
+        request.precompiled_header = dsl_header_prefix(source_text.find(streaming_policy) != std::string_view::npos);
     }
-    request.link_directories = kernel_config_->link_directories;
-    request.link_libraries = kernel_config_->link_libraries;
-    request.link_options = kernel_config_->link_options;
-    request.generated_source_directory = batch.generated_source_directory / "tasks" / std::to_string(index);
     request.build_directory = batch.build_directory / "tasks" / std::to_string(index);
     request.artifact_directory = attempt / "artifacts" / std::to_string(index);
     batch.tasks.push_back(std::move(request));

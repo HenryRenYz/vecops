@@ -19,7 +19,6 @@
 namespace vecops::memory::model {
 namespace {
 using U = std::uint64_t;
-constexpr U GiB = 1ULL << 30;
 void check(bool ok, const std::string& message) {
   if (!ok)
     throw std::invalid_argument(message);
@@ -128,6 +127,39 @@ U node_memory(std::string_view content, std::string_view field) {
 std::filesystem::path node_path(unsigned node) {
   return std::filesystem::path("/sys/devices/system/node") / ("node" + std::to_string(node));
 }
+std::optional<unsigned> topology_value(const std::vector<unsigned>& cpus, std::string_view name) {
+  std::optional<unsigned> result;
+  for (unsigned cpu : cpus) {
+    const auto path = std::filesystem::path("/sys/devices/system/cpu") /
+      ("cpu" + std::to_string(cpu)) / "topology" / name;
+    if (!std::filesystem::exists(path))
+      return std::nullopt;
+    const auto value = trim(read(path));
+    if (value == "-1")
+      return std::nullopt;
+    const U id = decimal(value);
+    check(id <= std::numeric_limits<unsigned>::max(), "CPU topology ID is too large");
+    if (result && *result != id)
+      return std::nullopt;
+    result = id;
+  }
+  return result;
+}
+std::map<unsigned, unsigned> distances(const std::filesystem::path& path, const std::vector<unsigned>& online) {
+  if (!std::filesystem::exists(path))
+    return {};
+  std::map<unsigned, unsigned> result;
+  std::istringstream row(read(path));
+  std::string value;
+  for (const auto peer : online) {
+    check(bool(row >> value), "incomplete NUMA distance matrix: " + path.string());
+    const U cost = decimal(value);
+    check(cost <= std::numeric_limits<unsigned>::max(), "NUMA distance exceeds Linux range");
+    result.emplace(peer, static_cast<unsigned>(cost));
+  }
+  check(!(row >> value), "inconsistent NUMA distance matrix: " + path.string());
+  return result;
+}
 U node_free_capacity(std::string_view meminfo, unsigned node, U page_bytes,
                      const std::map<unsigned, U>& zone_pages) {
   const auto zone = zone_pages.find(node);
@@ -159,21 +191,27 @@ struct Physical {
 Physical validate(const LinuxTopologySnapshot& input) {
   check(input.base_page_bytes && !(input.base_page_bytes & (input.base_page_bytes - 1)), "invalid base page size");
   Physical p;
-  std::set<unsigned> all_cpus;
+  std::set<unsigned> all_cpus, present_cpus;
   for (const auto& node : input.nodes) {
     check(p.nodes.emplace(node.os_numa, &node).second, "duplicate OS NUMA node");
     check(node.available_bytes <= node.capacity_bytes, "node available bytes exceed capacity");
     for (auto cpu : node.cpus)
       check(all_cpus.insert(cpu).second, "duplicate CPU within/across NUMA nodes");
-    if (!node.cpus.empty())
+    const auto& present = node.present_cpus.empty() ? node.cpus : node.present_cpus;
+    check(node.present || (!node.online && present.empty() && node.capacity_bytes == 0),
+          "a possible node without physical evidence has CPUs, memory, or online status");
+    for (auto cpu : present)
+      check(present_cpus.insert(cpu).second, "duplicate present CPU within/across NUMA nodes");
+    for (auto cpu : node.cpus)
+      check(node.online && std::find(present.begin(), present.end(), cpu) != present.end(),
+            "online CPU is absent from its physical node");
+    if (!present.empty())
       p.cpu.push_back(&node);
-    if (node.capacity_bytes)
+    if (node.online && node.capacity_bytes)
       p.memory.push_back(&node);
   }
   check(!p.cpu.empty() && !p.memory.empty(), "missing physical CPU or memory nodes");
-  std::sort(p.cpu.begin(), p.cpu.end(), [](const auto* a, const auto* b) {
-    return *std::min_element(a->cpus.begin(), a->cpus.end()) < *std::min_element(b->cpus.begin(), b->cpus.end());
-  });
+  std::sort(p.cpu.begin(), p.cpu.end(), [](const auto* a, const auto* b) { return a->os_numa < b->os_numa; });
   std::sort(p.memory.begin(), p.memory.end(), [](const auto* a, const auto* b) { return a->os_numa < b->os_numa; });
   for (auto cpu : input.allowed_cpus)
     check(all_cpus.contains(cpu) && p.allowed_cpus.insert(cpu).second, "unknown/duplicate affinity CPU");
@@ -184,20 +222,6 @@ Physical validate(const LinuxTopologySnapshot& input) {
     check(!device.path.empty() && p.dma.emplace(device.role, &device).second, "duplicate/invalid DMA role");
   }
   return p;
-}
-void lx2_layout(const Physical& p) {
-  check(p.cpu.size() == 16, "LX2 flat profile requires 16 CPU NUMA groups");
-  std::set<unsigned> cpu_nodes;
-  for (const auto* n : p.cpu) {
-    check(n->os_numa < 16 && n->cpus.size() == 38 && n->capacity_bytes > 0, "LX2 CPU-group layout mismatch");
-    cpu_nodes.insert(n->os_numa);
-  }
-  check(cpu_nodes.size() == 16 && p.nodes.size() == 32, "LX2 flat profile requires CPU0-15 and memory-only HBM16-31");
-  for (unsigned i = 16; i < 32; ++i) {
-    const auto n = p.nodes.find(i);
-    check(n != p.nodes.end() && n->second->cpus.empty() && n->second->capacity_bytes == 4 * GiB,
-          "LX2 flat HBM node is absent or not 4 GiB");
-  }
 }
 std::vector<std::string> cpu_capabilities() {
   return {"execute", "copy", "host_load_store"};
@@ -211,16 +235,21 @@ BackendDescriptor cpu_descriptor(const std::string& id, const LinuxNumaNode& nod
   std::sort(active.begin(), active.end());
   auto cpus = node.cpus;
   std::sort(cpus.begin(), cpus.end());
-  return {id,
+  BackendDescriptor result{id,
           "linux_cpu",
           {{"os_numa", std::to_string(node.os_numa)},
            {"cpus", list(cpus)},
            {"allowed_cpus", list(active)},
            {"raw_cpu_model", snapshot.raw_cpu_model}}};
+  if (node.package)
+    result.labels.emplace("physical_package", std::to_string(*node.package));
+  if (node.die)
+    result.labels.emplace("physical_die", std::to_string(*node.die));
+  return result;
 }
 void bind_pool(LinuxDiscovery& output, const std::string& id, const LinuxNumaNode& node,
                const LinuxTopologySnapshot& snapshot, const Physical& p,
-               const LinuxNumaNode* home_cpu = nullptr) {
+               LinuxPoolPlacement placement, const std::string& memory_type) {
   output.pool_bindings.push_back({id, {node.os_numa}, "host"});
   output.pool_available_bytes.emplace(id, node.available_bytes);
   output.scope.accessible_pools.push_back(id);
@@ -232,10 +261,14 @@ void bind_pool(LinuxDiscovery& output, const std::string& id, const LinuxNumaNod
                                 {{"os_numa", std::to_string(node.os_numa)},
                                  {"allocation_granted", grant ? "true" : "false"},
                                  {"available_source", "Linux zone headroom (no reclaim)"}}});
-  // The hardware binding can identify the CPU-side locality of a memory-only
-  // NUMA pool. Generic discovery has no owner for such pools.
-  if (home_cpu || !node.cpus.empty())
-    output.descriptors.back().labels.emplace("cpu_home_numa", std::to_string((home_cpu ? *home_cpu : node).os_numa));
+  output.descriptors.back().labels.emplace("ordinary_allocation", placement.ordinary ? "true" : "false");
+  if (placement.cpu_numa)
+    output.descriptors.back().labels.emplace("cpu_home_numa", std::to_string(*placement.cpu_numa));
+  if (placement.locality_group)
+    output.descriptors.back().labels.emplace("socket", *placement.locality_group);
+  if (!memory_type.empty())
+    output.descriptors.back().labels.emplace("memory_type", memory_type);
+  output.placements.emplace(id, std::move(placement));
   HardwareBinding binding;
   binding.capacity_bytes = node.capacity_bytes;
   binding.address_space = "host";
@@ -261,7 +294,11 @@ LinuxDiscovery generic(const LinuxTopologySnapshot& snapshot, const Physical& p)
     result.graph.capacity_groups.push_back({id, n.capacity_bytes});
     result.graph.resources.push_back(
       {service, "linux_memory", {}, {}, {}, SharingMode::shared, ResourceKind::bandwidth, {}});
-    bind_pool(result, id, n, snapshot, p);
+    const bool attached = !n.cpus.empty() || !n.present_cpus.empty();
+    bind_pool(result, id, n, snapshot, p,
+              {n.os_numa, attached ? std::optional{n.os_numa} : std::nullopt,
+               n.package ? std::optional{"package[" + std::to_string(*n.package) + "]"} : std::nullopt,
+               attached, true, 0}, "host");
   }
   for (const auto& a : result.graph.agents)
     for (const auto& pool : result.graph.pools)
@@ -293,107 +330,270 @@ LinuxDiscovery generic(const LinuxTopologySnapshot& snapshot, const Physical& p)
   result.inventory.bindings.clear();
   return result;
 }
-const LinuxNumaNode& pool_owner(const std::string& pool, const std::map<std::string, const LinuxNumaNode*>& agents) {
-  const LinuxNumaNode* owner = nullptr;
-  std::size_t depth = 0;
-  for (const auto& [id, node] : agents)
-    if (pool.starts_with(id + "/") && id.size() > depth) {
-      owner = node;
-      depth = id.size();
-    }
-  check(owner, "CPU memory role is not a descendant of a bound cpu-group agent: " + pool);
-  return *owner;
+bool has_physical_cpus(const LinuxNumaNode& node) {
+  return !node.present_cpus.empty() || !node.cpus.empty();
 }
-LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physical& p,
-                             const HardwareExpansion& expanded, LinuxCpuProfile profile) {
-  if (profile == LinuxCpuProfile::lx2_flat)
-    lx2_layout(p);
-  LinuxDiscovery result;
-  std::map<std::string, const LinuxNumaNode*> cpu_agents;
-  std::size_t cpu_index = 0, dma_index = 0;
-  for (const auto& a : expanded.graph.agents) {
-    const auto req = expanded.binding_requests.find(a.id);
-    check(req != expanded.binding_requests.end(), "agent missing discovery role");
-    const auto& role = req->second;
-    HardwareBinding b;
-    b.address_space = "host";
-    if (role == "cpu-group") {
-      check(cpu_index < p.cpu.size(), "template contains more CPU roles than physical CPU groups");
-      const auto& node = *p.cpu[cpu_index++];
-      cpu_agents.emplace(a.id, &node);
-      b.capabilities = cpu_capabilities();
-      result.descriptors.push_back(cpu_descriptor(a.id, node, snapshot, p));
-      if (intersects(node.cpus, p.allowed_cpus))
-        result.scope.executable_agents.push_back(a.id);
-    } else if (role == "sdma-role") {
-      b.capabilities = std::vector<std::string>{"copy", "dma"};
-      check(profile == LinuxCpuProfile::lx2_flat, "sdma-role requires the explicit LX2 backend profile");
-      check(dma_index < 4, "LX2 profile supports exactly four declared SDMA roles");
-      const auto device = p.dma.find(static_cast<unsigned>(dma_index));
-      const bool allowed = device != p.dma.end() && device->second->accessible;
-      result.descriptors.push_back({a.id,
-                                    "linux_sdma",
-                                    {{"role", std::to_string(dma_index)},
-                                     {"device", device == p.dma.end() ? "" : device->second->path},
-                                     {"accessible", allowed ? "true" : "false"},
-                                     {"layout_profile", "lx2_flat"}}});
-      if (allowed)
-        result.scope.executable_agents.push_back(a.id);
-      ++dma_index;
-    } else
-      throw std::invalid_argument("unsupported Linux CPU agent binding role: " + role);
-    result.inventory.bindings.emplace(a.id, std::move(b));
+unsigned physical_id(U id) {
+  check(id <= std::numeric_limits<unsigned>::max(), "physical ID exceeds Linux range");
+  return static_cast<unsigned>(id);
+}
+std::optional<unsigned> distance(const LinuxNumaNode& source, unsigned target) {
+  const auto found = source.distances.find(target);
+  return found != source.distances.end() && found->second > 0 && found->second < 255
+    ? std::optional{found->second} : std::nullopt;
+}
+const LinuxNumaNode& select_node(const std::vector<const LinuxNumaNode*>& candidates,
+                                std::optional<U> id, const std::string& purpose) {
+  std::vector<unsigned> matches;
+  const LinuxNumaNode* selected = nullptr;
+  for (const auto* node : candidates) {
+    matches.push_back(node->os_numa);
+    if ((!id && candidates.size() == 1) || (id && node->os_numa == *id))
+      selected = node;
   }
-  check(cpu_index == p.cpu.size(), "template CPU roles do not cover the complete physical CPU topology");
-  if (profile == LinuxCpuProfile::lx2_flat)
-    check(dma_index == 4, "LX2 profile requires all four SDMA roles");
-  std::set<unsigned> ddr_nodes, hbm_nodes;
-  for (const auto& pool : expanded.graph.pools) {
-    const auto req = expanded.binding_requests.find(pool.id);
-    check(req != expanded.binding_requests.end(), "pool missing discovery role");
-    const auto& role = req->second;
-    const auto& cpu = pool_owner(pool.id, cpu_agents);
-    const LinuxNumaNode* node = nullptr;
-    if (role == "local-ddr") {
-      node = &cpu;
-      check(ddr_nodes.insert(node->os_numa).second, "multiple DDR pools claim the same capacity partition");
-    } else if (role == "local-hbm") {
-      check(profile == LinuxCpuProfile::lx2_flat, "local-hbm requires the explicit LX2 flat profile");
-      const auto at = p.nodes.find(cpu.os_numa + 16);
-      check(at != p.nodes.end(), "local flat HBM node absent");
-      node = at->second;
-      check(hbm_nodes.insert(node->os_numa).second, "multiple HBM pools claim the same capacity partition");
-    } else
-      throw std::invalid_argument("unsupported Linux CPU pool binding role: " + role);
-    bind_pool(result, pool.id, *node, snapshot, p, &cpu);
+  check(selected, purpose + ": no unique binding for " + (id ? std::to_string(*id) : "unspecified node") +
+                    "; candidates are [" + list(matches) + "]");
+  return *selected;
+}
+const LinuxNumaNode& near_node(const Physical& physical, const LinuxNumaNode& owner,
+                               const HardwareBindingRule& rule, const std::string& pool) {
+  std::set<U> declared;
+  for (const auto& [cpu, memory] : rule.owner_to_instance) {
+    (void)cpu;
+    declared.insert(memory);
   }
-  check(ddr_nodes.size() == p.cpu.size(), "template DDR roles do not cover all physical CPU groups");
-  if (profile == LinuxCpuProfile::lx2_flat)
-    check(hbm_nodes.size() == 16, "LX2 template does not cover all flat HBM pools");
-  // The profile is selected by the caller. These are compatibility facts for
-  // that profile; raw_cpu_model remains separate, unmodified evidence.
-  if (profile == LinuxCpuProfile::lx2_flat) {
-    result.inventory.facts = {{"cpu_model", std::string("LX2")},
-                              {"cpu_groups", U{16}},
-                              {"cores_per_group", U{38}},
-                              {"hbm_mode", std::string("flat")}};
-    std::string collective_nodes;
-    for (const auto node : hbm_nodes) {
-      if (!collective_nodes.empty())
-        collective_nodes += ',';
-      collective_nodes += std::to_string(node);
+  std::vector<const LinuxNumaNode*> candidates;
+  for (const auto* node : physical.memory)
+    if (!has_physical_cpus(*node) && (declared.empty() || declared.contains(node->os_numa)))
+      candidates.push_back(node);
+  const LinuxNumaNode* nearest = nullptr;
+  unsigned minimum = std::numeric_limits<unsigned>::max();
+  for (const auto* node : candidates) {
+    const auto measured = distance(owner, node->os_numa);
+    if (!measured) {
+      nearest = nullptr;
+      break;
     }
-    for (auto& descriptor : result.descriptors) {
-      descriptor.labels.emplace("layout_profile", "lx2_flat");
-      if (descriptor.backend == "linux_sdma") {
-        // The calibrated automatic copy policy applies to large flat-HBM
-        // transfers. Other placements may be selected explicitly by policy.
-        descriptor.labels.emplace("collective_min_bytes", std::to_string(8U << 20));
-        descriptor.labels.emplace("collective_numa_nodes", collective_nodes);
+    if (*measured < minimum) {
+      minimum = *measured;
+      nearest = node;
+    } else if (*measured == minimum) {
+      nearest = nullptr;
+    }
+  }
+  if (!rule.owner_to_instance.empty()) {
+    const auto found = rule.owner_to_instance.find(owner.os_numa);
+    check(found != rule.owner_to_instance.end(), pool + ": no configured memory node for CPU NUMA " +
+                                                   std::to_string(owner.os_numa));
+    const auto& bound = select_node(candidates, found->second, pool);
+    check(!nearest || nearest == &bound, pool + ": configured node " + std::to_string(bound.os_numa) +
+                  " conflicts with unique nearest node " + (nearest ? std::to_string(nearest->os_numa) : ""));
+    return bound;
+  }
+  if (!nearest) {
+    std::vector<unsigned> nodes;
+    for (const auto* node : candidates)
+      nodes.push_back(node->os_numa);
+    throw std::invalid_argument(pool + ": Linux distances do not identify a unique addressable memory-only node; "
+                                "configure owner_to_instance for candidates [" + list(nodes) + "]");
+  }
+  return *nearest;
+}
+struct CpuBinding {
+  const LinuxNumaNode& node;
+  std::optional<std::string> package, die;
+};
+using Ancestors = std::map<std::string, std::string>;
+std::pair<std::optional<std::string>, std::optional<std::string>>
+group_location(const HardwareExpansion& graph, const Ancestors& ancestors, const std::string& id) {
+  std::pair<std::optional<std::string>, std::optional<std::string>> binding;
+  for (const auto& [axis, group] : ancestors) {
+    (void)axis;
+    const auto selected = graph.group_bindings.find(group);
+    if (selected == graph.group_bindings.end())
+      continue;
+    const auto& role = selected->second;
+    check(role == "linux-package" || role == "linux-die", "unknown Linux group binding: " + role);
+    auto& slot = role == "linux-package" ? binding.first : binding.second;
+    check(!slot, "multiple " + role + " ancestors for CPU agent " + id);
+    slot = group;
+  }
+  return binding;
+}
+void verify_groups(const std::map<std::string, CpuBinding>& cpus) {
+  for (const auto& [id, left] : cpus) {
+    std::optional<unsigned> farthest_inside, nearest_outside;
+    for (const auto& [peer_id, right] : cpus) {
+      if (id == peer_id)
+        continue;
+      if (left.package && right.package && left.node.package && right.node.package)
+        check((left.package == right.package) == (left.node.package == right.node.package),
+              "configured package membership conflicts with Linux topology for " + id + " and " + peer_id);
+      if (!left.die || !right.die || left.package != right.package)
+        continue;
+      if (left.node.die && right.node.die) {
+        check((left.die == right.die) == (left.node.die == right.node.die),
+              "configured die membership conflicts with Linux topology for " + id + " and " + peer_id);
+      } else if (auto sample = distance(left.node, right.node.os_numa)) {
+        if (left.die == right.die)
+          farthest_inside = std::max(farthest_inside.value_or(*sample), *sample);
+        else
+          nearest_outside = std::min(nearest_outside.value_or(*sample), *sample);
       }
     }
-  } else {
-    result.inventory.facts = {{"cpu_groups", static_cast<U>(p.cpu.size())}};
+    check(!farthest_inside || !nearest_outside || *farthest_inside < *nearest_outside,
+          "configured die membership conflicts with Linux NUMA distances for " + id);
+  }
+}
+HardwareFacts physical_facts(const LinuxTopologySnapshot& snapshot, const Physical& physical) {
+  const auto cpu_count = [](const LinuxNumaNode& node) -> U {
+    return node.present_cpus.empty() ? node.cpus.size() : node.present_cpus.size();
+  };
+  const auto memory_only = std::count_if(physical.memory.begin(), physical.memory.end(),
+    [](const auto* node) { return !has_physical_cpus(*node); });
+  HardwareFacts result{{"cpu_model", snapshot.raw_cpu_model},
+                       {"cpu_groups", static_cast<U>(physical.cpu.size())},
+                       {"memory_only_nodes", static_cast<U>(memory_only)},
+                       {"addressable_memory_nodes", static_cast<U>(physical.memory.size())}};
+  const U count = cpu_count(*physical.cpu.front());
+  if (std::all_of(physical.cpu.begin(), physical.cpu.end(), [&](const auto* node) { return cpu_count(*node) == count; }))
+    result.emplace("cores_per_group", count);
+  return result;
+}
+void publish_transfer_topology(LinuxDiscovery& result, const HardwareExpansion& expanded,
+                               const std::map<std::string, CpuBinding>& cpus) {
+  std::map<std::string, unsigned> packages, dies;
+  for (auto& descriptor : result.descriptors) {
+    const auto cpu = cpus.find(descriptor.object);
+    if (cpu == cpus.end())
+      continue;
+    const auto& binding = cpu->second;
+    if (binding.package) {
+      const auto location = packages.try_emplace(*binding.package, packages.size()).first->second;
+      descriptor.labels.emplace("topology_package", std::to_string(location));
+    }
+    if (binding.die) {
+      const auto location = dies.try_emplace(*binding.die, dies.size()).first->second;
+      descriptor.labels.emplace("topology_die", std::to_string(location));
+    }
+  }
+  for (const auto& [id, port] : expanded.network_ports) {
+    auto [package, die] = group_location(expanded, port.ancestors, id);
+    check(package && die && packages.contains(*package) && dies.contains(*die),
+          "network endpoint requires a bound CPU package and die: " + id);
+    BackendDescriptor descriptor{id, "linux_network_template",
+                                 {{"topology_package", std::to_string(packages.at(*package))},
+                                  {"topology_die", std::to_string(dies.at(*die))}}};
+    for (const auto& [name, rate] : {std::pair{"tx", port.tx_bandwidth}, std::pair{"rx", port.rx_bandwidth}})
+      if (rate) {
+        char text[64];
+        const auto [end, status] = std::to_chars(text, text + sizeof(text), *rate);
+        check(status == std::errc{}, "could not encode network bandwidth: " + id);
+        descriptor.labels.emplace(name, std::string(text, end));
+      }
+    result.descriptors.push_back(std::move(descriptor));
+  }
+}
+LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physical& physical,
+                             const HardwareExpansion& expanded) {
+  LinuxDiscovery result;
+  result.inventory.facts = physical_facts(snapshot, physical);
+  check(expanded.binding_rules.size() == expanded.binding_requests.size(),
+        "Linux hardware selection requires memory-model/0.4 bindings");
+  for (const auto& [key, value] : expanded.requirements) {
+    const auto found = result.inventory.facts.find(key);
+    check(found != result.inventory.facts.end() && found->second == value,
+          "incompatible or unavailable Linux hardware fact: " + key);
+  }
+  check(expanded.binding_rules.size() == expanded.graph.agents.size() + expanded.graph.pools.size(),
+        "template bindings do not cover declared agents and pools");
+  for (const auto& [id, role] : expanded.binding_requests) {
+    (void)role;
+    check(expanded.binding_rules.contains(id), "missing Linux binding rule: " + id);
+  }
+  std::map<std::string, CpuBinding> cpu_agents;
+  std::set<unsigned> cpu_nodes, dma_roles, memory_nodes;
+  for (const auto& agent : expanded.graph.agents) {
+    const auto& role = expanded.binding_requests.at(agent.id);
+    const auto& rule = expanded.binding_rules.at(agent.id);
+    HardwareBinding binding;
+    binding.address_space = "host";
+    if (role == "cpu-numa") {
+      check(!rule.transfer_min_bytes, "CPU topology binding does not select an SDMA transfer");
+      const auto& node = select_node(physical.cpu, rule.physical_id, agent.id);
+      check(cpu_nodes.insert(node.os_numa).second, "multiple CPU agents claim NUMA " + std::to_string(node.os_numa));
+      const auto ancestors = expanded.agent_ancestors.find(agent.id);
+      check(ancestors != expanded.agent_ancestors.end(), "missing CPU ancestry: " + agent.id);
+      auto [package, die] = group_location(expanded, ancestors->second, agent.id);
+      cpu_agents.emplace(agent.id, CpuBinding{node, std::move(package), std::move(die)});
+      binding.capabilities = cpu_capabilities();
+      result.descriptors.push_back(cpu_descriptor(agent.id, node, snapshot, physical));
+      if (intersects(node.cpus, physical.allowed_cpus))
+        result.scope.executable_agents.push_back(agent.id);
+    } else if (role == "linux-sdma") {
+      check(rule.physical_id.has_value(), "SDMA binding needs a physical device ID");
+      const unsigned engine = physical_id(*rule.physical_id);
+      check(dma_roles.insert(engine).second, "multiple agents claim Linux SDMA device " + std::to_string(engine));
+      const auto device = physical.dma.find(engine);
+      const bool present = device != physical.dma.end();
+      const bool allowed = present && device->second->accessible;
+      binding.capabilities = present ? std::vector<std::string>{"copy", "dma"} : std::vector<std::string>{};
+      result.descriptors.push_back({agent.id, "linux_sdma",
+                                   {{"role", std::to_string(engine)},
+                                    {"device", present ? device->second->path : ""},
+                                    {"accessible", allowed ? "true" : "false"}}});
+      if (allowed)
+        result.scope.executable_agents.push_back(agent.id);
+    } else {
+      throw std::invalid_argument("unsupported Linux CPU agent binding role: " + role);
+    }
+    result.inventory.bindings.emplace(agent.id, std::move(binding));
+  }
+  check(cpu_nodes.size() == physical.cpu.size(), "template CPU bindings do not cover the physical CPU topology");
+  verify_groups(cpu_agents);
+  publish_transfer_topology(result, expanded, cpu_agents);
+  for (const auto& pool : expanded.graph.pools) {
+    const auto& role = expanded.binding_requests.at(pool.id);
+    const auto& rule = expanded.binding_rules.at(pool.id);
+    const LinuxNumaNode* owner = nullptr;
+    if (rule.owner) {
+      const auto found = cpu_agents.find(*rule.owner);
+      check(found != cpu_agents.end(), "memory binding owner must be a Linux CPU agent: " + pool.id);
+      owner = &found->second.node;
+    }
+    const LinuxNumaNode* node = nullptr;
+    if (role == "cpu-attached") {
+      check(owner && !rule.physical_id && rule.owner_to_instance.empty(),
+            "CPU-attached memory needs only an owner: " + pool.id);
+      node = owner;
+    } else if (role == "memory-near-cpu") {
+      check(owner && !rule.physical_id, "near memory needs a CPU owner and optional owner_to_instance: " + pool.id);
+      node = &near_node(physical, *owner, rule, pool.id);
+    } else if (role == "numa-node") {
+      check(rule.owner_to_instance.empty(), "direct NUMA selection cannot use owner_to_instance: " + pool.id);
+      node = &select_node(physical.memory, rule.physical_id, pool.id);
+    } else {
+      throw std::invalid_argument("unsupported Linux pool binding role: " + role);
+    }
+    check(node->online && node->capacity_bytes, "selected node has no addressable memory: " + pool.id);
+    check(memory_nodes.insert(node->os_numa).second,
+          "multiple pools claim Linux physical memory of node " + std::to_string(node->os_numa));
+    bind_pool(result, pool.id, *node, snapshot, physical,
+              {node->os_numa, owner ? std::optional{owner->os_numa} : std::nullopt, rule.locality_group,
+               rule.ordinary, rule.borrowable, rule.priority}, rule.memory_type);
+  }
+  for (auto& descriptor : result.descriptors) {
+    if (descriptor.backend != "linux_sdma")
+      continue;
+    const auto& rule = expanded.binding_rules.at(descriptor.object);
+    if (rule.transfer_min_bytes) {
+      std::vector<unsigned> nodes;
+      for (const auto& pool : rule.transfer_pools)
+        nodes.push_back(result.placements.at(pool).os_numa);
+      std::sort(nodes.begin(), nodes.end());
+      descriptor.labels.emplace("collective_min_bytes", std::to_string(*rule.transfer_min_bytes));
+      descriptor.labels.emplace("collective_numa_nodes", list(nodes));
+    }
   }
   for (const auto& access : expanded.graph.access)
     result.inventory.access.emplace(access.id, AccessDiscovery{MappingMode::direct, std::vector<std::string>{}});
@@ -401,7 +601,6 @@ LinuxDiscovery from_template(const LinuxTopologySnapshot& snapshot, const Physic
   if (!graph)
     throw std::invalid_argument(std::get<Error>(graph.state).message);
   result.graph = std::move(graph).value();
-  // Explicit template capacities may limit usable memory below physical totals.
   for (const auto& pool : result.graph.pools)
     result.pool_available_bytes[pool.id] = std::min(result.pool_available_bytes.at(pool.id), *pool.capacity_bytes);
   return result;
@@ -432,18 +631,25 @@ Result<LinuxTopologySnapshot> probe_linux_topology() {
     const auto mems = status.find("Mems_allowed_list");
     check(mems != status.end(), "missing process Mems_allowed_list");
     result.allowed_memory_nodes = ids(mems->second);
+    const auto possible = ids(read("/sys/devices/system/node/possible"));
     const auto online = ids(read("/sys/devices/system/node/online"));
     const auto online_cpu_list = ids(read("/sys/devices/system/cpu/online"));
     const std::set<unsigned> online_cpus(online_cpu_list.begin(), online_cpu_list.end());
     const auto zone_pages = details::linux_zone_free_pages(read("/proc/zoneinfo"));
-    for (auto node : online) {
+    for (auto node : possible) {
       const auto root = node_path(node);
-      auto cpus = ids(read(root / "cpulist"));
+      const bool present = std::filesystem::exists(root);
+      const bool active = std::binary_search(online.begin(), online.end(), node);
+      const auto seen = std::filesystem::exists(root / "cpulist") ? ids(read(root / "cpulist")) : std::vector<unsigned>{};
+      auto cpus = active ? seen : std::vector<unsigned>{};
       std::erase_if(cpus, [&](unsigned cpu) { return !online_cpus.contains(cpu); });
-      const auto meminfo = read(root / "meminfo");
-      const U capacity = node_memory(meminfo, "MemTotal");
-      result.nodes.push_back({node, std::move(cpus), capacity,
-                              node_free_capacity(meminfo, node, result.base_page_bytes, zone_pages)});
+      const auto meminfo = active || std::filesystem::exists(root / "meminfo") ? read(root / "meminfo") : std::string{};
+      const U capacity = meminfo.empty() ? 0 : node_memory(meminfo, "MemTotal");
+      const U headroom = active ? node_free_capacity(meminfo, node, result.base_page_bytes, zone_pages) : 0;
+      const auto package = topology_value(cpus, "physical_package_id");
+      const auto die = topology_value(cpus, "die_id");
+      result.nodes.push_back({node, std::move(cpus), capacity, headroom, active, seen, package, die,
+                              active ? distances(root / "distance", online) : std::map<unsigned, unsigned>{}, present});
     }
     const auto cpuinfo = colon_fields(read("/proc/cpuinfo"));
     for (const auto* key : {"model name", "Hardware", "CPU implementer", "CPU part", "CPU variant", "CPU revision"})
@@ -452,13 +658,18 @@ Result<LinuxTopologySnapshot> probe_linux_topology() {
           result.raw_cpu_model += "; ";
         result.raw_cpu_model += std::string(key) + "=" + found->second;
       }
-    for (unsigned role = 0; role < 4; ++role) {
-      const std::string path = "/dev/sdma" + std::to_string(role);
+    for (const auto& device : std::filesystem::directory_iterator("/dev")) {
+      const auto name = device.path().filename().string();
+      const auto suffix = std::string_view(name).substr(std::min(name.size(), std::string_view("sdma").size()));
+      if (!name.starts_with("sdma") || suffix.empty() || suffix.find_first_not_of("0123456789") != std::string_view::npos)
+        continue;
+      const unsigned role = physical_id(decimal(suffix));
+      const std::string path = device.path().string();
       struct stat info {};
-      if (::stat(path.c_str(), &info) == 0) {
+      if (::stat(path.c_str(), &info) == 0 && S_ISCHR(info.st_mode)) {
         // Opening verifies device-cgroup/LSM permissions as well as DAC mode.
         // No channel initialization, registration or DMA operation is issued.
-        int fd = S_ISCHR(info.st_mode) ? ::open(path.c_str(), O_RDWR | O_CLOEXEC) : -1;
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
         const bool accessible = fd >= 0;
         if (fd >= 0)
           ::close(fd);
@@ -469,15 +680,12 @@ Result<LinuxTopologySnapshot> probe_linux_topology() {
     return result;
   });
 }
-Result<LinuxDiscovery> discover_linux_cpu(const LinuxTopologySnapshot& snapshot, const HardwareExpansion* expansion,
-                                          LinuxCpuProfile profile) {
+Result<LinuxDiscovery> discover_linux_cpu(const LinuxTopologySnapshot& snapshot, const HardwareExpansion* expansion) {
   return checked([&] {
     const auto physical = validate(snapshot);
-    if (!expansion) {
-      check(profile == LinuxCpuProfile::generic_cpu, "LX2 profile requires its explicit hardware template");
+    if (!expansion)
       return generic(snapshot, physical);
-    }
-    return from_template(snapshot, physical, *expansion, profile);
+    return from_template(snapshot, physical, *expansion);
   });
 }
 } // namespace vecops::memory::model

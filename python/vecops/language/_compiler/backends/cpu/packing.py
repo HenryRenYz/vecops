@@ -42,6 +42,19 @@ def resolve_packed_formats(ir, target):
     return packed if format_ == packed.format else replace(packed, format=format_)
 
   def expr(value):
+    if value.op == "packing_panel_width":
+      dtype, format_ = value.data
+      match resolve(dtype, format_):
+        case "amx":
+          return I.literal(16, DT.int64)
+        case "sme":
+          lane_dtype = dtype if dtype.itemsize == 8 else DT.float32
+          lanes = I.Expr(I.ScalarType(DT.int64), "streaming_lanes", data=lane_dtype)
+          return I.binary("mul", I.literal(2), lanes)
+        case "dense":
+          return I.literal(1, DT.int64)
+        case _:
+          raise TypeError("unknown packed panel format")
     if value.op in {"packing_size", "packing_offset"}:
       dtype, format_, *extra = value.data
       concrete = resolve(dtype, format_)
@@ -61,6 +74,16 @@ def packed_operands(*values):
       if node.op == "packed_load" and id(node.data) not in seen:
         seen.add(id(node.data))
         yield node.data
+
+
+def packed_validation_key(condition, geometry):
+  """Identify the same physical storage check within one execution scope."""
+  view = condition.data
+  return (
+    view.storage, view.dtype,
+    tuple(map(geometry.number, view.shape)), tuple(map(geometry.number, view.strides)),
+    geometry.number(view.offset), tuple(map(geometry.number, condition.args)),
+  )
 
 
 @register_pass("cpu-expand-packing-recipes", after="cpu-expand-dot-recipes", before="fuse-elementwise")

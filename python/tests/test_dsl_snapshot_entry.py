@@ -2,22 +2,20 @@
 # SPDX-License-Identifier: MIT
 """Frozen validators must not be redirected to an editable live source tree."""
 
-import importlib
-import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from dsl_test_utils import load_benchmark
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.fixture
 def entry():
-  path = Path(__file__).resolve().parents[2] / "benchmarks/dsl_snapshot_entry.py"
-  spec = importlib.util.spec_from_file_location("vecops_snapshot_entry_test", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  return module
+  return load_benchmark("dsl_snapshot_entry")
 
 
 def test_only_vecops_editable_finder_is_selected(entry):
@@ -87,7 +85,7 @@ def test_benchmark_declarations_do_not_lower_unused_kernels(monkeypatch, module,
 
   root = Path(__file__).resolve().parents[2]
   monkeypatch.syspath_prepend(str(root / "benchmarks"))
-  benchmark = importlib.import_module(module)
+  benchmark = load_benchmark(module)
   calls = []
 
   def compile(template, **kwargs):
@@ -118,7 +116,7 @@ def test_frozen_source_replay_rejects_changed_or_missing_vector_geometry(monkeyp
 
   root = Path(__file__).resolve().parents[2]
   monkeypatch.syspath_prepend(str(root / "benchmarks"))
-  benchmark = importlib.import_module("dsl_register_refactor_ab")
+  benchmark = load_benchmark("dsl_register_refactor_ab")
   expected = benchmark.vector_state_identity(SimpleNamespace(vector_state=VectorState(64, 32)))
   matching = {"vector_state": expected}
   benchmark.validate_source_geometry((matching, matching), expected)
@@ -132,7 +130,7 @@ def test_frozen_source_replay_rejects_changed_or_missing_vector_geometry(monkeyp
 def test_declaration_compatibility_keeps_the_frozen_checkpoints_own_factory(monkeypatch):
   root = Path(__file__).resolve().parents[2]
   monkeypatch.syspath_prepend(str(root / "benchmarks"))
-  benchmark = importlib.import_module("dsl_register_refactor_ab")
+  benchmark = load_benchmark("dsl_register_refactor_ab")
   declared = (object(), object())
   compiled = tuple(SimpleNamespace(template=value) for value in declared)
   calls = []

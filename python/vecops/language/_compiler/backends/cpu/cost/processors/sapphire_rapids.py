@@ -4,11 +4,15 @@
 
 from ...... import _dtype as DT
 from .....cost.model import CostProfile, CostRule, OperationCost
+from .....operations.pointwise import FUSED_SIGNS
 
 SAPPHIRE_RAPIDS = CostProfile(
   "sapphire-rapids",
   (
-    CostRule(OperationCost(1, 4, provenance="estimated SPR FMA dependency latency"), (("operation", "fma"),)),
+    *(
+      CostRule(OperationCost(1, 4, provenance="estimated SPR FMA dependency latency"), (("operation", name),))
+      for name in FUSED_SIGNS
+    ),
     CostRule(
       OperationCost(1 / 32, 1, provenance="estimated AMX bf16 MAC throughput per 16-lane word"),
       (("operation", "dot"), ("implementation", "grid-word-mac"), ("input_dtype", DT.bfloat16)),

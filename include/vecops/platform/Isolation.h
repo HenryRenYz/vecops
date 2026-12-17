@@ -19,8 +19,8 @@ struct Isolation {
   std::size_t inter_numa;
 };
 
-/** Resolve once after binding. VECOPS_PLATFORM_PROFILE=lx2 enables its measured
- * cross-NUMA layout policy. VECOPS_INTER_NUMA_BYTES overrides that policy.
+/** Resolve once after binding. VECOPS_INTER_NUMA_BYTES can set the cross-NUMA
+ * quantum to a power of two at least as large as the local isolation quantum.
  */
 const Isolation& isolation();
 

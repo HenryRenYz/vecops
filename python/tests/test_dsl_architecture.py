@@ -196,7 +196,7 @@ def test_memory_pipeline_is_frozen_before_user_passes():
 
   @T.template
   def kernel(A: T.Tensor((16, 16), dtype=T.float32), C: T.Tensor((16, 16), dtype=T.float32, access="output")):
-    T.transpose_copy(A, C)
+    T.library.transpose_copy(A, C)
 
   name, registrar = "unit-late-memory", "unit-register-memory-during-kernel-pass"
   calls = []

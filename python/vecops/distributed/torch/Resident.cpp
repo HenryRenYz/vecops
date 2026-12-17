@@ -6,7 +6,9 @@
 #include <ATen/ops/from_blob.h>
 #include <pybind11/stl.h>
 #include <dlfcn.h>
+#include <exception>
 #include <map>
+#include <set>
 #include "vecops/runtime/KernelPlanAbi.h"
 
 namespace vecops::comm {
@@ -249,31 +251,81 @@ struct ResidentLease {
   bool preparation_consensus(bool success){std::lock_guard lock(kernel->mutex);return kernel->queue->preparation_consensus(success);}
   std::vector<size_t> workspace_sizes()const{return kernel->publication->plan->workspace_sizes();}
 };
-std::shared_ptr<vc::CollectiveWorkspace> bind_graph_workspace(
+struct BoundGraphWorkspace {
+  struct Site {
+    std::shared_ptr<ResidentLease> lease;
+    uint32_t original_join;
+  };
+  std::vector<Site> sites;
+  std::shared_ptr<vc::CollectiveWorkspace> workspace;
+  std::mutex mutex;
+
+  ~BoundGraphWorkspace(){try { close(); } catch(...) {}}
+  void close() {
+    std::lock_guard guard(mutex);
+    if(!workspace)return;
+    // A program stops submissions before closing. A resident invocation in
+    // progress still owns each kernel's mutex until it has left its team.
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(sites.size());
+    for(auto& site:sites)locks.emplace_back(site.lease->kernel->mutex);
+    workspace->close();
+    for(auto& site:sites) {
+      auto& kernel=*site.lease->kernel;
+      kernel.workspace.reset();
+      kernel.workspace_site=0;
+      kernel.abi.ends_with_team_join=site.original_join;
+    }
+    workspace.reset();
+  }
+};
+
+std::shared_ptr<BoundGraphWorkspace> bind_graph_workspace(
     const std::vector<std::shared_ptr<ResidentLease>>& leases,
-    const std::vector<std::vector<std::pair<py::object,size_t>>>& bindings) {
-  TORCH_CHECK(!leases.empty() && leases.size()==bindings.size(),"invalid graph collective binding");
+    const std::vector<std::vector<ExportedRange>>& bindings,
+    const std::vector<bool>& retirement_fences) {
+  TORCH_CHECK(!leases.empty(),"graph collective binding requires a group");
   const auto& queue=leases.front()->kernel->queue;
   std::vector<vc::CollectiveWorkspaceSite> sites;
-  sites.reserve(leases.size());
-  for(size_t index=0;index<leases.size();++index) {
-    const auto& kernel=*leases[index]->kernel;
-    TORCH_CHECK(kernel.queue==queue && !kernel.entered_once && !kernel.workspace &&
-        !kernel.direct_source,"graph collective binding requires stopped, unbound sites of one group");
-    sites.push_back({kernel.publication->plan,kernel.logical_site,import_workspace(bindings[index])});
+  std::shared_ptr<BoundGraphWorkspace> bound;
+  std::exception_ptr error;
+  try {
+    TORCH_CHECK(leases.size()==bindings.size() && leases.size()==retirement_fences.size(),
+                "invalid graph collective binding");
+    bound=std::make_shared<BoundGraphWorkspace>();
+    sites.reserve(leases.size());
+    bound->sites.reserve(leases.size());
+    std::set<ResidentKernel*> distinct;
+    for(size_t index=0;index<leases.size();++index) {
+      auto& kernel=*leases[index]->kernel;
+      TORCH_CHECK(kernel.queue==queue && distinct.insert(&kernel).second,
+                  "graph collective binding requires distinct sites of one group");
+      std::lock_guard guard(kernel.mutex);
+      TORCH_CHECK(!kernel.entered_once && !kernel.workspace && !kernel.direct_source,
+                  "graph collective binding requires stopped, unbound sites");
+      std::vector<memory::model::BackingRange> ranges;
+      for(const auto& range:bindings[index])ranges.push_back(import_range(range));
+      sites.push_back({kernel.publication->plan,kernel.logical_site,std::move(ranges),retirement_fences[index]});
+      bound->sites.push_back({leases[index],kernel.abi.ends_with_team_join});
+    }
+  } catch(...) {
+    error=std::current_exception();
   }
   py::gil_scoped_release release;
   std::lock_guard lock(queue->mutex);
-  TORCH_CHECK(queue->works.empty(),"graph collective binding requires a drained queue");
-  auto workspace=queue->communicator->bind_graph_workspace(sites);
+  const bool drained=queue->works.empty();
+  const bool ready=queue->communicator->preparation_consensus(!error && drained);
+  if(error)std::rethrow_exception(error);
+  TORCH_CHECK(drained,"graph collective binding requires a drained queue");
+  TORCH_CHECK(ready,"peer graph collective workspace validation failed");
+  bound->workspace=queue->communicator->bind_graph_workspace(sites);
   for(size_t i=0;i<leases.size();++i) {
     auto& kernel=*leases[i]->kernel;
-    kernel.workspace=workspace;
+    kernel.workspace=bound->workspace;
     kernel.workspace_site=i;
     kernel.abi.ends_with_team_join=true;
-
   }
-  return workspace;
+  return bound;
 }
 void check_metadata(at::TensorList actual,const std::vector<vc::Layout>& expected,const std::vector<at::ScalarType>& types) {
   TORCH_CHECK(actual.size()==expected.size(),"resident graph communication arity changed");
@@ -314,7 +366,7 @@ struct GraphPublicationAction {
   void enter();
   void check_aliases(const std::vector<std::tuple<size_t,size_t,std::string>>&,bool);
   bool producer_consensus(bool) const;
-  void bind_producer(const py::object&,size_t,uintptr_t);
+  void bind_producer(const ExportedRange&,uintptr_t);
   py::list receipt() const;
   static int32_t step(void*,uint32_t*,VecopsError*) noexcept;
 };
@@ -447,12 +499,12 @@ bool GraphPublicationAction::producer_consensus(bool ready) const {
   return group_preparation_consensus(*context,*bound.queue,bound.queue->preparation_consensus(ready));
 }
 
-void GraphPublicationAction::bind_producer(const py::object& exported,size_t offset,uintptr_t address) {
+void GraphPublicationAction::bind_producer(const ExportedRange& exported,uintptr_t address) {
   auto& bound=*publication;
-  vc::SharedWorkspaceRange range;
+  memory::model::BackingRange range;
   std::string failure;
   try {
-    if (!exported.is_none()) range={import_backing_bridge(exported),offset};
+    range=import_range(exported);
   } catch (const std::exception& error) {failure=error.what();}
   py::gil_scoped_release release;
   std::unique_lock lock(bound.gate,std::try_to_lock);
@@ -466,7 +518,7 @@ void GraphPublicationAction::bind_producer(const py::object& exported,size_t off
   }
   TORCH_CHECK(producer_consensus(failure.empty()),"mixed graph producer binding failed",
               failure.empty() ? "" : ": "+failure);
-  bound.producer_pool=range.backing->info().segments.front().pool;
+  bound.producer_pool=range.size()==1 ? range.front().backing->info().segments.front().pool : std::string{};
 }
 
 int32_t GraphPublicationAction::step(void* context,uint32_t* result,VecopsError* error) noexcept {
@@ -786,8 +838,8 @@ py::tuple resident_consumer_info(int64_t id) {
 }
 
 void register_resident(py::module_& m) {
-  py::class_<vc::CollectiveWorkspace,std::shared_ptr<vc::CollectiveWorkspace>>(m,"_CollectiveWorkspace")
-    .def("close",&vc::CollectiveWorkspace::close,py::call_guard<py::gil_scoped_release>());
+  py::class_<BoundGraphWorkspace,std::shared_ptr<BoundGraphWorkspace>>(m,"_CollectiveWorkspace")
+    .def("close",&BoundGraphWorkspace::close,py::call_guard<py::gil_scoped_release>());
   m.def("bind_graph_workspace",bind_graph_workspace);
   m.def("resident_plan",resident_plan);
   m.def("graph_publication_workers",[](int64_t id) -> uint32_t {
@@ -839,8 +891,10 @@ void register_resident(py::module_& m) {
       return py::make_tuple(action.publication->transfer->direct_source_bytes(),action.publication->queue->payload_page);
     })
     .def("producer_consensus",&GraphPublicationAction::producer_consensus,py::call_guard<py::gil_scoped_release>())
-    .def("accepts_producer_pool",[](const GraphPublicationAction& action,const std::string& pool) {
-      return action.producer_consensus(action.publication->transfer->accepts_producer_pool(pool));
+    .def("producer_pools",[](const GraphPublicationAction& action,const std::vector<std::string>& candidates) {
+      auto pools=action.publication->transfer->producer_pools(candidates);
+      if (!action.producer_consensus(!pools.empty())) pools.clear();
+      return pools;
     },py::call_guard<py::gil_scoped_release>())
     .def("bind_producer",&GraphPublicationAction::bind_producer)
     .def_property_readonly("receipt",&GraphPublicationAction::receipt);
@@ -872,7 +926,9 @@ void register_resident(py::module_& m) {
     .def("bind_shared_source",&ResidentLease::bind_shared_source)
     .def_property_readonly("route_modes",&ResidentLease::route_modes)
     .def_property_readonly("capacity_provider_id",&ResidentLease::capacity_provider_id)
-    .def_property_readonly("payload_pool",[](const ResidentLease& lease){return lease.kernel->queue->payload_pool;})
+    .def_property_readonly("workspace_pools",[](const ResidentLease& lease){
+      return lease.kernel->queue->workspace_pools;
+    })
     .def_property_readonly("payload_page",[](const ResidentLease& lease){return lease.kernel->queue->payload_page;})
     .def("workspace_sizes",&ResidentLease::workspace_sizes)
     .def("provision_capacity",&ResidentLease::provision_capacity,py::arg("allow_growth")=true,py::call_guard<py::gil_scoped_release>())

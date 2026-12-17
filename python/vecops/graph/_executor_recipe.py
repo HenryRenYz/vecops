@@ -8,16 +8,19 @@ _ADDRESS_MARKER = 'vecops_plan_address='
 _INTEGER_MARKER = ' : int = prim::Constant[value='
 _ADDRESS = re.compile(r'\b' + _ADDRESS_MARKER + r'(-?[0-9]+)')
 _INTEGER = re.compile(r'%([\w.]+)' + re.escape(_INTEGER_MARKER) + r'(-?[0-9]+)\]\(\)')
-_COLLECTIVES = {'vecops_comm::run', 'vecops_comm::consume'}
-_SITES = re.compile(r'\bvecops_recipe_sites="([0-9,-]+)"')
-_SCAN_ADDRESSES = re.compile(r'\bvecops_scan_plan_addresses="([0-9,-]+)"')
+COLLECTIVE_PLAN_OPERANDS = {
+    'vecops_comm::run': 0,
+    'vecops_comm::consume': 0,
+    'vecops_comm::start_publication': 2,
+    'vecops_comm::wait_publication': 3,
+}
+_SITES = re.compile(r'\bvecops_recipe_sites="([0-9]+)"')
 _EFFECT_ID = re.compile(r'\bvecops_effect_id=([0-9]+)')
 _EFFECT_AFTER = re.compile(r'\bvecops_effect_after="([0-9,]+)"')
-_SCAN_EFFECTS = re.compile(r'\bvecops_scan_effect_ids="([0-9,-]+)"')
-_SCAN_AFTER = re.compile(r'\bvecops_scan_effect_after="([0-9,;-]+)"')
 
 
-def collective_operands(instructions, prepared_actions=()):
+def collective_operands(instructions, prepared_actions=(), *, folded_starts=()):
+  """Collect the handles of dispatcher operands that will be emitted into IR."""
   handles = {}
   for ordinal, instruction in enumerate(instructions):
     if ordinal in prepared_actions:
@@ -25,10 +28,17 @@ def collective_operands(instructions, prepared_actions=()):
       # Its original dispatcher identity is never emitted as an operand.
       continue
     name = instruction.function._schema.name
-    if name.startswith('vecops_comm::'):
-      if name not in _COLLECTIVES or type(instruction.arguments[0]) is not int:
+    if ordinal in folded_starts:
+      # The synchronous run at the matching wait consumes the plan.
+      if name != 'vecops_comm::start_publication':
         return None
-      handles[ordinal] = instruction.arguments[0]
+      continue
+    if name.startswith('vecops_comm::'):
+      position = COLLECTIVE_PLAN_OPERANDS.get(name)
+      if (position is None or position >= len(instruction.arguments)
+          or type(instruction.arguments[position]) is not int):
+        return None
+      handles[ordinal] = instruction.arguments[position]
   return handles
 
 
@@ -45,17 +55,11 @@ def plan_contract(prepared):
   return result
 
 
-def _verify_effect_column(line, ordinals, effects):
-  active = ordinals[0] in effects
-  if active and any(site>=0 and site not in effects for site in ordinals):
-    raise ValueError('executor effect column has a missing row')
-  after = [','.join(map(str,effects.get(site,()))) or '-' for site in ordinals]
-  expected = (str(ordinals[0]) if active else None,
-              after[0] if active and after[0]!='-' else None,
-              ','.join(map(str,ordinals)) if active and len(ordinals)>1 else None,
-              ';'.join(after) if active and len(ordinals)>1 else None)
+def _verify_effect_site(line, ordinal, effects):
+  expected = (str(ordinal) if ordinal in effects else None,
+              ','.join(map(str, effects.get(ordinal, ()))) or None)
   actual = tuple(match[1] if match else None for match in (
-      field.search(line) for field in (_EFFECT_ID,_EFFECT_AFTER,_SCAN_EFFECTS,_SCAN_AFTER)))
+      field.search(line) for field in (_EFFECT_ID, _EFFECT_AFTER)))
   if actual!=expected:
     raise ValueError('executor graph effect dependencies changed')
 
@@ -64,32 +68,20 @@ def _site_edits(ir, plans, effects, *, exporting):
   seen = set()
   begin = 0
   for line in ir.splitlines(keepends=True):
-    site, address, column = _SITES.search(line), _ADDRESS.search(line), _SCAN_ADDRESSES.search(line)
-    if site or address or column:
+    site, address = _SITES.search(line), _ADDRESS.search(line)
+    if site or address:
       if not site or not address:
         raise ValueError('executor site has no native relocation or identifier')
-      ordinals = list(map(int,site[1].split(',')))
-      if ordinals[0]<0 or (len(ordinals)>1 and not column):
-        raise ValueError('executor site column changed')
-      _verify_effect_column(line,ordinals,effects)
-      expected = []
-      for row,ordinal in enumerate(ordinals):
-        if ordinal==-1 and row==len(ordinals)-1:
-          expected.append(0)
-        elif ordinal not in plans or ordinal in seen:
-          raise ValueError('unknown or duplicate executor relocation site')
-        else:
-          seen.add(ordinal)
-          expected.append(plans[ordinal])
-      for match,addresses in ((address,expected[:1]),(column,expected)):
-        if match is None:
-          continue
-        original = ','.join(map(str,addresses))
-        zero = ','.join('0' for _ in addresses)
-        if match[1]!=(original if exporting else zero):
-          raise ValueError('executor native relocation changed')
-        low,high=match.span(1)
-        yield begin+low,begin+high,zero if exporting else original
+      ordinal = int(site[1])
+      if ordinal not in plans or ordinal in seen:
+        raise ValueError('unknown or duplicate executor relocation site')
+      seen.add(ordinal)
+      _verify_effect_site(line, ordinal, effects)
+      original = str(plans[ordinal])
+      if address[1] != (original if exporting else '0'):
+        raise ValueError('executor native relocation changed')
+      low, high = address.span(1)
+      yield begin + low, begin + high, '0' if exporting else original
     begin+=len(line)
   if seen!=plans.keys():
     raise ValueError('executor site relocation count changed')

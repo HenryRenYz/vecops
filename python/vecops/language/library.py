@@ -8,9 +8,18 @@ compiler may cache reused expensive expressions instead of recomputing them.
 """
 
 from . import dsl as T
-from ._library.attention import pack_attention_blocks, prepare_attention_key_mask, scaled_dot_product_attention
+from ._library.attention import (
+  alloc_attention_kv,
+  pack_attention_blocks,
+  pack_attention_kv_tile,
+  pack_shared_attention_kv,
+  plan_shared_attention_kv,
+  prepare_attention_key_mask,
+  scaled_dot_product_attention,
+  shared_attention_kv_views,
+)
 from ._library.batched_matmul import batched_matmul
-from ._library.math import layernorm_axis, layernorm_row, masked_softmax, rmsnorm, sigmoid, silu, softmax_row
+from ._library.math import layernorm_axis, layernorm_row, rmsnorm, sigmoid, silu, softmax
 from ._library.packing import pack_b_compensated
 from ._library.registers import pack_interleave, transpose_registers
 from ._library.runtime_quant_int8 import dequantize as dequantize_per_row_column
@@ -20,7 +29,6 @@ __all__ = [
   "batched_matmul",
   "dequantize_per_row_column",
   "layernorm",
-  "masked_softmax",
   "pack_attention_blocks",
   "pack_interleave",
   "pack_b_compensated",
@@ -28,6 +36,11 @@ __all__ = [
   "quantize_per_row_u8",
   "rmsnorm",
   "scaled_dot_product_attention",
+  "alloc_attention_kv",
+  "pack_attention_kv_tile",
+  "pack_shared_attention_kv",
+  "plan_shared_attention_kv",
+  "shared_attention_kv_views",
   "sigmoid",
   "silu",
   "softmax",
@@ -51,13 +64,14 @@ def _norm_parameter(parameter, shape, axis, dtype):
 
 @T.func
 def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5,
-              variance="centered", unroll=2, fused_moments=False):
+              variance="centered", unroll=2, fused_moments=False, affine="separate"):
   """Normalize one axis, then apply optional scale and bias in the compute dtype.
 
   Rank-one parameters align with the normalized axis. Higher-rank parameters
   use trailing-axis broadcasting, and scalar parameters apply to every lane.
   The result computes in float32 by default, preserving float64 input.
   In moments mode fused_moments rounds the square and its accumulation once.
+  Set affine="fused" with both scale and bias for one affine rounding.
   """
   x = T.as_value(x)
   if compute_dtype is None:
@@ -73,28 +87,16 @@ def layernorm(x, *, axis=-1, scale=None, bias=None, compute_dtype=None, eps=1e-5
     result = T.map_rows(layernorm_row, x, eps=eps, variance=variance, unroll=unroll, fused_moments=fused_moments)
   else:
     result = layernorm_axis(x, axis=axis, eps=eps, variance=variance, unroll=unroll, fused_moments=fused_moments)
-  if scale is not None:
-    result = result * _norm_parameter(scale, x.shape, axis, x.dtype)
-  if bias is not None:
-    result = result + _norm_parameter(bias, x.shape, axis, x.dtype)
-  return result
-
-
-@T.func
-def softmax(x, *, unroll=2, accuracy="strict"):
-  """Normalize the final axis using the requested exponential accuracy.
-
-  Strict normalization uses dtype-typed ``1 / sum`` (IEEE division).
-  Fast/Estimate keep the corresponding native reciprocal accuracy tier.
-  """
-  x = T.as_value(x)
-  if len(x.shape) == 2:
-    if x.dtype != T.float32 and x.dtype != T.float64:
-      x = T.cast(x, T.float32)
-    result = T.map_rows(softmax_row, x, unroll=unroll, accuracy=accuracy)
+  if affine == "fused":
+    T.static_assert(scale is not None and bias is not None, "fused layernorm affine requires scale and bias")
+    result = T.fmadd(result, _norm_parameter(scale, x.shape, axis, x.dtype),
+                     _norm_parameter(bias, x.shape, axis, x.dtype))
   else:
-    T.static_assert(len(x.shape) == 1)
-    result = softmax_row(x, unroll=unroll, accuracy=accuracy)
+    T.static_assert(affine == "separate", "invalid layernorm affine policy")
+    if scale is not None:
+      result = result * _norm_parameter(scale, x.shape, axis, x.dtype)
+    if bias is not None:
+      result = result + _norm_parameter(bias, x.shape, axis, x.dtype)
   return result
 
 

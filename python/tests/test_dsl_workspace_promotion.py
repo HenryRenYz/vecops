@@ -471,3 +471,75 @@ def test_payload_clamp_keeps_metadata_capacity_and_dynamic_logical_extent(tmp_pa
       compiled(np.array([payload], dtype=np.int64), c)
       assert [event["bytes"] for event in drain()] == [44]
       np.testing.assert_array_equal(c, (np.arange(11) < max(0, payload)) * 3)
+
+
+def test_cache_bounded_scratch_is_exact_on_active_and_empty_inputs(compiler):
+  from vecops.workspace_observer import drain, tracking
+
+  count = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(A: T.Tensor((count,), dtype=T.float32), C: T.Tensor((count,), dtype=T.float32, access="output"),
+             Width: T.Tensor((1,), dtype=T.int64, access="output")):
+    tile = T.max(1, T.min(128, T.cache_bytes("L1") // 4096))
+    Width[0] = tile
+    for start in T.serial(0, A.shape[0], tile):
+      stop = T.min(start + tile, A.shape[0])
+      source, output = A[start:stop], C[start:stop]
+      scratch = T.alloc(source.shape, dtype=T.float32)
+      T.store(scratch, T.load(source) + 2)
+      T.compiler_fence()
+      T.store(output, T.load(scratch))
+
+  compiled = T.compile(kernel, compiler=compiler, pass_options={"private_store_forwarding": False})
+  width = np.empty(1, np.int64)
+  for size in (193, 3, 0, 261):
+    source = np.arange(size, dtype=np.float32)
+    output = np.empty_like(source)
+    with tracking():
+      drain()
+      compiled(source, output, width)
+      buffers = drain()
+    np.testing.assert_array_equal(output, source + 2)
+    actual = [event['bytes'] for event in buffers]
+    if size:
+      assert actual == [min(size, int(width[0])) * source.itemsize]
+    else:
+      assert not any(actual)
+
+
+@pytest.mark.parametrize("arithmetic,active_size,inactive_size", [("divide", 16, 0), ("multiply", 0, 3)])
+def test_partial_projection_uses_a_total_capacity_when_body_is_inactive(
+    compiler, arithmetic, active_size, inactive_size):
+  from vecops.workspace_observer import drain, tracking
+
+  count = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(A: T.Tensor((count,), dtype=T.uint8), Result: T.Tensor((4,), dtype=T.int64, access="output"),
+             execute: T.int64):
+    T.store(Result, -1)
+    if execute:
+      for i in T.serial(4):
+        if arithmetic == "divide":
+          base = 16 // A.shape[0]
+        else:
+          base = A.shape[0] * (1 << 62) + 1
+        limit = T.min(8, base + i)
+        scratch = T.alloc((limit,), dtype=T.int64)
+        T.store(scratch, i + 10)
+        T.compiler_fence()
+        T.store(Result[i], T.load(scratch[limit - 1]))
+
+  compiled = T.compile(kernel, compiler=compiler, pass_options={"private_store_forwarding": False})
+  result = np.empty(4, dtype=np.int64)
+  with tracking():
+    for size, execute, expected, capacity in (
+        (active_size, 1, np.arange(10, 14), 4),
+        (inactive_size, 0, np.full(4, -1), 8),
+        (active_size, 1, np.arange(10, 14), 4),
+    ):
+      drain()
+      compiled(np.empty(size, dtype=np.uint8), result, execute)
+      np.testing.assert_array_equal(result, expected)
+      assert [buffer["bytes"] for buffer in drain()] == [capacity * result.itemsize]

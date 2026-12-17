@@ -42,7 +42,7 @@ Plan::State::State(std::shared_ptr<Communicator> comm, Specification value):owne
 Plan::Plan(std::unique_ptr<State> state):state_(std::move(state)) {}
 Plan::~Plan()=default;
 
-std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capacity) {
+std::shared_ptr<Plan> Communicator::prepare(Specification spec, CollectiveBacking backing) {
   const auto op=spec.operation;
   if(static_cast<uint32_t>(op)>static_cast<uint32_t>(Operation::SumFloat32))
     throw std::invalid_argument("unknown collective operation");
@@ -106,10 +106,12 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
     if(state_->sealed)throw std::runtime_error("cannot prepare a collective after communicator seal");
     if(state_->collective.descriptor_count==max_plans)throw std::runtime_error("vecops communication plan capacity exceeded");
     auto& p=*plan->state_;
-    state_->eager.registered_required=std::max(state_->eager.registered_required,p.required);
-    if(state_->eager.registered_relays.empty())state_->eager.registered_relays.assign(state_->size,0);
-    for(size_t source=0;source<p.relay_needed.size();++source)
-      state_->eager.registered_relays[source]=std::max(state_->eager.registered_relays[source],p.relay_needed[source]);
+    if(backing!=CollectiveBacking::graph) {
+      state_->eager.registered_required=std::max(state_->eager.registered_required,p.required);
+      if(state_->eager.registered_relays.empty())state_->eager.registered_relays.assign(state_->size,0);
+      for(size_t source=0;source<p.relay_needed.size();++source)
+        state_->eager.registered_relays[source]=std::max(state_->eager.registered_relays[source],p.relay_needed[source]);
+    }
     p.descriptor_id=state_->collective.descriptor_count++;
     auto* d=descriptor(state_->peers[state_->rank].header,p.descriptor_id);
     d->operation=static_cast<uint64_t>(p.spec.operation);d->root=p.spec.root;
@@ -138,7 +140,7 @@ std::shared_ptr<Plan> Communicator::prepare(Specification spec, bool defer_capac
     // Before the first invocation there are no publication readers. Provision
     // exact registered relay requirements cold, so metadata-only preparation
     // followed by seal does not depend on a hidden warm-up allocation.
-    if(!state_->collective.epoch && !defer_capacity) {
+    if(!state_->collective.epoch && backing==CollectiveBacking::eager) {
       state_->reserve(p.required,p.relay_needed);
     }
     ++state_->stats.plans;
@@ -188,12 +190,16 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
   const auto op=p.spec.operation; const int rank=c.rank,size=c.size;
   const bool can_copy_locally=op==Operation::AllToAll && size==1;
   const auto* graph=workspace?workspace->state_.get():nullptr;
+  if(graph && !graph->live)
+    throw std::logic_error("graph workspace has retired");
   const auto* site=graph?&graph->sites.at(workspace_site):nullptr;
   const auto generation=graph?graph->generation:0;
   const bool graph_barrier=op==Operation::Barrier && logical_site!=0;
   const auto address=[&](int peer,size_t segment=0) {
     if(site)return segment?site->relays[peer][segment-1]:site->primary[peer];
-    return c.peers[peer].data+(segment?segment*load(&c.peers[peer].header.publication().capacity):0);
+    const auto& mapping=c.peers[peer];
+    return segment && mapping.data
+        ? mapping.data+segment*load(&mapping.header.publication().capacity) : mapping.data;
   };
   const auto pool=[&](int peer,size_t segment)->std::string_view {
     if(!c.transfers.materialization.uses_calibration())return {};
@@ -233,7 +239,13 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
   // Protocol work is a one-lane action in the SAME resident submission. Other
   // lanes wait on the local generation, never all polling remote cache lines.
   auto control=[&](auto&& work){if(lane==0)work();sync();};
-  auto prepare_copy=[&]{if(team)p.team_tasks=c.transfers.prepare_batch(p.jobs,c.options,c.stats,c.payload->base_page);};
+  auto prepare_copy=[&] {
+    if (!team) return;
+    if (c.transfers.dma && (site ? site->split_payload :
+        std::ranges::any_of(c.peers,[](const auto& peer) {return peer.split_payload;})))
+      for (auto& job : p.jobs) job.method=LocalTransferMethod::cpu_copy;
+    p.team_tasks=c.transfers.prepare_batch(p.jobs,c.options,c.stats,c.payload->base_page);
+  };
   auto copy=[&](unsigned copy_lanes=0) {
     if(!team){c.transfers.batch(p.jobs,copy_lanes,c.options,c.stats,c.payload->base_page,c.executor,c.collective.deadline,own);return;}
     const auto limit=std::min(copy_lanes?copy_lanes:c.options.threads,team->worker_count);
@@ -285,10 +297,9 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
       c.collective.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(c.options.timeout_ms);
       p.team_epoch=++c.collective.epoch;
       if (record_phases) profile_epoch = p.team_epoch;
-      // A graph only reuses a staged span within its communicator domain.
-      // Every previous local reader joins before this rank arrives, and
-      // every writer waits for all arrivals. An early snapshot can write
-      // before the arrivals are checked, so it keeps the completion fence.
+      // Same-communicator graph reuse is protected by arrivals: each rank
+      // finishes its previous local reader before arriving. Early snapshots
+      // write first and therefore still wait for the previous completion.
       if((!site && !graph_barrier) || c.options.early_snapshot) {
         for(auto& peer:c.peers)c.wait(&peer.header.epochs().done,p.team_epoch-1);
         if(!site && !graph_barrier) {
@@ -377,7 +388,7 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
                   (rank!=p.spec.root || !p.skip_root_broadcast_copy || outputs[0]!=inputs[0]))
           p.jobs.push_back({&p.outputs[0],address(p.spec.root),static_cast<char*>(outputs[0]),false,0,p.spec.root});
         if(team && !borrowed && c.options.row_owned_copy)
-          p.select_gather_rows(site && site->same_payload_pool && !c.transfers.dma,
+          p.select_gather_rows(site && site->uniform_primary_pool && !c.transfers.dma,
                                static_cast<bool>(c.transfers.dma),c.stats);
         if(!p.team_rows)prepare_copy();
         mark(Phase::ReceivePrepared);
@@ -438,7 +449,9 @@ void Plan::execute_impl(void* const* outputs,const void* const* inputs,const Con
     };
     // Every graph payload path already joins its copy or borrowed reader.
     // Updating the communicator receipt accesses no staged or user bytes.
-    if(site) { if(lane==0)finish(); }
+    if(site && site->retire_before_reuse) {
+      control([&] { finish();c.rendezvous(2+c.relay_phases()); });
+    } else if(site) { if(lane==0)finish(); }
     else control(finish);
   }catch(...){p.owner->abort();throw;}
   if (record_phases) {

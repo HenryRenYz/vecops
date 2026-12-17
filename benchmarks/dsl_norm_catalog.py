@@ -128,7 +128,7 @@ def kernels(compiler, case, *, unroll=2, pass_options=None):
       for row in T.serial(Rows, unroll=1):
         x = T.load(a[row, :], dtype=ComputeType)
         if Kind == "layernorm":
-          y = T.layernorm(x, variance=Variance, unroll=unroll)
+          y = T.library.layernorm(x, variance=Variance, unroll=unroll)
           if Affine == "gamma_beta":
             y = y * T.load(G, dtype=ComputeType) + T.load(B, dtype=ComputeType)
           elif Affine == "gamma":
@@ -136,7 +136,7 @@ def kernels(compiler, case, *, unroll=2, pass_options=None):
           elif Affine == "beta":
             y = y + T.load(B, dtype=ComputeType)
         else:
-          y = T.softmax(x, unroll=unroll, accuracy=Mode)
+          y = T.library.softmax(x, unroll=unroll, accuracy=Mode)
         T.store(c[row, :], y)
       T.compiler_fence()
 

@@ -9,7 +9,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, assert_snapshot_selected_loads, make_compiler
-from test_dsl_normalization_streaming import reference, streaming_guard
+from normalization_test_utils import normalization_reference, streaming_guard
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
@@ -37,7 +37,7 @@ def capture_template(kind="moments", boundary="sole"):
       y = T.library.layernorm(x, variance="moments")
     else:
       y = T.library.softmax(x, accuracy="strict")
-    y = T.fma(y, T.load(G), T.load(B))
+    y = T.fmadd(y, T.load(G), T.load(B))
     T.store(C, y)
     if boundary == "other_after":
       T.store(A, 42)
@@ -86,12 +86,18 @@ def test_private_read_captures_do_not_select_snapshots_in_disjoint_rows(kind):
   assert_no_vec_mask_arrays(lowered.source)
 
 
-@pytest.mark.parametrize("boundary", ("write_before", "scalar", "other_after", "external"))
+def test_pure_scalar_conversion_between_capture_and_store_can_stream():
+  lowered = CPUBackend().lower(capture_template(boundary="scalar").ir, (), target="SVE")
+  assert streaming_guard(lowered.kernel) is not None
+  assert not any(isinstance(node, I.BindTile) for node in lowered.kernel.body.statements)
+
+
+@pytest.mark.parametrize("boundary", ("write_before", "other_after", "external"))
 def test_effects_or_other_read_consumers_keep_capture_protection(boundary):
   lowered = CPUBackend().lower(capture_template(boundary=boundary).ir, (), target="SVE")
   assert any(isinstance(node, I.BindTile) for node in lowered.kernel.body.statements)
   guard = streaming_guard(lowered.kernel)
-  if boundary in {"write_before", "scalar"}:
+  if boundary == "write_before":
     assert guard is None
   else:
     assert guard is not None
@@ -242,7 +248,7 @@ def test_native_private_and_retained_capture_lifetimes(native_capture_kernels, k
         beta = output[0]
         beta[:] = rng.normal(size=width)
       before = inputs.copy()
-      normalized = reference(before, kind) if width else np.empty_like(before)
+      normalized = normalization_reference(before, kind) if width else np.empty_like(before)
       result = normalized * gamma.astype(np.float64) + beta.astype(np.float64)
       expected_storage = storage.copy()
       expected_inputs = expected_storage[:-1].reshape(3, width)

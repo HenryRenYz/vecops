@@ -5,14 +5,11 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
-from vecops.language._compiler.frontend.capture import capture
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("private-helpers")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
+from vecops.language._compiler import ir as I
+from vecops.language._compiler.frontend.capture import CaptureGraph, capture
+from vecops.language._compiler.frontend.helpers import expand_helper
+from vecops.language._compiler.ir.traversal import nodes
+from vecops.language._compiler.operations import snapshot
 
 
 def test_inline_option_identity_and_validation():
@@ -26,6 +23,50 @@ def test_inline_option_identity_and_validation():
   for invalid in (0, 1, None, "false"):
     with pytest.raises(TypeError, match="inline must be a bool"):
       T.func(inline=invalid)
+
+
+def test_capture_graph_shares_dependencies_across_independent_expansions():
+  @T.func
+  def increment(value):
+    return value + 1
+
+  @T.func
+  def first(value):
+    return increment(value)
+
+  @T.func
+  def second(value):
+    return 2 * increment(value)
+
+  graph = CaptureGraph()
+  left = graph.capture(first.function)
+  right = graph.capture(second.function)
+  assert left.environment["increment"] is right.environment["increment"]
+  assert left is graph.capture(first.function)
+  assert left is not graph.capture(first.function, inline=False)
+  options = dict(catalog=snapshot(), captures=graph)
+  value, _ = expand_helper(first, (I.literal(2),), prefix="first", **options)
+  assert I.constant(value) == 3
+  value, _ = expand_helper(second, (I.literal(9),), prefix="second", **options)
+  assert I.constant(value) == 20
+
+
+def test_helper_streaming_length_selects_only_a_proven_branch():
+  @T.func
+  def select(extent):
+    if extent % (2 * T.sme.streaming_lanes(T.float32)) == 0:
+      return 7
+    return 9
+
+  options = dict(catalog=snapshot(), captures=CaptureGraph())
+  for extent, expected in [(64, 7), (65, 9)]:
+    value, body = expand_helper(select, (I.literal(extent),), prefix="static", streaming_bytes=64, **options)
+    assert I.constant(value) == expected
+    assert not any(isinstance(item, I.If) for item in nodes(body))
+  dynamic = I.Expr(I.ScalarType(T.int64), "raw", data="extent")
+  for extent, svl in [(I.literal(64), None), (dynamic, 64)]:
+    _, body = expand_helper(select, (extent,), prefix="dynamic", streaming_bytes=svl, **options)
+    assert any(isinstance(item, I.If) for item in nodes(body))
 
 
 def test_scalar_tuple_early_exit_and_nested_calls(compiler):

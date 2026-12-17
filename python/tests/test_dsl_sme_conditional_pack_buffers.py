@@ -16,46 +16,15 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import sme_fa64_available as _available
 from dsl_test_utils import amx_tile_available_for_test, make_compiler
-from test_dsl_sme_packing import _available, _dtype, _expected
-from test_dsl_sme_transformed_packing import _dense, _template, _values
+from sme_pack_test_utils import conditional_pack_template as _declaration
+from sme_pack_test_utils import dense_matrix as _dense
+from sme_pack_test_utils import numpy_dtype as _dtype
+from sme_pack_test_utils import packed_reference as _expected
+from sme_pack_test_utils import transform_inputs as _values
+from sme_pack_test_utils import transformed_pack_template as _template
 from vecops._arm_vector_state import get_vector_state
-from vecops.language._compiler.backends.cpu.backend import CPUBackend
-
-
-def _declaration(dtype, side):
-  S, K, PS = (T.dynamic(lower=0) for _ in range(3))
-  SS, KS = T.dynamic(), T.dynamic()
-  shape, strides = ((S, K), (SS, KS)) if side == "A" else ((K, S), (KS, SS))
-
-  @T.template
-  def kernel(
-    X: T.Tensor(shape, strides, T.float32),
-    Cached: T.Tensor(shape, strides, dtype),
-    History: T.Tensor(shape, strides, T.float32),
-    P: T.Tensor((PS,), dtype=dtype, access="output"),
-    Probe: T.Tensor((1,), dtype=T.int32, access="output"),
-    *,
-    UseCache: bool = False,
-    UseHistory: bool = False,
-  ):
-    if UseCache:
-      T.pack(Cached, P, dtype=dtype, side=side, format="auto")
-      T.store(Probe, 1)
-    else:
-      if UseHistory:
-        T.pack(T.load(History) * 0.5 + 7.0, P, dtype=dtype, side=side, format="auto")
-        T.store(Probe, 2)
-      else:
-        T.pack(T.load(X) * 0.5 + 7.0, P, dtype=dtype, side=side, format="auto")
-        T.store(Probe, 3)
-
-  return kernel
-
-
-def _source(dtype, side):
-  """Cross compilation uses the same source DSL as the native oracle."""
-  return '#include "vecops/Kernel.h"\n' + CPUBackend().lower(_declaration(dtype, side).ir, (), target="SME").source
 
 
 def _geometry(compiled):

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
-// @vecops-test-shards: 4
+// @vecops-target-shards: 4
 
 #include <array>
 #include <cmath>
@@ -15,7 +15,6 @@
 #include "vecops/execution/WorkspaceContext.h"
 #include "vecops/ops/LayerNorm.h"
 #include "vecops/tensor/DataAccess.h"
-#include "TestShard.h"
 
 using namespace vecops;
 using namespace vecops::meta;
@@ -380,9 +379,11 @@ struct HalfTransform : VecTransform<float32_t, float32_t> {
 
 } // namespace
 
-#if defined(VECOPS_TEST_SHARD_ACTIVE)
+#if defined(VECOPS_TARGET_SHARD_ACTIVE)
 
-static_assert(VECOPS_TEST_SHARD_COUNT == 4);
+static_assert(VECOPS_TARGET_SHARD_COUNT == 4);
+static_assert(VECOPS_TARGET_SHARD_INDEX >= 0 &&
+              VECOPS_TARGET_SHARD_INDEX < VECOPS_TARGET_SHARD_COUNT);
 
 template <typename T>
 void run_layer_norm_dtype_test() {
@@ -392,9 +393,9 @@ void run_layer_norm_dtype_test() {
 using LayerNormShardTypes =
     std::tuple<vecops::float16_t, float32_t, float64_t>;
 
-#if VECOPS_TEST_SHARD_INDEX < 3
+#if VECOPS_TARGET_SHARD_INDEX < 3
 using LayerNormShardType =
-    std::tuple_element_t<VECOPS_TEST_SHARD_INDEX, LayerNormShardTypes>;
+    std::tuple_element_t<VECOPS_TARGET_SHARD_INDEX, LayerNormShardTypes>;
 template void run_layer_norm_dtype_test<LayerNormShardType>();
 #elif defined(HAS_BFLOAT16) || defined(ARCH_X86_FAMILY)
 template void run_layer_norm_dtype_test<vecops::bfloat16_t>();

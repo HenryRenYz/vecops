@@ -9,17 +9,6 @@ from .sme_packing import pack_grouped_view
 
 
 @T.func
-def packed_b_panel_span(dtype, format):
-  """Spatial stride of a native B panel before K padding."""
-  if format == "amx":
-    return 16
-  if format == "sme":
-    word = dtype if dtype.itemsize == 8 else T.float32
-    return 2 * sme.streaming_lanes(word)
-  return 1
-
-
-@T.func
 def pack_sme(source, destination, *, side, raw=None, raw_safe=False):
   """Construct the public group-padded ABI, without private chunk padding.
 
@@ -148,16 +137,16 @@ def pack_b_compensated(source, destination, correction, *, zero_point, format):
   assert correction.shape[0] == source.shape[1], "compensation sidecar length mismatch"
   assert destination.strides[0] == 1, "packed output must be dense"
   assert T.view_disjoint(destination, correction), "packed output and compensation may not overlap"
-  span = packed_b_panel_span(source.dtype, format)
+  span = T.packed_panel_width(source.dtype, format=format)
   quantum = 64 if format == "amx" else 4
   panels = (source.shape[1] + span - 1) // span
   groups = (source.shape[0] + quantum - 1) // quantum
   # Divide before multiplying so a caller cannot wrap the capacity check.
-  assert groups <= 9223372036854775807 // span // quantum, "packed shape overflow"
+  assert groups <= T.int64.integer_max // span // quantum, "packed shape overflow"
   panel_size = groups * span * quantum
-  assert panels <= 9223372036854775807 // T.max(1, panel_size), "packed shape overflow"
+  assert panels <= T.int64.integer_max // T.max(1, panel_size), "packed shape overflow"
   assert destination.shape[0] >= panels * panel_size, "packed output buffer too small"
-  assert zero_point >= -2147483648 and zero_point <= 2147483647, "zero point exceeds int32 range"
+  assert zero_point >= T.int32.integer_min and zero_point <= T.int32.integer_max, "zero point exceeds int32 range"
   zp = T.bitcast(T.cast(zero_point, T.int32), T.uint32)
   if T.view_disjoint(source, destination) and T.view_disjoint(source, correction):
     _pack_b_compensated_panels(source, destination, correction, zp, format, span, quantum, panel_size)
@@ -190,6 +179,6 @@ def _pack_b_compensated_panels(source, destination, correction, zp, format, span
       T.store(sums[:columns], T.load(sums[:columns]) + partial)
       offset = panel * panel_size + begin * span
       size = ((count + quantum - 1) // quantum) * quantum * span
-      T.pack(T.transpose(dense[:columns, :count]), destination[offset:offset + size], side="B", format=format)
+      T.pack_into(T.transpose(dense[:columns, :count]), destination[offset:offset + size], side="B", format=format)
     result = T.bitcast(T.cast(0, T.uint32) - T.load(sums[:columns]) * zp, T.int32)
     T.store(correction[first:first + columns], result)

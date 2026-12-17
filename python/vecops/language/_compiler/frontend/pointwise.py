@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Frontend typing shared by registered single-result pointwise operations."""
 
-from ... import _dtype as DT
+from ... import _dtype as DT, fp
 from .. import ir as I
-from ..ir.promotion import weak_literal
+from ..ir.promotion import cast_operands, floating_dtype, weak_literal
 from ..operations import Trait
-from ..operations.pointwise import PointwiseOptions, normalize_assumptions
+from ..operations.pointwise import PointwiseCall, PointwiseOptions, normalize_assumptions
 
 
 def _constant(value):
@@ -17,6 +17,33 @@ def _constant(value):
       raise ValueError("pointwise options require compile-time values")
     return value.data
   return value
+
+
+def assume_value(frontend, args, kwargs, node):
+  if len(args) < 2 or kwargs:
+    frontend.error(node, "T.assume expects a floating-point value followed by facts")
+  value = frontend.value(args[0], node)
+  if not value.type.dtype.is_floating or getattr(value.type, "mask", False):
+    frontend.error(node, "T.assume expects a floating-point value")
+  try:
+    facts = normalize_assumptions(tuple(_constant(fact) for fact in args[1:]))
+  except ValueError as error:
+    frontend.error(node, str(error))
+  if value.op == "assumed_value":
+    facts = tuple(dict.fromkeys((*value.data, *facts)))
+    value = value.args[0]
+  return I.Expr(value.type, "assumed_value", (value,), facts)
+
+
+def math_input(value, assumptions, *, infer_nonpositive=False):
+  if value.op == "assumed_value":
+    assumptions = tuple(dict.fromkeys((*value.data, *assumptions)))
+    value = value.args[0]
+  if infer_nonpositive and not assumptions and value.op == "neg" and value.args[0].op == "abs":
+    # The masked form of abs could return a negative inactive value.
+    if not isinstance(value.args[0].data, PointwiseOptions):
+      assumptions = (fp.nonpositive_or_nan,)
+  return value, assumptions
 
 
 def _predicate(value):
@@ -37,7 +64,8 @@ def static_pointwise_options(frontend, name, dtype, subnormals, kwargs, node):
     frontend.error(node, "accuracy must be strict, fast or estimate")
   try:
     assumptions = normalize_assumptions(_constant(kwargs.get("assume")))
-    preserve = _constant(kwargs.get("preserve_subnormals", False))
+    preserve_default = name in {"exp", "exp2", "exp10"} and frontend.exp_preserve_subnormals
+    preserve = _constant(kwargs.get("preserve_subnormals", preserve_default))
   except ValueError as error:
     frontend.error(node, str(error))
   if type(preserve) is not bool:
@@ -53,7 +81,7 @@ def static_pointwise_options(frontend, name, dtype, subnormals, kwargs, node):
   return accuracy, assumptions, preserve
 
 
-def pointwise_population(frontend, kwargs, node):
+def pointwise_population(frontend, kwargs, node, *, intrinsic_inactive=False):
   mask = frontend.value(kwargs["mask"], node) if kwargs.get("mask") is not None else None
   first = frontend.value(kwargs["first"], node) if kwargs.get("first") is not None else None
   merge = frontend.value(kwargs["other"], node) if "other" in kwargs else None
@@ -68,7 +96,7 @@ def pointwise_population(frontend, kwargs, node):
       frontend.error(node, "first must be a signed scalar count")
     if mask is not None:
       frontend.error(node, "mask and first are mutually exclusive")
-  if (merge is not None or zero) and mask is None and first is None:
+  if (merge is not None or zero) and mask is None and first is None and not intrinsic_inactive:
     frontend.error(node, "other and zero require mask or first")
   if merge is not None and zero:
     frontend.error(node, "other and zero are mutually exclusive")
@@ -113,13 +141,29 @@ def lower_pointwise(frontend, definition, args, kwargs, node):
     frontend.error(node, f"T.{name} requires floating-point operands")
   if contract.domain == "integer" and not dtype.is_integer:
     frontend.error(node, f"T.{name} requires integer operands")
-  if contract.domain != "predicate":
+  if contract.domain == "fused":
+    floating = {DT.float32, DT.float64}
+    narrow = {DT.float16, DT.bfloat16}
+    shaped = any(isinstance(value.type, I.TileType) for value in values)
+    dtype = floating_dtype(values, shaped=shaped)
+    if (
+      dtype not in floating
+      or any(value.type.dtype not in floating | narrow and not weak_literal(value) for value in values)
+      or any(value.type.dtype in narrow for value in values)
+      and not any(value.type.dtype in floating and not weak_literal(value) for value in values)
+    ):
+      frontend.error(node, f"T.{name} requires float32 or float64 operands to select its floating computation dtype")
+    values = cast_operands(values, dtype, I.Expr, I.shaped_type, shaped=shaped)
+  elif contract.domain != "predicate":
     for idx, value in enumerate(values):
       if idx == contract.count_operand:
         if _predicate(value) or not value.type.dtype.is_integer:
           frontend.error(node, f"T.{name} requires an integer count")
         if isinstance(value.type, I.TileType) and value.type.dtype != dtype:
           frontend.error(node, f"T.{name} lane counts must have the value's dtype")
+        constant = I.constant(value)
+        if name in {"shl", "shr"} and type(constant) is int and constant < 0:
+          frontend.error(node, f"T.{name} requires a non-negative count")
       elif value.type.dtype != dtype:
         if not weak_literal(value) or (dtype.is_integer and type(value.data) is not int):
           frontend.error(node, f"T.{name} numeric operands must have one computation dtype")
@@ -129,7 +173,7 @@ def lower_pointwise(frontend, definition, args, kwargs, node):
         values[idx] = _cast(value, dtype)
 
   result_mask = contract.predicate or contract.domain == "predicate"
-  merge = pointwise_inactive(frontend, dtype, result_mask, merge, zero, node)
+  merge = pointwise_inactive(frontend, dtype, result_mask, merge, False, node)
   shaped = [v.type for v in (*values, mask, merge) if v is not None and isinstance(v.type, I.TileType)]
   if shaped:
     shape = ()
@@ -152,7 +196,19 @@ def lower_pointwise(frontend, definition, args, kwargs, node):
     mask = pointwise_prefix(typ, dtype, first)
 
   accuracy, assumptions, preserve = static_pointwise_options(frontend, name, dtype, contract.subnormals, kwargs, node)
+  if contract.assumptions:
+    values[0], assumptions = math_input(
+      values[0], assumptions, infer_nonpositive=name in {"exp", "exp2", "exp10"},
+    )
   data = accuracy if definition.traits & Trait.ACCURACY else None
-  if assumptions or preserve or mask is not None:
-    data = PointwiseOptions(accuracy, assumptions, preserve, mask is not None, merge is not None)
+  overflow = kwargs.get("overflow")
+  if overflow is not None and (overflow not in ("wrap", "saturate") or not dtype.is_integer):
+    frontend.error(node, "arithmetic overflow requires integer operands and 'wrap' or 'saturate'")
+  if assumptions or preserve or mask is not None or overflow is not None:
+    data = PointwiseOptions(
+      accuracy, assumptions, preserve, mask is not None, merge is not None, overflow, zero,
+    )
+    if definition.fold is not None or name in {"neg", "bit_not"} or contract.domain == "fused":
+      data = PointwiseCall(name, data)
+      name = "pointwise_call"
   return I.Expr(typ, name, tuple(v for v in (*values, mask, merge) if v is not None), data)

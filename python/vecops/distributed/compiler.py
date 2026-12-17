@@ -34,6 +34,7 @@ def rank_facts(runtime, pool, threads):
   placement costs can be treated as complete.
   """
   from vecops.memory._resource import _contract_value
+  from ._transfer_topology import transfer_inventory
   view = runtime.view()
   agents = [a.id for a in view.graph.agents
             if a.id in view.executable_agents and 'host_load_store' in a.capabilities]
@@ -41,10 +42,12 @@ def rank_facts(runtime, pool, threads):
     raise ValueError('communication rank lacks an executable agent or allocatable payload pool')
   if type(threads) is not int or threads < 1:
     raise ValueError('communication worker count must be a positive integer')
-  home = next((binding.labels.get('cpu_home_numa') for binding in runtime.native.describe_bindings()
+  bindings = runtime.native.describe_bindings()
+  home = next((binding.labels.get('cpu_home_numa') for binding in bindings
                if binding.backend == 'linux_numa' and binding.object == pool), None)
   return {'agents': agents, 'workers': threads, 'payload_pool': pool,
           'payload_cpu_numa': int(home) if home is not None else -1,
+          'topology': transfer_inventory(bindings),
           'accessible_pools': list(view.accessible_pools),
           'graph': {'pools': _contract_value(view.graph.pools),
                     'resources': _contract_value(view.graph.resources),

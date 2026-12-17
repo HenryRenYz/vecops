@@ -14,11 +14,11 @@ from types import MappingProxyType
 from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
-from ...analysis.affine import branch_bounds, canonical_integer, interval, simplify_ordered
+from ...analysis.affine import canonical_integer, interval, simplify_ordered
 from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
 from ...analysis.facts import IntegerFacts, ScalarAliases, ValueFacts, induction_facts
 from ...analysis.scoped_geometry import GeometryRelations, block_has_no_fallthrough
-from ...ir.traversal import children, nodes, walk_unique
+from ...ir.traversal import children, nodes, owned_values, walk_unique
 from ...operations import current
 
 
@@ -45,6 +45,8 @@ class _Scope(GeometryRelations):
     self.references = {} if references is None else references
     self.normalized = {}
     self.total = {}
+    self.ranges = {}
+    self.bound_expressions = {}
 
   def copy(self):
     return _Scope(self.base, self.facts.bindings, self.aliases.copy(), self.roots, self.abi, self.effects,
@@ -70,6 +72,8 @@ class _Scope(GeometryRelations):
     self.facts = ValueFacts(bindings)
     self.normalized.clear()
     self.total.clear()
+    self.ranges.clear()
+    self.bound_expressions.clear()
     return self
 
   def bind(self, name, fact):
@@ -145,14 +149,13 @@ class _Scope(GeometryRelations):
     return self.total[value]
 
   def bounds(self, value):
-    references = {(node.op, node.data) for node in walk_unique(value) if node.op in {"local", "raw", "symbol"}}
-    result = {}
-    for (kind, name), fact in self.facts.bindings.items():
-      if (kind, name) not in references:
-        continue
-      key = name if kind == "local" else (kind, name)
-      result[key] = I.literal(fact.lower), I.literal(fact.upper)
-    return result
+    if value not in self.bound_expressions:
+      references = {(node.op, node.data) for node in walk_unique(value) if node.op in {"local", "raw", "symbol"}}
+      self.bound_expressions[value] = {
+        name if kind == "local" else (kind, name): (I.literal(fact.lower), I.literal(fact.upper))
+        for (kind, name), fact in self.facts.bindings.items() if (kind, name) in references
+      }
+    return self.bound_expressions[value]
 
   def normalize(self, value):
     if value in self.normalized:
@@ -180,6 +183,11 @@ class _Scope(GeometryRelations):
     return self.normalized[original]
 
   def range(self, value):
+    if value not in self.ranges:
+      self.ranges[value] = self._range(value)
+    return self.ranges[value]
+
+  def _range(self, value):
     value = self.normalize(value)
     if value is None:
       return None
@@ -205,33 +213,13 @@ class _Scope(GeometryRelations):
 
   def refine(self, condition, *, taken=True):
     """Retain checked integer bounds without treating a fact as a scalar write."""
-    if condition.op == "not":
-      self.refine(condition.args[0], taken=not taken)
-      return
-    if condition.op == ("and" if taken else "or"):
-      for term in condition.args:
-        self.refine(term, taken=taken)
-      return
-    if condition.op not in {"lt", "le", "gt", "ge", "eq", "ne"}:
-      return
-    for index, value in enumerate(condition.args):
-      if value.op != "local" or value.args or value.type.dtype != DT.int64:
-        continue
-      other = self.normalize(condition.args[1 - index])
-      if other is None or type(I.constant(other)) is not int:
-        continue
-      arguments = (value, other) if index == 0 else (other, value)
-      predicate = replace(condition, args=arguments)
-      known = self.facts.infer(value)
-      bounds = (DT.int64.integer_min, DT.int64.integer_max) if known is None else (known.lower, known.upper)
-      first, last = map(I.constant, branch_bounds(
-        predicate, {value.data: tuple(map(I.literal, bounds))}, taken=taken,
-      )[value.data])
-      if type(first) is int and type(last) is int and first <= last and (first, last) != bounds:
-        bindings = {**self.facts.bindings, ("local", value.data): IntegerFacts(first, last)}
-        self.facts = ValueFacts(bindings)
-        self.normalized.clear()
-        self.total.clear()
+    additions = self.facts.refinement(condition, taken=taken, native_locals=True)
+    if additions:
+      self.facts = ValueFacts({**self.facts.bindings, **additions})
+      self.normalized.clear()
+      self.total.clear()
+      self.ranges.clear()
+      self.bound_expressions.clear()
 
 
 def _address_span(scope, view):
@@ -363,6 +351,10 @@ def _separated(scope, first, second):
   return False
 
 
+class _CyclicSyntax(Exception):
+  pass
+
+
 def walk_lexical_scopes(kernel, callback):
   """Visit each statement after opaque invalidation, before its own writes.
 
@@ -386,7 +378,8 @@ def walk_lexical_scopes(kernel, callback):
   catalog = current()
   effects = ValueEffects(catalog)
   references = {}
-  assigned = {}
+  summaries, opacity = {}, {}
+  active_syntax = set()
 
   def new_scope(**kwargs):
     return _Scope(base, effects=effects, references=references, **kwargs)
@@ -397,29 +390,70 @@ def walk_lexical_scopes(kernel, callback):
   abi = {name: value.dtype for name, value in required.items() if isinstance(value, TensorType)}
 
   def opaque(statement):
-    return any(
-      catalog.get(value).effects == "unknown"
-      or value.op == "raw"
-      and not effects.discardable(value)
-      or effects.owned_expressions(value) is None
-      for value in nodes(statement, skip=(I.Block,))
-      if isinstance(value, I.Expr)
-    )
+    key = id(statement)
+    if key not in opacity:
+      result = any(
+        catalog.get(value).effects == "unknown"
+        or value.op == "raw"
+        and not effects.discardable(value)
+        or effects.owned_expressions(value) is None
+        for value in nodes(statement, skip=(I.Block,))
+        if isinstance(value, I.Expr)
+      )
+      opacity[key] = statement, result
+    return opacity[key][1]
+
+  empty = frozenset()
+
+  def syntax(value):
+    """Scalar assignments, structural writes and allocations for a subtree."""
+    if not isinstance(value, (I.Node, tuple, list)):
+      return empty, empty, empty
+    key = id(value)
+    if key not in summaries:
+      if key in active_syntax:
+        # Node-identity traversal handles cycles without trusting a partially
+        # constructed summary for a shared subtree.
+        raise _CyclicSyntax
+      active_syntax.add(key)
+      try:
+        assigned = {value.target} if isinstance(value, (I.Assign, I.For)) else set()
+        writes = set(value.targets) if isinstance(value, I.Grid) else (
+          {value.target} if isinstance(value, I.TeamReduce) else set()
+        )
+        allocations = {value.view.storage} if isinstance(value, I.Allocate) else set()
+        structural = not isinstance(value, (I.Expr, I.View))
+        for item in owned_values(value) if isinstance(value, I.Node) else value:
+          child_assigned, child_writes, child_allocations = syntax(item)
+          assigned.update(child_assigned)
+          if structural:
+            writes.update(child_writes)
+            allocations.update(child_allocations)
+        summaries[key] = value, (frozenset(assigned), frozenset(writes), frozenset(allocations))
+      finally:
+        active_syntax.remove(key)
+    return summaries[key][1]
+
+  def summarize(statement):
+    try:
+      return syntax(statement)
+    except _CyclicSyntax:
+      writes, allocations = set(), set()
+      for value in nodes(statement, skip=(I.Expr, I.View)):
+        if isinstance(value, I.Grid):
+          writes.update(value.targets)
+        elif isinstance(value, I.TeamReduce):
+          writes.add(value.target)
+        elif isinstance(value, I.Allocate):
+          allocations.add(value.view.storage)
+      return assigned_scalars(statement), writes, allocations
 
   def allocations(statement):
-    return {node.view.storage for node in nodes(statement, skip=(I.Expr, I.View)) if isinstance(node, I.Allocate)}
+    return summarize(statement)[2]
 
   def writes(statement):
-    key = id(statement)
-    if key not in assigned:
-      result = assigned_scalars(statement)
-      for node in nodes(statement, skip=(I.Expr, I.View)):
-        if isinstance(node, I.Grid):
-          result.update(node.targets)
-        elif isinstance(node, I.TeamReduce):
-          result.add(node.target)
-      assigned[key] = statement, frozenset(result)
-    return assigned[key][1]
+    scalars, writes, _ = summarize(statement)
+    return scalars | writes
 
   def block(body, scope):
     if id(body) in active:

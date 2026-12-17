@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Address-free, job-wide inputs to the native transfer planner."""
 from functools import lru_cache
+import json
 import os
 from pathlib import Path
 import re
-import tomllib
 
 
 def _enum(value):
@@ -32,71 +32,36 @@ def _cpus(text):
     yield from range(int(first), int(last or first) + 1)
 
 
-def _network_template(graph):
-  """Read line rates and group counts from the instantiated MemoryRuntime."""
-  per_die = {}
-  for pool in graph.get('pools', ()):
-    match = re.fullmatch(r'(.+/socket\[\d+\]/die\[\d+\])/cpu\[(\d+)\]/[^/]+', pool['id'])
-    if match:
-      per_die.setdefault(match[1], set()).add(int(match[2]))
-  ports = {}
-  rates = {'tx': [], 'rx': []}
-  for resource in graph.get('resources', ()):
-    match = re.fullmatch(r'(.+/socket\[\d+\]/die\[\d+\])/roce_port\[(\d+)\]/roce_(tx|rx)', resource['id'])
-    if match:
-      ports.setdefault(match[1], set()).add(int(match[2]))
-      if resource.get('bandwidth'):
-        rates[match[3]].append(resource['bandwidth'])
-  package_counts = {}
-  for die in per_die:
-    package = die.rsplit('/', 1)[0]
-    package_counts[package] = package_counts.get(package, 0) + 1
-  return (min(map(len, per_die.values()), default=0),
-          min(package_counts.values(), default=0),
-          min(map(len, ports.values()), default=0),
-          min(rates['tx'], default=float('inf')), min(rates['rx'], default=float('inf')))
+def transfer_inventory(bindings):
+  """Encode verified CPU locations and configured per-port line rates."""
+  cpus, ports = [], []
+  for binding in bindings:
+    labels = binding.labels
+    package = int(labels.get('topology_package', labels.get('physical_package', -1)))
+    die = int(labels.get('topology_die', labels.get('physical_die', -1)))
+    if binding.backend == 'linux_cpu':
+      cpus.append((int(labels['os_numa']), package, die, tuple(_cpus(labels['cpus']))))
+    elif binding.backend == 'linux_network_template':
+      ports.append((package, die, float(labels.get('tx', 'inf')), float(labels.get('rx', 'inf'))))
+  return tuple(sorted(cpus)), tuple(sorted(ports))
 
 
-@lru_cache(maxsize=4)
-def _physical_topology(sysfs, hardware_file, template):
-  """Observe CPU NUMA/die and active RoCE ports; keep PCI identity opaque."""
-  hardware = {}
-  if hardware_file:
-    with Path(hardware_file).open('rb') as stream:
-      hardware = tomllib.load(stream)
-  system = sysfs / 'devices/system'
-  locations, cpus_by_node = {}, {}
-  for path in sorted((system / 'node').glob('node[0-9]*')):
-    numa = int(path.name[4:])
-    cpus = tuple(_cpus(_text(path / 'cpulist')))
-    if not cpus:
-      continue
-    path = system / 'cpu' / f'cpu{cpus[0]}' / 'topology'
-    package = _number(path / 'physical_package_id')
-    die = _number(path / 'die_id')
-    locations[numa], cpus_by_node[numa] = (package, die, numa), cpus
+def _line_limits(network, location):
+  candidates = [(tx, rx) for package, die, tx, rx in network if (package, die) == tuple(location[:2])]
+  if not candidates:
+    return float('inf'), float('inf')
+  return min(tx for tx, _ in candidates), min(rx for _, rx in candidates)
 
-  # The flat template orders CPU groups by first CPU within each die. Use
-  # that verified incidence if sysfs describes only packages on this host.
-  per_die, dies_per_package, port_count, tx_rate, rx_rate = template
-  group = hardware.get('agents', {}).get('cpu', {})
-  if group.get('per') == 'die':
-    per_die = group.get('count', per_die)
-  dies_per_package = hardware.get('groups', {}).get('die', {}).get('count', dies_per_package)
-  if per_die and dies_per_package:
-    packages = {location[0] for location in locations.values()}
-    for package in sorted(packages - {-1}):
-      nodes = sorted((node for node in locations if locations[node][0] == package),
-                     key=lambda node: cpus_by_node[node][0])
-      dies = {locations[node][1] for node in nodes} - {-1}
-      if len(nodes) == per_die * dies_per_package and len(dies) < dies_per_package:
-        for index, node in enumerate(nodes):
-          locations[node] = (package, index // per_die, node)
 
-  port_template = hardware.get('groups', {}).get('roce_port', {})
-  resource_template = hardware.get('resources', {})
-  tx_rate = resource_template.get('roce_tx', {}).get('bandwidth', tx_rate)
-  rx_rate = resource_template.get('roce_rx', {}).get('bandwidth', rx_rate)
+def _physical_topology(sysfs, inventory, *, include_network=True):
+  """Match observed active RoCE ports to the runtime's verified CPU locations."""
+  cpus, templates = inventory
+  locations = {numa: (package, die, numa) for numa, package, die, _ in cpus}
+  cpus_by_node = {numa: cores for numa, _, _, cores in cpus}
+
+  if not include_network:
+    return locations, cpus_by_node, []
+
   ports = {}
   for rdma in sorted((sysfs / 'class/infiniband').glob('*')):
     device = (rdma / 'device').resolve()
@@ -112,29 +77,63 @@ def _physical_topology(sysfs, hardware_file, template):
       if not rate:
         continue
       observed = float(rate[1]) * 1e9 / 8 / (1 << 30)
+      tx_rate, rx_rate = _line_limits(templates, location)
       key = f'{device.name}/{port.name}'
       binding = ports.setdefault(key, {
           'id': key, 'location': location, 'net_devices': [],
           'tx': min(observed, tx_rate), 'rx': min(observed, rx_rate)})
       netdevs = {_text(path) for path in (port / 'gid_attrs/ndevs').glob('*')}
       binding['net_devices'].extend(sorted({f'{rdma.name}:{port.name}', rdma.name} | (netdevs - {''})))
-  count = port_template.get('count') if port_template.get('per') == 'die' else port_count
-  if count:
-    # Do not treat a partial discovery, rail renumbering or missing NUMA
-    # binding as confirming the machine-template port placement.
-    host_dies = {location[:2] for location in locations.values() if min(location[:2]) >= 0}
-    discovered = [port['location'][:2] for port in ports.values()]
-    if set(discovered) != host_dies or any(discovered.count(die) != count for die in host_dies):
+  if templates:
+    # An unresolved NUMA association or incomplete port count cannot certify
+    # a configured network topology. Keep measured bandwidth below line limits.
+    expected, discovered = {}, {}
+    for package, die, _, _ in templates:
+      expected[package, die] = expected.get((package, die), 0) + 1
+    for port in ports.values():
+      location = port['location'][:2]
+      discovered[location] = discovered.get(location, 0) + 1
+    if discovered != expected:
       ports = {}
   return locations, cpus_by_node, list(ports.values())
 
 
-def local_transfer_facts(comm_cpu, rank_facts=None, *, sysfs=Path('/sys')):
+@lru_cache(maxsize=4)
+def _roce_plan(path, boot_id):
+  document = json.loads(Path(path).read_text())
+  if document['version'] != 1:
+    raise ValueError('unsupported VecOps RoCE placement record')
+  matches = [host for host in document['hosts'].values() if host['boot_id'] == boot_id]
+  if len(matches) != 1 or not matches[0]['ports']:
+    raise ValueError('VecOps RoCE placement record does not cover this host')
+  return matches[0]
+
+
+def _planned_ports(path, locations, rank_facts):
+  host = _roce_plan(path, Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+  for name, expected in host['env'].items():
+    if os.environ.get(name) != expected:
+      raise ValueError(f'Effective {name} does not match the verified job RoCE policy')
+  _, templates = rank_facts.get('topology', ((), ())) if rank_facts else ((), ())
+  ports = []
+  for port in host['ports']:
+    location = locations.get(port['numa'], (-1, -1, -1))
+    tx, rx = _line_limits(templates, location)
+    rate = port['gbps'] * 1e9 / 8 / (1 << 30)
+    ports.append({'id': f"{port['pci']}/{port['device'].split(':')[-1]}",
+                  'location': location, 'net_devices': [port['device']],
+                  'tx': min(rate, tx), 'rx': min(rate, rx)})
+  return ports
+
+
+def local_transfer_facts(comm_cpu, rank_facts=None, *, sysfs=Path('/sys'), inventory=None):
   # Direct Runtime.open(hardware=...) configurations need not export the
   # filename. The graph is the identity receipt in either case.
-  template = _network_template(rank_facts['graph'] if rank_facts else {})
-  locations, cpus_by_node, ports = _physical_topology(
-      sysfs, os.environ.get('VECOPS_MEMORY_HARDWARE') if not rank_facts else None, template)
+  plan = os.environ.get('VECOPS_COMM_ROCE_PLAN')
+  if inventory is None:
+    topology = rank_facts.get('topology', ((), ())) if rank_facts else ((), ())
+    inventory = _physical_topology(sysfs, topology, include_network=not plan)
+  locations, cpus_by_node, ports = inventory
   allowed = os.sched_getaffinity(0)
   candidates = [locations[numa] for numa, cpus in cpus_by_node.items()
                 if allowed.intersection(cpus)]
@@ -149,16 +148,18 @@ def local_transfer_facts(comm_cpu, rank_facts=None, *, sysfs=Path('/sys')):
   compute_socket = next(iter(packages)) if covered == workers and len(packages) == 1 else -1
   payload_cpu = rank_facts.get('payload_cpu_numa', -1) if rank_facts else -1
   snapshot_socket = locations.get(payload_cpu, (-1, -1, -1))[0]
-  selector = os.environ.get('UCX_NET_DEVICES', 'all')
-  if selector != 'all':
-    names = set(selector.split(','))
-    selected = [port for port in ports if names.intersection(port['net_devices'])]
-    if set().union(*(set(port['net_devices']) for port in selected)) >= names:
-      ports = selected
-    else:
-      # A selector containing an unrecognized device cannot certify a RoCE
-      # port scope. In particular, a netdev for management is not a RoCE rail.
+  if plan:
+    ports = _planned_ports(plan, locations, rank_facts)
+  else:
+    # A manual TCP or mixed-transport launch cannot certify a RoCE path.
+    transports = set(os.environ.get('UCX_TLS', '').split(','))
+    if 'tcp' in transports or os.environ.get('OMPI_MCA_pml', 'ucx') != 'ucx':
       ports = []
+    selector = os.environ.get('UCX_NET_DEVICES', 'all')
+    if selector != 'all':
+      names = set(selector.split(','))
+      selected = [port for port in ports if names.intersection(port['net_devices'])]
+      ports = selected if set().union(*(set(port['net_devices']) for port in selected)) >= names else []
   return {'location': location, 'ports': ports, 'compute_socket': compute_socket,
           'snapshot_socket': snapshot_socket}
 

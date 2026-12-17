@@ -90,7 +90,7 @@ int32_t run(void*,uint32_t requested,void* context,VecopsTeamBodyFn body,VecopsE
         if (actual == requested) try {
           auto it = cache->find(placement);
           if (it == cache->end()) {
-            auto binding = std::make_unique<ResidentBarrier>(placement);
+            auto binding = std::make_unique<ResidentBarrier>(placement.data(), placement.size());
             if (cache->size() == 16) cache->erase(cache->begin());
             it = cache->emplace(placement, std::move(binding)).first;
             initialize = true;

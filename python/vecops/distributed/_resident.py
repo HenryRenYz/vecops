@@ -18,6 +18,7 @@ class _Lease:
   routing: object = None
   consumer_contract: object = None
   logical_site: int = 0
+  process_group: object = None
 
   @property
   def placement_paths(self):
@@ -41,7 +42,18 @@ class _Lease:
 
   @property
   def collective_workspace_provider(self):
-    return self.native
+    return self
+
+  @property
+  def payload_page(self):
+    return self.native.payload_page
+
+  @property
+  def workspace_pools(self):
+    return self.native.workspace_pools
+
+  def workspace_sizes(self):
+    return self.native.workspace_sizes()
 
   @property
   def capacity_provider_id(self):
@@ -319,8 +331,9 @@ def install(module):
     paths = ('1', '2') if borrowed else tuple(
         f'{argument}:{i}' for argument, values in ((1, outputs), (2, inputs))
         for i in range(len(values)))
-    from ._template import routing_for
-    planner, recorded_kind = routing_for('vecops_comm::consume' if borrowed else name, identity)
+    from ._template import live_group, routing_for
+    operation = 'vecops_comm::consume' if borrowed else name
+    planner, recorded_kind = routing_for(operation, identity)
     kind='borrowed-consumer' if borrowed else None
     if planner is not None and not borrowed:
       kind=recorded_kind
@@ -328,7 +341,8 @@ def install(module):
     output_paths=('1',) if borrowed else tuple(f'1:{i}' for i in range(len(outputs)))
     input_paths=('2',) if borrowed else tuple(f'2:{i}' for i in range(len(inputs)))
     lease = _Lease(native, paths, nested,planner,kind or 'all_gather',
-        in_meta[0].numel()*in_meta[0].element_size() if len(in_meta)==1 else 0,output_paths,input_paths)
+        in_meta[0].numel()*in_meta[0].element_size() if len(in_meta)==1 else 0,output_paths,input_paths,
+        process_group=live_group(operation, identity))
     if borrowed:
       from ._routing import consumer_contract
       lease.consumer_contract=consumer_contract(name,in_meta[0],out_meta[0],specs)

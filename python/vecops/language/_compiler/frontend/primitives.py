@@ -7,7 +7,8 @@ from dataclasses import replace
 from ... import _dtype as DT
 from ...dsl import Vector
 from .. import ir as I
-from ..analysis.view_footprints import reindex_bounded_view
+from ..analysis.view_footprints import disjoint_by_ownership, reindex_bounded_view
+from ..ir.attention import AttentionBlocks
 from ..ir.traversal import walk, walk_unique
 from ..operations import Trait
 from .conversion import apply_conversion, numeric_conversion
@@ -22,10 +23,36 @@ class PrimitivesFrontend:
     return value
 
   def primitive(self, operation, args, kwargs, node):
-    if operation == "_schedule_policy":
-      if len(args) != 1 or kwargs or type(args[0]) is not str:
-        self.error(node, "_schedule_policy expects one compile-time policy name")
-      return I.literal(self.schedule_policies.get(args[0], False))
+    if operation == "_attention_schedule":
+      if args or kwargs:
+        self.error(node, "attention schedule takes no arguments")
+      return self.attention_schedule
+    if operation in {"_attention_blocks", "_validate_attention_blocks"}:
+      owners = (*self.grid_owners, *(id(team) for team in self.teams))
+      if operation == "_attention_blocks":
+        key, value, packed_key, packed_value, ready, block_k, format_ = args
+        if not all(isinstance(view, I.View) for view in (key, value, packed_key, packed_value)):
+          self.error(node, "attention block packing requires addressable K/V and owned backing")
+        if not packed_key.owned or not packed_value.owned or (ready is not None and not ready.owned):
+          self.error(node, "attention block packing requires invocation-local storage")
+        return AttentionBlocks(key, value, packed_key, packed_value, ready,
+                               I.constant(self.value(block_k, node)), format_, owners)
+      packed, key, value, block_k, format_ = args
+      if not isinstance(packed, AttentionBlocks):
+        self.error(node, "packed_blocks must come from pack_attention_blocks")
+      if packed.ready is not None and packed.owners != owners:
+        self.error(node, "lazy attention blocks cannot be shared by concurrent workers")
+      if packed.block_k != I.constant(self.value(block_k, node)) or packed.format != format_:
+        self.error(node, "attention block packing does not match block_k or format")
+      for original, supplied in ((packed.key, key), (packed.value, value)):
+        if (
+          not isinstance(supplied, I.View) or supplied.storage != original.storage or supplied.dtype != original.dtype
+          or len(supplied.shape) != len(original.shape) or not I.same_expr(supplied.offset, original.offset)
+          or any(not I.same_extent(a, b) for a, b in zip(supplied.shape, original.shape))
+          or any(not I.same_extent(a, b) for a, b in zip(supplied.strides, original.strides))
+        ):
+          self.error(node, "attention packed blocks are bound to their original K/V views")
+      return None
     family = self.operations.get(operation).family
     if family == "sve_register":
       if self.hardware_regions:
@@ -106,7 +133,8 @@ class PrimitivesFrontend:
       result = I.literal(True)
       for first in memory_views(args[0]):
         for second in memory_views(args[1]):
-          result = I.binary("and", result, I.Expr(I.ScalarType(DT.bool_), operation, data=(first, second)))
+          if not disjoint_by_ownership(first, second):
+            result = I.binary("and", result, I.Expr(I.ScalarType(DT.bool_), operation, data=(first, second)))
       return result
     if family == "register_geometry":
       return self.register_geometry(operation, args, node)
@@ -383,7 +411,7 @@ class PrimitivesFrontend:
         )
         typ = I.VectorType(compute, (extent,), tag=tag)
         lanes = I.Expr(typ, "cast", (indices,))
-        result = I.Expr(typ, "fma", (lanes, step, start))
+        result = I.Expr(typ, "fmadd", (lanes, step, start))
         if dtype == compute:
           return result
         return I.Expr(I.VectorType(dtype, (extent,), tag=tag), "cast", (result,))

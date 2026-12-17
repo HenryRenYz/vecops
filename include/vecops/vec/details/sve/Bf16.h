@@ -50,7 +50,7 @@ VECOPS_ALWAYS_INLINE svuint32_t sve_f32_to_bf16_rne_bits(
 template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE svbfloat16_t sve_f32_to_bf16_lo(
     svfloat32_t value) {
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
   if constexpr (!Preserve) {
     // Keep UZP1 in the integer domain. The operation is bitwise-identical, but
     // avoids a bf16 vector_interleave that BiSheng 5.1 cannot select at -O2.
@@ -69,7 +69,7 @@ VECOPS_ALWAYS_INLINE svbfloat16_t sve_f32_to_bf16_lo(
 template <bool Preserve = false>
 VECOPS_ALWAYS_INLINE svbfloat16_t sve_f32_pair_to_bf16(
     svfloat32_t low, svfloat32_t high) {
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
   if constexpr (!Preserve) {
     // Keep UZP1 in the integer domain. The operation is bitwise-identical, but
     // avoids a bf16 vector_interleave that BiSheng 5.1 cannot select at -O2.

@@ -283,6 +283,11 @@ def _load_topology(path: str | Path, calibration: str | Path | None) -> Topology
         return _read_normalized(data, (source,))
     if not isinstance(schema, str) or not schema.startswith("memory-model/"):
         raise ValueError(f"unsupported machine schema {schema!r}")
+    from vecops.memory import read_hardware_template
+
+    text = read_hardware_template(path)
+    data = tomllib.loads(text)
+    source = (str(path), hashlib.sha256(text.encode()).hexdigest())
     if calibration is None:
         adjacent = Path(path).parent.parent / "calibration" / Path(path).name
         calibration = adjacent if adjacent.is_file() else None

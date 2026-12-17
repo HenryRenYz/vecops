@@ -323,7 +323,7 @@ public:
         },
         in, out);
     };
-#if defined(CPU_CAPABILITY_SVE) && defined(__ARM_FEATURE_SVE_BF16)
+#if defined(CPU_CAPABILITY_SVE) && defined(HAS_SVE_BF16)
     // SVE-only fast path: keep output in packed BF16 when the operator is
     // computing in FP32 anyway. Packing exponentials into BF16 registers
     // halves the store bandwidth, but only pays off once the problem is

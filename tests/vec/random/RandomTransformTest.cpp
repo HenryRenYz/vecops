@@ -224,6 +224,24 @@ TEST(VecRandomTransformTest, ExactUniformAndBoxMuller) {
   verify_formats<std::uint64_t>();
 }
 
+TEST(VecRandomTransformTest, WideningPreservesFixedAndScalableLaneOrder) {
+  using T = vecops::bfloat16_t;
+  using U = std::uint16_t;
+  using Fixed = vec::FixedTag<T, 8>;
+  using FourWords = vec::ScalableTag<T, 2>;
+  using Work = vec::Rebind<float, FourWords>;
+  static_assert(vec::scale_power_v<Work> == 3);
+#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
+  static_assert(vec::requires_vla_split_v<Work>);
+  static_assert(vec::requires_vla_split_v<vec::Rebind<float, Fixed>>);
+#else
+  static_assert(!vec::requires_vla_split_v<Work>);
+  static_assert(!vec::requires_vla_split_v<vec::Rebind<float, Fixed>>);
+#endif
+  verify_transforms<vec::Accuracy::Strict>(Fixed{}, vec::Rebind<U, Fixed>{}, false);
+  verify_transforms<vec::Accuracy::Strict>(FourWords{}, vec::Rebind<U, FourWords>{}, false);
+}
+
 template <typename U>
 long double reference_quantile(U bits) {
   constexpr int width = std::numeric_limits<U>::digits;

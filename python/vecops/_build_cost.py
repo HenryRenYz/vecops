@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-import shlex
+import subprocess
 from functools import cache
 from pathlib import Path
 
@@ -53,69 +53,61 @@ def _source_sizes():
   return total
 
 
-def order_requests(requests):
-  """Start historically expensive sources first.
-
-  Without history, size includes locally resolved quoted headers. This avoids
-  postponing a small wrapper whose implementation lives in a large header.
-  Equal estimates retain collection order. These are scheduling hints only.
-  """
-  profile = cost_profile_path()
+def source_costs():
+  """Return a per-queue estimator using historical seconds and source size."""
   try:
-    costs = json.loads(profile.read_text())
+    costs = json.loads(cost_profile_path().read_text())
   except (OSError, ValueError):
     costs = {}
   if not isinstance(costs, dict):
     costs = {}
   source_bytes = _source_sizes()
 
-  def estimate(request):
-    if not request.source:
+  def estimate(source):
+    if not source:
       return 0
-    path = Path(request.source)
+    path = Path(source)
     cost = costs.get(str(path))
     if isinstance(cost, (int, float)) and math.isfinite(cost) and cost >= 0:
       return cost
     return source_bytes(path) / 1000
-  return tuple(sorted(requests, key=estimate, reverse=True))
+  return estimate
+
+
+def order_requests(requests):
+  estimate = source_costs()
+  return tuple(sorted(requests, key=lambda request: estimate(request.source), reverse=True))
 
 
 def observe_batch(log_path):
   """Read optional hints without throwing from a native build observer."""
   try:
     return _observe_batch(log_path)
-  except (OSError, ValueError, TypeError, KeyError):
+  except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
     return {}
 
 
 def _observe_batch(log_path):
   """Extract source costs from Ninja's recorded object command durations."""
   build = Path(log_path).parent
-  try:
-    commands = json.loads((build / "compile_commands.json").read_text())
-    rows = (build / ".ninja_log").read_text().splitlines()
-  except (OSError, ValueError):
-    return {}
+  rows = (build / ".ninja_log").read_text().splitlines()
+  commands = json.loads(subprocess.check_output(
+      ["ninja", "-C", str(build), "-t", "compdb", "compile"], text=True, timeout=5))
   sources = {}
+
   def absolute(path, directory):
     path = Path(path)
     return str((path if path.is_absolute() else directory / path).resolve())
+
   for command in commands:
-    output = command.get("output")
-    if output is None:
-      try:
-        arguments = command.get("arguments") or shlex.split(command.get("command", ""))
-        output = arguments[arguments.index("-o") + 1]
-      except (ValueError, IndexError):
-        continue
-    directory = Path(command.get("directory", build))
+    directory = Path(command["directory"])
     path = Path(absolute(command["file"], directory))
-    try:
+    if path.name == "vecops_adapter.cpp":
       includes = re.findall(r'#include "([^"]+\.cpp)"', path.read_text())
-    except OSError:
-      continue
-    if includes:
-      sources[absolute(output, directory)] = absolute(includes[0], path.parent)
+      if not includes:
+        continue
+      path = Path(absolute(includes[0], path.parent))
+    sources[absolute(command["output"], directory)] = str(path)
   costs = {}
   for row in rows:
     fields = row.split("\t")
@@ -134,14 +126,14 @@ def cost_profile_path():
 
 
 def save_observed_costs(costs):
-  """Update ordinary cache history; an explicit user-supplied profile is read-only."""
+  """Update ordinary cache history for subsequent cold misses."""
   if not costs or os.environ.get("VECOPS_BUILD_COST_PROFILE"):
     return
   from ._cache_lock import file_lock
   path = cost_profile_path()
   try:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(path.with_suffix(".lock")):
+    with file_lock(path.with_suffix(".lock"), timeout=0):
       try:
         records = json.loads(path.read_text())
       except (OSError, ValueError):

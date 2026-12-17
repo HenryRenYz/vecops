@@ -28,7 +28,7 @@ from .printing import PrintEmitter
 from .register_intrinsics import RegisterIntrinsicsEmitter
 from .registers import RegistersEmitter
 from .state import StateEmitter
-from .support import _ROOT_SPAN_SUPPORT, _PREAMBLE, _SME_MATH_POLICY
+from .support import _FUSED_VECTOR_SUPPORT, _PREAMBLE, _ROOT_SPAN_SUPPORT, _SME_MATH_POLICY
 from .transpose import TransposeEmitter
 from .vectors import VectorsEmitter
 from .workspace import WorkspaceEmitter
@@ -96,6 +96,7 @@ class CPUEmitter(
     # an outlined architectural owner. Runtime metadata stays snapshotted.
     self.hardware_geometry_definitions = prepared.immutable_geometry
     self.uses_streaming_math_policy = False
+    self.uses_fused_vector = False
     self.preserve_bf16_dot_subnormals = vector_ir.manager.options.get("cpu_preserve_bf16_dot_subnormals", False)
     if type(self.preserve_bf16_dot_subnormals) is not bool:
       raise TypeError("cpu_preserve_bf16_dot_subnormals must be bool")
@@ -144,7 +145,7 @@ class CPUEmitter(
     domain = ", true" if streaming else ""
     return f"vecops_dsl::vector_size<{tag}{domain}>({tag}{{}})"
 
-  def allocate_buffer(self, dtype, name, shape):
+  def allocate_buffer(self, dtype, name, shape, *, statement=None):
     # Invocation-local scratch reuse across serial loops, never process/global
     # state. Each textual allocation site has its own independently sized slot.
     owner = self.active_buffer_branches.get(self.branch_buffer_scopes.get(name))
@@ -153,11 +154,20 @@ class CPUEmitter(
       declarations, indent = self.buffer_declarations, 1
     else:
       indent, declarations = owner
-    binding = self.scratch_binding(slot, dtype, shape, slot=slot)
+    capacity = None
+    checked = True
+    if statement is not None:
+      plan = self.prepared.storage
+      planned = plan.scratch.get(id(statement)) if plan is not None else self.scratch_geometry.allocation(statement)
+      if planned is None:
+        raise TypeError(f"scratch site {name!r} has no metadata-only capacity bound")
+      capacity, checked = planned.shape, planned.checked
+    binding = self.scratch_binding(slot, dtype, shape, slot=slot, capacity=capacity)
     declarations.setdefault(slot, f"{'  ' * indent}{binding}")
     if slot != name:
       declarations[name] = f"{'  ' * indent}auto& {name} = {slot}; /* nonoverlapping scratch lifetimes */"
-    self.check_scratch(name, shape)
+    if checked:
+      self.check_scratch(name, shape)
 
   def branch_block(self, block):
     """Construct branch-private descriptors only when that branch executes."""
@@ -333,10 +343,20 @@ class CPUEmitter(
       "// SPDX-License-Identifier: MIT\n"
       "// Generated support code is project-owned; user kernel logic retains its original terms.\n"
     )
-    return notices + headers + _PREAMBLE + _PACKING_PREAMBLE + (_ROOT_SPAN_SUPPORT if self.prepared.loop_versions or self.prepared.grids else "") + "\n".join(self.lines) + "\n"
+    support = _PREAMBLE + _PACKING_PREAMBLE
+    if self.prepared.loop_versions or self.prepared.grids:
+      support += _ROOT_SPAN_SUPPORT
+    if self.uses_fused_vector:
+      support += _FUSED_VECTOR_SUPPORT
+    return notices + headers + support + "\n".join(self.lines) + "\n"
 
 
-def generate(prepared):
+def generate(prepared, inplace=()):
   emitter = CPUEmitter(prepared)
   with use_catalog(emitter.environment.operations):
-    return emitter.generate(), emitter.emitted_regions
+    source = emitter.generate()
+  # The source adapter consumes the same call-value ordinals as KernelDef.
+  pairs = ", ".join(f"VecopsKernelInplaceV1{{{source}, {destination}}}" for source, destination in inplace)
+  return (source + f"\n#include <array>\n#include \"vecops/runtime/KernelPlanAbi.h\"\n"
+          f"inline constexpr std::array<VecopsKernelInplaceV1, {len(inplace)}> "
+          f"vecops_dsl_inplace_contracts{{{pairs}}};\n"), emitter.emitted_regions

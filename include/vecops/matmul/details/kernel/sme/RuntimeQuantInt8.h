@@ -43,7 +43,7 @@
 
 namespace vecops::kernel::matmul_details::sme {
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 
 namespace runtime_quant_int8_details {
 
@@ -112,7 +112,7 @@ inline constexpr bool fused_runtime_quant_int8_candidate_v =
     CInput::Rank == 2 && COutput::Rank == 2 &&
     std::same_as<typename A::MemoryElement, float32_t> &&
     std::same_as<typename A::ComputeType, uint8_t> &&
-    is_runtime_per_row_asymmetric_quantize_transform_v<
+    ::vecops::matmul::is_runtime_per_row_asymmetric_quantize_transform_v<
         typename A::Transform> &&
     runtime_quant_int8_details::is_packed_access_v<
         Atom, ::vecops::matmul::Operand::B, B> &&
@@ -122,7 +122,7 @@ inline constexpr bool fused_runtime_quant_int8_candidate_v =
     std::same_as<typename CInput::Transform, tensor::NoTransform> &&
     std::same_as<typename COutput::ComputeType, int32_t> &&
     ((std::same_as<typename COutput::MemoryElement, float32_t> &&
-      is_runtime_per_row_column_dequantize_transform_v<
+      ::vecops::matmul::is_runtime_per_row_column_dequantize_transform_v<
           typename COutput::Transform>) ||
      (std::same_as<typename COutput::MemoryElement, int32_t> &&
       std::same_as<typename COutput::Transform, tensor::NoTransform>));
@@ -166,7 +166,7 @@ try_fused_runtime_quant_int8_packed_b_gemv(
 
     const auto& quant = a.spec().transform().parameters();
     constexpr bool FinalDequantize =
-        is_runtime_per_row_column_dequantize_transform_v<
+        ::vecops::matmul::is_runtime_per_row_column_dequantize_transform_v<
             typename COutput::Transform>;
     // The quantize/dequantize scale tables are indexed in the *original*
     // (pre-narrow) coordinate space. This leaf receives already-narrowed

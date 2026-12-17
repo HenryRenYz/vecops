@@ -4,17 +4,9 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.ir import vector as V
 from vecops.language._compiler.lowering.tile_to_vector import lower_region
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-passes")
-  return make_compiler(target="Native", jobs=4,
-                       build_dir=root / "build", cache_dir=root / "cache")
 
 
 def test_pass_registry_snapshot_order_and_analyses():
@@ -277,7 +269,7 @@ def test_cpu_policies_are_independent_of_explicit_vector_contracts():
   shape = (I.literal(257),)
   view = I.View("A", T.float32, shape, (I.literal(1),), I.literal(0))
   def expression(typ):
-    return I.Expr(typ, "exp_neg", (I.Expr(typ, "load", data=view),), "strict")
+    return I.Expr(typ, "exp", (I.Expr(typ, "load", data=view),), "strict")
   cpu = T.passes.PassManager(stage="vector", options={"backend": "cpu"})
   auto = lower_region(shape, T.float32, (expression(I.TileType(T.float32, shape)),), manager=cpu)
   assert auto.base_power == 1 and auto.unroll == 2 and auto.full_chunks
@@ -312,7 +304,7 @@ def test_cpu_full_chunks_math_and_empty_tails(compiler, dtype):
     @T.template
     def kernel(A: T.Tensor((N,), dtype=D), C: T.Tensor((N,), dtype=D), R: T.Tensor((1,), dtype=D)):
       x = T.load(A)
-      e = T.exp_neg(x)
+      e = T.exp(x, assume=T.fp.nonpositive_or_nan)
       total = T.reduce_add(e)
       T.store(C, e)
       R[0] = total

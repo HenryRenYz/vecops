@@ -114,7 +114,7 @@ def _compile_probe(tmp_path, torch, includes, libraries):
   return library_path
 
 
-def test_shared_gomp_adapter_serializes_nested_parallelism_and_propagates_errors(tmp_path, request):
+def test_shared_gomp_adapter_serializes_nested_parallelism_and_propagates_errors(tmp_path, request, torch_threads):
   torch = pytest.importorskip("torch")
   from vecops._installed_torch import torch_installation
   from vecops import _torch_openmp as bridge
@@ -123,7 +123,6 @@ def test_shared_gomp_adapter_serializes_nested_parallelism_and_propagates_errors
   if bridge._torch_openmp_runtime(libraries, info) != "gomp":
     pytest.skip("Torch does not use packaged GNU OpenMP")
   runtime = bridge._torch_gomp_library(libraries)
-  previous_threads = torch.get_num_threads()
   handle, symbols = bridge._verify_gomp_runtime(runtime)
   omp_get_dynamic = handle.omp_get_dynamic
   omp_get_dynamic.argtypes = []
@@ -134,14 +133,8 @@ def test_shared_gomp_adapter_serializes_nested_parallelism_and_propagates_errors
 
   previous_dynamic = int(omp_get_dynamic())
 
-  def restore_runtime_settings():
-    try:
-      omp_set_dynamic(previous_dynamic)
-    finally:
-      torch.set_num_threads(previous_threads)
-
-  request.addfinalizer(restore_runtime_settings)
-  torch.set_num_threads(4)
+  request.addfinalizer(lambda: omp_set_dynamic(previous_dynamic))
+  torch_threads(4)
   omp_set_dynamic(0)
 
   library_path = _compile_probe(tmp_path, torch, includes, libraries)

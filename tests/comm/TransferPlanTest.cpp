@@ -372,7 +372,7 @@ void scoped_relay_uses_topology_proxy() {
 
 void calibrated_materialization_costs() {
   const auto hardware = R"(
-schema = "memory-model/0.3"
+schema = "memory-model/0.4"
 name = "calibration route fixture"
 [units]
 bandwidth = "GiB/s"

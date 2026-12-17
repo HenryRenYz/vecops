@@ -1,7 +1,13 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 
-from vecops.distributed._transfer_topology import local_transfer_facts, transfer_model_inputs
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from vecops.distributed._transfer_topology import local_transfer_facts, transfer_inventory, transfer_model_inputs
 
 
 def _write(path, value):
@@ -21,19 +27,20 @@ def _roce_port(sysfs, device, numa, pci, rate='200'):
 
 def test_pci_identity_is_observed_without_device_order(tmp_path, monkeypatch):
   sysfs = tmp_path / 'sys'
-  for numa, cpu in ((3, 11), (7, 93)):
-    _write(sysfs / f'devices/system/node/node{numa}/cpulist', str(cpu))
-    _write(sysfs / f'devices/system/cpu/cpu{cpu}/topology/physical_package_id', str(numa))
-    _write(sysfs / f'devices/system/cpu/cpu{cpu}/topology/die_id', '0')
+  bindings = [SimpleNamespace(backend='linux_cpu', labels={'os_numa': str(numa), 'cpus': str(cpu),
+                                                          'physical_package': str(numa), 'physical_die': '0'})
+              for numa, cpu in ((7, 93), (3, 11))]
+  topology = transfer_inventory(bindings)
   for device, numa, pci in (('roceroh0', 7, '0040:71:00.0'),
                             ('roceroh3', 3, '0040:91:00.0')):
     _roce_port(sysfs, device, numa, pci)
-  monkeypatch.delenv('VECOPS_MEMORY_HARDWARE', raising=False)
+  monkeypatch.setenv('OMPI_MCA_pml', 'ucx')
+  monkeypatch.setenv('UCX_TLS', 'self,sm,rc')
   monkeypatch.setenv('UCX_NET_DEVICES', 'roceroh3:1')
-  facts = local_transfer_facts(11, sysfs=sysfs)
+  facts = local_transfer_facts(11, {'topology': topology}, sysfs=sysfs)
   assert facts['location'] == (3, 0, 3)
   assert facts['compute_socket'] == facts['snapshot_socket'] == -1
-  worker_facts = {'graph': {}, 'payload_cpu_numa': 7, 'compute_cpus': [11, 93]}
+  worker_facts = {'topology': topology, 'payload_cpu_numa': 7, 'compute_cpus': [11, 93]}
   worker_placement = local_transfer_facts(11, worker_facts, sysfs=sysfs)
   assert worker_placement['snapshot_socket'] == 7
   assert worker_placement['compute_socket'] == -1
@@ -42,36 +49,55 @@ def test_pci_identity_is_observed_without_device_order(tmp_path, monkeypatch):
   assert [(port['id'], port['location'], port['tx']) for port in facts['ports']] == [
       ('0040:91:00.0/1', (3, 0, 3), 25e9 / (1 << 30))]
   monkeypatch.setenv('UCX_NET_DEVICES', 'unverified_netdev')
-  assert local_transfer_facts(11, sysfs=sysfs)['ports'] == []
+  assert local_transfer_facts(11, {'topology': topology}, sysfs=sysfs)['ports'] == []
+
+
+def test_resolved_fabric_receipt_is_the_only_port_accounted(tmp_path, monkeypatch):
+  path = tmp_path / 'network.json'
+  boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+  env = {'UCX_TLS': 'self,sm,rc_v', 'OMPI_MCA_pml': 'ucx',
+         'UCX_NET_DEVICES': 'roceroh5:1', 'UCX_IB_GID_INDEX': '2'}
+  port = {'device': 'roceroh5:1', 'pci': '0040:91:00.0', 'numa': 3, 'gbps': 200}
+  path.write_text(json.dumps({'version': 1, 'hosts': {'current': {
+      'boot_id': boot, 'ports': [port], 'env': env}}}))
+  for name, value in env.items():
+    monkeypatch.setenv(name, value)
+  monkeypatch.setenv('VECOPS_COMM_ROCE_PLAN', str(path))
+  inventory = ({3: (1, 0, 3)}, {3: [11]}, [])
+  result = local_transfer_facts(11, inventory=inventory)
+  assert [(entry['id'], entry['location']) for entry in result['ports']] == [
+      ('0040:91:00.0/1', (1, 0, 3))]
+  monkeypatch.setenv('UCX_TLS', 'tcp')
+  with pytest.raises(ValueError, match='Effective UCX_TLS'):
+    local_transfer_facts(11, inventory=inventory)
 
 
 def test_flat_instance_ports_use_observed_affinity_and_hardware_line_rate(tmp_path, monkeypatch):
   sysfs = tmp_path / 'sys'
-  graph = {'pools': [], 'resources': []}
+  cpu_places, ports = [], []
   rate = 25e9 / (1 << 30)
   for numa in range(16):
     socket, die, group = numa // 8, numa % 8 // 4, numa % 4
-    cpu = numa * 38
-    _write(sysfs / f'devices/system/node/node{numa}/cpulist', f'{cpu}-{cpu+37}')
-    _write(sysfs / f'devices/system/cpu/cpu{cpu}/topology/physical_package_id', str(socket))
-    prefix = f'node[0]/socket[{socket}]/die[{die}]'
-    graph['pools'].append({'id': f'{prefix}/cpu[{group}]/hbm[0]'})
-    # No sysfs die_id: the instantiated template verifies the group counts.
+    cpu = (15 - numa) * 38
+    cpu_places.append((numa, socket, die, tuple(range(cpu, cpu + 38))))
     if group < 2:
-      for kind in ('tx', 'rx'):
-        graph['resources'].append({'id': f'{prefix}/roce_port[{group}]/roce_{kind}',
-                                   'bandwidth': rate})
+      ports.append((socket, die, rate, rate))
       device = f'roceroh{7-(numa//4*2+group)}'
       _roce_port(sysfs, device, numa, f'0040:{numa:02x}:00.0', '400')
   monkeypatch.setenv('UCX_NET_DEVICES', 'all')
-  observed = local_transfer_facts(38 * 4, {'graph': graph}, sysfs=sysfs)
+  monkeypatch.setenv('OMPI_MCA_pml', 'ucx')
+  monkeypatch.setenv('UCX_TLS', 'self,sm,rc')
+  schema = {'topology': (tuple(cpu_places), tuple(ports))}
+  observed = local_transfer_facts(38 * 11, schema, sysfs=sysfs)
   assert observed['location'] == (0, 1, 4)
   assert sum(port['tx'] for port in observed['ports']) == 8 * rate
   assert all(port['tx'] == rate and port['rx'] == rate for port in observed['ports'])
   monkeypatch.setenv('UCX_NET_DEVICES', 'roceroh7:1,roceroh6:1,roceroh5:1,roceroh4:1')
-  scoped = local_transfer_facts(38 * 4, {'graph': graph}, sysfs=sysfs)
+  scoped = local_transfer_facts(38 * 11, schema, sysfs=sysfs)
   assert {port['location'][0] for port in scoped['ports']} == {0}
   assert sum(port['tx'] for port in scoped['ports']) == 4 * rate
+  _write(sysfs / 'class/infiniband/roceroh7/ports/1/state', '1: DOWN')
+  assert local_transfer_facts(38 * 11, schema, sysfs=sysfs)['ports'] == []
 
 
 def _member(host, socket, active):

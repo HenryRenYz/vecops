@@ -5,6 +5,9 @@
 #include <mdk_sdma.h>
 #include "vecops/memory/LinuxDiscovery.h"
 #include <cstdlib>
+#include <cstdio>
+#include <cerrno>
+#include <sys/syscall.h>
 #include <algorithm>
 #include <atomic>
 #include <dlfcn.h>
@@ -29,7 +32,31 @@ class SdkCopy final : public SdmaCopy {
   Clock::time_point deadline_;
   sdma_request_t receipt_{};
   std::optional<DmaResult> result_;
-  bool submit_error_ = false;
+  int submit_status_ = 0;
+  unsigned queue_ = 0;
+  int rank_ = -1;
+
+  // Inspect one representative page only on a terminal failure. A negative
+  // result is an errno, never a claim about placement of the full transfer.
+  static int page_node(std::uintptr_t address) noexcept {
+    const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0) return -EINVAL;
+    void* ptr = reinterpret_cast<void*>(address - address % page);
+    int node = -1;
+    return ::syscall(SYS_move_pages, 0, 1UL, &ptr, nullptr, &node, 0) < 0 ? -errno : node;
+  }
+
+  void report_failure(const char* stage, int query) const noexcept {
+    const auto& first = tasks_.front();
+    std::fprintf(stderr, "vecops SDMA rank=%d device=%d channel=%u stage=%s submit=%d "
+                 "query=%d expected=%zu received=%u request=%u round=%u first_bytes=%u "
+                 "src_page_node=%d dst_page_node=%d deadline_delta_us=%lld\n",
+                 rank_, device_, queue_, stage, submit_status_, query, tasks_.size(),
+                 unsigned(receipt_.req_cnt), unsigned(receipt_.req_id), unsigned(receipt_.round_cnt),
+                 unsigned(first.length), page_node(first.src_addr), page_node(first.dst_addr),
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                     Clock::now() - deadline_).count()));
+  }
 #define SDK(name) decltype(&::name) name##_ = nullptr
   SDK(sdma_nearest_id);
   SDK(sdma_get_process_id);
@@ -95,7 +122,9 @@ public:
         std::find(allowed_devices.begin(), allowed_devices.end(), path) == allowed_devices.end()) return false;
     fd_ = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd_ < 0 || sdma_get_process_id_(fd_, &pasid_)) return false;
-    channel_ = sdma_init_chn_(fd_, static_cast<unsigned>(rank) % channels);
+    rank_ = rank;
+    queue_ = static_cast<unsigned>(rank) % channels;
+    channel_ = sdma_init_chn_(fd_, queue_);
     if (!channel_) return false;
     tasks_.reserve(256);
     return true;
@@ -122,20 +151,23 @@ public:
     // Descriptors name resident process VAs. The caller retains the backing
     // until this receipt proves the device stopped accessing the range.
     std::atomic_thread_fence(std::memory_order_release);
-    submit_error_ = sdma_icopy_data_(channel_, tasks_.data(), tasks_.size(), &receipt_) != 0;
-    // Partial enqueue without a complete receipt cannot certify quiescence.
-    if (receipt_.req_cnt != tasks_.size()) result_ = DmaResult::unsafe;
+    submit_status_ = sdma_icopy_data_(channel_, tasks_.data(), tasks_.size(), &receipt_);
+    result_ = dma_receipt_result(tasks_.size(), receipt_.req_cnt, submit_status_ != 0,
+                                 DmaQuery::pending, false);
+    if (result_) report_failure("submit-receipt", 0);
   }
   std::optional<DmaResult> query() noexcept override {
     if (result_) return result_;
     const int rc = sdma_iquery_chn_(channel_, &receipt_);
-    if (!rc) {
-      std::atomic_thread_fence(std::memory_order_acquire);
-      return submit_error_ ? DmaResult::unavailable : DmaResult::completed;
-    }
-    if ((rc != SDMA_TASK_UNFINISH && rc != SDMA_RNDCNT_ERR) || Clock::now() >= deadline_)
-      return DmaResult::unsafe;
-    return std::nullopt;
+    const auto state = rc == 0 ? DmaQuery::completed :
+        (rc == SDMA_TASK_UNFINISH || rc == SDMA_RNDCNT_ERR) ? DmaQuery::pending : DmaQuery::failed;
+    if (state == DmaQuery::completed) std::atomic_thread_fence(std::memory_order_acquire);
+    result_ = dma_receipt_result(tasks_.size(), receipt_.req_cnt, submit_status_ != 0,
+                                 state, state == DmaQuery::pending && Clock::now() >= deadline_);
+    if (result_ && *result_ != DmaResult::completed)
+      report_failure(*result_ == DmaResult::unavailable ? "drained" :
+                     state == DmaQuery::pending ? "timeout" : "query", rc);
+    return result_;
   }
 };
 } // namespace

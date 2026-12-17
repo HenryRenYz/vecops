@@ -11,13 +11,12 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
-from test_dsl_arm_vector_state_native import (
+from arm_test_utils import (
   PR_SME_SET_VL,
   PR_SVE_SET_VL,
-  arm_vector_control,  # noqa: F401 -- imported pytest fixture supplies guarded state restoration
   native_arm,
 )
+from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
 from vecops._arm_vector_state import VectorState
 
 
@@ -35,7 +34,11 @@ def const_decode_template(packed, *, svl_bytes, explicit_strides=False):
     P: T.Tensor((packed_size,), dtype=T.float16, access="output"),
     C: T.Tensor((m, n), (n, 1) if explicit_strides else None, T.float32, access="output"),
   ):
-    a = T.pack(A, P, side="A", format="sme") if packed else T.load(A)
+    if packed:
+      T.pack_into(A, P, side="A", format="sme")
+      a = T.packed_view(P, A.shape, side="A", format="sme")
+    else:
+      a = T.load(A)
     T.store(C, T.dot(a, T.load(B), implementation="sme"))
 
   return kernel, packed_size

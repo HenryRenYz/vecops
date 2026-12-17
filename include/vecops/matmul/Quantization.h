@@ -276,18 +276,4 @@ inline constexpr bool is_runtime_per_row_column_dequantize_transform_v =
 
 } // namespace vecops::matmul
 
-namespace vecops::kernel::matmul_details {
-
-/// Compatibility aliases for the original internal namespace.
-using ::vecops::matmul::RuntimePerRowAsymmetricQuantizeParameters;
-using ::vecops::matmul::RuntimePerRowAsymmetricQuantizeTransform;
-using ::vecops::matmul::RuntimePerRowColumnDequantizeParameters;
-using ::vecops::matmul::RuntimePerRowColumnDequantizeTransform;
-using ::vecops::matmul::is_runtime_per_row_asymmetric_quantize_transform_v;
-using ::vecops::matmul::is_runtime_per_row_column_dequantize_transform_v;
-using ::vecops::matmul::make_runtime_per_row_asymmetric_quantize_transform;
-using ::vecops::matmul::make_runtime_per_row_column_dequantize_transform;
-
-} // namespace vecops::kernel::matmul_details
-
 #endif // VECOPS_MATMUL_QUANTIZATION_H

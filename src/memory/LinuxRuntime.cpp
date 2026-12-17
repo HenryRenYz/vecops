@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "details/RuntimeInternal.h"
 #include "details/HostByteTransfer.h"
+#include "vecops/memory/Placement.h"
 #include <chrono>
 #include <fstream>
 #include <sstream>
@@ -10,15 +11,6 @@
 namespace vecops::memory::model {
 namespace {
 using namespace details;
-struct Lease final : PlanLease {
-  std::shared_ptr<Core> issuer;
-  std::string canonical;
-  bool consumed = false;
-  std::unique_ptr<RootGrant> grant;
-  std::unique_ptr<PoolQuota> quota;
-  std::map<std::string, CachedBacking> cached;
-  std::map<std::string, std::string> cache_owners;
-};
 struct Backings final : BackingSet {
   std::shared_ptr<Core> issuer;
   std::string canonical;
@@ -189,6 +181,8 @@ class Runtime final : public MemoryRuntime {
   std::unique_ptr<CalibratedCostModel> calibrated_costs_;
   mutable std::mutex mutex_;
   std::map<std::string, std::shared_ptr<MemoryArena>> arenas_;
+  std::mutex range_mutex_;
+  std::map<std::tuple<BackingMode,U,std::vector<std::string>>,std::shared_ptr<MemoryArena>> range_arenas_;
   std::map<std::string, FenceProof> proofs_;
   std::map<std::string, DistributedLayout> layouts_;
   struct SharedEpoch {
@@ -467,6 +461,13 @@ public:
       return a;
     });
   }
+  std::map<std::string, U> group_hard_limits() const override {
+    std::map<std::string, U> result;
+    for (const auto& group : c_->ledger->snapshot().groups)
+      result.emplace(group.capacity_group, group.hard_limit_bytes);
+    return result;
+  }
+
   BudgetSnapshot snapshot(const ResourceView& v, std::span<MemoryArena* const> list = {}) const override {
     LinuxPageStore::poll_retired_publications();
     std::lock_guard lock(c_->admission);
@@ -676,6 +677,91 @@ public:
                                   U bytes) const override {
     return c_->model.compatible_overlap(a, ao, b, bo, bytes);
   }
+  Result<Allocation> allocate_range(const ResourceView& input,const AllocateRequest& request,
+                                    BackingMode mode,U page) override {
+    return protect([&] {
+      const auto view=authorized(input);
+      require(request.bytes && !request.suballocation_alignment_bytes,"invalid runtime range request");
+      auto pools=take(order_placement_pools(view.allocatable_pools,request.allowed_pools,
+                                           request.preferred_pool,request.allow_domain_fallback));
+      const auto tier=[&](const std::string& pool) {
+        const auto it=view.allocation_tiers.find(pool);
+        return it==view.allocation_tiers.end()?0u:it->second;
+      };
+      std::stable_sort(pools.begin(), pools.end(), [&](const auto& a, const auto& b) {
+        return tier(a) < tier(b);
+      });
+      BackingRequest root{c_->id("range"), participant(), {}, 0, 0, mode, {}};
+      const auto root_in = [&](const std::string& pool) {
+        auto request_root = root;
+        request_root.pool = pool;
+        request_root.page_bytes = page ? page : quantum(find(view.graph.pools, pool));
+        request_root.bytes = page_charge(request.bytes, request_root.page_bytes);
+        return request_root;
+      };
+
+      const auto allocate_whole = [&](const auto& candidates) {
+        return allocate_placement(candidates, [&](const std::string& pool) {
+          return allocate(view, root_in(pool), request.base_alignment_bytes);
+        });
+      };
+      if (mode == BackingMode::private_movable)
+        return take(allocate_whole(pools));
+
+      const auto allocate_in_arena = [&](const std::vector<std::string>& eligible) {
+        auto key_pools = pools;
+        std::sort(key_pools.begin(), key_pools.end());
+        std::shared_ptr<MemoryArena> arena;
+        {
+          std::lock_guard lock(range_mutex_);
+          auto& cached = range_arenas_[std::make_tuple(mode, page, key_pools)];
+          if (!cached) {
+            ArenaOptions options{};
+            options.allowed_pools = std::move(key_pools);
+            options.hard_limit = {1.0};
+            options.initial = {U{0}};
+            options.page_bytes = page;
+            options.backing = mode;
+            options.allow_growth = true;
+            auto created = make_arena(c_, events_, view, options);
+            // Implicit backing caches participate in accounting without
+            // becoming application-registered arenas for this pool.
+            std::lock_guard admission(c_->admission);
+            c_->arena_caches.emplace_back(created);
+            cached = std::move(created);
+          }
+          arena = cached;
+        }
+        auto placed = request;
+        placed.allowed_pools = eligible;
+        placed.preferred_pool = eligible.front();
+        return arena->allocate(placed);
+      };
+
+      if (std::ranges::none_of(pools, [&](const auto& pool) {
+            return !c_->pages.huge_page_candidates(root_in(pool), request.base_alignment_bytes).empty();
+          }))
+        return take(allocate_in_arena(pools));
+
+      // Try an eligible HugeTLB root, then arena backing in the same scope.
+      // A root in a more distant tier cannot displace a feasible local split.
+      std::vector<std::string> eligible;
+      for (auto first = pools.cbegin(); first != pools.cend();) {
+        const auto level = tier(*first);
+        auto end = first;
+        do { ++end; } while (end != pools.cend() && tier(*end) == level);
+        const std::vector<std::string> current(first, end);
+        eligible.insert(eligible.end(), first, end);
+        auto result = allocate_whole(current);
+        if (!result && request.allow_split && placement_capacity_rejected(std::get<Error>(result.state)))
+          result = allocate_in_arena(eligible);
+        if (result || end == pools.cend() || !placement_capacity_rejected(std::get<Error>(result.state)))
+          return take(std::move(result));
+        first = end;
+      }
+      throw Failure{Error{"capacity_exhausted", "no eligible range pool"}};
+    });
+  }
   Result<Allocation> allocate(const ResourceView& input, const BackingRequest& r, U base_alignment) override {
     return protect([&] {
       LinuxPageStore::poll_retired_publications();
@@ -683,7 +769,25 @@ public:
       require(r.owner == participant() && has(v.allocatable_pools, r.pool), "allocation owner/pool not authorized");
       const auto& p = find(v.graph.pools, r.pool);
       require(r.page_bytes >= quantum(p), "allocation page quantum below pool quantum");
+      require(!base_alignment || power2(base_alignment), "invalid base alignment");
       std::lock_guard lock(c_->admission);
+      if (r.mode == BackingMode::shareable_remappable) {
+        for (auto* cache : caches({})) {
+          auto cached=cache->claim(r);
+          if (!cached)continue;
+          auto storage=std::make_shared<AllocationStorage>();
+          storage->backing=cached->backing;
+          U alignment=base_alignment;
+          for (const auto page : cached->info.actual_page_sizes_bytes)
+            alignment=std::max(alignment, page);
+          storage->reservation=take(c_->pages.reserve(r.bytes,r.page_bytes,alignment));
+          storage->mapping=take(c_->pages.map(*storage->reservation,storage->backing,{0,0,r.bytes}));
+          auto info=cached->info;
+          info.generation=c_->serial();
+          cached->activate();
+          return AllocationAccess::make(std::move(info),std::move(storage),events_);
+        }
+      }
       const auto allocate = [&](U physical_page) {
         auto quota = c_->reserve_pools({r});
         auto grant = c_->reserve_capacity({{p.capacity_group, r.bytes}}, std::nullopt, physical_page,
@@ -696,7 +800,6 @@ public:
         info.generation = c_->serial();
         return AllocationAccess::make(std::move(info), std::move(storage), events_);
       };
-      require(!base_alignment || power2(base_alignment), "invalid base alignment");
       for (const auto page : c_->pages.huge_page_candidates(r, base_alignment)) {
         auto result = protect([&] { return allocate(page); });
         if (result)
@@ -709,14 +812,15 @@ public:
       return allocate(0);
     });
   }
-  Result<std::unique_ptr<PlanLease>> reserve(const ResourceView& input, const MemoryRecipe& r, U epoch,
+  Result<std::unique_ptr<PlanLease>> reserve(const ResourceView& input, const MemoryRecipe& r, std::optional<U> epoch,
                                              std::span<MemoryArena* const> list = {}) override {
     return protect([&]() -> std::unique_ptr<PlanLease> {
       auto v = authorized(input);
       take(validate_recipe(v, r));
       std::lock_guard lock(c_->admission);
-      require(c_->snapshot(v).epoch == epoch, "stale budget snapshot");
-      const auto shared_epoch = c_->authority ? std::optional<U>(c_->snapshot_shared_epoch) : std::nullopt;
+      if (epoch)
+        require(c_->snapshot(v).epoch == *epoch, "stale budget snapshot");
+      const auto shared_epoch = epoch && c_->authority ? std::optional<U>(c_->snapshot_shared_epoch) : std::nullopt;
       auto selected = caches(list);
       auto lease = std::make_unique<Lease>();
       lease->issuer = c_;
@@ -741,8 +845,28 @@ public:
         }
       lease->quota = c_->reserve_pools(fresh);
       if (!need.empty())
-        lease->grant = c_->reserve_capacity(need, shared_epoch);
+        lease->grant = c_->reserve_capacity(need, Core::ExactPlan{shared_epoch});
       return lease;
+    });
+  }
+  Result<ArenaReservation> reserve_arena_budget(const ResourceView& input, MemoryArena& arena,
+      U bytes, std::span<const std::string> pools) override {
+    return protect([&]() -> ArenaReservation {
+      const auto view = authorized(input);
+      std::lock_guard lock(c_->admission);
+      auto* cache = dynamic_cast<ArenaCache*>(&arena);
+      require(cache && cache->core() == c_.get() && !cache->budget_active(), "foreign arena or active arena budget");
+      require(!pools.empty(), "empty arena budget pool list");
+      std::set<std::string> selected;
+      for (const auto& pool : pools)
+        require(has(view.allocatable_pools, pool) && has(arena.allowed_pools(), pool) && selected.insert(pool).second,
+                "invalid or duplicate arena budget pool");
+      auto lease = std::make_unique<Lease>();
+      lease->issuer = c_;
+      auto recipe = cache->reserve_budget(bytes, {pools.begin(), pools.end()}, *lease);
+      take(validate_recipe(view, recipe));
+      lease->canonical = take(recipe_to_toml(recipe));
+      return {std::move(lease), std::move(recipe)};
     });
   }
   Result<void> activate_arena_budget(MemoryArena& arena, const MemoryRecipe& recipe,
@@ -756,16 +880,19 @@ public:
               "foreign/consumed/mismatched plan lease");
       require(!recipe.layout_id && recipe.addresses.regions.empty() && recipe.addresses.slots.empty() &&
               recipe.mappings.empty() && recipe.sharing_contracts.empty(), "arena budget requires a backing-only recipe");
+      auto budget = std::make_unique<ArenaBudget>();
       for (const auto& request : recipe.backings) {
         require(request.owner == participant() && request.mode == arena.backing_mode() &&
                 request.page_bytes == arena.page_bytes() && has(arena.allowed_pools(), request.pool) &&
                 request.export_to.empty(), "arena budget backing does not match arena");
+        const auto tier = c_->scope.allocation_tiers.find(request.pool);
+        budget->allocation_tier = std::max(budget->allocation_tier.value_or(0),
+            tier == c_->scope.allocation_tiers.end() ? 0u : tier->second);
       }
       for (const auto& [id, owner] : lease->cache_owners) {
         (void)id;
         require(owner == arena.id(), "cached arena budget was reserved from a different arena");
       }
-      auto budget = std::make_unique<ArenaBudget>();
       budget->grant = std::move(lease->grant);
       budget->quota = std::move(lease->quota);
       // Already-admitted ranges reserved by this lease are returned to the
@@ -1250,8 +1377,9 @@ public:
             external_views.push_back(std::move(external));
             continue;
           }
-          span.physical_identity = take(LinuxPageStore::physical_identity(*backing));
-          span.physical_offset_bytes = add(take(LinuxPageStore::physical_offset(*backing)),
+          auto physical = take(backing->physical_location());
+          span.physical_identity = std::move(physical.identity);
+          span.physical_offset_bytes = add(physical.offset_bytes,
                                            add(m->backing_offset_bytes, virtual_offset - m->virtual_offset_bytes));
         }
       }
@@ -1431,6 +1559,7 @@ public:
 } // namespace
 Result<std::unique_ptr<MemoryRuntime>> make_linux_runtime(LinuxDiscovery d, LinuxRuntimeOptions o) {
   return details::protect([&]() -> std::unique_ptr<MemoryRuntime> {
+    details::configure_numa_allocation(d,o);
     return std::make_unique<Runtime>(std::make_shared<Core>(std::move(d), std::move(o)));
   });
 }

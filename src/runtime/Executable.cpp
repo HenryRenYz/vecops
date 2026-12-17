@@ -8,6 +8,7 @@
  * invocation performs specialization checks again before crossing the C ABI.
  */
 
+#include "DimensionArithmetic.h"
 #include "vecops/runtime/Executable.h"
 #include "vecops/execution/WorkspaceArena.h"
 #include <atomic>
@@ -113,7 +114,7 @@ Status validate_descriptor(const VecopsKernelDescriptorV1* descriptor) {
     return make_status(StatusCode::AbiMismatch, "kernel query returned a null descriptor");
   }
   if (descriptor->struct_size < sizeof(VecopsKernelDescriptorV1)) {
-    return make_status(StatusCode::AbiMismatch, "kernel descriptor is smaller than ABI v1");
+    return make_status(StatusCode::AbiMismatch, "kernel descriptor is smaller than the current ABI");
   }
   if (descriptor->abi_version_major != VECOPS_KERNEL_ABI_VERSION_MAJOR ||
       descriptor->abi_version_minor > VECOPS_KERNEL_ABI_VERSION_MINOR) {
@@ -168,6 +169,33 @@ Status validate_descriptor(const VecopsKernelDescriptorV1* descriptor) {
       return make_status(StatusCode::AbiMismatch, "kernel parameter has an unknown value kind");
     }
   }
+  if (descriptor->num_dimension_relations && !descriptor->dimension_relations)
+    return make_status(StatusCode::AbiMismatch, "kernel has no dimension relation table");
+  auto valid_axis = [&](VecopsAxisRef ref) {
+    if (ref.parameter >= descriptor->num_parameters || ref.stride > 1)
+      return false;
+    const auto& parameter = strided_element(descriptor->parameters, descriptor->parameter_stride, ref.parameter);
+    return parameter.kind == VECOPS_VALUE_TENSOR && !parameter.constraint.tensor.optional &&
+           parameter.constraint.tensor.rank >= 0 &&
+           ref.axis < static_cast<std::uint32_t>(parameter.constraint.tensor.rank);
+  };
+  for (std::uint32_t index = 0; index < descriptor->num_dimension_relations; ++index) {
+    const auto& relation = descriptor->dimension_relations[index];
+    if (!valid_axis(relation.target) || !relation.count || !relation.expression)
+      return make_status(StatusCode::AbiMismatch, "kernel has an invalid dimension relation");
+    std::uint32_t depth = 0;
+    for (const auto& node : std::span(relation.expression, relation.count)) {
+      if (node.op == VECOPS_DIM_OP_LITERAL || (node.op == VECOPS_DIM_OP_AXIS && valid_axis(node.axis))) {
+        ++depth;
+      } else if (detail::is_dimension_binary(node.op) && depth >= 2) {
+        --depth;
+      } else {
+        return make_status(StatusCode::AbiMismatch, "kernel has an invalid dimension expression");
+      }
+    }
+    if (depth != 1)
+      return make_status(StatusCode::AbiMismatch, "kernel has an invalid dimension expression");
+  }
   return Status::success();
 }
 
@@ -185,6 +213,44 @@ bool accepts_dimension(const VecopsDimensionConstraint& constraint, std::int64_t
   default:
     return false;
   }
+}
+
+Status validate_dimension_relations(const ArgumentMetadata& arguments, const VecopsKernelDescriptorV1& descriptor) {
+  auto axis = [&](VecopsAxisRef ref) {
+    const auto& tensor = std::get<TensorView>(arguments[ref.parameter]);
+    return ref.stride ? tensor.strides[ref.axis] : tensor.sizes[ref.axis];
+  };
+  std::array<std::int64_t, 16> local;
+  std::vector<std::int64_t> large;
+  for (std::uint32_t index = 0; index < descriptor.num_dimension_relations; ++index) {
+    const auto& relation = descriptor.dimension_relations[index];
+    int64_t* stack = local.data();
+    if (relation.count > local.size()) {
+      large.resize(relation.count);
+      stack = large.data();
+    }
+    std::size_t depth = 0;
+    for (const auto& node : std::span(relation.expression, relation.count)) {
+      if (node.op == VECOPS_DIM_OP_AXIS) {
+        stack[depth++] = axis(node.axis);
+      } else if (node.op == VECOPS_DIM_OP_LITERAL) {
+        stack[depth++] = node.literal;
+      } else {
+        --depth;
+        auto result = detail::dimension_binary(node.op, stack[depth - 1], stack[depth], "dimension expression");
+        if (!result)
+          return result.status();
+        stack[depth - 1] = result.value();
+      }
+    }
+    if (const auto& target = relation.target; axis(target) != stack[0]) {
+      const auto& parameter = strided_element(descriptor.parameters, descriptor.parameter_stride, target.parameter);
+      return make_status(StatusCode::InvalidArgument, std::string(parameter.name) +
+                         (target.stride ? " stride[" : " shape[") + std::to_string(target.axis) +
+                         "] must equal " + std::to_string(stack[0]));
+    }
+  }
+  return Status::success();
 }
 
 Status validate_against_descriptor(const ArgumentMetadata& arguments, const VecopsKernelDescriptorV1& descriptor) {
@@ -252,7 +318,7 @@ Status validate_against_descriptor(const ArgumentMetadata& arguments, const Veco
       }
     }
   }
-  return Status::success();
+  return validate_dimension_relations(arguments, descriptor);
 }
 
 Status kernel_status(std::int32_t result, const VecopsError& error, std::string_view fallback) {
@@ -473,6 +539,9 @@ PreparedKernelLease::PreparedKernelLease(std::shared_ptr<PreparedKernel> kernel)
   abi.retain = [](void* p) { static_cast<Record*>(p)->refs.fetch_add(1, std::memory_order_relaxed); };
 }
 PreparedKernelLease::~PreparedKernelLease() { record_->exported.destroy(record_); }
+const std::filesystem::path& PreparedKernelLease::artifact_path() const {
+  return record_->kernel->artifact_path();
+}
 const VecopsPreparedKernelV1& PreparedKernelLease::abi() const noexcept { return record_->exported; }
 std::shared_ptr<PreparedKernelLease> PreparedKernel::export_abi() {
   return std::make_shared<PreparedKernelLease>(shared_from_this());

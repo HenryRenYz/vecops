@@ -3,6 +3,7 @@
 """Read-only user-facing inspection and safe reproducibility bundles."""
 
 import json
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,7 @@ class DebugInfo:
     self.owner = None
     self.children = ()
     self._validate_cache = lambda: True
+    self._validate_binding = lambda vector_state=None: True
 
   def get_source(self, kind="kernel"):
     if kind != "python" and kind not in self._session.sources:
@@ -101,21 +103,34 @@ class DebugInfo:
     # Build metadata identifies the actual module; never silently pick a
     # different kernel's assembly merely because it was compiled most recently.
     identity = self._cache.get("source_path")
+    if not identity:
+      return ()
     result = []
-    for command_file in root.glob("*/build/compile_commands.json"):
+    for build in root.glob("*/build"):
+      command_file = build / "compile_commands.json"
       try:
-        commands = json.loads(command_file.read_text())
-      except (OSError, ValueError):
+        if command_file.is_file():
+          commands = json.loads(command_file.read_text())
+        elif (build / "build.ninja").is_file():
+          # Native batches record the expanded compiler rules in Ninja. Its
+          # compdb tool reads those rules without running any build action.
+          command_db = subprocess.run(
+            ["ninja", "-C", str(build), "-t", "compdb"], capture_output=True, text=True, check=True,
+          )
+          commands = json.loads(command_db.stdout)
+        else:
+          continue
+      except (OSError, ValueError, subprocess.CalledProcessError):
         continue
       for command in commands:
-        source = Path(command["file"])
-        if not identity or not source.is_file():
+        source = Path(command["directory"]) / command["file"]
+        if source.suffix.lower() not in {".c", ".cc", ".cpp", ".cxx", ".c++"} or not source.is_file():
           continue
         text = source.read_text(errors="replace")
-        # Different schemas may share a source file. Require the descriptor's
-        # kernel name as well as its source path, not merely a matching include.
+        # Different schemas may share a source file. Match the descriptor's
+        # kernel name together with its generated source path.
         if identity in text and json.dumps(self.name) in text:
-          result.append({"command": command, "build_dir": str(command_file.parent)})
+          result.append({"command": command, "build_dir": str(build)})
     return tuple(result)
 
   def get_assembly(self, specialization=None):
@@ -242,6 +257,7 @@ def attach_composite(function):
   info = DebugInfo(name=getattr(function, "__qualname__", "wrapper"))
   info.children = tuple(children)
   info._validate_cache = lambda: all(child._validate_cache() for child in children)
+  info._validate_binding = lambda vector_state=None: all(child._validate_binding(vector_state) for child in children)
   try:
     function.debug = info
     for name in (

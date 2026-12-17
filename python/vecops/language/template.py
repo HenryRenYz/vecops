@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from ._debug.report import DebugInfo, InspectionMixin
 from ._dtype import DType
-from .expr import Const, Dynamic, IntExpr
+from .expr import Const, Dynamic, IntExpr, _float_bits
 from .types import TensorType, normalize_tensor_annotation
 
 
@@ -145,6 +145,7 @@ class TemplateIR:
   origin: str
   body: Any = None
   translation_units: tuple[Path, ...] = ()
+  inplace: tuple[tuple[str, str], ...] = ()
 
   def canonical(self):
     parameters = []
@@ -164,7 +165,7 @@ class TemplateIR:
           )
         )
       else:
-        parameters.append((parameter.name, "scalar", _canonical_value(annotation), repr(parameter.default), parameter.kind.name))
+        parameters.append((parameter.name, "scalar", _canonical_value(annotation), _canonical_value(parameter.default), parameter.kind.name))
     canonical = (
       self.name,
       tuple(parameters),
@@ -174,10 +175,14 @@ class TemplateIR:
       self.recipe_id,
       self.body.identity if self.body is not None else None,
     )
-    return (*canonical, tuple(map(str, self.translation_units))) if self.translation_units else canonical
+    if self.translation_units:
+      canonical = (*canonical, tuple(map(str, self.translation_units)))
+    return (*canonical, ('inplace', self.inplace)) if self.inplace else canonical
 
 
 def _canonical_value(value: Any):
+  if type(value) is float:
+    return ("float64", _float_bits(value))
   if hasattr(value, "canonical"):
     return value.canonical()
   if value is None or isinstance(value, (str, bytes, float, bool, int)):
@@ -221,6 +226,7 @@ def template(
   recipe_id: str | None = None,
   dependencies=(),
   translation_units=(),
+  inplace=(),
 ):
   """Capture a kernel without executing it: C++ source or source-parsed DSL.
 
@@ -229,6 +235,12 @@ def template(
   With explicit C++ source, translation_units are additional files compiled
   beside the adapter and linked into the same kernel artifact. Like dependencies,
   relative paths are resolved beside the main source.
+
+  DSL authors may declare an audited ``inplace=((input_name, output_name),)``
+  pair when old values are read before their first overwrite, including across
+  concurrently executing tiles. This requires complete tensor arguments with
+  identical layouts. It lets replay prove and apply storage reuse independently
+  of the author contract. Eager calls retain their supplied output buffers.
   """
   caller = inspect.currentframe().f_back
   local_scope = dict(caller.f_locals) if caller is not None else {}
@@ -314,6 +326,14 @@ def template(
       raise FileNotFoundError(f"template dependency does not exist: {missing[0]}")
     origin = inspect.getsourcefile(target) or target.__code__.co_filename
     body = None
+    inplace_pairs = tuple(inplace)
+    if inplace_pairs and (resolved is not None or any(
+      type(pair) is not tuple or len(pair) != 2 or not all(type(name) is str for name in pair)
+      for pair in inplace_pairs
+    )):
+      raise ValueError('inplace requires named DSL tensor argument pairs')
+    if len(inplace_pairs) > 1:
+      raise ValueError('a template can declare one inplace tensor argument pair')
     if resolved is None:
       from ._compiler.frontend.capture import capture
 
@@ -329,6 +349,7 @@ def template(
       origin,
       body,
       units,
+      inplace_pairs,
     )
     return TemplateFunction(target, ir, compiler)
 

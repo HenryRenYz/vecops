@@ -37,6 +37,32 @@ class IntegerFacts:
       and self.residue % divisor == 0
     )
 
+  def restrict(self, lower, upper, divisor=1, residue=0):
+    """Intersect with an interval and, optionally, another residue class."""
+    lower, upper = max(self.lower, lower), min(self.upper, upper)
+    if lower > upper:
+      return None
+    if self.divisor == 0:
+      return self if lower <= self.residue <= upper and self.residue % divisor == residue % divisor else None
+    common = math.gcd(self.divisor, divisor)
+    difference = residue - self.residue
+    if difference % common:
+      return None
+    scale = divisor // common
+    multiple = (difference // common * pow(self.divisor // common, -1, scale)) % scale if scale > 1 else 0
+    modulus = self.divisor * scale
+    offset = (self.residue + self.divisor * multiple) % modulus
+    lower += (offset - lower) % modulus
+    upper -= (upper - offset) % modulus
+    return IntegerFacts(lower, upper, modulus, offset) if lower <= upper else None
+
+  def hull(self, other):
+    """Enclose either alternative using one interval and congruence."""
+    first, second = self.constant, other.constant
+    a, b = self.residue if first is None else first, other.residue if second is None else second
+    divisor = math.gcd(self.divisor if first is None else 0, other.divisor if second is None else 0, a - b)
+    return IntegerFacts(min(self.lower, other.lower), max(self.upper, other.upper), divisor, a % divisor if divisor else a)
+
 
 def type_range(dtype):
   if dtype == DT.bool_:
@@ -76,15 +102,28 @@ def abi_metadata_constants(kernel):
 
 
 def abi_metadata_aliases(kernel):
-  """Canonical ABI reads for repeated named dimensions and strides."""
-  aliases = {}
+  """Express admitted dimensions in terms of their canonical ABI reads."""
   bindings = getattr(kernel, "bindings", {})
+  aliases = {}
+
+  def expression(dimension):
+    value = _integer(dimension)
+    if value is not None:
+      return I.literal(value)
+    if isinstance(dimension, Dynamic):
+      binding = bindings.get(dimension.name)
+      return binding if binding is not None and binding.op == "raw" and not binding.args else None
+    if isinstance(dimension, IntExpr):
+      left, right = expression(dimension.left), expression(dimension.right)
+      if left is not None and right is not None:
+        return I.binary(dimension.op, left, right)
+    return None
+
   for spelling, dimension in _abi_tensor_dimensions(kernel):
-    if not isinstance(dimension, Dynamic) or not dimension.name:
-      continue
-    binding = bindings.get(dimension.name)
-    if binding is not None and binding.op == "raw" and not binding.args:
-      aliases[spelling] = binding
+    if isinstance(dimension, (Dynamic, IntExpr)):
+      canonical = expression(dimension)
+      if canonical is not None:
+        aliases[spelling] = canonical
   return aliases
 
 
@@ -107,33 +146,25 @@ class ValueFacts:
     bindings = {("raw", name): IntegerFacts(value, value, 0, value)
                 for name, value in abi_metadata_constants(kernel).items()}
 
-    def collect(value, *, extent=False):
-      if isinstance(value, IntExpr):
-        collect(value.left)
-        collect(value.right)
-      elif isinstance(value, Dynamic) and value.name:
-        limits = type_range(DT.int64)
-        lower, upper = _integer(value.lower), _integer(value.upper)
-        alignment = _integer(value.alignment) or 1
-        lower = max(limits.lower, lower if lower is not None else limits.lower, 0 if extent else limits.lower)
-        upper = min(limits.upper, upper if upper is not None else limits.upper)
-        if lower <= upper:
-          fact = IntegerFacts(lower, upper, alignment)
-          previous = bindings.get(("symbol", value.name))
-          if previous is not None:
-            fact = IntegerFacts(
-              max(previous.lower, fact.lower), min(previous.upper, fact.upper), math.lcm(previous.divisor, fact.divisor)
-            )
-          bindings[("symbol", value.name)] = fact
-
-    for parameter in kernel.parameters.values():
-      for dimension in getattr(parameter, "shape", ()):
-        collect(dimension, extent=True)
-      for stride in getattr(parameter, "concrete_strides", ()):
-        collect(stride)
-    for name, value in kernel.bindings.items():
-      if value.op == "raw" and ("symbol", name) in bindings:
-        bindings[("raw", value.data)] = bindings[("symbol", name)]
+    dimensions = tuple(_abi_tensor_dimensions(kernel))
+    for spelling, value in dimensions:
+      if not isinstance(value, Dynamic) or not value.name:
+        continue
+      limits = type_range(DT.int64)
+      lower, upper = _integer(value.lower), _integer(value.upper)
+      alignment = _integer(value.alignment) or 1
+      if alignment < 1:
+        continue
+      lower = max(limits.lower, lower if lower is not None else limits.lower,
+                  0 if ".size(" in spelling else limits.lower)
+      upper = min(limits.upper, upper if upper is not None else limits.upper)
+      key = ("symbol", value.name)
+      fact = bindings.get(key, limits).restrict(lower, upper, alignment)
+      if fact is not None:
+        bindings[key] = fact
+    for spelling, dimension in dimensions:
+      if isinstance(dimension, Dynamic) and ("symbol", dimension.name) in bindings:
+        bindings["raw", spelling] = bindings["symbol", dimension.name]
     return cls(bindings)
 
   def infer(self, value):
@@ -156,10 +187,45 @@ class ValueFacts:
           result = None
       elif value.op == "cache_bytes" and value.type.dtype == DT.int64:
         result = limits
+      elif value.op == "lanes" and value.type.dtype == DT.int64:
+        dtype, power = value.data
+        if 0 <= power <= 62:
+          scale = 1 << power
+          # A native word is at most 256 bytes even when the streaming and
+          # ordinary widths differ. Negative virtual scales can still trap.
+          upper = (256 // dtype.itemsize) * scale
+          if upper <= limits.upper:
+            result = IntegerFacts(scale, upper, scale, 0)
       elif value.op == "streaming_lanes":
         key = value.op, value.data
         self.queried.add(key)
         result = self.bindings.get(key)
+      elif value.op == "cast" and value.type.dtype.is_signed_integer:
+        operand = value.args[0]
+        fact = self.infer(operand)
+        if fact is not None and limits.lower <= fact.lower <= fact.upper <= limits.upper:
+          result = fact
+      elif value.op == "not" and value.args[0].type.dtype == DT.bool_:
+        fact = self.infer(value.args[0])
+        if fact is not None and fact.constant is not None:
+          opposite = 1 - fact.constant
+          result = IntegerFacts(opposite, opposite, 0, opposite)
+      elif value.op == "where" and value.type.dtype == DT.int64 and all(
+        operand.type == value.type for operand in value.args[1:]
+      ):
+        predicate = self.infer(value.args[0])
+        if predicate is not None and predicate.constant is not None:
+          result = self.infer(value.args[1 if predicate.constant else 2])
+        else:
+          first, second = (self.infer(operand) for operand in value.args[1:])
+          if first is not None and second is not None:
+            divisor = math.gcd(first.divisor, second.divisor, first.residue - second.residue)
+            result = IntegerFacts(min(first.lower, second.lower), max(first.upper, second.upper),
+                                  divisor, first.residue)
+      elif value.op == "neg" and value.args[0].type.dtype == DT.int64 and value.type.dtype == DT.int64:
+        fact = self.infer(value.args[0])
+        if fact is not None and limits.lower <= -fact.upper <= -fact.lower <= limits.upper:
+          result = IntegerFacts(-fact.upper, -fact.lower, fact.divisor, -fact.residue)
       elif len(value.args) == 2 and self.integer_semantics_modeled(value):
         a, b = (self.infer(argument) for argument in value.args)
         if a is not None and b is not None:
@@ -247,28 +313,47 @@ class ValueFacts:
     elif op == "mul":
       products = (a.lower * b.lower, a.lower * b.upper, a.upper * b.lower, a.upper * b.upper)
       lo, hi = min(products), max(products)
-      if b.constant is not None:
-        divisor, residue = a.divisor * abs(b.constant), a.residue * b.constant
-      elif a.constant is not None:
-        divisor, residue = b.divisor * abs(a.constant), b.residue * a.constant
+      am, ar = (0, a.constant) if a.constant is not None else (a.divisor, a.residue)
+      bm, br = (0, b.constant) if b.constant is not None else (b.divisor, b.residue)
+      divisor, residue = math.gcd(am * bm, am * br, bm * ar), ar * br
     elif op in {"min", "max"}:
       operation = min if op == "min" else max
       lo, hi = operation(a.lower, b.lower), operation(a.upper, b.upper)
       divisor = math.gcd(math.gcd(a.divisor, b.divisor), a.residue - b.residue)
       residue = a.residue
-    elif op in {"floordiv", "ceildiv", "mod"} and b.constant is not None and b.constant > 0:
-      d = b.constant
-      if op in {"floordiv", "ceildiv"}:
-        lo, hi = ((a.lower // d, a.upper // d) if op == "floordiv"
-                  else (-(-a.lower // d), -(-a.upper // d)))
-        if a.multiple_of(d):
-          divisor, residue = a.divisor // d, a.residue // d
-      elif a.multiple_of(d):
-        lo = hi = 0
+    elif op in {"floordiv", "ceildiv", "mod"}:
+      if b.lower <= 0 <= b.upper:
+        return None
+      if op == "mod":
+        if b.constant is not None:
+          d = b.constant
+          lo, hi = (0, d - 1) if d > 0 else (d + 1, 0)
+          divisor, residue = math.gcd(a.divisor, abs(d)), a.residue % d
+        else:
+          lo, hi = (0, b.upper - 1) if b.lower > 0 else (b.lower + 1, 0)
       else:
-        lo, hi = 0, d - 1
-    elif op == "bit_and" and b.constant is not None and b.constant >= 0:
-      lo, hi = 0, b.constant
+        if a.lower <= limits.lower <= a.upper and b.lower <= -1 <= b.upper:
+          return None
+        endpoints = tuple(x // y if op == "floordiv" else -(-x // y)
+                          for x in (a.lower, a.upper) for y in (b.lower, b.upper))
+        lo, hi = min(endpoints), max(endpoints)
+        if b.constant is not None and a.divisor % abs(b.constant) == 0:
+          divisor = a.divisor // abs(b.constant)
+          residue = (a.residue // b.constant if op == "floordiv" else -(-a.residue // b.constant))
+    elif op == "bit_and" and (a.constant is not None or b.constant is not None):
+      value, mask = (a, b.constant) if b.constant is not None else (b, a.constant)
+      if mask < 0:
+        return None
+      lo, hi = 0, mask
+      known = value.divisor & -value.divisor
+      if known == 0 or mask < known:
+        lo = hi = value.residue & mask
+    elif op in {"and", "or"}:
+      short = int(op == "or")
+      if any(fact.constant is not None and bool(fact.constant) == short for fact in (a, b)):
+        lo = hi = short
+      elif a.constant is not None and b.constant is not None:
+        lo = hi = 1 - short
     elif op in {"lt", "le", "gt", "ge", "eq", "ne"}:
       outcome = None
       if op in {"lt", "le", "gt", "ge"}:
@@ -278,7 +363,8 @@ class ValueFacts:
           outcome = True
         elif x.lower > y.upper if inclusive else x.lower >= y.upper:
           outcome = False
-      elif a.upper < b.lower or b.upper < a.lower:
+      elif (a.upper < b.lower or b.upper < a.lower
+            or (common := math.gcd(a.divisor, b.divisor)) and (a.residue - b.residue) % common):
         outcome = op == "ne"
       elif a.constant is not None and b.constant is not None:
         outcome = (a.constant == b.constant) == (op == "eq")
@@ -290,7 +376,73 @@ class ValueFacts:
       # The executable may have been promoted wider than its nominal IR
       # type. Its mathematical result is not bounded by that nominal type.
       return None
-    return IntegerFacts(lo, hi, divisor, residue % divisor if divisor else residue)
+    return IntegerFacts(lo, hi, divisor, residue).restrict(lo, hi)
+
+  def refinement(self, condition, *, taken=True, native_locals=False):
+    changes = {}
+    for key, fact in self._predicate_facts(condition, taken=taken, native_locals=native_locals):
+      previous = changes.get(key, self.bindings.get(key, type_range(DT.int64)))
+      narrowed = previous.restrict(fact.lower, fact.upper, fact.divisor or 1, fact.residue)
+      if narrowed is not None and narrowed != previous:
+        changes[key] = narrowed
+    return changes
+
+  def _predicate_facts(self, condition, *, taken=True, native_locals=False):
+    """Return narrowed integer leaf facts on a successful boolean edge.
+
+    Callers establish purity and that the referenced definitions are live at
+    this site. A contradictory condition gives no new usable fact.
+    Native metadata consumers may start an otherwise unknown local at the
+    full signed int64 interval. Scalar codegen can require stricter type proof.
+    """
+    if condition.op == "not":
+      return self._predicate_facts(condition.args[0], taken=not taken, native_locals=native_locals)
+    if condition.op == ("and" if taken else "or"):
+      return tuple(pair for arg in condition.args
+                   for pair in self._predicate_facts(arg, taken=taken, native_locals=native_locals))
+    if condition.op in {"and", "or"}:
+      left, right = (self.refinement(a, taken=taken, native_locals=native_locals) for a in condition.args)
+      # Either edge can establish the disjunction. A missing fact contributes
+      # the incoming domain, so only keys narrowed by both edges matter.
+      return tuple((key, fact.hull(right[key])) for key, fact in left.items() if key in right)
+    inverted = {"lt": "ge", "le": "gt", "gt": "le", "ge": "lt", "eq": "ne", "ne": "eq"}
+    op = condition.op
+    if op not in inverted or not self.integer_semantics_modeled(condition):
+      return ()
+    if not taken:
+      op = inverted[op]
+    answer = []
+    for position, value in enumerate(condition.args):
+      predicate = op if position == 0 else {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}.get(op, op)
+      other = self.infer(condition.args[1 - position])
+      if other is None or value.type.dtype != DT.int64:
+        continue
+      modulus = 1
+      residue = 0
+      if value.op == "mod" and predicate == "eq" and other.constant is not None:
+        value, divisor = value.args
+        modulus, residue = I.constant(divisor), other.constant
+        if type(modulus) is not int or modulus <= 1 or not 0 <= residue < modulus:
+          continue
+      elif predicate == "ne":
+        continue
+      if value.op not in {"raw", "symbol", "local", "frozen"}:
+        continue
+      key = (value.op, value.data)
+      fact = self.bindings.get(key)
+      if fact is None:
+        if not native_locals or value.op != "local":
+          continue
+        fact = type_range(DT.int64)
+      if modulus != 1:
+        lo, hi = fact.lower, fact.upper
+      else:
+        lo = other.lower + (predicate == "gt") if predicate in {"ge", "gt", "eq"} else fact.lower
+        hi = other.upper - (predicate == "lt") if predicate in {"le", "lt", "eq"} else fact.upper
+      narrowed = fact.restrict(lo, hi, modulus, residue)
+      if narrowed is not None and narrowed != fact:
+        answer.append((key, narrowed))
+    return tuple(answer)
 
 
 def induction_facts(loop, facts):

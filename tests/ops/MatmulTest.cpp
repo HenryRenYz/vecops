@@ -1960,7 +1960,6 @@ TEST(MatmulTest, LargePackedPrefetchUsesFootprintGate) {
       ::vecops::matmul::SME_BF16F32, Const<33>, Const<35>, Const<513>>);
   static_assert(!large_packed_prefetch_v<
       ::vecops::matmul::SME_BF16F32, Const<128>, Const<1024>, Const<768>>);
-#if !defined(VECOPS_DISABLE_SME_LARGE_PACKED_PREFETCH)
   static_assert(large_packed_prefetch_v<
       ::vecops::matmul::SME_BF16F32, Const<256>, Const<256>, Const<4096>>);
   static_assert(large_packed_prefetch_v<
@@ -1969,7 +1968,6 @@ TEST(MatmulTest, LargePackedPrefetchUsesFootprintGate) {
       ::vecops::matmul::SME_BF16F32,
       Dynamic<16, 256, 512>, Dynamic<16, 256, 512>,
       Dynamic<64, 4096, 8192>>);
-#endif
   static_assert(!large_packed_prefetch_v<
       ::vecops::matmul::SME_F16F32, Const<128>, Const<4096>, Const<4096>>);
 }

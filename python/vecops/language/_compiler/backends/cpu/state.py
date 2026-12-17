@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
+from ...ir.conversion import unordered_conversion_geometry
 from ...operations import Trait
 from ...passes.manager import register_pass
 
@@ -374,6 +375,20 @@ def plan_state(prepared, context):
         # split by the widest element type of the connected state graph.
         if sve and budget and state.name in sve_word_states:
           pieces = [StatePiece((0,), 0, True, 0)]
+        conversion = unordered_conversion_geometry(statement.value)
+        if conversion is not None:
+          # Physical ordering is observable on the result of the entire
+          # conversion. Keep one complete piece or materialize it once.
+          scalable, extent = conversion
+          if scalable:
+            power = extent + widest.bit_length() - typ.dtype.itemsize.bit_length()
+            limit = budget.bit_length() - 1
+            if sve:
+              limit = min(limit, 2)
+            pieces = [StatePiece((0,), 0, True, extent, True)] if budget and power <= limit else []
+          else:
+            pieces = [StatePiece((0,), extent)] if budget and extent * widest <= fixed_bytes else []
+          closed_fixed = False
         # Values crossing a private call use scalar storage. In particular,
         # sizeless SVE registers cannot be members of a C++ closure object.
         # States local to the outlined body retain ordinary register planning.

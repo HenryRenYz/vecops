@@ -41,8 +41,8 @@ def kernels(compiler, m, n, k, mode, kind, pipeline, level, packing):
   ):
     a = T.load(A, dtype=T.float32) * 2 + 1 if input_scale == 2 else T.load(A)
     b = T.load(B, dtype=T.float32) * 2 + 1 if input_scale == 2 else T.load(B)
-    T.pack(a, AP, side="A", format=format_, dtype=na)
-    T.pack(b, BP, side="B", format=format_, dtype=nb)
+    T.pack_into(a, AP, side="A", format=format_, dtype=na)
+    T.pack_into(b, BP, side="B", format=format_, dtype=nb)
 
   @T.template
   def dsl(

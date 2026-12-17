@@ -5,6 +5,7 @@
 import hashlib
 import threading
 
+from ...._build_session import invalidate_kernel_bindings
 from .model import CostProfile
 
 _registry = {}
@@ -21,6 +22,7 @@ def register_profile(profile):
       raise ValueError(f"cost profile {profile.name!r} is already registered")
     _registry[profile.name] = profile
     _fingerprint = None
+    invalidate_kernel_bindings()
 
 
 def unregister_profile(name):
@@ -28,6 +30,7 @@ def unregister_profile(name):
   with _lock:
     del _registry[name]
     _fingerprint = None
+    invalidate_kernel_bindings()
 
 
 def snapshot():

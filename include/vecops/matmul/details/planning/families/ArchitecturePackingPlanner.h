@@ -18,7 +18,7 @@
  */
 
 #include "vecops/matmul/Workspace.h"
-#include "vecops/execution/details/arm/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/Packing.h"
 
 namespace vecops::matmul::details {
@@ -104,7 +104,7 @@ struct ArchitecturePackingPlanner {
     if constexpr (Invocation::template SingleStreamingAutoPackRegion<
                       PackA, PackB>) {
       scope.with_resources(
-          execution::details::arm::StreamingZARegion{},
+          execution::sme::Region{},
           [&](auto& active) VECOPS_INLINE_LAMBDA_NOEXCEPT {
             op.template execute_auto_packed_in_scope<PackA, PackB>(active);
           });

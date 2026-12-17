@@ -2,14 +2,15 @@
 # SPDX-License-Identifier: MIT
 """Raw SME ZA packing: public-instruction codegen and bitwise ARM execution."""
 
-import os
-from pathlib import Path
 
 import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import sme_fa64_available as _available
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from sme_pack_test_utils import numpy_dtype as _dtype
+from sme_pack_test_utils import packed_reference as _expected
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -27,7 +28,7 @@ def _template(dtype, side):
     X: T.Tensor(shape, strides, dtype),
     P: T.Tensor((PS,), dtype=dtype, access="output"),
   ):
-    T.pack(X, P, side=side, format="sme")
+    T.pack_into(X, P, side=side, format="sme")
 
   return kernel
 
@@ -48,36 +49,11 @@ def test_raw_za_packing_keeps_checks_outside_owner_and_only_named_words(dtype, s
 def test_transformed_pack_does_not_claim_raw_za_bitwise_route():
   @T.template
   def kernel(X: T.Tensor((19, 17), dtype=T.float32), P: T.Tensor((4096,), dtype=T.bfloat16, access="output")):
-    T.pack(T.load(X) + 1, P, dtype=T.bfloat16, format="sme")
+    T.pack_into(T.load(X) + 1, P, dtype=T.bfloat16, format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   assert "raw K-contiguous SME ZA packing" not in source
   assert "pack_group" in source
-
-
-def _available():
-  if os.uname().machine.lower() not in {"aarch64", "arm64"}:
-    return False
-  try:
-    features = Path("/proc/cpuinfo").read_text(encoding="utf-8").split()
-  except OSError:
-    return False
-  return "sme" in features and any(flag in features for flag in ("smefa64", "sme_fa64"))
-
-
-def _dtype(dtype):
-  if dtype == "bfloat16":
-    pytest.importorskip("ml_dtypes")
-  return np.dtype(dtype)
-
-
-def _expected(logical, panel, kp):
-  s, k = logical.shape
-  output = np.zeros(((s + panel - 1) // panel, (k + kp - 1) // kp, panel, kp), dtype=logical.dtype)
-  for row in range(s):
-    for column in range(k):
-      output[row // panel, column // kp, row % panel, column % kp] = logical[row, column]
-  return output.reshape(-1)
 
 
 @pytest.mark.skipif(not _available(), reason="SME+FA64 bitwise packing requires a target ARM CPU")

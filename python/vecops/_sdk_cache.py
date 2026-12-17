@@ -28,6 +28,7 @@ def prepared_sdk(compiler, sdk, toolchain):
   policy.target = "Native"
   policy.cache_namespace = "shared-sdk-v1"
   policy.cflags = policy.ldflags = policy.include_dirs = policy.library_dirs = policy.libraries = ()
+  policy._translation_unit_cflags = ()
   identity = (
     str(sdk.path),
     compiler_identity(policy),
@@ -68,8 +69,8 @@ def _prepare(compiler, sdk, toolchain, identity, key):
     except (OSError, ValueError, KeyError):
       return False
 
-  with file_lock(root / (key + ".lock")):
-    if not verify():
+  with file_lock(root / (key + ".lock"), ready=verify) as write:
+    if write:
       if package.exists():
         # An invalid publication is retained for diagnosis, never trusted.
         package.rename(root / (key + ".invalid-" + str(time.time_ns())))

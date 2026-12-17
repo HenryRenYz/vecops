@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Single source of truth for built-in IR semantics and ordinary intrinsics."""
 
+import math
 import operator
 
 from ... import _dtype as DT
-from .pointwise import Pointwise
+from .pointwise import FUSED_SIGNS, Pointwise
 from .register_intrinsics import REGISTER_INTRINSICS
 from .registry import OpDef, register_operation
 from .registry import Trait as T
@@ -85,6 +86,7 @@ _TOTAL_OPERATIONS = frozenset(
     "raw",
     "region_argument",
     "register_input",
+    "assumed_value",
   }
 )
 
@@ -151,43 +153,6 @@ def _broadcast_dim(a, b):
   raise ValueError("incompatible DSL broadcast extents")
 
 
-for name in (
-  "add",
-  "sub",
-  "mul",
-  "div",
-  "floordiv",
-  "mod",
-  "ceildiv",
-  "min",
-  "max",
-  "bit_and",
-  "bit_or",
-  "bit_xor",
-  "shl",
-  "shr",
-):
-  define(
-    name,
-    "arithmetic",
-    arity=2,
-    fold=_BINARY_FOLDS.get(name),
-    fold_guard=_signed_ceildiv_literals if name == "ceildiv" else None,
-  )
-for name in ("lt", "le", "gt", "ge", "eq", "ne", "mask_xor"):
-  define(name, "comparison", ELEMENTWISE | T.COMPARISON, arity=2, fold=_BINARY_FOLDS.get(name))
-for name in ("and", "or"):
-  define(name, "logical", ELEMENTWISE | T.COMPARISON | T.CONDITIONAL, arity=2, fold=_BINARY_FOLDS[name])
-define("not", "logical", ELEMENTWISE | T.COMPARISON, arity=1)
-define("neg identity bit_not", "arithmetic", arity=1)
-define("fma", "arithmetic", arity=3)
-# Equal-width sources contract into wider outputs. Absent final-group lanes
-# are zero. Floating grouped adds may fuse/reassociate; integer results wrap.
-define(
-  "widening_dot", "grouped_arithmetic", T.CSE | T.VECTOR_BOUNDARY,
-  keywords=("dtype", "acc", "preserve_subnormals"),
-)
-define("where", "select", ELEMENTWISE | T.CONDITIONAL, arity=3)
 _MASKED_POINTWISE = Pointwise(masked=True)
 
 
@@ -199,13 +164,52 @@ def pointwise(names, arity, signature=_MASKED_POINTWISE, *, family="arithmetic",
     keywords += ("assume",)
   if signature.subnormals is not None:
     keywords += ("preserve_subnormals",)
+  if signature.integer_overflow:
+    keywords += ("overflow",)
   define(names, family, traits, arity=arity, keywords=keywords, pointwise=signature, **options)
 
 
+def _fold_extrema(arguments):
+  """The active backend owns NaN selection and signed-zero ties."""
+  a, b = (arg.data for arg in arguments)
+  return not (math.isnan(a) or math.isnan(b) or a == b == 0 and math.copysign(1, a) != math.copysign(1, b))
+
+
+for name in ("add", "sub", "mul", "div", "min", "max", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
+  domain = "floating" if name == "div" else "integer" if name in {"bit_and", "bit_or", "bit_xor", "shl", "shr"} else "numeric"
+  pointwise(
+    name, 2,
+    Pointwise(domain, count_operand=1 if name in {"shl", "shr"} else None, masked=True,
+              integer_overflow=name in {"add", "sub"}),
+    fold=_BINARY_FOLDS.get(name),
+    fold_guard=_fold_extrema if name in {"min", "max"} else None,
+  )
+for name in ("floordiv", "mod", "ceildiv"):
+  define(name, "arithmetic", arity=2, fold=_BINARY_FOLDS[name],
+         fold_guard=_signed_ceildiv_literals if name == "ceildiv" else None)
+for name in ("lt", "le", "gt", "ge", "eq", "ne"):
+  pointwise(name, 2, Pointwise(predicate=True, masked=True),
+            family="comparison", traits=ELEMENTWISE | T.COMPARISON, fold=_BINARY_FOLDS[name])
+define("mask_xor", "comparison", ELEMENTWISE | T.COMPARISON, arity=2)
+for name in ("and", "or"):
+  define(name, "logical", ELEMENTWISE | T.COMPARISON | T.CONDITIONAL, arity=2, fold=_BINARY_FOLDS[name])
+define("not", "logical", ELEMENTWISE | T.COMPARISON, arity=1)
+define("identity", "arithmetic", arity=1)
+pointwise("neg", 1)
+pointwise("bit_not", 1, Pointwise("integer", masked=True))
+pointwise(" ".join(FUSED_SIGNS), 3, Pointwise("fused", masked=True))
+# Equal-width sources contract into wider outputs. Absent final-group lanes
+# are zero. Floating grouped adds may fuse/reassociate; integer results wrap.
+define(
+  "widening_dot", "grouped_arithmetic", T.CSE | T.VECTOR_BOUNDARY,
+  keywords=("dtype", "acc", "preserve_subnormals"),
+)
+define("where", "select", ELEMENTWISE | T.CONDITIONAL, arity=3)
+define("as_predicate canonical_nan shape_product", "metadata", T.NONE)
 math_traits = ELEMENTWISE | T.UNARY_MATH | T.ACCURACY
 pointwise("exp exp2 exp10", 1, Pointwise("floating", masked=True, assumptions=True, subnormals="strict"),
           family="math", traits=math_traits)
-pointwise("exp_neg exp2_neg rcp rsqrt", 1, Pointwise("floating", masked=True, subnormals="strict"),
+pointwise("rcp rsqrt", 1, Pointwise("floating", masked=True, subnormals="strict"),
           family="math", traits=math_traits)
 pointwise("log log2 log10 log1p expm1 erf erfc erfinv erfcinv ndtr ndtri", 1, Pointwise("floating", masked=True),
           family="math", traits=math_traits)
@@ -214,8 +218,8 @@ pointwise("sin cos tan sinpi cospi tanpi", 1, Pointwise("floating", masked=True,
 pointwise("sqrt", 1, Pointwise("floating", masked=True), family="math", traits=ELEMENTWISE | T.UNARY_MATH)
 pointwise("abs", 1, family="math", traits=ELEMENTWISE | T.UNARY_MATH)
 pointwise("copysign", 2, Pointwise("floating", masked=True))
-pointwise("clamp fmsub fnmadd fnmsub", 3)
-pointwise("mul_hi bit_andnot saturating_add saturating_sub", 2, Pointwise("integer", masked=True))
+pointwise("clamp", 3)
+pointwise("mul_hi bit_andnot", 2, Pointwise("integer", masked=True))
 pointwise("popcount countl_zero countl_one countr_zero countr_one", 1, Pointwise("integer", masked=True))
 pointwise("rotl rotr", 2, Pointwise("integer", count_operand=1, masked=True))
 pointwise("mask_andnot", 2, Pointwise("predicate"), traits=ELEMENTWISE | T.COMPARISON)
@@ -247,7 +251,8 @@ define("raw symbol", "reference", T.RUNTIME_SHAPE)
 define("literal fill", "structural", ELEMENTWISE)
 define("arange", "index", T.ELEMENTWISE | T.CSE)
 define("pointwise_prefix", "index", T.VECTOR_BOUNDARY | T.CSE, arity=1)
-define("packing_size checked_shape", "shape", T.CSE)
+define("packing_size packing_panel_width checked_shape", "shape", T.CSE)
+define("scratch_arithmetic_fits scratch_packing_fits", "metadata", T.NONE, arity=2)
 # A successful literal fold proves only that invocation valid. Runtime and
 # incompatible literal checks remain trapping, nonspeculatable operations.
 define("broadcast_dim", "shape", T.CSE, arity=2, fold=_broadcast_dim, version="2")
@@ -255,24 +260,26 @@ define("packing_offset", "shape", T.CSE)
 define("_packing_offset", "metadata", T.NONE)
 define("lanes", "shape", T.CSE | T.POSITIVE_EXTENT)
 define("streaming_lanes", "shape", T.CSE | T.POSITIVE_EXTENT)
-define("vector_ref", "reference", T.REFERENCE | T.TRANSPOSE_STREAMABLE)
+define("vector_ref streaming_vector_ref", "reference", T.REFERENCE | T.TRANSPOSE_STREAMABLE)
 define("state_ref", "reference", T.STATE_REFERENCE | T.VECTOR_BOUNDARY, effects="read")
 define("cached_value", "reference", T.REFERENCE | T.VECTOR_BOUNDARY)
 define("grid", "control", T.NONE, effects="state", keywords=("schedule", "chunk", "workers"))
 define("wordwise_math", "math", ELEMENTWISE)
+define("assumed_value", "contract", ELEMENTWISE, arity=1)
+define("pointwise_call", "arithmetic", ELEMENTWISE)
 for name in ("add", "min", "max"):
   define(
     "reduce_" + name,
     "reduction",
     T.SCALAR_REDUCTION | T.REDUCTION | T.RUNTIME_SHAPE | T.CAPTURE_SCALAR | T.UNSTABLE_EXTENT,
     arity=1,
-    keywords=("axis", "unroll", "mask"),
+    keywords=("axis", "unroll", "mask", "keepdim"),
     reduction=name,
   )
 define(
   "reduce_sum_squares", "reduction",
   T.SCALAR_REDUCTION | T.REDUCTION | T.RUNTIME_SHAPE | T.CAPTURE_SCALAR | T.UNSTABLE_EXTENT,
-  arity=1, keywords=("axis", "unroll", "mask"), reduction="sum_squares",
+  arity=1, keywords=("axis", "unroll", "mask", "keepdim"), reduction="sum_squares",
 )
 define("axis_reduce map_rows", "reduction", T.REDUCTION | T.VECTOR_BOUNDARY)
 define("region_argument", "structural", T.NONE)
@@ -321,7 +328,7 @@ define(
 )
 define("parallel", "local_control", T.NONE, keywords=("layout", "unroll"))
 define("simd", "local_control", T.NONE, keywords=("vector", "unroll"))
-define("reduce", "generic_reduction", T.NONE, keywords=("reducer", "axis", "unroll", "mask"))
+define("reduce", "generic_reduction", T.NONE, keywords=("reducer", "axis", "unroll", "mask", "keepdim"))
 define("scan", "generic_reduction", T.NONE, keywords=("reducer", "axis", "exclusive", "reverse"))
 define("team", "team", T.NONE, keywords=("workers",))
 define("worker_id worker_count barrier", "team", T.NONE)

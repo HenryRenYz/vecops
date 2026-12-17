@@ -177,6 +177,13 @@ void bind_memory_runtime(py::module_& m) {
     .def_readwrite("pool", &LinuxPoolBinding::pool)
     .def_readwrite("numa_nodes", &LinuxPoolBinding::numa_nodes)
     .def_readwrite("address_space", &LinuxPoolBinding::address_space);
+  py::class_<LinuxPoolPlacement>(m, "LinuxPoolPlacement")
+    .def_readonly("os_numa", &LinuxPoolPlacement::os_numa)
+    .def_readonly("cpu_numa", &LinuxPoolPlacement::cpu_numa)
+    .def_readonly("locality_group", &LinuxPoolPlacement::locality_group)
+    .def_readonly("ordinary", &LinuxPoolPlacement::ordinary)
+    .def_readonly("borrowable", &LinuxPoolPlacement::borrowable)
+    .def_readonly("priority", &LinuxPoolPlacement::priority);
   py::class_<LinuxDiscovery>(m, "LinuxDiscovery")
     .def(py::init<>())
     .def_readwrite("graph", &LinuxDiscovery::graph)
@@ -184,10 +191,8 @@ void bind_memory_runtime(py::module_& m) {
     .def_readwrite("pool_bindings", &LinuxDiscovery::pool_bindings)
     .def_readwrite("descriptors", &LinuxDiscovery::descriptors)
     .def_readwrite("pool_available_bytes", &LinuxDiscovery::pool_available_bytes)
-    .def_readwrite("inventory", &LinuxDiscovery::inventory);
-  py::enum_<LinuxCpuProfile>(m, "LinuxCpuProfile")
-    .value("generic_cpu", LinuxCpuProfile::generic_cpu)
-    .value("lx2_flat", LinuxCpuProfile::lx2_flat);
+    .def_readwrite("inventory", &LinuxDiscovery::inventory)
+    .def_readonly("placements", &LinuxDiscovery::placements);
   py::class_<LinuxTransferStatistics>(m, "LinuxTransferStatistics")
     .def_readonly("payload_bytes", &LinuxTransferStatistics::payload_bytes)
     .def_readonly("pinned_bytes", &LinuxTransferStatistics::pinned_bytes)
@@ -233,7 +238,11 @@ void bind_memory_runtime(py::module_& m) {
     .def_readwrite("transfer_wait_ms", &LinuxRuntimeOptions::transfer_wait_ms)
     .def_readwrite("runtime_counts", &LinuxRuntimeOptions::runtime_counts)
     .def_readwrite("calibration_controls", &LinuxRuntimeOptions::calibration_controls)
-    .def_readwrite("capacity_directory", &LinuxRuntimeOptions::capacity_directory);
+    .def_readwrite("capacity_directory", &LinuxRuntimeOptions::capacity_directory)
+    .def_readwrite("allowed_numa", &LinuxRuntimeOptions::allowed_numa)
+    .def_readwrite("home_numa", &LinuxRuntimeOptions::home_numa)
+    .def_readwrite("region_numa", &LinuxRuntimeOptions::region_numa)
+    .def_readwrite("borrow_numa", &LinuxRuntimeOptions::borrow_numa);
 
   py::class_<SharedTensorWindow, std::shared_ptr<SharedTensorWindow>>(m, "_SharedTensorWindow",
                                                                         py::buffer_protocol())
@@ -308,15 +317,20 @@ void bind_memory_runtime(py::module_& m) {
   py::class_<SharedBacking, std::shared_ptr<SharedBacking>>(m, "SharedBacking")
     .def_property_readonly("info", [](const SharedBacking& b) { return b.info(); })
     .def_property_readonly("physical_identity",
-                           [](const SharedBacking& b) { return unwrap(LinuxPageStore::physical_identity(b)); })
+                           [](const SharedBacking& b) { return unwrap(b.physical_location()).identity; })
     .def_property_readonly("physical_offset",
-                           [](const SharedBacking& b) { return unwrap(LinuxPageStore::physical_offset(b)); });
+                           [](const SharedBacking& b) { return unwrap(b.physical_location()).offset_bytes; });
   py::class_<Allocation, std::shared_ptr<Allocation>>(m, "Allocation", py::buffer_protocol())
     .def_property_readonly("info", [](const Allocation& a) { return a.info(); })
     .def_property_readonly("address",
                            [](const Allocation& a) { return reinterpret_cast<std::uintptr_t>(unwrap(a.data())); })
     .def("export_backing", [](const Allocation& a) { return retain(unwrap(a.export_backing())); })
-    .def("export_backings", [](const Allocation& a) { return unwrap(a.export_backings()); })
+    .def("export_range", [](const Allocation& a) {
+      py::list slices;
+      for (const auto& slice : unwrap(a.export_range()))
+        slices.append(py::make_tuple(slice.backing,slice.offset_bytes,slice.size_bytes));
+      return slices;
+    })
     .def_buffer([](Allocation& a) { return buffer_info(unwrap(a.data()), a.info().requested_bytes); });
   py::class_<MemoryArena, std::shared_ptr<MemoryArena>>(m, "MemoryArena")
     .def_property_readonly("id", &MemoryArena::id)
@@ -332,6 +346,7 @@ void bind_memory_runtime(py::module_& m) {
       return unwrap(a.allocation_pools(r));
     })
     .def("snapshot", &MemoryArena::snapshot)
+    .def("cached_intervals", &MemoryArena::cached_intervals)
     .def("allocate",
          [](MemoryArena& a, AllocateRequest r) {
            py::gil_scoped_release release;
@@ -520,6 +535,7 @@ void bind_memory_runtime(py::module_& m) {
     .def("view", [](MemoryRuntime& r, const Scope& s) { return unwrap(r.view(s)); })
     .def("describe_bindings", &MemoryRuntime::describe_bindings)
     .def("capacity_authority", &MemoryRuntime::capacity_authority)
+    .def("group_hard_limits", &MemoryRuntime::group_hard_limits)
     .def("observe", [](MemoryRuntime& r, const ResourceView& v) { return unwrap(r.observe(v)); })
     .def("observe_external", [](MemoryRuntime& r, const ResourceView& v, const ExternalMemoryView& memory) {
       py::gil_scoped_release release;
@@ -583,7 +599,7 @@ void bind_memory_runtime(py::module_& m) {
                          const OperandEnvironment& e) { return unwrap(r.cost_plan(v, p, e)); })
     .def(
       "reserve",
-      [](MemoryRuntime& r, ResourceView v, MemoryRecipe recipe, std::uint64_t epoch,
+      [](MemoryRuntime& r, ResourceView v, MemoryRecipe recipe, std::optional<std::uint64_t> epoch,
          const std::vector<std::shared_ptr<MemoryArena>>& caches) {
         auto ptrs = cache_pointers(caches);
         py::gil_scoped_release release;
@@ -591,6 +607,20 @@ void bind_memory_runtime(py::module_& m) {
       },
       py::arg("view"), py::arg("recipe"), py::arg("budget_epoch"),
       py::arg("caches") = std::vector<std::shared_ptr<MemoryArena>>{})
+    .def("reserve_arena_budget", [](MemoryRuntime& runtime, ResourceView view, MemoryArena& arena,
+                                    std::uint64_t bytes, std::vector<std::string> pools) {
+      auto result = [&] {
+        py::gil_scoped_release release;
+        return runtime.reserve_arena_budget(view, arena, bytes, pools);
+      }();
+      if (!result && placement_capacity_rejected(std::get<Error>(result.state))) {
+        const auto& error = std::get<Error>(result.state);
+        PyErr_SetString(PyExc_MemoryError, (error.code + ": " + error.message).c_str());
+        throw py::error_already_set();
+      }
+      auto [lease, recipe] = unwrap(std::move(result));
+      return std::pair{share(std::move(lease)), std::move(recipe)};
+    })
     .def("activate_arena_budget", [](MemoryRuntime& runtime, MemoryArena& arena,
                                      const MemoryRecipe& recipe, PlanLease& lease) {
       py::gil_scoped_release release;
@@ -719,13 +749,21 @@ void bind_memory_runtime(py::module_& m) {
       return share(unwrap(make_linux_runtime(std::move(d), std::move(options))));
     },
     py::arg("discovery"), py::arg("options") = LinuxRuntimeOptions{});
+  m.def("read_hardware_template", [](const std::string& path) {
+    py::gil_scoped_release release;
+    return unwrap(read_hardware_template(path));
+  }, py::arg("path"));
+  m.def("inspect_linux_runtime", [](std::optional<std::string> hardware, LinuxRuntimeOptions options) {
+    py::gil_scoped_release release;
+    return unwrap(inspect_linux_runtime(hardware, std::move(options)));
+  }, py::arg("hardware_file") = std::nullopt, py::arg("options") = LinuxRuntimeOptions{});
   m.def(
     "discover_linux_runtime",
-    [](std::optional<std::string> hardware, LinuxCpuProfile profile, LinuxRuntimeOptions options) {
+    [](std::optional<std::string> hardware, LinuxRuntimeOptions options) {
       py::gil_scoped_release release;
-      return share(unwrap(discover_linux_runtime(hardware, profile, std::move(options))));
+      return share(unwrap(discover_linux_runtime(hardware, std::move(options))));
     },
-    py::arg("hardware_file") = std::nullopt, py::arg("profile") = LinuxCpuProfile::generic_cpu,
+    py::arg("hardware_file") = std::nullopt,
     py::arg("options") = LinuxRuntimeOptions{});
   m.def(
     "open_runtime",

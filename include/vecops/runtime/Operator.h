@@ -315,6 +315,17 @@ public:
   [[nodiscard]] Result<std::shared_ptr<Executable>> resolve(const KernelCall& call,
                                                             const VecopsExecutionContext* context = nullptr) const;
   /**
+   * @brief Resolve a prepared target team's artifact without running it.
+   * @param call Positional metadata and specialization values.
+   * @param parallelism Positive target team width, independent of the caller's CPU grant.
+   * @return The specialization used by batch preparation, or a validation or resolution error.
+   *
+   * Runtime-scheduled recipes retain their canonical specialization. Invocation
+   * still observes the executing provider's capacity and requested thread limit.
+   */
+  [[nodiscard]] Result<std::shared_ptr<Executable>> resolve_artifact(const KernelCall& call,
+                                                                    nint_t parallelism) const;
+  /**
    * @brief Resolve then synchronously execute an applicable specialization.
    * @param arguments Ordered metadata and externally-owned tensor storage.
    * @param workspace Caller-owned workspace, or null.
@@ -364,7 +375,8 @@ private:
   [[nodiscard]] Result<KernelCall> normalize(const KernelCall& call) const;
   /** Resolve a call that has already passed this operator's normalization. */
   [[nodiscard]] Result<std::shared_ptr<Executable>> resolve_normalized(const KernelCall& call,
-                                                                       const VecopsExecutionContext* context) const;
+                                                                       const VecopsExecutionContext* context,
+                                                                       nint_t target_width = 0) const;
   OperatorSchema schema_;
   std::shared_ptr<const KernelDef> kernel_definition_;
   std::vector<std::shared_ptr<const KernelRecipe>> recipes_;

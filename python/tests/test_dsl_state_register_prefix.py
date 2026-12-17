@@ -28,7 +28,7 @@ def transpose_template(dtype, shape):
     A: T.Tensor((rows, columns), dtype=dtype),
     C: T.Tensor((columns, rows), dtype=dtype, access="output"),
   ):
-    T.transpose_copy(A, C, implementation="vector")
+    T.library.transpose_copy(A, C, implementation="vector")
 
   return kernel
 

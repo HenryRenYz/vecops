@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from ..... import _dtype as DT
 from .... import ir as I
+from ....ir.conversion import unordered_conversion_geometry
 from ....ir.traversal import walk
 from ....operations import Trait
 from ..capabilities import CPP_TYPES
@@ -80,6 +81,7 @@ class StateEmitter:
     return tuple(
       str(piece.lanes)
       if piece.lanes
+      else self.vector_size(tag) if piece.full
       else f"vecops_dsl::clamp_value<vecops::nint_t>(({self.scalar(plan.state.type.shape[-1])}) - ({c[-1]}), 0, {self.vector_size(tag)})"
       for piece, tag, c in zip(plan.pieces, self.state_tags(plan, plan.state.type.dtype), self.state_coordinates(plan))
     )
@@ -122,9 +124,16 @@ class StateEmitter:
         self.allocate_buffer(destination.dtype, name, state.type.shape)
       effects = tuple(replace(e, store=I.Store(destination, e.store.value)) for e in region.effects)
       proxy = replace(region, effects=effects)
-      self.traverse_region(
-        proxy, lambda tags, coords, active, roots, _: self.write_effects(proxy, tags, coords, active, roots)
-      )
+      conversion = unordered_conversion_geometry(statement.value)
+      if conversion is None:
+        self.traverse_region(
+          proxy, lambda tags, coords, active, roots, _: self.write_effects(proxy, tags, coords, active, roots)
+        )
+      else:
+        tag = self.state_tag(state.type.dtype, *conversion)
+        tags, coords, active = (tag,), (("0",),), (self.complete_conversion_count(tag),)
+        roots = self.emit_operations(proxy, tags, coords, active, full=True)
+        self.write_effects(proxy, tags, coords, active, roots)
       if isinstance(statement, I.UpdateState):
         self.line(f"std::swap({state.name}, {destination.storage}); /* simultaneous tile state update */")
     self.chunk_cache = {}

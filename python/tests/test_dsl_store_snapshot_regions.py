@@ -10,6 +10,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import cpp_block as scope
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
@@ -40,7 +41,7 @@ def region_template(boundary="fresh", *, masked=False, scratch=False):
         temporary = T.alloc((M, N + T.min(iteration, 16)), dtype=T.float32)
         T.store(temporary[:, :N], value)
         value = T.load(temporary[:, :N])
-      result = T.fma(value, T.cast(0.5, T.float32), T.load(B))
+      result = T.fmadd(value, T.cast(0.5, T.float32), T.load(B))
       if masked:
         T.store(C, result, mask=value > 0)
       else:
@@ -64,7 +65,7 @@ def plain_template(*, masked=False):
     C: T.Tensor((N,), (CS,), T.float32, access="output"),
   ):
     a = T.load(A)
-    result = T.fma(a, T.cast(0.5, T.float32), T.load(B))
+    result = T.fmadd(a, T.cast(0.5, T.float32), T.load(B))
     if masked:
       T.store(C, result, mask=a > 0)
     else:
@@ -83,21 +84,10 @@ def transpose_region_template(source="int8", output="float32", compute="float32"
     repeat: int,
   ):
     for iteration in T.serial(repeat, unroll=1):
-      T.transpose_copy(A, C, compute_dtype=compute)
+      T.library.transpose_copy(A, C, compute_dtype=compute)
       T.compiler_fence()
 
   return kernel
-
-
-def scope(source, marker, *, start=0):
-  position = source.index(marker, start)
-  opening = source.index("{", position + len(marker))
-  depth = 1
-  for closing in range(opening + 1, len(source)):
-    depth += (source[closing] == "{") - (source[closing] == "}")
-    if depth == 0:
-      return source[opening + 1 : closing], closing
-  raise AssertionError(f"unclosed generated region {marker!r}")
 
 
 def versioned_regions(source):

@@ -14,52 +14,13 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
+from sme_single_packed_test_utils import pack_b_template as _pack_template
+from sme_single_packed_test_utils import packed_b_template as _template
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
 
 _COLUMN_GATE = "/* single-packed B column uses ZA spatial lanes */"
-
-
-def _template(
-  dtype="bfloat16",
-  *,
-  shape=None,
-  packing="B",
-  format_="sme",
-  transformed=False,
-  level="dot",
-  implementation="auto",
-  epilogue=True,
-):
-  M, N, K = tuple(T.Const(v) for v in shape) if shape else tuple(T.dynamic(lower=0) for _ in range(3))
-  PS = T.dynamic(lower=0)
-  A0, A1, D0, D1, C0, C1 = (T.dynamic() for _ in range(6))
-  memory = "float32" if transformed else dtype
-
-  @T.template
-  def kernel(
-    A: T.Tensor((M, K), (A0, A1), memory),
-    B: T.Tensor((K, N), (1, K), dtype),
-    BP: T.Tensor((PS,), dtype=dtype),
-    D: T.Tensor((M, N), (D0, D1), T.float32),
-    C: T.Tensor((M, N), (C0, C1), T.float32, access="output"),
-    Bias: T.Tensor((1, N), dtype=T.float32),
-  ):
-    a = T.cast(T.load(A) * 0.5 + 0.125, dtype) if transformed else T.load(A)
-    if packing == "AB":
-      a = T.pack(a, side="A", format=format_)
-    b = T.packed_view(BP, (K, N), side="B", format=format_) if packing != "none" else T.load(B)
-    value = (
-      T.matmul(a, b, acc=T.load(D), packing="none", BK=3, implementation=implementation)
-      if level == "blocked"
-      else T.matmul(a, b, acc=T.load(D), packing="none", implementation=implementation)
-      if level == "matmul"
-      else T.dot(a, b, acc=T.load(D), implementation=implementation)
-    )
-    T.store(C, T.max((value + T.load(Bias)) * 0.5 + 0.125, 0) if epilogue else value)
-
-  return kernel
 
 
 def _lower(*, vl=64, svl=64, **kwargs):
@@ -109,16 +70,6 @@ def _wrapper(source, dtype, *, shape=None, transformed=False):
       f"vecops::tensor::make_shape({shape_}),vecops::tensor::make_strides({strides}));"
     )
   return "\n".join((*lines, "__kernel__(A,B,BP,D,C,Bias);", "}"))
-
-
-def _pack_template(dtype):
-  K, N, PS = (T.dynamic(lower=0) for _ in range(3))
-
-  @T.template
-  def kernel(B: T.Tensor((K, N), (1, K), dtype), BP: T.Tensor((PS,), dtype=dtype, access="output")):
-    T.pack(B, BP, side="B", format="auto")
-
-  return kernel
 
 
 def _column(shape, dtype, *, step=1, negative=False):

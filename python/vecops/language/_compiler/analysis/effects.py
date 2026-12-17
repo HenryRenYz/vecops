@@ -143,18 +143,27 @@ class ValueEffects:
     limits = type_range(expression.type.dtype)
     return limits.lower <= lower <= upper <= limits.upper
 
-  @staticmethod
-  def total_division(expression):
+  def total_division(self, expression):
     if expression.op not in {"floordiv", "ceildiv", "mod"} or len(expression.args) != 2:
       return False
     divisor = I.constant(expression.args[1])
     limits = type_range(expression.type.dtype) if isinstance(expression.type, I.ScalarType) else None
+    if limits is None or not expression.type.dtype.is_integer:
+      return False
+    if type(divisor) is int and 0 < divisor <= min(limits.upper, (1 << 63) - 1):
+      return True
+    return self.facts.infer(expression) is not None
+
+  @staticmethod
+  def total_scalar_cast(expression):
+    # Floating destinations have defined rounding/overflow behavior for
+    # scalar numeric operands. Float-to-integer has a different contract.
     return (
-      isinstance(expression.type, I.ScalarType)
-      and expression.type.dtype.is_integer
-      and type(divisor) is int
-      and limits is not None
-      and 0 < divisor <= min(limits.upper, (1 << 63) - 1)
+      expression.op == "cast"
+      and len(expression.args) == 1
+      and isinstance(expression.type, I.ScalarType)
+      and isinstance(expression.args[0].type, I.ScalarType)
+      and expression.type.dtype in {DT.float16, DT.bfloat16, DT.float32, DT.float64}
     )
 
   def discardable(self, expression):
@@ -170,7 +179,7 @@ class ValueEffects:
       )
       self._discard[expression] = (
         definition.effects == "none"
-        and (not definition.may_trap or self.total_division(expression))
+        and (not definition.may_trap or self.total_division(expression) or self.total_scalar_cast(expression))
         and raw
         and not self.catalog.has(expression, Trait.STATE_REFERENCE)
         and owned is not None

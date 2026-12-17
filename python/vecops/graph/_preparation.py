@@ -50,6 +50,22 @@ class GraphPreparation:
     if success and not accepted:
       raise RuntimeError(f'a peer rejected graph preparation or used a different cold stage: {stage}')
 
+  def capacity_failure(self, stage, error):
+    """Share the lowest communicator rank's failure after a terminal vote."""
+    import torch.distributed as dist
+    from vecops.distributed._control import for_backend
+
+    if len(self.members) == 1:
+      return None
+    local = None if error is None else (isinstance(error, MemoryError), str(error))
+    reports = for_backend(self.native).gather((self.site, stage), local)
+    for source, report in enumerate(reports):
+      if report is not None:
+        origin = dist.get_global_rank(self.group, source)
+        exception = MemoryError if report[0] else RuntimeError
+        return exception(f'{stage} failed on global rank {origin}: {report[1]}')
+    return None
+
   def agree_actions(self, candidates):
     """Agree an ordered vector of action decisions on the declared group."""
     import torch.distributed as dist
@@ -81,7 +97,7 @@ class GraphPreparation:
       name = instruction.function._schema.name
       if name in {'vecops_comm::start_publication','vecops_comm::wait_publication'}:
         name,handle = 'vecops_comm::run',instruction.arguments[-1]
-      elif name in {'vecops_comm::run','vecops_comm::consume'}:
+      elif name in {'vecops_comm::run','vecops_comm::consume','vecops_comm::exchange'}:
         handle = instruction.arguments[0]
       else:
         continue
@@ -93,14 +109,22 @@ class GraphPreparation:
       if not self._groups[group] <= self.members:
         raise ValueError('graph collective lies outside its declared preparation group')
 
+  def transports(self):
+    """Local cancellation targets for the declared group and its actual consumers."""
+    from vecops.distributed import backend
+    yield self.native
+    for group in self._groups:
+      if group is not self.group:
+        yield backend(group)
+
   @contextmanager
   def phase(self, stage):
     try:
       yield
-    except Exception as error:
+    except BaseException as error:
       try:
         self.check(stage,False)
-      except Exception as consensus_error:
+      except BaseException as consensus_error:
         raise error from consensus_error
       raise
     else:

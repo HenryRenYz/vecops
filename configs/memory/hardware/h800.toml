@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 
-schema = "memory-model/0.3"
+schema = "memory-model/0.4"
 name = "8x H800 NVLink"
 
 # 带宽数值统一为 GiB/s；大小与时间显式标注。

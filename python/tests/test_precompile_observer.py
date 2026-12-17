@@ -61,7 +61,7 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
     def save(self,collector,graph):self.saved=True
     def stats(self):return dict(hit=self.hit)
   cache=Cache()
-  def exchange(value):
+  def exchange(_phase, value):
     assert not recording
     assert not is_fake(torch.tensor(0))
     return [True,all_hit]if isinstance(value,bool)else[value,value]
@@ -88,10 +88,56 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
   assert observed==[True]and result.graph is not None
 
 
-@pytest.mark.parametrize('local_missing, remote_missing, cross_host', [
-    (False, False, False), (True, True, False), (False, True, False), (True, True, True)])
+@pytest.mark.parametrize('peer', [(True, True), (True, False), (False, False)])
+def test_native_manifest_requires_unanimous_restore_mode(monkeypatch, peer):
+  published = {}
+  traces = []
+  registrations = {('manifest', 'example'): object()}
+
+  class Cache:
+    hit = True
+    native_manifest = registrations, 3
+
+    def load(self, collector):
+      assert not collector.requests
+
+    def discard(self, collector):
+      self.hit = False
+      self.native_manifest = None
+
+    def save(self, collector, graph):
+      assert not self.hit
+
+    def stats(self):
+      return {'hit': self.hit}
+
+  def exchange(_phase, local):
+    return [local, peer] if isinstance(local, tuple) else [local, local]
+
+  def slow_prepare(requests, *_):
+    assert not requests
+    return _precompile.PrecompileResult(0, 0, 0, 0.)
+
+  monkeypatch.setattr(_precompile, '_prepare_distributed', slow_prepare)
+  monkeypatch.setattr(_schema_bridge, 'publish_manifest_registrations', published.update)
+  monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', lambda: ())
+  result = vecops.precompile(lambda x: traces.append(x), torch.ones(2),
+      prepare_rank=0, prepare_exchange=exchange, _discovery_cache=Cache())
+  if peer == (True, True):
+    assert not traces
+    assert published == registrations
+    assert result.prepared == 3
+    assert not result._artifact_requests
+  else:
+    assert len(traces) == 1
+    assert not published
+    assert result.prepared == 0
+
+
+@pytest.mark.parametrize('local_missing, remote_missing', [
+    (False, False), (True, True), (False, True)])
 def test_distributed_preparation_exchanges_and_builds_only_misses(
-    monkeypatch, local_missing, remote_missing, cross_host):
+    monkeypatch, local_missing, remote_missing):
   from vecops import _prepare_exchange
 
   hit, miss = object(), object()
@@ -103,12 +149,10 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(
     probes.append(batch)
     return (miss,) if len(probes) == 1 and local_missing else ()
 
-  def exchange_status(value):
+  def exchange_status(_phase, value):
     peer = value.copy()
     if 'native_misses' in peer:
       peer['native_misses'] = int(remote_missing)
-      if cross_host:
-        peer['cache_host'] = 'other-compile-host'
     return [value, peer]
 
   def share_cache(batch, rank, exchange):
@@ -118,8 +162,9 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(
   def exchange_misses(batch, rank, exchange, execution_parallelism, **kwargs):
     exchanges.append(batch)
     assert kwargs['build_grant'] is None
-    assert bool(kwargs['cache_domains']) == cross_host
-    return (batch, (0,), False) if local_missing else ((), (1,), False)
+    assert kwargs['cache_domains'] == {'/shared-cache': ('domain',)}
+    assert kwargs['available'] == requests
+    return ((batch, (0,), False, None, {}) if local_missing else ((), (1,), False, None, {}))
 
   monkeypatch.setattr(_precompile, '_load_cached_requests', load)
   monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', lambda **kwargs: ())
@@ -133,20 +178,14 @@ def test_distributed_preparation_exchanges_and_builds_only_misses(
   assert probes == [requests] + ([(miss,) if local_missing else ()] if remote_missing else [])
   assert exchanges == ([(miss,) if local_missing else ()] if remote_missing else [])
   assert builds == ([(miss,)] if local_missing else [])
-  assert witnesses == ([(miss,)] if cross_host else [])
+  assert witnesses == ([requests] if remote_missing else [])
 
 def test_distributed_cache_hit_resolves_deferred_operator_before_bridge_probe(monkeypatch):
-  from vecops import _build_session
-
-  class OutOfOrderSession:
-    parallelism = 1
-
-    def __init__(self):
-      self.events = []
-
-    def run_tasks(self, tasks):
-      results = {name: action() for name, action in reversed(tasks)}
-      return [results[name] for name, _ in tasks]
+  # Independent tasks may complete in either order. Keep real session
+  # accounting and perturb only the order of the ready work.
+  def reverse_ready(tasks):
+    results = {name: action() for name, action in reversed(tasks)}
+    return [results[name] for name, _ in tasks]
 
   request = object()
   resolved = False
@@ -165,10 +204,10 @@ def test_distributed_cache_hit_resolves_deferred_operator_before_bridge_probe(mo
       registered = True
     return ()
 
-  session = OutOfOrderSession()
-  monkeypatch.setattr(_build_session, 'current_build_session', lambda: session)
   monkeypatch.setattr(_precompile, '_load_cached_requests', restore)
   monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', load_bridge)
-  result = _precompile._prepare_distributed((request,), 0, lambda status: [status], 1, 6)
+  with vecops.BuildSession(parallelism=1) as session:
+    monkeypatch.setattr(session, 'run_tasks', reverse_ready)
+    result = _precompile._prepare_distributed((request,), 0, lambda _phase, status: [status], 1, 6)
   assert result.prepared == 1
   assert registered

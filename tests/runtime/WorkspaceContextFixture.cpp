@@ -50,6 +50,8 @@ const VecopsKernelDescriptorV1 descriptor{
   workspace,
   run,
   0,
+  0,
+  nullptr,
 };
 
 } // namespace

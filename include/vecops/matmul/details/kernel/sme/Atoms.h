@@ -9,8 +9,7 @@
 #include <concepts>
 #include <type_traits>
 
-#include "vecops/execution/details/ResourceSet.h"
-#include "vecops/execution/details/arm/Resources.h"
+#include "vecops/execution/Resources.h"
 #include "vecops/matmul/Atom.h"
 #include "vecops/vec/SME.h"
 
@@ -39,8 +38,7 @@ namespace vecops::matmul {
 /// Kernel kind for every SME atom: its kernels own one Streaming+ZA
 /// interval around the tile traversal (see execution/details/arm/Resources.h).
 struct SMEKernelKind {
-  using ResourceRequirements = execution::details::ResourceSet<
-      execution::details::arm::StreamingZA>;
+  using ResourceRequirements = execution::sme::Region::ResourceRequirements;
 };
 
 /**

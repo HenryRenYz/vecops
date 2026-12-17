@@ -5,7 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import platform
+import fcntl
 import sys
 import tempfile
 from contextlib import ExitStack, suppress
@@ -48,7 +48,7 @@ def _definition_key(definition):
           definition.runtime_parallelism)
 
 
-def operator_key(operator, *, cache_domain=None):
+def operator_key(operator, *, cache_domain):
   declaration = declaration_for(operator)
   if declaration is None:
     return None
@@ -57,8 +57,7 @@ def operator_key(operator, *, cache_domain=None):
   except ValueError:
     return None
   compiler = declaration.compiler
-  return digest(('prepare-operator-v1', cache_domain or platform.node(), *identity,
-      str(compiler.cache_dir), str(compiler.cache_mode)))
+  return digest(('prepare-operator-v2', cache_domain, *identity, str(compiler.cache_mode)))
 
 
 def _cache_roots(declaration):
@@ -74,56 +73,71 @@ def _remove_witness(path):
 
 
 def shared_cache_domains(requests, rank, exchange):
-  """Prove shared artifact-directory visibility before moving work off host.
+  roots = {
+      root for request in requests
+      if (declaration := declaration_for(request.operator)) is not None
+      and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write
+      for root in _cache_roots(declaration)
+  }
+  return shared_cache_roots(roots, rank, exchange)
 
-  A path string can name separate node-local storage. Every participant
-  publishes a fresh file inside each cache root it can build into. Ranks may
-  share ownership only when they see the same set of witnesses, including
-  their own. The files exist only for these two collectives.
+
+def shared_cache_roots(roots, rank, exchange):
+  """Group writable directories by symmetric visibility and actual exclusion.
+
+  Tokens, not mount names, identify peer roots. Keep a separate lock on the
+  published inode until every observer has tested it. No shared state survives
+  the two exchanges.
   """
-  roots = set()
-  for request in requests:
-    declaration = declaration_for(request.operator)
-    if declaration is not None and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write:
-      roots.update(_cache_roots(declaration))
   with ExitStack() as witnesses:
     published = {}
     for root in sorted(roots):
-      try:
-        Path(root).mkdir(parents=True, exist_ok=True)
-        token = os.urandom(16).hex()
-        with tempfile.NamedTemporaryFile(mode='wb', dir=root, prefix='.prepare-owner-', delete=False) as file:
-          path = Path(file.name)
-          witnesses.callback(_remove_witness, path)
-          file.write(token.encode())
-          file.flush()
-          os.fsync(file.fileno())
-        # Announce a closed file so a remote client can observe the bytes
-        # under close-to-open consistency on network filesystems.
-        published[root] = [path.name, token]
-      except OSError:
-        continue
-    all_witnesses = exchange(published)
-    observations = {}
-    for root in published:
+      directory = Path(root)
+      directory.mkdir(parents=True, exist_ok=True)
+      token = os.urandom(16).hex()
+      path = directory / ('.prepare-owner-' + token)
+      witnesses.callback(_remove_witness, path)
+      with tempfile.NamedTemporaryFile(dir=root, delete=False) as file:
+        witnesses.callback(_remove_witness, Path(file.name))
+        proof = os.urandom(16).hex()
+        file.write(proof.encode())
+      os.replace(file.name, path)
+      lock = witnesses.enter_context(path.open('r+b'))
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      published[root] = (token, proof)
+    peers = exchange('compile.cache-domains.publish', list(published.values()))
+    views = {}
+    for root, (own, _) in published.items():
       visible = []
-      for peer, entries in enumerate(all_witnesses):
-        if root not in entries:
-          continue
-        name, token = entries[root]
-        if not name.startswith('.prepare-owner-') or name != Path(name).name:
-          continue
-        with suppress(OSError):
-          with (Path(root) / name).open('rb') as witness:
-            if witness.read(33) == token.encode():
-              visible.append(peer)
-      if rank in visible:
-        observations[root] = visible
-    agreed = exchange(observations)
+      for peer, entries in enumerate(peers):
+        for token, proof in entries:
+          if len(token) != 32 or not token.isalnum():
+            raise ValueError('invalid cache witness name')
+          try:
+            with (Path(root) / ('.prepare-owner-' + token)).open('r+b') as stream:
+              if stream.read(33) != proof.encode():
+                raise RuntimeError(f'invalid publication under {root} from rank {peer}')
+              try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+              except BlockingIOError:
+                visible.append(token)
+              else:
+                raise RuntimeError(f'cache lacks writer exclusion: {root}, peer {peer}')
+          except FileNotFoundError:
+            continue
+      views[own] = sorted(visible)
+    agreed = exchange('compile.cache-domains.observe', views)
 
-  return {root: ('shared-cache-v1', root, tuple(visible))
-          for root, visible in observations.items()
-          if any(peer != rank and agreed[peer].get(root) == visible for peer in visible)}
+  results = {}
+  for root, (own, _) in published.items():
+    view = views[own]
+    if own not in view or any((token in view or own in observed) and observed != view
+                              for rows in agreed for token, observed in rows.items()):
+      raise RuntimeError(f'inconsistent shared cache visibility for rank {rank}: {root}')
+    members = tuple(i for i, rows in enumerate(agreed) if any(token in rows for token in view))
+    if len(members) > 1:
+      results[root] = ('shared-cache-v2', view[0], members)
+  return results
 
 
 def _artifact_declaration(declaration):
@@ -148,10 +162,11 @@ def _encode_argument(value):
   raise ValueError('preparation exchange only accepts storage-free arguments')
 
 
-def _artifact_request_key(declaration, call):
-  """Key for raw resolution, whose native execution context is always null."""
-  specialization = _C.bind_kernel_call(declaration.kernel_def._native(), call)['specialization_key']
-  return digest(('native-artifact-request-v1', _artifact_declaration(declaration), specialization))
+def _specialization_key(declaration, call):
+  definition = declaration.kernel_def
+  if hasattr(definition, '_native'):
+    definition = definition._native()
+  return _C.bind_kernel_call(definition, call)['specialization_key']
 
 
 def _decode_argument(value, signature):
@@ -179,11 +194,10 @@ def compiler_grant(session):
     return None
   from ._build_launcher import compiler_cpus
   try:
-    # BuildSession gives the explicit precompile pool precedence. It may
-    # describe a rank-local or a shared pool. Check it against the actual
-    # launch grant here and against every peer's grant during the exchange.
-    cpus = compiler_cpus(os.sched_getaffinity(0),
-                         configured=os.environ.get('VECOPS_PRECOMPILE_CPU_LIST') or None)
+    allowed = os.sched_getaffinity(0)
+    cpus = compiler_cpus(allowed)
+    if cpus is None:
+      cpus = sorted(allowed)
     host = _cpu_namespace()
   except (OSError, ValueError):
     return None
@@ -191,34 +205,32 @@ def compiler_grant(session):
 
 
 def _parallel_build_sizes(gathered):
-  used_by_host = {}
-  sizes = []
-  for payload in gathered:
+  sizes = [0] * len(gathered)
+  owners = {}
+  for rank, payload in enumerate(gathered):
     grant = payload.get('build_grant')
     if not isinstance(grant, dict):
-      return ()
-    host, cpus, jobs = (grant.get(key) for key in ('host', 'cpus', 'jobs'))
-    if not isinstance(host, str) or not host:
-      return ()
-    used = used_by_host.setdefault(host, set())
-    if (not isinstance(cpus, list) or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
-        or type(jobs) is not int or not 0 < jobs <= len(cpus)
-        or len(set(cpus)) != len(cpus) or not used.isdisjoint(cpus)):
-      return ()
-    used.update(cpus)
-    sizes.append(jobs)
-  return tuple(sizes) if len(sizes) > 1 else ()
+      continue
+    host, cpus, jobs = (grant.get(k) for k in ('host', 'cpus', 'jobs'))
+    if (not isinstance(host, str) or not host or not isinstance(cpus, list)
+        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+        or type(jobs) is not int or not 0 < jobs <= len(cpus) or len(set(cpus)) != len(cpus)):
+      continue
+    sizes[rank] = jobs
+    for cpu in cpus:
+      peer = owners.setdefault((host, cpu), rank)
+      if peer != rank:
+        sizes[peer] = sizes[rank] = 0
+  return tuple(sizes)
 
 
 def _assign_owners(gathered, build_sizes):
   eligible = {}
   for rank, payload in enumerate(gathered):
-    if payload['version'] != 1:
+    if payload['version'] != 2:
       raise ValueError('incompatible preparation exchange version')
     for key in payload['operators']:
       eligible.setdefault((payload['parallelism'], key), []).append(rank)
-  if not build_sizes:
-    return {key: ranks[0] for key, ranks in eligible.items()}
 
   # Keep all shapes of an operator together. Different runtime shapes can
   # compile to the same specialization and are deduplicated by its provider.
@@ -232,14 +244,18 @@ def _assign_owners(gathered, build_sizes):
   # Keep encounter order for ties because artifact keys include local paths.
   ordered = sorted(eligible, key=lambda key: -len(requests.get(key, ())))
   for key in ordered:
-    owner = min(eligible[key], key=lambda rank: (loads[rank] / build_sizes[rank], rank))
+    candidates = [rank for rank in eligible[key] if build_sizes[rank]]
+    if not candidates:
+      owners[key] = eligible[key][0]
+      continue
+    owner = min(candidates, key=lambda rank: (loads[rank] / build_sizes[rank], rank))
     owners[key] = owner
     loads[owner] += len(requests.get(key, ()))
   return owners
 
 
 def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_grant=None,
-                      cache_domains=None):
+                      cache_domains=None, available=()):
   """Assign one builder per shared missing specialization.
 
   ``exchange`` must return one JSON-compatible record per rank in rank order.
@@ -248,20 +264,28 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
   declarations are retained on their originating process. No tensor payload,
   native pointer, pickle of an Operator, or executable plan is exchanged.
   """
+  from uuid import uuid4
+
   local = {}
+  roots = {}
   records = []
   private = []
   cache_domains = cache_domains or {}
-  for request in requests:
+  for request in (*requests, *available):
     handle = request.operator._handle
     if handle not in local:
       declaration = declaration_for(request.operator)
       key = None
       if declaration is not None and declaration.compiler.cache_mode == _C.ArtifactCacheMode.read_write:
-        domains = tuple(cache_domains.get(root) for root in _cache_roots(declaration))
-        key = operator_key(request.operator, cache_domain=domains if all(domains) else None)
+        root = str(declaration.compiler.cache_dir)
+        domain = cache_domains.get(root)
+        if 'VECOPS_BUILD_CPU_LIST' not in declaration.compiler.environment:
+          key = operator_key(request.operator, cache_domain=domain or ('local', rank, root))
+        if key is not None and domain:
+          roots[key] = Path(root)
       local[handle] = (key, request)
-    key, _ = local[handle]
+  for request in requests:
+    key, _ = local[request.operator._handle]
     if key is None:
       private.append(request)
       continue
@@ -269,19 +293,20 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
     values = [(name, ('dtype', int(value)) if isinstance(value, _C.DType) else ('int', value))
               for name, value in request.call.values.items()]
     arguments = tuple(_encode_argument(x) for x in request.call.arguments.values)
-    records.append(dict(operator=key, signature=signature, values=values, arguments=arguments,
-                        key=digest((key, signature, values))))
-  shared = {key: request for key, request in local.values() if key is not None}
-  if build_grant is not None:
-    for key, request in local.values():
+    record = dict(operator=key, signature=signature, values=values, arguments=arguments,
+                  key=digest((key, signature, values)))
+    if key in roots:
       declaration = declaration_for(request.operator)
-      if key is None or declaration.compiler.cache_mode != _C.ArtifactCacheMode.read_write or (
-          'VECOPS_BUILD_CPU_LIST' in declaration.compiler.environment):
-        build_grant = None
-        break
-  gathered = exchange(dict(version=1, parallelism=execution_parallelism,
+      # Keep calls that can request the same native artifact in the same claim.
+      # All calls still reach the provider for its authoritative binding checks.
+      with suppress(ValueError, RuntimeError):
+        record['specialization'] = _specialization_key(declaration, request.call)
+    records.append(record)
+  shared = {key: request for key, request in local.values() if key is not None}
+  gathered = exchange('compile.requests', dict(version=2, parallelism=execution_parallelism,
                           operators=list(shared), requests=records, private=bool(private),
-                          build_grant=build_grant))
+                          build_grant=build_grant, steal=list(roots),
+                          queue_token=uuid4().hex if rank == 0 else None))
   if not gathered or not 0 <= rank < len(gathered):
     raise ValueError('invalid preparation exchange rank order')
   build_sizes = _parallel_build_sizes(gathered)
@@ -289,17 +314,32 @@ def exchange_requests(requests, rank, exchange, execution_parallelism, *, build_
   selected = list(private)
   active = {r for r, payload in enumerate(gathered) if payload['private']}
   seen = set()
+  queues = {}
+  stealable = {(peer['parallelism'], key) for i, peer in enumerate(gathered)
+               if build_sizes[i] for key in peer['steal']}
+  queue_token = gathered[0].get('queue_token') if stealable else None
+  if queue_token is not None and (len(queue_token) != 32 or not all(c in '0123456789abcdef' for c in queue_token)):
+    raise ValueError('invalid preparation queue token')
   for payload in gathered:
     for record in payload['requests']:
-      owner = owners[(payload['parallelism'], record['operator'])]
+      key = record['operator']
+      owner = owners[(payload['parallelism'], key)]
       active.add(owner)
       token = (payload['parallelism'], record['key'])
-      if owner != rank or token in seen:
+      shared_queue = (payload["parallelism"], key) in stealable
+      eligible = (build_sizes[rank] and key in roots and payload['parallelism'] == execution_parallelism
+                  if shared_queue else owner == rank)
+      if not eligible or token in seen:
         continue
       seen.add(token)
-      prototype = shared[record['operator']]
+      prototype = shared[key]
       values = {k: _C.DType(v) if kind == 'dtype' else v for k, (kind, v) in record['values']}
       signature = tuple(tuple(x) for x in record['signature'])
       call = _C.KernelCall([_decode_argument(x, s) for x, s in zip(record['arguments'], signature)], values)
-      selected.append(replace(prototype, call=call, key=(prototype.operator._handle, record['key'])))
-  return tuple(selected), tuple(sorted(active)), bool(build_sizes)
+      request = replace(prototype, call=call, key=(prototype.operator._handle, record['key']))
+      if shared_queue:
+        batch_key = digest((payload['parallelism'], key, record.get('specialization', record['key'])))
+        queues.setdefault(roots[key], {}).setdefault(batch_key, []).append(request)
+      else:
+        selected.append(request)
+  return tuple(selected), tuple(sorted(active)), bool(stealable), queue_token, queues

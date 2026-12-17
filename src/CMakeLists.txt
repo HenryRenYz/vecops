@@ -74,7 +74,7 @@ endfunction()
 
 if(NOT VECOPS_BUILD_MEMORY STREQUAL "OFF")
     find_package(Threads REQUIRED)
-    add_library(vecops_memory memory/ResourceModel.cpp memory/Calibration.cpp memory/LinuxBackend.cpp memory/Serialization.cpp memory/CapacityLedger.cpp memory/HardwareTemplate.cpp memory/LinuxDiscovery.cpp memory/HostEvents.cpp memory/Allocation.cpp memory/RuntimeCore.cpp memory/MemoryArena.cpp memory/LinuxRuntime.cpp memory/LinuxTransfer.cpp memory/LinuxSdma.cpp memory/LinuxSdmaCopy.cpp memory/RuntimePolicy.cpp memory/SharedCapacityAuthority.cpp)
+    add_library(vecops_memory memory/ResourceModel.cpp memory/Calibration.cpp memory/LinuxBackend.cpp memory/Serialization.cpp memory/CapacityLedger.cpp memory/HardwareTemplate.cpp memory/LinuxDiscovery.cpp memory/LinuxCgroupBudget.cpp memory/HostEvents.cpp memory/Allocation.cpp memory/RuntimeCore.cpp memory/MemoryArena.cpp memory/LinuxRuntime.cpp memory/LinuxTransfer.cpp memory/LinuxSdma.cpp memory/LinuxSdmaCopy.cpp memory/RuntimePolicy.cpp memory/SharedCapacityAuthority.cpp)
     target_sources(vecops_memory PRIVATE memory/HostByteTransfer.cpp)
     vecops_byte_transfer_variants(vecops_memory "${CMAKE_CURRENT_SOURCE_DIR}/memory/HostByteTransfer.cpp" VECOPS_HOST_TRANSFER)
     add_library(vecops::memory ALIAS vecops_memory)

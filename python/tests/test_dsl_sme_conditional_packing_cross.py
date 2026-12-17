@@ -5,11 +5,11 @@
 import re
 
 import pytest
+from arm_sme_asm_utils import assert_packing_owner, matrix_owner_bodies
+from arm_test_utils import compile_arm_assembly
 from dsl_test_utils import assert_no_vec_mask_arrays, assert_source_algorithms_lowered
-from test_dsl_matmul_sve_optimized import _cross
-from test_dsl_sme_conditional_pack_buffers import _source
-from test_dsl_sme_conditional_packing import library_template
-from test_dsl_sme_family_owners import _assert_packing_owner, _owners
+from sme_pack_test_utils import conditional_library_template as library_template
+from sme_pack_test_utils import conditional_pack_source as _source
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -51,8 +51,8 @@ def test_conditional_fp32_pack_cross_uses_za_without_escaping_calls(tmp_path, vl
   source = artifact.source
   assert_no_vec_mask_arrays(source)
   assert_source_algorithms_lowered(artifact.backend_ir)
-  assembly = _cross(tmp_path, source, _wrapper, vl=vl, svl=svl)
-  owners = _owners(assembly, vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, source, _wrapper, vl=vl, svl=svl)
+  owners = matrix_owner_bodies(assembly, vl=vl, svl=svl)
   pack_owners = [body for body in owners if not re.search(r"^\s*\w*mopa\b", body, re.MULTILINE)]
   assert pack_owners
   for body in pack_owners:
@@ -110,11 +110,11 @@ def _pack_wrapper(dtype, side):
 @pytest.mark.parametrize("dtype", ("bfloat16", "float16"))
 def test_runtime_guard_buffers_cross_retains_za_and_real_vector_fallback(tmp_path, vl, svl, side, dtype):
   source = _source(dtype, side)
-  assembly = _cross(tmp_path, source, _pack_wrapper(dtype, side), vl=vl, svl=svl)
-  owners = _owners(assembly, vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, source, _pack_wrapper(dtype, side), vl=vl, svl=svl)
+  owners = matrix_owner_bodies(assembly, vl=vl, svl=svl)
   assert owners
   for index, body in enumerate(owners):
-    _assert_packing_owner(body, index)
+    assert_packing_owner(body, index)
     assert re.search(r"^\s*ld1h\s+.*\bza\d+h\.h", body, re.MULTILINE)
   # Some raw-cache alternatives store vertical halfwords directly; the full
   # packing family must still retain its word extraction schedules.

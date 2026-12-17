@@ -10,6 +10,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from importlib.util import module_from_spec, spec_from_file_location
 from threading import Lock
 from typing import Any
 
@@ -17,6 +18,7 @@ from . import _C as native
 from ._dtype import dtype_name as _dtype_name
 from ._dtype import normalize_dtype
 from ._operator import DeferredOperator, Operator, declaration_for, native_operator
+from ._schema import _ACCESS_FLAGS
 
 
 @dataclass
@@ -26,9 +28,9 @@ class _BridgeRegistration:
   operator: native.Operator
   kernel_def: native.KernelDef
   compiler: Any
-  return_outputs: bool
   spec_order: tuple[str, ...] | None = None
   source: str | None = None
+  implementation: str | None = None
   wrapper: Any = None
   materialized: bool = False
   execution_pool: int | None = None
@@ -36,10 +38,13 @@ class _BridgeRegistration:
   ready: list[bool] = field(default_factory=lambda: [False])
   torch_op: list[Any] = field(default_factory=lambda: [None])
   declaration: Any = None
+  manifest_artifacts: tuple = ()
+  preparation_operator: Any = None
   _replay_contract: Any = field(default=None, init=False, repr=False, compare=False)
 
 
 _registrations: dict[tuple[str, str], _BridgeRegistration] = {}
+_manifest_bindings: set[tuple[str, str]] = set()
 _registration_lock = Lock()
 _materialize_lock = Lock()
 _adapter = None
@@ -129,9 +134,8 @@ class PreparedEagerKernel:
 
 
 def _argument_contract(definition):
-  flags = {native.TensorAccess.input: 1, native.TensorAccess.output: 2, native.TensorAccess.inout: 3}
-  return tuple((flags[parameter.access], 0, parameter.output) if isinstance(parameter, native.TensorDef)
-               else (0, parameter.dtype, False) for parameter in definition.inputs)
+  return tuple((_ACCESS_FLAGS[parameter.access], 0) if isinstance(parameter, native.TensorDef)
+               else (0, parameter.dtype) for parameter in definition.inputs)
 
 
 def _replay_bridge_contract(registration):
@@ -169,12 +173,10 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
   if registration._replay_contract is None:
     registration._replay_contract = _replay_bridge_contract(registration)
   pool, parameters, specializations = registration._replay_contract
-  records, flags, dtypes, outputs = [], [], [], []
-  for index, ((flag, dtype, output), value) in enumerate(zip(parameters, arguments)):
+  records, flags, dtypes = [], [], []
+  for (flag, dtype), value in zip(parameters, arguments):
     if flag:
       flags.append(flag); dtypes.append(0)
-      if output:
-        outputs.append(index)
       if value is None:
         records.append(None)
       else:
@@ -207,7 +209,7 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
   if for_eager:
     eager = native.register_prepared_operator_plan(prepared, registration.operator._handle, records, values, pool)
     prepared = PreparedEagerKernel(prepared, eager)
-  return prepared, flags, dtypes, outputs if registration.return_outputs else []
+  return prepared, flags, dtypes, []
 
 
 def _thread_pool_pointer(torch: Any) -> ctypes.c_void_p:
@@ -268,7 +270,6 @@ def _torch_schema(
   name: str,
   definition: native.KernelDef,
   *,
-  return_outputs: bool = False,
   spec_order: Sequence[str] | None = None,
 ) -> str:
   """Lower a KernelDef to a mutable out-style Torch dispatcher schema.
@@ -279,23 +280,16 @@ def _torch_schema(
   to keep positional spec passing aligned with the kernel definition.
   """
   arguments: list[str] = []
-  outputs: list[str] = []
-  alias = ord("a")
+  alias = 0
   parameters = definition.inputs
-  for index, parameter in enumerate(parameters):
+  for parameter in parameters:
     _require_identifier(parameter.name, "kernel parameter name")
     if isinstance(parameter, native.TensorDef):
-      if parameter.output and parameter.optional:
-        raise ValueError("Torch bridge output tensors must be present and caller-allocated")
-      if parameter.output:
-        tensor_type = f"Tensor({chr(alias)}!)"
-        # The public wrapper returns the caller-owned output argument.  The
-        # internal Torch op only needs a Tensor result so older Inductor
-        # custom-op wrappers do not reject a void return.  Keep the result
-        # unannotated: AOT functionalization cannot represent a custom-op
-        # output that aliases a mutable argument, while mutation tracking is
-        # already carried by the argument's (a!) annotation.
-        outputs.append("Tensor")
+      if parameter.access != native.TensorAccess.input:
+        if parameter.optional:
+          raise ValueError("Torch bridge output tensors must be present and caller-allocated")
+        name_letter = chr(ord("a") + alias) if alias < 26 else f"a{alias}"
+        tensor_type = f"Tensor({name_letter}!)"
         alias += 1
       else:
         tensor_type = "Tensor"
@@ -312,13 +306,7 @@ def _torch_schema(
     _require_identifier(symbol, "specialization value name")
     torch_type = "int?" if symbol_type == native.ConstInt else "ScalarType?"
     arguments.append(f"{torch_type} __spec_{symbol}=None")
-  returns = "()"
-  if return_outputs:
-    if len(outputs) == 1:
-      returns = outputs[0]
-    elif outputs:
-      returns = f"({', '.join(outputs)})"
-  return f"{name}({', '.join(arguments)}) -> {returns}"
+  return f"{name}({', '.join(arguments)}) -> ()"
 
 
 def _public_wrapper(
@@ -343,7 +331,8 @@ def _public_wrapper(
   parameters = list(definition.inputs)
   symbols = _ordered_values(definition, spec_order)
   output_indices = [
-    index for index, parameter in enumerate(parameters) if isinstance(parameter, native.TensorDef) and parameter.output
+    index for index, parameter in enumerate(parameters)
+    if isinstance(parameter, native.TensorDef) and parameter.access != native.TensorAccess.input
   ]
   n_parameters = len(parameters)
   n_specs = len(symbols)
@@ -407,7 +396,7 @@ def _public_wrapper(
       raise TypeError(f"unexpected keyword argument: {unexpected}")
     outputs = tuple(ordered[index] for index in output_indices)
     collected = _precompile_mod.maybe_collect_call(
-      operator,
+      getattr(registration, 'preparation_operator', None) or operator,
       definition,
       ordered,
       dict(zip(symbols, spec_values)),
@@ -443,7 +432,7 @@ def _public_wrapper(
 
 
 class _Argument(ctypes.Structure):
-  _fields_ = [('dtype', ctypes.c_uint32), ('flags', ctypes.c_uint32), ('output', ctypes.c_uint32)]
+  _fields_ = [('dtype', ctypes.c_uint32), ('flags', ctypes.c_uint32)]
 
 
 class _Specialization(ctypes.Structure):
@@ -457,9 +446,63 @@ class _AdapterRegistration(ctypes.Structure):
     ('handle', ctypes.c_uint64), ('invoke', ctypes.c_void_p),
     ('arguments', ctypes.POINTER(_Argument)), ('argument_count', ctypes.c_uint32),
     ('specs', ctypes.POINTER(_Specialization)), ('spec_count', ctypes.c_uint32),
-    ('return_outputs', ctypes.c_uint32), ('pool', ctypes.c_void_p),
+    ('pool', ctypes.c_void_p),
     ('gomp', ctypes.c_void_p * 5),
   ]
+
+
+def _fake_kernel(definition, spec_order, torch):
+  from ._precompile import _scalar_request, _tensor_request
+
+  parameters = definition.inputs
+  kinds = definition.values
+
+  def invoke(*args):
+    values = []
+    symbolic = False
+    for parameter, value in zip(parameters, args):
+      if isinstance(parameter, native.TensorDef):
+        if value is None and not parameter.optional:
+          raise RuntimeError(f'{parameter.name}: this tensor is required by the kernel definition')
+        if value is not None:
+          if value.device.type not in ('cpu', 'meta') or value.layout != torch.strided:
+            raise RuntimeError(f'{parameter.name}: Torch bridge requires a strided CPU tensor')
+          if value.ndim != len(parameter.shape):
+            raise RuntimeError(f'{parameter.name}: tensor rank does not match the kernel definition')
+          if parameter.dtype.dtype is not None and normalize_dtype(value.dtype) != parameter.dtype.dtype:
+            raise RuntimeError(f'{parameter.name}: tensor dtype does not match the kernel definition')
+          for label, rule, axis in zip(('shape',) * value.ndim + ('stride',) * value.ndim,
+                                      (*parameter.shape, *parameter.strides), (*value.shape, *value.stride())):
+            if rule.kind == native.DimensionKind.fixed:
+              torch._check(axis == rule.fixed_value,
+                           lambda: f'{parameter.name}: {label} does not match the fixed kernel dimension')
+            symbolic |= isinstance(axis, torch.SymInt)
+      elif isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+        symbolic = True
+    specializations = {}
+    for name, value in zip(spec_order, args[len(parameters):]):
+      if value is not None:
+        symbolic |= isinstance(value, torch.SymInt)
+        specializations[name] = normalize_dtype(value) if kinds[name] == native.DTypeValue else value
+    # A raw void operator never allocates from symbolic sizes. Defer concrete
+    # stride/dimension binding until these values reach the CPU dispatcher.
+    if symbolic:
+      return
+    for parameter, value in zip(parameters, args):
+      if isinstance(parameter, native.TensorDef):
+        values.append(_tensor_request(value, parameter)[0])
+      else:
+        values.append(_scalar_request(value, parameter))
+    native.bind_kernel_call(definition, native.KernelCall(values, specializations))
+
+  return invoke
+
+
+def _tensor_metadata_guard(torch, arguments):
+  adapter = _adapter
+  if adapter is None:
+    return None
+  return adapter.python_bindings.tensor_metadata_guard(torch.Tensor, arguments)
 
 
 class _Adapter:
@@ -470,47 +513,84 @@ class _Adapter:
     self.gomp_owner, addresses = gomp if gomp is not None else (None, (None,) * 5)
     self.gomp = (ctypes.c_void_p * 5)(*addresses)
     self.invoke = ctypes.cast(self.native.vecops_operator_bridge_invoke_v1, ctypes.c_void_p)
-    self.register = self.library.vecops_torch_bridge_register_v3
+    try:
+      self.register = self.library.vecops_torch_bridge_register_v5
+      self.unregister = self.library.vecops_torch_bridge_unregister_v5
+    except AttributeError as error:
+      raise ImportError('VecOps Torch runtime needs to be rebuilt for bridge registration ABI v5') from error
     self.register.argtypes = [ctypes.POINTER(_AdapterRegistration), ctypes.POINTER(ctypes.c_void_p),
                               ctypes.c_char_p, ctypes.c_size_t]
     self.register.restype = ctypes.c_int32
+    self.unregister.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint64]
+    self.unregister.restype = None
     self.set_observer = self.library.vecops_torch_bridge_set_allocation_observer_v1
     self.set_observer.argtypes = [ctypes.c_void_p]
     self.set_observer.restype = None
+    spec = spec_from_file_location("vecops._tensor_metadata_adapter", artifact)
+    try:
+      bindings = module_from_spec(spec)
+      spec.loader.exec_module(bindings)
+    except ImportError as error:
+      raise ImportError("VecOps Torch runtime needs to be rebuilt for tensor metadata ABI v1") from error
+    self.python_bindings = bindings
     self.set_observer(_workspace_observer_pointer())
     self.torch = torch
+    self.library_definitions = {}
 
-  def materialize(self, registration):
+  def materialize(self, registration, *, publish=True):
     if isinstance(registration.operator, DeferredOperator):
       registration.source = str(registration.operator.source)
     registration.operator = native_operator(registration.operator)
     definition = registration.kernel_def
     parameters = _argument_contract(definition)
     arguments = (_Argument * len(parameters))(
-      *(_Argument(int(dtype), flags, output) for flags, dtype, output in parameters))
+      *(_Argument(int(dtype), flags) for flags, dtype in parameters))
     names = _ordered_values(definition, registration.spec_order)
     values = definition.values
     specs = (_Specialization * len(names))(
       *(_Specialization(name.encode(), 1 if values[name] == native.ConstInt else 2) for name in names))
-    schema = _torch_schema(registration.name, definition, spec_order=registration.spec_order,
-                           return_outputs=registration.return_outputs)
+    schema = _torch_schema(registration.name, definition, spec_order=names)
     descriptor = _AdapterRegistration(
       ctypes.sizeof(_AdapterRegistration), registration.library.encode(), registration.name.encode(),
       schema.encode(), registration.operator._handle, self.invoke, arguments, len(arguments), specs, len(specs),
-      registration.return_outputs, _thread_pool_pointer(self.torch), self.gomp,
+      _thread_pool_pointer(self.torch), self.gomp,
     )
     pool = ctypes.c_void_p()
     message = ctypes.create_string_buffer(2048)
-    status = self.register(ctypes.byref(descriptor), ctypes.byref(pool), message, len(message))
-    if status:
-      raise RuntimeError(f'Torch bridge registration failed for {registration.library}::{registration.name}: '
-                         f'{message.value.decode(errors="replace")}')
-    packet = getattr(getattr(self.torch.ops, registration.library), registration.name)
-    registration.torch_op[0] = packet.default
-    registration.execution_pool = pool.value
+    qualified = f'{registration.library}::{registration.name}'
+    declared = None
+    try:
+      if qualified not in self.library_definitions:
+        declared = self.torch.library.Library(registration.library, 'FRAGMENT')
+        declared.define(schema)
+        self.torch.library.register_fake(qualified, _fake_kernel(definition, names, self.torch), lib=declared)
+      packet = getattr(getattr(self.torch.ops, registration.library), registration.name)
+      function = packet.default
+      status = self.register(ctypes.byref(descriptor), ctypes.byref(pool), message, len(message))
+      if status:
+        raise RuntimeError(f'Torch bridge registration failed for {qualified}: '
+                           f'{message.value.decode(errors="replace")}')
+    except BaseException:
+      if declared is not None:
+        declared._destroy()
+      raise
+    if declared is not None:
+      self.library_definitions[qualified] = declared
+    if publish:
+      self.publish(registration, function, pool.value)
+    return function, pool.value
+
+  def publish(self, registration, function, pool):
+    registration.torch_op[0] = function
+    registration.execution_pool = pool
     registration.adapter = self
     registration.materialized = True
     registration.ready[0] = True
+
+  def rollback(self, registration):
+    qualified = f'{registration.library}::{registration.name}'
+    self.unregister(registration.library.encode(), registration.name.encode(), registration.operator._handle)
+    self.library_definitions.pop(qualified)._destroy()
 
 
 def _pending_registrations():
@@ -545,8 +625,16 @@ def _materialize(registrations, *, build):
       with build_frontier('torch-bridge-load', validate=False):
         _adapter = _Adapter(artifact, gomp, torch)
     with build_frontier('torch-bridge-register', validate=False, registrations=len(pending)):
-      for registration in pending:
-        _adapter.materialize(registration)
+      staged = []
+      try:
+        for registration in pending:
+          staged.append((registration, *_adapter.materialize(registration, publish=False)))
+      except BaseException:
+        for registration, _, _ in reversed(staged):
+          _adapter.rollback(registration)
+        raise
+      for registration, function, pool in staged:
+        _adapter.publish(registration, function, pool)
     return int(compiled), ()
 
 
@@ -564,6 +652,73 @@ def _build_missing_torch_bridges(missing) -> int:
   return _materialize(missing, build=True)[0]
 
 
+def publish_manifest_registrations(registrations):
+  with _registration_lock:
+    for key, registration in registrations.items():
+      if _registrations.get(key, registration) is not registration:
+        raise RuntimeError(f'Torch bridge changed while preparing {"::".join(key)}')
+    _registrations.update(registrations)
+
+
+def bind_manifest_registrations(registrations):
+  """Materialize only the verified bridges, using the installed adapter."""
+  with _registration_lock:
+    for key in registrations:
+      if key in _registrations or key in _manifest_bindings:
+        raise RuntimeError(f'Torch bridge changed while preparing {"::".join(key)}')
+    _manifest_bindings.update(registrations)
+  try:
+    if _materialize(registrations.values(), build=False)[1]:
+      raise ImportError('native manifest requires the installed Torch bridge')
+    with _registration_lock:
+      _registrations.update(registrations)
+  finally:
+    with _registration_lock:
+      _manifest_bindings.difference_update(registrations)
+
+
+def use_prepared_source_operators(requests):
+  """Retarget a manifest bridge after a later workload prepares source calls."""
+  handles = {request.operator._handle for request in requests}
+  with _registration_lock:
+    for registration in _registrations.values():
+      operator = registration.preparation_operator
+      if operator is not None and operator._handle in handles:
+        registration.operator._set_dispatch_target(native_operator(operator))
+        registration.manifest_artifacts = ()
+
+
+def _operator_implementation(operator):
+  from ._identity import digest
+  from ._installed_kernels import installed_declaration
+
+  if installed := installed_declaration(operator):
+    return digest(('installed-operator', installed.installation, installed.digest))
+  declaration = declaration_for(operator)
+  if isinstance(declaration, DeferredOperator):
+    from .language._compiler.cache import _compiler_key
+
+    lowering = declaration.lowering
+    if lowering.shareable:
+      return digest(('dsl-operator', lowering.semantic_key, _compiler_key(declaration.compiler, placement=False)))
+  elif declaration is not None:
+    return digest(('source-operator', declaration._recipe_id, declaration._source_identity,
+                   declaration._build_identity, declaration.compiler.cache_namespace))
+  return None
+
+
+def _make_registration(library, name, operator, kernel_def, compiler, spec_order, source, implementation=None):
+  registration = _BridgeRegistration(
+      library=library, name=name, operator=operator, kernel_def=kernel_def, compiler=compiler,
+      spec_order=tuple(spec_order) if spec_order is not None else None,
+      source=source, implementation=implementation or _operator_implementation(operator))
+  registration.declaration = declaration_for(operator)
+  registration.wrapper = _public_wrapper(
+      library, name, kernel_def, operator, compiler, registration,
+      registration.ready, registration.torch_op, spec_order=registration.spec_order)
+  return registration
+
+
 def register_torch_operator(
   library: str,
   name: str,
@@ -571,9 +726,9 @@ def register_torch_operator(
   kernel_def: native.KernelDef,
   *,
   compiler: Any,
-  return_outputs: bool = False,
   spec_order: Sequence[str] | None = None,
   source: str | None = None,
+  _implementation: str | None = None,
   _separate_cache_roots: bool = False,
 ):
   """Declare one mutable Torch bridge and return its public wrapper.
@@ -597,30 +752,22 @@ def register_torch_operator(
         # An expert can also use independent artifact stores in one process.
         name += "_" + digest(("torch-dispatch-owner", str(root)))[:24]
         key = (library, name)
-    if key in _registrations:
-      return _registrations[key].wrapper
-    registration = _BridgeRegistration(
-      library=library,
-      name=name,
-      operator=operator,
-      kernel_def=kernel_def,
-      compiler=compiler,
-      return_outputs=return_outputs,
-      spec_order=tuple(spec_order) if spec_order is not None else None,
-      source=source,
-    )
-    registration.declaration = declaration_for(operator)
-    registration.wrapper = _public_wrapper(
-      library,
-      name,
-      kernel_def,
-      operator,
-      compiler,
-      registration,
-      registration.ready,
-      registration.torch_op,
-      spec_order=registration.spec_order,
-    )
+    if key in _manifest_bindings:
+      raise RuntimeError(f'Torch bridge is being bound by a native manifest: {library}::{name}')
+    if (previous := _registrations.get(key)) is not None:
+      old_schema = _torch_schema(name, previous.kernel_def, spec_order=previous.spec_order)
+      new_schema = _torch_schema(name, kernel_def, spec_order=spec_order)
+      if old_schema != new_schema or previous.kernel_def.canonical() != kernel_def.canonical():
+        raise ValueError(f'Torch bridge schema or access changed for {library}::{name}')
+      if previous.operator is not operator:
+        implementation = _implementation or _operator_implementation(operator)
+        if implementation is None or previous.implementation != implementation:
+          raise ValueError(f'Torch bridge implementation changed for {library}::{name}')
+      if previous.manifest_artifacts and previous.operator is not operator:
+        previous.preparation_operator = operator
+      return previous.wrapper
+    registration = _make_registration(
+        library, name, operator, kernel_def, compiler, spec_order, source, _implementation)
     _registrations[key] = registration
     return registration.wrapper
 

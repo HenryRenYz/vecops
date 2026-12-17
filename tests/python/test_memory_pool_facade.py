@@ -6,7 +6,7 @@ import gc
 import pytest
 import torch
 
-from test_memory_runtime import runtime, arena, committed, Q
+from memory_runtime_fixtures import Q, arena, committed, runtime
 from vecops.memory import Pool, Runtime, current_runtime, tensor_view, use_runtime
 
 
@@ -19,11 +19,12 @@ def test_pool_tensor_aliases_retain_the_native_block_until_last_storage_owner(ru
     alias = tensor[2:]
     del tensor
     gc.collect()
-    assert pool.trim() == 0
+    unused = pool.trim()
+    assert committed(runtime) >= Q
     assert alias[0].item() == 17
     del alias
     gc.collect()
-    assert pool.trim() == 4*Q
+    assert unused + pool.trim() == 4*Q
     assert committed(runtime) == 0
 
 
@@ -125,11 +126,12 @@ def test_numpy_alias_retains_native_pool_root_and_returns_capacity(runtime):
     alias.fill(19)
     del array
     gc.collect()
-    assert pool.trim() == 0
+    unused = pool.trim()
+    assert committed(runtime) >= Q
     np.testing.assert_array_equal(alias,19)
     del alias
     gc.collect()
-    assert pool.trim() == 4*Q
+    assert unused + pool.trim() == 4*Q
     assert committed(runtime) == 0
 
 

@@ -25,9 +25,10 @@ class ControlEmitter:
     finally:
       self.serial_guard_depth = previous
 
-  def store_statement(self, statement):
+  def store_statement(self, statement, *, nonempty=None):
     """Emit the ordinary nonempty guard and its prepared store alternative."""
-    nonempty = " && ".join(f"({self.scalar(n)}) > 0" for n in statement.destination.shape)
+    if nonempty is None:
+      nonempty = " && ".join(f"({self.scalar(n)}) > 0" for n in statement.destination.shape)
     if nonempty:
       self.opening(f"if ({nonempty})")
     self.store(statement)
@@ -185,6 +186,7 @@ class ControlEmitter:
     before_active, before_snapshots = dict(self.active_loads), dict(self.snapshots)
     before_disjoint = getattr(self, "disjoint_roots", {})
     before_materialized = dict(self.materialized)
+    before_scratch_subject = self.scratch_subject
     # Vector temporaries emitted in one branch or loop do not dominate a
     # sibling body, even when both specialize the same IR expression.
     before_chunk_cache, self.chunk_cache = self.chunk_cache, {}
@@ -192,6 +194,7 @@ class ControlEmitter:
     for index, statement in enumerate(block.statements):
       if index in consumed:
         continue
+      self.scratch_subject = statement
       if isinstance(statement, I.Team):
         self.protect_region(statement.body, self.expression_loads(I.Block(block.statements[index + 1 :])))
         self.emit_team(statement)
@@ -269,7 +272,8 @@ class ControlEmitter:
         with self.snapshot_lifetime(statement, future):
           self.elementwise_group(statement, future)
       elif isinstance(statement, I.UnrolledFor):
-        self.unrolled_for(statement, self.expression_loads(I.Block(block.statements[index + 1 :])))
+        with self.scratch_branch(statement, True):
+          self.unrolled_for(statement, self.expression_loads(I.Block(block.statements[index + 1 :])))
       elif isinstance(statement, I.For):
         # Protect readers after the entire loop before introducing the version
         # branch. Its branch-local single-statement block has no outer future.
@@ -282,20 +286,20 @@ class ControlEmitter:
         if type(ordered_unroll) is not bool:
           raise TypeError("cpu_ordered_loop_unroll must be bool")
         comparison = "<" if I.constant(statement.step) is None or I.constant(statement.step) > 0 else ">"
-        self.serial_loop(statement, comparison, ordered_unroll)
+        with self.scratch_branch(statement, True):
+          self.serial_loop(statement, comparison, ordered_unroll)
       elif isinstance(statement, I.If):
         self.protect_region(I.Block([statement]), self.expression_loads(I.Block(block.statements[index + 1 :])))
-        scratch_guard = self.scratch_geometry.branch_guard(statement.condition)
         self.opening(f"if ({self.scalar(statement.condition)})")
         old_proofs = getattr(self, "disjoint_roots", {})
         self.disjoint_roots = self.alias_proofs(statement.condition)
-        with self.scratch_branch(scratch_guard, True):
+        with self.scratch_branch(statement, True):
           self.branch_block(statement.body)
         self.disjoint_roots = old_proofs
         self.close()
         if statement.otherwise.statements:
           self.opening("else")
-          with self.scratch_branch(scratch_guard, False):
+          with self.scratch_branch(statement, False):
             self.branch_block(statement.otherwise)
           self.close()
       elif isinstance(statement, I.While):
@@ -312,11 +316,14 @@ class ControlEmitter:
         self.indexed_store(statement, self.expression_loads(I.Block(block.statements[index + 1 :])))
       elif isinstance(statement, I.Store):
         future = self.expression_loads(I.Block(block.statements[index + 1 :]))
-        with self.snapshot_lifetime(statement, future):
-          if self.single_snapshot_store(statement, future, lambda statement=statement: self.store_statement(statement)):
+        with self.snapshot_lifetime(statement, future), self.packed_store_scope(statement) as nonempty:
+          def emit(store=statement, active=nonempty):
+            self.store_statement(store, nonempty=active)
+
+          if self.single_snapshot_store(statement, future, emit):
             continue
           self.protect_store(statement, future)
-          self.store_statement(statement)
+          emit()
       elif isinstance(statement, I.BindTile):
         self.active_loads.update({id(load): load for load in I.loads(statement.value)})
       elif isinstance(statement, I.Allocate):
@@ -325,7 +332,7 @@ class ControlEmitter:
         if self.referenced_storage is None:
           self.referenced_storage = self.used_storage(self.ir.body)
         if view.storage in self.referenced_storage:
-          self.allocate_buffer(view.dtype, view.storage, view.shape)
+          self.allocate_buffer(view.dtype, view.storage, view.shape, statement=statement)
       elif isinstance(statement, I.Pack):
         raise TypeError("packing requires the cpu-expand-packing-recipes pass")
       elif isinstance(statement, I.Assert):
@@ -340,6 +347,7 @@ class ControlEmitter:
     self.active_loads, self.snapshots = before_active, before_snapshots
     self.disjoint_roots = before_disjoint
     self.materialized = before_materialized
+    self.scratch_subject = before_scratch_subject
     self.chunk_cache = before_chunk_cache
 
   def serial_loop(self, statement, comparison, ordered_unroll):

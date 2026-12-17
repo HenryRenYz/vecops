@@ -42,7 +42,7 @@ namespace vecops::vec::sve {
 using details::sve::join_k_groups;
 using details::sve::broadcast_segment;
 using details::sve::row_pair;
-#if defined(__ARM_FEATURE_SVE_BF16) || defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_BF16) || defined(HAS_SVE_MATMUL_INT8)
 using details::sve::mmla;
 #endif
 } // namespace vecops::vec::sve

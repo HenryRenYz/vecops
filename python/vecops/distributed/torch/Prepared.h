@@ -22,8 +22,8 @@ namespace vc=vecops::comm;
 namespace py=pybind11;
 
 std::shared_ptr<vecops::memory::model::MemoryRuntime> import_runtime_bridge(py::handle value);
-std::shared_ptr<vecops::memory::model::SharedBacking> import_backing_bridge(py::handle value);
-std::vector<vc::SharedWorkspaceRange> import_workspace(const std::vector<std::pair<py::object,size_t>>& values);
+using ExportedRange = std::vector<std::tuple<py::object,size_t,size_t>>;
+memory::model::BackingRange import_range(const ExportedRange& values);
 vc::Layout layout(const at::Tensor&);
 struct Ref {
   static constexpr size_t absent=SIZE_MAX;

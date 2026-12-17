@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+import textwrap
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tests/runtime/NamedDynamicKernel.cpp"
 
 
-def _definition():
+def _definition(*, dynamic_workers=True):
   return vecops.KernelDef(
     "test::batch-artifact-dynamic",
     [
@@ -35,11 +36,11 @@ def _definition():
     symbols={"B": vecops.Dynamic(lower=0, upper=1024)},
     # This source never specializes on worker count. Match cold preparation
     # and ordinary invocation despite the latter attaching the process pool.
-    runtime_parallelism=True,
+    runtime_parallelism=dynamic_workers,
   )._native()
 
 
-def _compiler(directory):
+def _compiler(directory, *, configuration_cache=None, installed_configuration_cache=None):
   # Use the installed SDK when available, including when a fresh extension is
   # loaded from a separate build directory for isolated regression testing.
   sdk_path = Path(os.environ.get("VECOPS_TEST_BATCH_SDK", Path(vecops._C.__file__).parent / "_sdk"))
@@ -56,6 +57,9 @@ def _compiler(directory):
   tools.c_compiler = shutil.which(os.environ.get("CC", "gcc"))
   tools.cxx_compiler = shutil.which(os.environ.get("CXX", "g++"))
   tools.parallel_jobs = 2
+  tools.configuration_cache = configuration_cache or directory / "toolchains"
+  if installed_configuration_cache is not None:
+    tools.installed_configuration_cache = installed_configuration_cache
   tools.generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
   config = vecops._C.KernelCompilerConfig()
   config.sdk = sdk
@@ -65,11 +69,11 @@ def _compiler(directory):
   return vecops._C.Compiler(config)
 
 
-def _operator(compiler, cache, namespace="batch", validate=None, mode=None):
+def _operator(compiler, cache, namespace="batch", validate=None, mode=None, *, dynamic_workers=True):
   kwargs = {} if validate is None else {"validate_inputs": validate}
   return vecops._C.Operator(
     SOURCE,
-    _definition(),
+    _definition(dynamic_workers=dynamic_workers),
     compiler=compiler,
     cache_mode=mode or vecops._C.ArtifactCacheMode.read_write,
     cache_directory=cache,
@@ -101,6 +105,17 @@ def _assert_executes(operator, rows, columns=4):
   output = np.empty_like(source)
   operator(source, output)
   np.testing.assert_array_equal(output, source + 1)
+
+
+def test_artifact_lookup_uses_the_prepared_team_under_a_smaller_local_budget(tmp_path):
+  operator = _operator(_compiler(tmp_path), tmp_path / "cache", dynamic_workers=False)
+  call = _metadata_call(2)
+  vecops._C.prepare_batch([(operator, call)], execution_parallelism=2)
+  with vecops.cpu_thread_limit(1), vecops.cached_artifact_execution():
+    artifact = operator._resolve_artifact(call, 2)
+    assert artifact.artifact_path
+    with pytest.raises(ImportError, match="cache-only"):
+      operator._resolve_artifact(call, 1)
 
 
 def test_dynamic_observations_have_one_bound_artifact_identity():
@@ -162,7 +177,14 @@ print('ARTIFACT', artifact.artifact_path)
   builds = [text.count("kernels: build 1 module(s)...") for text in output]
   assert len(set(paths)) == 1
   assert sum(builds) == 1, output
-  assert len(list((cache / "artifacts" / ".compile-locks").glob("*.lock"))) == 1
+  assert Path(paths[0]).is_file()
+  # A fresh interpreter must be able to consume the published artifact
+  # without a compiler, irrespective of where the writer lease lives.
+  check = "import vecops\nwith vecops.cached_artifact_execution():\n" + textwrap.indent(worker, "  ")
+  result = subprocess.run([sys.executable, "-c", check, str(start), "reader", lane],
+                          capture_output=True, text=True, timeout=90, env=environment)
+  assert result.returncode == 0, result.stderr
+  assert f"ARTIFACT {paths[0]}" in result.stdout
 
 
 def test_native_batch_compiles_dynamic_aliases_only_once(tmp_path):
@@ -219,6 +241,64 @@ def test_native_batch_checks_one_operator_once_per_boundary_and_fresh_batch(tmp_
   for rows in range(1, 43):
     _assert_executes(independent, rows)
   assert checks == 4
+
+
+def test_configured_rules_are_reused_by_new_batches(tmp_path):
+  cache = tmp_path / "toolchains"
+  first_dir, second_dir = tmp_path / "first", tmp_path / "second"
+  first = _compiler(first_dir, configuration_cache=cache)
+  second = _compiler(second_dir, configuration_cache=cache)
+
+  first.prepare()
+  ready, = cache.glob("*/ready")
+  configured = ready.stat().st_mtime_ns
+  for compiler, directory, columns in ((first, first_dir, 4), (second, second_dir, 8)):
+    operator = _operator(compiler, directory / "artifacts")
+    _assert_executes(operator, 2, columns)
+    assert len(_targets(directory)) == 1
+    assert next((directory / "build").glob("*/build/build.ninja")).is_file()
+    assert ready.stat().st_mtime_ns == configured
+  assert list(cache.glob("*/ready")) == [ready]
+
+
+def test_equivalent_compilers_share_the_session_attestation(tmp_path, monkeypatch):
+  monkeypatch.setenv("VECOPS_CACHE_DIR", str(tmp_path))
+  first = vecops.Compiler(target="Scalar").snapshot()
+  second = vecops.Compiler(target="Scalar").snapshot()
+  with vecops.BuildSession():
+    first.prepare()
+    second.build_backend.prepare()
+  assert len(list((tmp_path / "kernel-toolchains-v1").glob("*/ready"))) == 1
+
+
+def test_configured_rules_normalize_duplicate_path_entries(tmp_path, monkeypatch):
+  cache = tmp_path / "toolchains"
+  writable = tmp_path / "jit"
+  driver = shutil.which(os.environ.get("CXX", "g++"))
+  common_headers = "clang" in subprocess.check_output([driver, "--version"], text=True).lower()
+  path = os.environ["PATH"]
+  first, second = (tmp_path / name for name in ("first", "second"))
+  first.mkdir()
+  second.mkdir()
+  monkeypatch.setenv("PATH", os.pathsep.join((str(first), str(second), path)))
+  _compiler(tmp_path / "prepare", configuration_cache=cache).prepare(common_headers=common_headers)
+  (rules,) = cache.glob("*/ready")
+  configured = rules.stat().st_mtime_ns
+
+  monkeypatch.setenv("PATH", os.pathsep.join((str(first), str(first), str(second), path)))
+  _compiler(
+    tmp_path / "reuse", configuration_cache=writable, installed_configuration_cache=cache
+  ).prepare(common_headers=common_headers)
+  assert not list(writable.glob("*/ready"))
+  assert not list(writable.rglob("prefix.pch"))
+  assert list(cache.glob("*/ready")) == [rules]
+  assert rules.stat().st_mtime_ns == configured
+
+  monkeypatch.setenv("PATH", os.pathsep.join((str(second), str(first), path)))
+  _compiler(
+    tmp_path / "reconfigure", configuration_cache=writable, installed_configuration_cache=cache
+  ).prepare()
+  assert len(list(writable.glob("*/ready"))) == 1
 
 
 def test_native_batch_keeps_distinct_constant_specializations(tmp_path):
@@ -301,12 +381,33 @@ def test_native_batch_keeps_work_output_when_an_alias_is_compile_only(tmp_path):
   _assert_executes(local, 19)
 
 
-def test_native_batch_preserves_work_output_after_a_later_publish_fails(tmp_path):
+def test_native_batch_rejects_unavailable_writer_before_compilation(tmp_path):
   compiler = _compiler(tmp_path)
   first = _operator(compiler, tmp_path / "cache")
   blocked = tmp_path / "unavailable-cache"
   blocked.write_text("not a directory")
   second = _operator(compiler, blocked)
+  requests = [(first, _metadata_call(2)), (second, _metadata_call(19))]
+  with pytest.raises(RuntimeError, match="cannot create cache namespace"):
+    vecops._C.prepare_batch(requests, parallel_jobs=2)
+  assert not _targets(tmp_path)
+  assert blocked.read_text() == "not a directory"
+
+
+def test_native_batch_preserves_work_output_after_a_later_publish_fails(tmp_path):
+  compiler = _compiler(tmp_path)
+  first = _operator(compiler, tmp_path / "cache")
+  blocked = tmp_path / "unavailable-cache"
+
+  def interrupt_publication():
+    # Make the directory unavailable only once the compiler produced a
+    # module. Failing earlier exercises writer acquisition instead.
+    if any((tmp_path / "build").rglob("*.so")) and blocked.is_dir():
+      blocked.rename(tmp_path / "moved-cache")
+      blocked.write_text("not a directory")
+    return True
+
+  second = _operator(compiler, blocked, validate=interrupt_publication)
   requests = [(first, _metadata_call(2)), (second, _metadata_call(19))]
   with pytest.raises(RuntimeError, match="cannot create cache namespace"):
     vecops._C.prepare_batch(requests, parallel_jobs=2)

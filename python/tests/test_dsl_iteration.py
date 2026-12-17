@@ -7,18 +7,10 @@ import re
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import load_benchmark
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.iteration import AxisResult, FoldLoop
 from vecops.language._compiler.ir.traversal import nodes
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-iteration")
-  return make_compiler(
-    target="Native", jobs=4, build_dir=root / "build", cache_dir=root / "cache"
-  )
 
 
 @pytest.mark.parametrize("associative", [False, True])
@@ -116,6 +108,7 @@ def test_simd_unroll_and_loop_fusion(compiler, fixed, size):
   a = np.arange(size, dtype=np.float32)
   b, c = np.empty_like(a), np.empty_like(a)
   compiled(a, b, c)
+  np.testing.assert_array_equal(b, a * 2)
   np.testing.assert_array_equal(c, a * 2 + 1)
   # Cross-iteration physical overlap must select the original two-loop order.
   base = np.arange(size + 1, dtype=np.float32)
@@ -146,3 +139,17 @@ def test_scan_consumer_fusion_and_alias_fallback(compiler, exclusive):
   np.testing.assert_array_equal(c, expected)
   compiled(a, a)
   np.testing.assert_array_equal(a, expected)
+
+
+def test_iteration_benchmark_rejects_output_left_by_another_implementation():
+  benchmark = load_benchmark("dsl_iteration")
+  a = np.linspace(-0.25, 0.25, 19, dtype=np.float32)
+  b = a * 2 + 1
+  c, reductions = np.empty_like(a), np.empty(2, dtype=np.float32)
+
+  def writes_only_c(source, stage, result, reductions, repeat):
+    result[:] = (source * 2 + 1) * 3 - 1
+
+  with pytest.raises(AssertionError):
+    benchmark.validate_variant(0, writes_only_c, a, b, c, reductions)
+  assert np.isnan(b).all()

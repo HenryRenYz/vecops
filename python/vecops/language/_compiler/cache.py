@@ -29,6 +29,7 @@ def _compiler_policy_key(compiler: Compiler, *, placement=True):
     compiler.cache_namespace,
     tuple(map(str, compiler.include_dirs)),
     compiler.cflags,
+    compiler._translation_unit_cflags,
     tuple(map(str, compiler.library_dirs)),
     compiler.libraries,
     compiler.ldflags,
@@ -48,4 +49,4 @@ def _compiler_key(compiler: Compiler, *, placement=True):
 
 def _recipe_id(ir, source_identity):
   recipe = ir.recipe_id or f"{ir.name}:{source_identity[:16]}"
-  return f"language-v2:{recipe}:{source_identity[:16]}"
+  return f"language-v3:{recipe}:{source_identity[:16]}"

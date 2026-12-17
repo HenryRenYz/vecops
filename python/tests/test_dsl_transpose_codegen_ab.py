@@ -2,18 +2,21 @@
 # SPDX-License-Identifier: MIT
 """The tiny transpose diagnostic changes only compiler loop hints."""
 
-import sys
-from pathlib import Path
 
 import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import make_compiler
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
-import dsl_transpose_codegen_ab
-from dsl_transpose import catalog
-from dsl_transpose_codegen_ab import HINTS, row_hint_source, selected_cases
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_transpose_codegen_ab
+  from dsl_transpose import catalog
+  from dsl_transpose_codegen_ab import HINTS, row_hint_source, selected_cases
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_diagnostic_keeps_all_original_catalog_tiny_conversion_pairs():

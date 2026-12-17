@@ -11,6 +11,7 @@ from dataclasses import replace
 
 from ... import _dtype as DT
 from .. import ir as I
+from ..operations.pointwise import FUSED_SIGNS, PointwiseOptions, proves_nonpositive
 
 
 def complete_grouped_prefix(source_extent, group, lane_multiple):
@@ -47,7 +48,7 @@ def streaming_selection_supported(value, basis_dtype, *, staged=False, arithmeti
   from ..ir.traversal import walk_unique
 
   allowed = {
-    "vector_ref",
+    "streaming_vector_ref",
     "literal",
     "raw",
     "symbol",
@@ -74,12 +75,22 @@ def streaming_selection_supported(value, basis_dtype, *, staged=False, arithmeti
   }
   if staged:
     allowed.add("region_argument")
-  fp32 = {"abs", "neg", "add", "sub", "mul", "div", "fma", "exp_neg"} if arithmetic else set()
+  fp32 = {"abs", "neg", "add", "sub", "mul", "div", "exp", *FUSED_SIGNS} if arithmetic else set()
+
+  def supported_arithmetic(node):
+    if node.op not in fp32 or not isinstance(node.type, I.TileType) or node.type.dtype != DT.float32:
+      return False
+    if node.op != "exp":
+      return True
+    options = node.data
+    return (
+      isinstance(options, PointwiseOptions) and options.accuracy == "fast" and not options.masked
+      and proves_nonpositive(options.assumptions)
+    )
   return all(
     (
       node.op in allowed
-      or node.op in fp32 and isinstance(node.type, I.TileType) and node.type.dtype == DT.float32
-      and (node.op != "exp_neg" or node.data == "fast")
+      or supported_arithmetic(node)
     )
     and (
       not isinstance(node.type, I.TileType)
@@ -204,7 +215,7 @@ def pointwise_scalar_projection(value, boundary, reference, coordinates):
       own = coordinates[-len(shape):]
       indices = tuple(broadcast_coordinate(extent, coordinate) for extent, coordinate in zip(shape, own))
       result = I.Expr(typ, "element_at", (value, *indices))
-    elif value.op in {"add", "sub", "mul", "div", "neg", "min", "max", "cast", "fma"}:
+    elif value.op in {"add", "sub", "mul", "div", "neg", "min", "max", "cast", *FUSED_SIGNS}:
       args = tuple(visit(arg) for arg in value.args)
       result = None if None in args else replace(value, type=typ, args=args)
     else:

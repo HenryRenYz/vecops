@@ -8,8 +8,9 @@ use the same native ABI dispatcher (not Python output allocation). This is a
 microbenchmark, not a claim about multi-threaded model inference.
 """
 import argparse
-import statistics
+import os
 import random
+import statistics
 import timeit
 from pathlib import Path
 
@@ -28,9 +29,9 @@ def dsl_kernel(compiler, M, N, which, variance="moments", serial_unroll=2, reduc
     for row in T.serial(M, unroll=serial_unroll):
       x = T.load(A[row, :])
       if which == "layernorm":
-        y = T.layernorm(x, variance=variance, unroll=reduction_unroll)
+        y = T.library.layernorm(x, variance=variance, unroll=reduction_unroll)
       else:
-        y = T.softmax(x, unroll=reduction_unroll)
+        y = T.library.softmax(x, unroll=reduction_unroll)
       T.store(C[row, :], y)
   return T.compile(kernel, compiler=compiler, pass_options={"cpu_full_chunks": full_chunks, "cpu_math_chunk_pow": chunk_pow})
 
@@ -77,7 +78,7 @@ def measure_interleaved(calls, iterations, rounds=7):
   return [statistics.median(values) for values in samples]
 
 
-def main():
+def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--rows", type=int, default=64)
   parser.add_argument("--widths", type=int, nargs="+", default=[128, 512, 1024, 4096])
@@ -89,14 +90,20 @@ def main():
   parser.add_argument("--serial-unroll", type=int, default=2)
   parser.add_argument("--reduction-unroll", type=int, default=2)
   parser.add_argument("--no-full-chunks", action="store_true")
-  parser.add_argument("--math-chunk-pow", type=int, default=1)
+  parser.add_argument("--math-chunk-pow", type=int, choices=(0, 1, 2), default=1)
   parser.add_argument("--variance", choices=["moments", "centered"], default="moments",
                       help="moments matches existing C++ LayerNorm; centered is the stable DSL default")
   parser.add_argument("--build-dir", type=Path, default=ROOT / "build-dsl-bench")
-  args = parser.parse_args()
+  parser.add_argument("--cc", default=os.environ.get("CC", "gcc"))
+  parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
+  args = parser.parse_args(argv)
+  if min(args.rows, *args.widths) < 1:
+    parser.error("rows and widths must be positive")
+  if min(args.iterations, args.serial_unroll, args.reduction_unroll) < 1:
+    parser.error("iteration and unroll counts must be positive")
   torch.set_num_threads(1)
   torch.set_num_interop_threads(1)
-  compiler = vecops.Compiler(target="Native", cc="gcc", cxx="g++", jobs=4,
+  compiler = vecops.Compiler(target="Native", cc=args.cc, cxx=args.cxx, jobs=4,
                             cache_dir=args.build_dir / "cache", build_dir=args.build_dir / "build")
   rng = np.random.default_rng(42)
   print("operation,rows,width,input_offset,output_offset,dsl_us,cpp_us,torch_us,dsl_over_cpp")
@@ -111,12 +118,13 @@ def main():
       specs = cpp._core.specialization_values
       call_dsl = lambda: dsl.operator.native(a, y)
       call_cpp = lambda: cpp.operator.native(a, None, None, y, 1e-5, **specs)
-      call_cpp()
-      reference = y.copy()
-      call_dsl()
-      np.testing.assert_allclose(y, reference, atol=5e-6, rtol=5e-5)
       ta = torch.from_numpy(a)
       call_torch = (lambda: torch.nn.functional.layer_norm(ta, (width,))) if which == "layernorm" else (lambda: torch.softmax(ta, -1))
+      expected = call_torch().numpy()
+      for native in (call_cpp, call_dsl):
+        y.fill(np.nan)
+        native()
+        np.testing.assert_allclose(y, expected, atol=5e-6, rtol=5e-5)
       td, tc, tt = measure_interleaved((call_dsl, call_cpp, call_torch), args.iterations)
       label = f"{which}-{args.variance}" if which == "layernorm" else which
       print(f"{label},{args.rows},{width},{args.input_offset},{args.output_offset},{td:.3f},{tc:.3f},{tt:.3f},{td / tc:.3f}", flush=True)

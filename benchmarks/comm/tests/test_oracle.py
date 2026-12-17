@@ -24,7 +24,7 @@ from commbench.topology import load_topology
 
 
 REPO = Path(__file__).resolve().parents[3]
-LX = REPO / "configs/memory/hardware/920f-lx.toml"
+LX = REPO / "configs/memory/hardware/920f-lx-flat.toml"
 MODEL = """
 schema = "oracle-machine/1"
 name = "known one-port duplex topology"

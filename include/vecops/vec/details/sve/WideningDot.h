@@ -16,7 +16,7 @@ namespace vecops::vec::details {
 
 template <typename To, typename From1, typename From2>
 inline constexpr bool sve_has_native_widening_dot_v =
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
     (std::same_as<To, float32_t> &&
      std::same_as<From1, bfloat16_t> &&
      std::same_as<From2, bfloat16_t>) ||
@@ -37,7 +37,7 @@ inline constexpr bool sve_has_native_widening_dot_v =
     ((std::same_as<To, int32_t> || std::same_as<To, uint32_t>) &&
      ((std::same_as<From1, int8_t> && std::same_as<From2, int8_t>) ||
       (std::same_as<From1, uint8_t> && std::same_as<From2, uint8_t>))) ||
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
     ((std::same_as<To, int32_t> || std::same_as<To, uint32_t>) &&
      ((std::same_as<From1, int8_t> && std::same_as<From2, uint8_t>) ||
       (std::same_as<From1, uint8_t> && std::same_as<From2, int8_t>))) ||
@@ -58,7 +58,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<ToTag> sve_widening_dot_word(
   const auto raw_b = sve_basic_raw_word(b);
   const auto raw_c = sve_basic_raw_word(c);
 
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
   if constexpr (
       std::same_as<To, float32_t> &&
       std::same_as<From1, bfloat16_t> &&
@@ -173,7 +173,7 @@ VECOPS_ALWAYS_INLINE NativeWordVec<ToTag> sve_widening_dot_word(
       return sve_basic_wrap_word<ToTag>(result);
     else
       return sve_basic_wrap_word<ToTag>(svreinterpret_s32_u32(result));
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
   } else if constexpr (
       (std::same_as<To, int32_t> || std::same_as<To, uint32_t>) &&
       ((std::same_as<From1, int8_t> && std::same_as<From2, uint8_t>) ||

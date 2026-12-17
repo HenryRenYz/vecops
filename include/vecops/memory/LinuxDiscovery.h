@@ -10,6 +10,12 @@ struct LinuxNumaNode {
   std::vector<unsigned> cpus; // online logical CPUs; empty for memory-only NUMA
   std::uint64_t capacity_bytes;
   std::uint64_t available_bytes; // non-reclaiming headroom after kernel reserves and counter uncertainty
+  bool online = true;
+  std::vector<unsigned> present_cpus;
+  std::optional<unsigned> package;
+  std::optional<unsigned> die;
+  std::map<unsigned, unsigned> distances;
+  bool present = true; // false for a possible NUMA ID without a sysfs node
 };
 struct LinuxDmaDevice {
   unsigned role;
@@ -25,9 +31,13 @@ struct LinuxTopologySnapshot {
   std::string raw_cpu_model;
   std::vector<LinuxDmaDevice> dma_devices;
 };
-enum class LinuxCpuProfile {
-  generic_cpu,
-  lx2_flat // explicit layout-compatibility profile; does not identify the silicon
+struct LinuxPoolPlacement {
+  unsigned os_numa;
+  std::optional<unsigned> cpu_numa;
+  std::optional<std::string> locality_group;
+  bool ordinary;
+  bool borrowable;
+  std::uint64_t priority;
 };
 struct LinuxDiscovery {
   ResourceGraph graph; // complete physical graph, before process-scope projection
@@ -36,6 +46,7 @@ struct LinuxDiscovery {
   std::vector<BackendDescriptor> descriptors;
   std::map<std::string, std::uint64_t> pool_available_bytes;
   HardwareInventory inventory; // populated for a supplied HardwareExpansion
+  std::map<std::string, LinuxPoolPlacement> placements;
 };
 /** Parse Linux comma/range lists. Empty input denotes the empty CPU/node set. */
 Result<std::vector<unsigned>> parse_linux_id_list(std::string_view);
@@ -46,8 +57,9 @@ Result<LinuxTopologySnapshot> probe_linux_topology();
  * before deriving the process scope. CPU affinity grants execution only; memory
  * allocation follows Mems_allowed and does not require a local active CPU agent.
  * Accessible host pools include importable memory outside the allocation grant.
- * The LX2 profile verifies all 16 x 38 CPU groups and 16 x 4 GiB flat-HBM nodes.
+ * Templates select groups and addressable pools using physical facts and
+ * explicitly matched bindings. Fully absent or zero-capacity memory domains
+ * remain part of the snapshot and contribute no allocatable pool.
  */
-Result<LinuxDiscovery> discover_linux_cpu(const LinuxTopologySnapshot&, const HardwareExpansion* expansion = nullptr,
-                                          LinuxCpuProfile profile = LinuxCpuProfile::generic_cpu);
+Result<LinuxDiscovery> discover_linux_cpu(const LinuxTopologySnapshot&, const HardwareExpansion* expansion = nullptr);
 } // namespace vecops::memory::model

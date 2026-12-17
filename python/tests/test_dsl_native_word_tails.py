@@ -36,7 +36,7 @@ def reduction_template(
     x = T.load(A, dtype=compute)
     valid = T.load(Mask) > 0
     if fma:
-      y = T.fma(x, T.cast(1.25, compute), T.cast(-0.125, compute))
+      y = T.fmadd(x, T.cast(1.25, compute), T.cast(-0.125, compute))
     elif exponential:
       y = T.exp(x, accuracy="strict")
     else:
@@ -201,7 +201,7 @@ def test_native_tail_keeps_min_max_identity_and_explicit_fma():
   artifact = lower(reduction_template(fma=True))
   assert "std::numeric_limits<float>::infinity()" in artifact.source
   assert "-std::numeric_limits<float>::infinity()" in artifact.source
-  assert "vecops::vec::fmadd(" in artifact.source
+  assert "vecops::vec::fmadd" in artifact.source
   assert_no_vec_mask_arrays(artifact.source)
 
 
@@ -399,7 +399,7 @@ def test_dynamic_register_layout_tails_distinguish_narrow_arithmetic_from_copy_a
     value = T.load(A)
     if arithmetic:
       value = value + T.cast(1, memory)
-    T.pack(value, O, side="B", format="amx", dtype=T.bfloat16)
+    T.pack_into(value, O, side="B", format="amx", dtype=T.bfloat16)
 
   default = CPUBackend().lower(kernel.ir, (), target="AVX512")
   fragmented = CPUBackend().lower(kernel.ir, (), target="AVX512", options={"cpu_native_word_tails": True})

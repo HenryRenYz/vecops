@@ -44,6 +44,53 @@ def _contract_value(item, native_fields=None):
           if not callable(value := getattr(item, name))}
 
 
+def _hardware_path(reference):
+  text = str(reference)
+  if not text.startswith('sdk:'):
+    return Path(reference).expanduser().absolute()
+  name = text.removeprefix('sdk:')
+  if not name or name != Path(name).name or not name.endswith('.toml'):
+    raise ValueError('a hardware SDK resource must name one installed TOML file')
+  package = Path(_C.__file__).absolute().parent
+  path = package / '_sdk/share/vecops/memory/hardware' / name
+  if not path.is_file():
+    raise FileNotFoundError(f'installed vecops hardware resource {name!r} is missing from {package}')
+  return path
+
+
+def read_hardware_template(reference: str | Path) -> str:
+  """Read canonical hardware TOML with its referenced fragment resolved.
+
+  Explicit paths and ``sdk:<filename>.toml`` use the same native reader.
+  The assembled text identifies shared service and placement declarations.
+  """
+  from .._compiler import require_native_build_api
+
+  require_native_build_api()
+  return native.read_hardware_template(str(_hardware_path(reference)))
+
+
+def inspect_linux_placement(hardware_file: str | Path | None = None, *, options=None):
+  """Bind actual Linux resources for launch validation without a ledger."""
+  from .._compiler import require_native_build_api
+
+  require_native_build_api()
+  return native.inspect_linux_runtime(
+    None if hardware_file is None else str(_hardware_path(hardware_file)),
+    native.LinuxRuntimeOptions() if options is None else options)
+
+
+def configuration_identity(hardware=None, policy=None, calibration=None):
+  """Return content identities for a Linux runtime's three configuration sources."""
+  if (policy or calibration) and not hardware:
+    raise ValueError('memory policy and calibration require a hardware template')
+  return {
+    'hardware': None if hardware is None else sha256(read_hardware_template(hardware).encode()).hexdigest(),
+    'policy': None if policy is None else sha256(Path(policy).read_bytes()).hexdigest(),
+    'calibration': None if calibration is None else sha256(Path(calibration).read_bytes()).hexdigest(),
+  }
+
+
 def value(type_name: str, **fields):
   """Construct a native value; byte quantities and offsets remain integers."""
   result = getattr(native, type_name)()
@@ -73,24 +120,33 @@ class Runtime:
     self._placement_candidates = {}
 
   @classmethod
-  def discover(cls, hardware_file: str | Path | None = None, *, options=None,
-               profile=None):
+  def discover(cls, hardware_file: str | Path | None = None, *, options=None):
+    from .._compiler import require_native_build_api
+
+    require_native_build_api()
+    configuration = configuration_identity(hardware_file)
     result = cls(native.discover_linux_runtime(
-      None if hardware_file is None else str(hardware_file),
-      native.LinuxCpuProfile.generic_cpu if profile is None else profile,
+      None if hardware_file is None else str(_hardware_path(hardware_file)),
       native.LinuxRuntimeOptions() if options is None else options))
-    result._configuration = {'hardware': None if hardware_file is None else sha256(Path(hardware_file).read_bytes()).hexdigest()}
+    if configuration != configuration_identity(hardware_file):
+      raise ValueError('hardware template changed while opening the Linux runtime')
+    result._configuration = {'hardware': configuration['hardware']}
     result._fixed_scope_runtime = result.native
     return result
 
   @classmethod
   def open(cls, hardware_file: str | Path, *, policy_file=None, calibration_file=None, options=None):
-    result = cls(native.open_runtime(str(hardware_file),
+    from .._compiler import require_native_build_api
+
+    require_native_build_api()
+    configuration = configuration_identity(hardware_file, policy_file, calibration_file)
+    result = cls(native.open_runtime(str(_hardware_path(hardware_file)),
       None if policy_file is None else str(policy_file),
       None if calibration_file is None else str(calibration_file),
       native.LinuxRuntimeOptions() if options is None else options))
-    result._configuration = {name: None if path is None else sha256(Path(path).read_bytes()).hexdigest()
-      for name, path in [('hardware', hardware_file), ('policy', policy_file), ('calibration', calibration_file)]}
+    if configuration != configuration_identity(hardware_file, policy_file, calibration_file):
+      raise ValueError('memory configuration changed while opening the Linux runtime')
+    result._configuration = configuration
     result._fixed_scope_runtime = result.native
     return result
 
@@ -141,9 +197,11 @@ class Runtime:
     return ({'graph': _contract_value(view.graph),
       'executable_agents': list(view.executable_agents),
       'allocatable_pools': list(view.allocatable_pools),
+      'allocation_tiers': dict(view.allocation_tiers),
+      'borrow_pools': sorted(view.borrow_pools),
       'accessible_pools': list(view.accessible_pools),
       'execution_slots': dict(view.execution_slots)},
-      sorted((group.capacity_group, group.hard_limit_bytes) for group in self.snapshot(view).groups))
+      sorted(self.native.group_hard_limits().items()))
 
   def __getattr__(self, name):
     return getattr(self.native, name)
@@ -200,12 +258,16 @@ class Runtime:
       if len(domains) > 1:
         raise ValueError('multiple allocation domains contain the preferred pool; select an arena')
       domain = domains[0].id if domains else preferred_pool
-      if domain not in self._automatic_pools:
+      domain_members = set(domains[0].members) if domains else {preferred_pool}
+      explicit = tuple(sorted(pools)) if pools.difference(domain_members) else ()
+      key = explicit or domain
+      if key not in self._automatic_pools:
         # Eager reductions often cycle several large output Storage objects.
         # Retain the working set until trim or a competing runtime admission.
-        self._automatic_pools[domain] = Pool(self.create_arena(
-            domain, view=view, retain_idle_bytes=1 << 30, remappable=False), self)
-      return self._automatic_pools[domain]
+        self._automatic_pools[key] = Pool(self.create_arena(
+            '' if explicit else domain, view=view, allowed_pools=explicit,
+            retain_idle_bytes=1 << 30), self)
+      return self._automatic_pools[key]
 
   def import_tensor(self, tensor, *, symbol: str, pool: str | None = None, read_only=False, view=None):
     """Import a CPU storage owner without inferring placement from its address.
@@ -279,9 +341,10 @@ def default_runtime():
   with _default_lock:
     if pid not in _default_by_pid:
       runtime = Runtime(native.default_workspace_runtime())
-      runtime._configuration = {name: None if not os.environ.get(key) else sha256(Path(os.environ[key]).read_bytes()).hexdigest()
-        for name, key in [('hardware', 'VECOPS_MEMORY_HARDWARE'), ('policy', 'VECOPS_MEMORY_POLICY'),
-                          ('calibration', 'VECOPS_MEMORY_CALIBRATION')]}
+      runtime._configuration = configuration_identity(
+        os.environ.get('VECOPS_MEMORY_HARDWARE') or None,
+        os.environ.get('VECOPS_MEMORY_POLICY') or None,
+        os.environ.get('VECOPS_MEMORY_CALIBRATION') or None)
       _default_by_pid[pid] = runtime
     return _default_by_pid[pid]
 

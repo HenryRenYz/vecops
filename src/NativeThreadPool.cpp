@@ -389,7 +389,7 @@ private:
         std::vector<int> placement(participants, -1);
         for (std::size_t i = 0; !cpus_.empty() && i < placement.size(); ++i)
           placement[i] = cpus_[i % cpus_.size()];
-        auto binding = std::make_unique<ResidentBarrier>(placement);
+        auto binding = std::make_unique<ResidentBarrier>(placement.data(), placement.size());
         if (resident_barriers_.size() == 16) resident_barriers_.erase(resident_barriers_.begin());
         found = resident_barriers_.emplace(participants, std::move(binding)).first;
         initialize_barrier = true;

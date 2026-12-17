@@ -33,7 +33,7 @@ struct [[gnu::visibility("hidden")]] ExchangeBuffer::State {
   Root root;
   bool graph_owned=false;
   ~State() {
-    if(!closed && root.backing) {
+    if(!closed && !root.backing.empty()) {
       std::vector<Root> roots;roots.push_back(std::move(root));
       retain_unproven(std::move(roots),owner->state_->payload->runtime);
     }
@@ -65,43 +65,20 @@ struct [[gnu::visibility("hidden")]] ExchangeBuffer::State {
     producer.imports.clear();consumer.imports.clear();
     store(&control(owner->rank()).termination().stopped,1);
   }
-  void finish_unbinding(bool passive=false) {
+  void finish_unbinding() {
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(owner->state_->options.timeout_ms);
     for(int rank=0;rank<owner->size();++rank) {
       const auto* stopped=&control(rank).termination().stopped;
-      if(!passive)wait_stopped(stopped,deadline);
-      else while(!load(stopped)) {
-        if(std::chrono::steady_clock::now()>=deadline)
-          throw std::runtime_error("vecops shared-page unbinding timeout");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
+      wait_stopped(stopped,deadline);
     }
     root={};closed=true;
   }
 };
 ExchangeBuffer::ExchangeBuffer(std::unique_ptr<State> state):state_(std::move(state)){}
 ExchangeBuffer::~ExchangeBuffer(){
-  if(state_->graph_owned && !state_->closed) {
-    // Independent rank-local graph destruction must not block the caller
-    // (in particular, one that holds the Python GIL). Keep the allocation
-    // charged until every peer has removed its derived mapping.
-    state_->unbind_local();
-    try {
-      if(std::all_of(state_->peers.begin(), state_->peers.end(), [](const Mapping& peer){
-        return load(&peer.header.termination().stopped)!=0;
-      })) {
-        state_->finish_unbinding();
-      } else {
-        std::thread([state=std::move(state_)]{
-          try{state->finish_unbinding(true);}catch(...){}
-        }).detach();
-      }
-    }catch(...){}
-    return;
-  }
   try{close();}catch(...){
     abort();
-    if(state_->root.backing) {
+    if(!state_->root.backing.empty()) {
       std::vector<Root> roots;roots.push_back(std::move(state_->root));
       retain_unproven(std::move(roots),state_->owner->state_->payload->runtime);
     }
@@ -117,6 +94,7 @@ size_t ExchangeBuffer::packed_push_waves()const noexcept{return state_->copy_sch
 void* ExchangeBuffer::producer(uint32_t slot)const{state_->check(slot);return state_->producer.address+slot*state_->producer_slab;}
 const void* ExchangeBuffer::consumer(uint32_t slot)const{state_->check(slot);return state_->consumer.address+slot*state_->consumer_slab;}
 void ExchangeBuffer::abort()noexcept {
+  if(state_->closed)return;
   store(&state_->control(state_->owner->rank()).termination().aborted,1);
   if(state_->graph_owned)state_->owner->abort();
 }
@@ -243,13 +221,13 @@ void ExchangeBuffer::retire(uint32_t slot) {
 }
 std::shared_ptr<ExchangeBuffer> Communicator::prepare_exchange(size_t bytes,uint32_t slots,
     PagePlacement placement,PageExchangeKind kind,PageExchangeLayout layout,
-    SharedWorkspaceRange workspace) {
+    memory::model::BackingRange workspace) {
   auto& c=*state_;std::lock_guard lock(c.mutex);
   if(c.closed)throw std::runtime_error("cannot allocate exchange storage after close");
   if(c.sealed)throw std::runtime_error("cannot allocate exchange storage after seal");
   const bool gather=kind==PageExchangeKind::AllGather;
   auto s=std::make_unique<ExchangeBuffer::State>();s->owner=shared_from_this();s->bytes=bytes;s->count=slots;
-  s->graph_owned=static_cast<bool>(workspace.backing);
+  s->graph_owned=!workspace.empty();
   const size_t page=c.payload->page;
   const bool striped=layout.interleaved_producer || layout.interleaved_consumer;
   s->placement=placement;
@@ -352,16 +330,15 @@ std::shared_ptr<ExchangeBuffer> Communicator::prepare_exchange(size_t bytes,uint
   });
   auto& local=s->peers[c.rank];
   prepare_phase("backing admission",[&] {
-    if(workspace.backing) {
-      payloads(local.header)[0]=c.payload->describe(*workspace.backing,workspace.offset,producer_total);
-      s->root.backing=std::move(workspace.backing);
+    if(!workspace.empty()) {
+      s->root=c.payload->publish(std::move(workspace),producer_total,payloads(local.header)[0]);
     } else {
       s->root=c.payload->allocate(producer_total,payloads(local.header)[0]);
     }
   },true);
   prepare_phase("backing mapping",[&] {
     s->producer.reserve(*c.payload,producer_total);s->consumer.reserve(*c.payload,consumer_total);
-    std::vector<std::shared_ptr<mm::SharedBacking>> imported;
+    std::vector<mm::BackingRange> imported;
     for(auto& peer:s->peers)imported.push_back(c.payload->import(payloads(peer.header)[0]));
     const bool source=placement==PagePlacement::Source;
     if(source)
@@ -407,6 +384,24 @@ void ExchangeBuffer::close() {
   for(uint32_t slot=0;slot<s.count;++slot)locks.emplace_back(s.mutex[slot]);
   if(std::any_of(s.phase.begin(),s.phase.end(),[](auto p){return p!=0;}))
     throw std::runtime_error("cannot close exchange with active producer/consumer leases");
+  if(s.graph_owned) {
+    auto peers=std::make_shared<std::vector<Mapping>>();
+    std::function<bool()> peers_stopped=[peers] {
+      return std::ranges::all_of(*peers,[](const Mapping& peer) {
+        return load(&peer.header.termination().stopped)!=0;
+      });
+    };
+    std::vector<Root> roots;
+    roots.reserve(1);
+    s.unbind_local();
+    *peers=std::move(s.peers);
+    roots.push_back(std::move(s.root));
+    s.closed=true;
+    const auto& owner=*s.owner->state_;
+    retire_backing(std::move(roots),owner.payload->runtime,std::move(peers_stopped),
+                   std::chrono::milliseconds(owner.options.timeout_ms));
+    return;
+  }
   // Closing certifies that local readers/writers have stopped. Drop every
   // imported alias before acknowledging, so the final owner can refund roots.
   s.unbind_local();

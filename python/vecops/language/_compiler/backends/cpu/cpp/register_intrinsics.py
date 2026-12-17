@@ -3,6 +3,7 @@
 """Native register calls, with named C++ outputs for sizeless vector types."""
 
 from ..... import _dtype as DT
+from ..capabilities import CPP_TYPES
 from .... import ir as I
 from .pointwise import vector_options
 
@@ -149,6 +150,40 @@ class RegisterIntrinsicsEmitter:
         self.line(f"{name} = vecops::vec::zeros({tag}{{}});")
       self.close()
     return outputs
+
+  def scalar_register_result(self, value):
+    call = value.data.call
+    key = ("scalar_register_results", call, value.args)
+    if key not in self.chunk_cache:
+      self.chunk_cache[key] = self.emit_scalar_register_results(value)
+    tag, outputs = self.chunk_cache[key]
+    return f"vecops::vec::get({tag}{{}}, {outputs[value.data.index]}, 0)"
+
+  def emit_scalar_register_results(self, value):
+    call = value.data.call
+    signature = call.signature
+    dtype = value.type.dtype
+    source_dtype = value.args[0].type.dtype
+    tag = f"vecops::vec::FixedTag<{CPP_TYPES[dtype]}, 1>"
+    source_tag = f"vecops::vec::FixedTag<{CPP_TYPES[source_dtype]}, 1>"
+    arguments = [
+      f"vecops::vec::fill({source_tag}{{}}, static_cast<{CPP_TYPES[source_dtype]}>({self.scalar(arg)}))"
+      for arg in value.args[:signature.arity]
+    ]
+    options = ()
+    if call.options is not None:
+      if call.options.masked:
+        arguments.append(f"vecops::vec::mfill({tag}{{}}, {self.scalar(value.args[signature.arity])})")
+        if call.options.merge:
+          inactive = self.scalar(value.args[signature.arity + 1])
+          arguments.append(f"vecops::vec::fill({tag}{{}}, static_cast<{CPP_TYPES[dtype]}>({inactive}))")
+      options = vector_options(
+        self, self.environment.operations.get(signature.name), self.environment.implementations.get(signature.name),
+        call.options, tag, arguments, "1", True,
+      )
+    outputs = self.register_outputs(call, tag)
+    self.register_call(call, tag, source_tag, arguments[:signature.arity], outputs, options)
+    return tag, outputs
 
   def vector_register_result(self, value, tag, root_shape, coords, active, axis):
     key = ("register_results", value.data.call, value.args, tag, tuple(root_shape), tuple(coords), active, axis)

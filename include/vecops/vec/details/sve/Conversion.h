@@ -174,7 +174,7 @@ VECOPS_ALWAYS_INLINE auto sve_convert_same_size(Raw value) {
       static_assert(dispatch_dependent_false<To, From>,
                     "unsupported same-size SVE conversion");
     }
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
     const auto lo = svcvt_bf16_f32_x(svptrue_b16(), lo_f32);
     if constexpr (std::same_as<From, float16_t>) {
       return svcvtnt_bf16_f32_x(lo, svptrue_b16(), hi_f32);
@@ -754,7 +754,7 @@ VECOPS_ALWAYS_INLINE auto sve_convert_lane_ratio2_narrow_raw(
       return svcvtnt_f16_f32_m(fallback, svptrue_b32(), wide);
   } else if constexpr (std::same_as<To, bfloat16_t>) {
     const auto wide = sve_convert_same_size<float32_t, From>(value);
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
     if constexpr (Phase == 0)
       return svcvt_bf16_f32_m(fallback, svptrue_b32(), wide);
     else
@@ -1003,6 +1003,13 @@ struct NativeImpl<SVEBackend, ConvertOp, ToTag> {
         option_count_v<IsUnorderedOption, Options...> == 1;
     constexpr bool wraps = option_count_v<IsWrapOption, Options...> == 1;
     constexpr bool masked = option_count_v<IsMaskedOption, Options...> == 1;
+    if constexpr (masked && conversion_fits_destination_v<Options...>) {
+      // The range fact covers the active input lanes. Do not pass inactive
+      // NaNs or out-of-range values to a floating-to-integer instruction.
+      const auto& mask = find_option<IsMaskedOption>(options...).value;
+      const auto input_mask = sve_convert_mask(from, to, mask);
+      value = blend(from, fill(from, ElementOf<FromTag>{}), input_mask, value);
+    }
     auto converted = [&]() VECOPS_INLINE_LAMBDA {
       if constexpr (lane_layout) {
         return sve_convert_lane_native(

@@ -5,14 +5,13 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("view-footprints")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
+def check_grid(kernel, *args):
+  phases = kernel.analyze(*args)["phases"]
+  assert [p["programs"] for p in phases if p["kind"] == "grid"] == [5]
+  kernel(*args)
 
 
 def test_grid_uses_same_partition_through_view_and_value_transforms(compiler):
@@ -30,8 +29,7 @@ def test_grid_uses_same_partition_through_view_and_value_transforms(compiler):
   x = np.arange(160, dtype=np.float32).reshape(5, 4, 8)
   out = np.zeros_like(x)
   compiled = T.compile(kernel, compiler=compiler)
-  assert "vecops::execution::grid_lanes" in compiled.generated_source
-  compiled(x, out)
+  check_grid(compiled, x, out)
   np.testing.assert_array_equal(out, x + 3)
 
 
@@ -45,8 +43,7 @@ def test_grid_same_owner_clipped_reads_and_writes(compiler):
 
   data = np.arange(33, dtype=np.float32)
   compiled = T.compile(kernel, compiler=compiler)
-  assert "vecops::execution::grid_lanes" in compiled.generated_source
-  compiled(data)
+  check_grid(compiled, data)
   np.testing.assert_array_equal(data, np.arange(33, dtype=np.float32) + 2)
 
 
@@ -61,8 +58,7 @@ def test_grid_allows_exact_alias_with_same_owner_and_preserves_history(compiler)
   data = np.arange(160, dtype=np.float32).reshape(5, 32)
   expected = data * 2 + 1
   compiled = T.compile(kernel, compiler=compiler)
-  assert "vecops::execution::grid_lanes" in compiled.generated_source
-  compiled(data, data)
+  check_grid(compiled, data, data)
   np.testing.assert_array_equal(data, expected)
 
 
@@ -95,13 +91,12 @@ def test_grid_pack_preserves_partition_and_capacity_padding(compiler):
   @T.template
   def kernel(A: T.Tensor((5, 3, 7), dtype=T.float32), C: T.Tensor((5, 32), dtype=T.float32, access="inout")):
     for b in T.grid(5):
-      T.pack(A[b, :, :], C[b, :], side="B", format="dense")
+      T.pack_into(A[b, :, :], C[b, :], side="B", format="dense")
 
   data = np.arange(105, dtype=np.float32).reshape(5, 3, 7)
   out = np.full((5, 32), -17.0, dtype=np.float32)
   compiled = T.compile(kernel, compiler=compiler)
-  assert "vecops::execution::grid_lanes" in compiled.generated_source
-  compiled(data, out)
+  check_grid(compiled, data, out)
   np.testing.assert_array_equal(out[:, :21], data.transpose(0, 2, 1).reshape(5, 21))
   np.testing.assert_array_equal(out[:, 21:], -17.0)
 
@@ -164,10 +159,30 @@ def test_unique_scatter_and_gather_share_checked_grid_coordinates(compiler):
   data = np.full((5, 2, 9), -17, dtype=np.int16)
   out = np.empty((5, 9), dtype=np.int16)
   compiled = T.compile(kernel, compiler=compiler)
-  assert "vecops::execution::grid_lanes" in compiled.generated_source
-  compiled(keys, data, out)
+  check_grid(compiled, keys, data, out)
   expected = np.broadcast_to(np.arange(5, dtype=np.int16)[:, None], out.shape).copy()
   expected[:, 3] = -1
   np.testing.assert_array_equal(out, expected)
   np.testing.assert_array_equal(data[:, 0, :], -17)
   np.testing.assert_array_equal(data[:, 1, 1], -17)
+
+
+def test_disjoint_preserves_root_aliases_across_private_and_external_views(compiler):
+  @T.template
+  def kernel(A: T.Tensor((8,), dtype=T.float32), B: T.Tensor((8,), dtype=T.float32),
+             C: T.Tensor((8,), dtype=T.float32, access="output")):
+    scratch = T.alloc((8,), dtype=T.float32)
+    T.store(scratch, T.load(A))
+    assert T.view_disjoint(scratch, B)
+    assert not T.view_disjoint(scratch[:5], scratch[4:])
+    if T.view_disjoint(A, B):
+      T.store(C, T.load(scratch) + 1)
+    else:
+      T.store(C, T.load(scratch) - 1)
+
+  call = T.compile(kernel, compiler=compiler)
+  data = np.arange(16, dtype=np.float32)
+  output = np.empty(8, dtype=np.float32)
+  for start in (0, 4, 8):
+    call(data[:8], data[start:start + 8], output)
+    np.testing.assert_array_equal(output, data[:8] + (1 if start == 8 else -1))

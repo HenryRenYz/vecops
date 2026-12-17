@@ -20,27 +20,6 @@
 
 namespace vecops::vec::details {
 
-template <VectorTag LogicalTag, Element Other>
-consteval bool memory_rebind_supported() {
-  using MemoryTag = Rebind<Other, LogicalTag>;
-  if constexpr (is_fixed_tag_v<LogicalTag>) {
-#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
-    // Fixed VLA blocks must fit every architectural VL. Wider memory-side
-    // rebinds use the existing lane-preserving scalar boundary, not an invalid
-    // sizeless aggregate. The logical compute block still stays in registers.
-    return fixed_lanes_v<LogicalTag> * sizeof(Other) <= 16;
-#else
-    return true;
-#endif
-  } else {
-    // A below-word memory-side Tag is already handled by the existing
-    // predicate/subword lowering.  Recursive partitioning is needed only
-    // when rebinding would require more backend words than can be represented
-    // (for example int8/P2 requested from double/P5 memory on SVE).
-    return scale_power_v<MemoryTag> <= VEC_MAX_POW;
-  }
-}
-
 template <VectorTag LogicalTag, Element Other, bool MemorySide>
 struct MemoryConversionMask {
   using type = Mask<LogicalTag>;
@@ -83,7 +62,7 @@ inline constexpr bool is_memory_conversion_option_for_v = [] {
     return is_memory_addressing_option_for_v<LogicalTag, Clean>;
   } else if constexpr (IsMaskedOption<Clean>::value) {
     using MaskType = typename IsMaskedOption<Clean>::Value;
-    if constexpr (memory_rebind_supported<LogicalTag, Other>()) {
+    if constexpr (supports_memory_rebind<LogicalTag, Other>()) {
       return std::same_as<MaskType, Mask<LogicalTag>> ||
           std::same_as<MaskType, Mask<MemoryTag>>;
     } else {
@@ -139,7 +118,7 @@ consteval bool valid_memory_conversion_options() {
         using Actual = typename IsMaskedOption<Clean>::Value;
         using Expected = typename MemoryConversionMask<
             LogicalTag, Other,
-            unordered && memory_rebind_supported<LogicalTag, Other>()>::type;
+            unordered && supports_memory_rebind<LogicalTag, Other>()>::type;
         valid = std::same_as<Actual, Expected>;
       }
     }.template operator()<Options>(), ...);
@@ -167,7 +146,7 @@ consteval bool valid_memory_conversion_options() {
         (subnormals == 1 && IsStore && std::same_as<Input, float32_t> &&
          std::same_as<Output, bfloat16_t> && !unordered &&
          indexed_count == 0 && strided_count == 0 &&
-         memory_rebind_supported<LogicalTag, Other>());
+         supports_memory_rebind<LogicalTag, Other>());
     return unique && mask_type_matches && valid_population &&
         valid_wrap && valid_packing && valid_subnormals;
   }
@@ -410,7 +389,7 @@ VECOPS_ALWAYS_INLINE Memory* boundary_memory_address(
 template <VectorTag ToTag, Element From, typename... Options>
 VECOPS_ALWAYS_INLINE Vec<ToTag> execute_large_load_convert_contiguous(
     ToTag to, const From* pointer, Options&&... options) {
-  if constexpr (memory_rebind_supported<ToTag, From>()) {
+  if constexpr (supports_memory_rebind<ToTag, From>()) {
     return execute_load_convert_options(
         LoadConvertOp{}, to, pointer, std::forward<Options>(options)...);
   } else {
@@ -427,7 +406,7 @@ VECOPS_ALWAYS_INLINE Vec<ToTag> execute_large_load_convert_contiguous(
 template <VectorTag FromTag, Element To, typename... Options>
 VECOPS_ALWAYS_INLINE void execute_large_store_convert_contiguous(
     FromTag from, To* pointer, Vec<FromTag> value, Options&&... options) {
-  if constexpr (memory_rebind_supported<FromTag, To>()) {
+  if constexpr (supports_memory_rebind<FromTag, To>()) {
     execute_store_convert_options(
         StoreConvertOp{}, from, pointer, value,
         std::forward<Options>(options)...);

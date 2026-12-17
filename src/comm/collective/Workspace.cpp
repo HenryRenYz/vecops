@@ -10,46 +10,31 @@ namespace vecops::comm {
 using namespace shm;
 using namespace collective;
 
-void CollectiveWorkspace::State::finish_unbinding(bool passive) {
-    const auto deadline=std::chrono::steady_clock::now()+
-        std::chrono::milliseconds(owner->state_->options.timeout_ms);
-    for(const auto& stop:stops) {
-      if(!passive)wait_stopped(stop.word,deadline);
-      else while(!load(stop.word)) {
-        if(std::chrono::steady_clock::now()>=deadline)
-          throw std::runtime_error("vecops graph workspace unbinding timeout");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
-    }
-    roots.clear();
-  }
 CollectiveWorkspace::State::~State() {
     if(live && !roots.empty())
       retain_unproven(std::move(roots),owner->state_->payload->runtime);
   }
 CollectiveWorkspace::CollectiveWorkspace(std::unique_ptr<State> state):state_(std::move(state)) {}
 CollectiveWorkspace::~CollectiveWorkspace() {
-  auto& s=*state_;
-  if(!s.live || s.roots.empty())return;
-  s.unbind_local();
-  try {
-    if(std::ranges::all_of(s.stops,[](const auto& stop){return load(stop.word)!=0;}))
-      s.finish_unbinding();
-    else
-      std::thread([state=std::move(state_)]{
-        try{state->finish_unbinding(true);}catch(...){}
-      }).detach();
-  }catch(...){}
+  try { close(); } catch (...) {}
 }
 void CollectiveWorkspace::close() {
   auto& s=*state_;
   std::lock_guard close(s.close_mutex);
-  if(!s.live || s.roots.empty())return;
+  if(!s.live)return;
+  auto stops=std::make_shared<std::vector<WorkspaceStop>>();
+  std::function<bool()> peers_stopped=[stops] {
+    return std::ranges::all_of(*stops,[](const auto& stop){return load(stop.word)!=0;});
+  };
   {
     std::lock_guard stopped(s.owner->state_->mutex);
     s.unbind_local();
   }
-  s.finish_unbinding();
+  *stops=std::move(s.stops);
+  s.live=false;
+  const auto& owner=*s.owner->state_;
+  retire_backing(std::move(s.roots),owner.payload->runtime,std::move(peers_stopped),
+                 std::chrono::milliseconds(owner.options.timeout_ms));
 }
 
 std::vector<size_t> Plan::workspace_sizes() const {
@@ -71,7 +56,7 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
   auto scope=std::make_unique<CollectiveWorkspace::State>();
   scope->owner=shared_from_this();
   scope->generation=++c.collective.workspace_generation;
-  const auto prefix="vecops/graph-workspace/v2/"+std::to_string(scope->generation)+"/";
+  const auto prefix="vecops/graph-workspace/v4/"+std::to_string(scope->generation)+"/";
   auto exchange=[&](const std::string& phase,const std::string& payload,const std::string& error) {
     const auto tag=prefix+phase+"/";
     auto values=c.exchange(tag+(error.empty()?"ok/"+payload:"error/"+error));
@@ -124,31 +109,29 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
       site.push_waves=!input.plan->state_->all_to_all.push_waves.empty();
       site.primary.resize(c.size);
       site.relays.resize(c.size);
+      site.primary_pools.resize(c.size);
       if(c.transfers.materialization.uses_calibration()) {
-        site.primary_pools.resize(c.size);
         site.relay_pools.resize(c.size);
       }
       site.inbox_offsets.resize(c.size);
       append(site.logical_site);
       append(site.descriptor);
+      append(static_cast<uint8_t>(input.retire_before_reuse));
       append(static_cast<size_t>(std::ranges::count_if(sizes,[](size_t bytes){return bytes!=0;})));
       for(size_t segment=0;segment<sizes.size();++segment) {
         const auto& range=input.ranges[segment];
         const auto bytes=sizes[segment];
-        if(static_cast<bool>(range.backing)!=(bytes!=0))
+        if(range.empty()!=(bytes==0))
           throw std::invalid_argument("missing or unexpected graph workspace slice");
         if(!bytes)continue;
         append(segment);
-        const auto backing=c.payload->describe(*range.backing,range.offset,bytes);
-        const auto& plan=*input.plan->state_;
-        if (!segment && plan.scoped_gather_route && plan.spec.gather_route &&
-            std::ranges::any_of(plan.spec.gather_route->transfers,[&](const PlannedTransfer& edge) {
-              return edge.local_method==LocalTransferMethod::readonly_view && edge.source.rank==c.rank &&
-                  edge.source.pool!=wire_text(backing.pool,sizeof(backing.pool));
-            }))
-          throw std::invalid_argument("graph workspace does not match the scoped AllGather snapshot pool");
+        PayloadWire backing{};
+        auto root=c.payload->publish(range,bytes,backing);
+        // The wire describes the admitted range. Every reader validates the
+        // actual pool and page contract when importing it, including readers
+        // of a scoped AllGather view.
         append(backing);
-        scope->roots.push_back({{},range.backing});
+        scope->roots.push_back(std::move(root));
       }
     }
   }catch(const std::exception& failure){error=failure.what();}
@@ -175,7 +158,11 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
       for(auto& site:scope->sites) {
         uint64_t logical_site=0;
         size_t descriptor_id=0,segments=0;
-        read(message,logical_site);read(message,descriptor_id);read(message,segments);
+        uint8_t retire_before_reuse=0;
+        read(message,logical_site);read(message,descriptor_id);
+        read(message,retire_before_reuse);read(message,segments);
+        if(retire_before_reuse>1)throw std::invalid_argument("invalid workspace retirement flag");
+        site.retire_before_reuse |= retire_before_reuse!=0;
         if(logical_site!=site.logical_site || !segments || segments>static_cast<size_t>(c.size+1))
           throw std::invalid_argument("graph workspace site order differs across ranks");
         const auto& own=*descriptor(c.peers[c.rank].header,site.descriptor);
@@ -188,16 +175,15 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
           size_t segment=0;
           PayloadWire wire{};
           read(message,segment);read(message,wire);
+          site.split_payload |= wire.parts!=0;
           if(segment>static_cast<size_t>(c.size) || (j==0)!=(segment==0))
             throw std::invalid_argument("invalid graph workspace segment index");
-          if(!segment)site.same_payload_pool &= wire_text(wire.pool,sizeof(wire.pool))==c.payload->pool;
-          if(!site.primary_pools.empty()) {
-            auto pool=wire_text(wire.pool,sizeof(wire.pool));
-            if(segment) {
-              auto& pools=site.relay_pools[rank];
-              if(pools.empty())pools.resize(c.size);
-              pools[segment-1]=std::move(pool);
-            } else site.primary_pools[rank]=std::move(pool);
+          if(!segment) {
+            site.primary_pools[rank]=wire_text(wire.pool,sizeof(wire.pool));
+          } else if(!site.relay_pools.empty()) {
+            auto& pools=site.relay_pools[rank];
+            if(pools.empty())pools.resize(c.size);
+            pools[segment-1]=wire_text(wire.pool,sizeof(wire.pool));
           }
           auto& relays=site.relays[rank];
           if(segment && relays.empty())relays.resize(c.size);
@@ -218,6 +204,10 @@ std::shared_ptr<CollectiveWorkspace> Communicator::bind_graph_workspace(
       }
       if(!message.empty())throw std::invalid_argument("extra graph workspace descriptor bytes");
     }
+    for(auto& site:scope->sites)
+      site.uniform_primary_pool=std::ranges::all_of(site.primary_pools,[&](const auto& pool) {
+        return !pool.empty() && pool==site.primary_pools.front();
+      });
   }catch(const std::exception& failure){error=failure.what();}
   try {
     exchange("mapped",{},error);

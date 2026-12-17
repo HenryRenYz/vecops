@@ -6,6 +6,8 @@ from ... import _dtype as DT
 from .. import ir as I
 from ..analysis.affine import canonical_integer
 from ..ir.conversion import ConversionPolicy, LaneConversion, MemoryHints
+from ..ir.traversal import walk_unique
+from .pointwise import pointwise_inactive, pointwise_population, pointwise_prefix
 
 
 def numeric_conversion(frontend, source, target, kwargs, node):
@@ -25,8 +27,13 @@ def numeric_conversion(frontend, source, target, kwargs, node):
     frontend.error(node, "fits_destination requires floating-point to integer conversion")
   if gradual and (source, target) != (DT.float32, DT.bfloat16):
     frontend.error(node, "preserve_subnormals requires float32 to bfloat16 conversion")
-  if fits or gradual or overflow == "wrap":
-    return ConversionPolicy(overflow == "wrap", fits, gradual)
+  order = kwargs.get("order", "ordered")
+  if order not in ("ordered", "unordered"):
+    frontend.error(node, "conversion order must be 'ordered' or 'unordered'")
+  if order == "unordered" and (fits or gradual):
+    frontend.error(node, "unordered conversion does not support fits_destination or preserve_subnormals")
+  if fits or gradual or overflow == "wrap" or order == "unordered":
+    return ConversionPolicy(overflow == "wrap", fits, gradual, order == "unordered")
   return None
 
 
@@ -38,7 +45,84 @@ def apply_conversion(value, dtype, policy):
   return I.Expr(typ, "convert_policy" if policy is not None else "cast", (value,), policy)
 
 
-def lane_conversion(frontend, value, dtype, lane, policy, node):
+def validate_population_shape(frontend, typ, operands, node):
+  for operand in operands:
+    if operand is None or not isinstance(operand.type, I.TileType):
+      continue
+    if not isinstance(typ, I.TileType) or len(operand.type.shape) > len(typ.shape):
+      frontend.error(node, "conversion mask or merge cannot increase the output rank")
+    for source, target in zip(reversed(operand.type.shape), reversed(typ.shape)):
+      if not I.same_extent(source, target) and I.constant(source) != 1:
+        check = I.binary("or", I.binary("eq", source, I.literal(1)), I.binary("eq", source, target))
+        frontend.block.statements.append(I.Assert(check, "conversion mask or merge does not broadcast"))
+
+
+def capture_unordered_operand(frontend, operand, word_bytes):
+  # The complete CPO only needs the operand's final representation. Keep
+  # wider virtual intermediates eligible for their own narrower traversal.
+  if not isinstance(operand.type, I.TileType) or not any(
+    isinstance(value.type, I.TileType) and (
+      value.type.dtype.itemsize > word_bytes
+      or value.op == "load" and value.data.dtype.itemsize > word_bytes
+    )
+    for value in walk_unique(operand)
+  ):
+    return operand
+  if not operand.type.is_predicate:
+    return frontend.declare_state(operand)
+  typ = I.shaped_type(DT.uint8, operand.type.shape, operand.type)
+  captured = frontend.declare_state(I.Expr(typ, "cast", (operand,)))
+  return I.binary("ne", captured, I.literal(0, DT.uint8))
+
+
+def cast_value(frontend, value, dtype, kwargs, node):
+  policy = numeric_conversion(frontend, value.type.dtype, dtype, kwargs, node)
+  mask, first, other, zero = pointwise_population(
+    frontend, kwargs, node, intrinsic_inactive="lane" in kwargs,
+  )
+  other = pointwise_inactive(frontend, dtype, False, other, zero, node)
+  if "lane" in kwargs:
+    if mask is not None or first is not None or policy is not None and policy.unordered:
+      frontend.error(node, "lane conversion does not take an execution mask or unordered layout")
+    return lane_conversion(frontend, value, dtype, kwargs["lane"], policy, other, node)
+
+  converted = apply_conversion(value, dtype, policy)
+  unordered = policy is not None and policy.unordered
+  if unordered:
+    if not isinstance(value.type, I.VectorType) or value.type.is_predicate or dtype == DT.bool_:
+      frontend.error(node, "unordered conversion requires a complete numeric Vector")
+    tag = value.type.tag
+    if tag.domain != "simd":
+      frontend.error(node, "unordered conversion requires a SIMD Vector descriptor")
+    if tag.N is not None and tag.N & (tag.N - 1):
+      frontend.error(node, "unordered conversion requires a power-of-two lane count")
+    extent = I.literal(tag.N) if tag.N is not None else I.Expr(
+      I.ScalarType(DT.int64), "lanes", data=(tag.basis_dtype or value.type.dtype, tag.pow),
+    )
+    if not I.same_extent(value.type.shape[0], extent):
+      test = I.binary("eq", value.type.shape[0], extent)
+      message = "unordered conversion requires a complete Vector"
+      if I.constant(test) is False:
+        frontend.error(node, message)
+      if I.constant(test) is not True:
+        frontend.block.statements.append(I.Assert(test, message))
+    converted = I.Expr(I.VectorType(dtype, (extent,), tag=tag), "convert_policy", (value,), policy)
+  if mask is not None or first is not None:
+    if dtype == DT.bool_ or value.type.dtype == DT.bool_ or getattr(value.type, "mask", False):
+      frontend.error(node, "masked conversion requires numeric input and output")
+    if first is not None:
+      mask = pointwise_prefix(converted.type, dtype, first)
+    validate_population_shape(frontend, converted.type, (mask, other), node)
+    args = (value, mask) if other is None else (value, mask, other)
+    converted = I.Expr(converted.type, "convert_policy", args, policy or ConversionPolicy())
+  if not unordered:
+    return converted
+  width = max(value.type.dtype.itemsize, dtype.itemsize)
+  operands = tuple(capture_unordered_operand(frontend, operand, width) for operand in converted.args)
+  return frontend.declare_state(I.Expr(converted.type, converted.op, operands, converted.data))
+
+
+def lane_conversion(frontend, value, dtype, lane, policy, other, node):
   if not isinstance(value.type, I.TileType) or len(value.type.shape) != 1 or value.type.mask:
     frontend.error(node, "lane conversion requires a numeric rank-one value")
   source = value.type.dtype
@@ -73,8 +157,12 @@ def lane_conversion(frontend, value, dtype, lane, policy, node):
     typ = I.VectorType(dtype, (converted_extent,), tag=I.VectorTag(N=lanes, basis_dtype=dtype))
   else:
     typ = I.TileType(dtype, (converted_extent,))
+  if other is not None:
+    if not narrowing:
+      frontend.error(node, "widening lane conversion has no inactive output lanes")
+    validate_population_shape(frontend, typ, (other,), node)
   layout = LaneConversion(phase, ratio, narrowing, policy is not None)
-  return I.Expr(typ, "convert_lane", (value,), layout)
+  return I.Expr(typ, "convert_lane", (value,) if other is None else (value, other), layout)
 
 
 def access_hints(frontend, source, target, kwargs, node):
@@ -149,5 +237,5 @@ def widening_dot(frontend, args, kwargs, node):
   operands = (a, b) if acc is None else (a, b, acc)
   if group == 1:
     typ = I.shaped_type(dtype, (extent,), a.type if isinstance(a.type, I.VectorType) else b.type)
-    return I.Expr(typ, "mul" if acc is None else "fma", operands)
+    return I.Expr(typ, "mul" if acc is None else "fmadd", operands)
   return I.Expr(typ, "widening_dot", operands, (group, preserve))

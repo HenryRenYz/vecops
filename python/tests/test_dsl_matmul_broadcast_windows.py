@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Cache windows preserve runtime singleton broadcasts and captured reads.
 
-Native shares the packed-column strict fixture, which first exposed a runtime
-DM=1 prior being read out of bounds in the BK3 cache driver. This test does
-not require or enable the independent packed-AB dispatch candidate.
+The shared packed-column DSL exercises the BK3 cache driver with a runtime
+singleton prior. Native packing and dense paths have separate oracles.
 """
 
 import re
@@ -13,13 +12,12 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_sme_asm_utils import assert_inlined_matrix_owners, matrix_owner_bodies
+from arm_test_utils import compile_arm_assembly
 from dsl_test_utils import make_compiler, parameter_snapshot_name
-from test_dsl_matmul_sve_optimized import _cross
-from test_dsl_sme_family_owners import _assert_inlined_owners, _owners
-from test_dsl_sme_packed_ab_col import _lower, _template, _wrapper
-from test_dsl_sme_packed_ab_col import (
-  test_native_whole_packed_ab_column_strict_boundaries_fusion_alias_and_split_k as _strict_native_fixture,
-)
+from sme_packed_ab_test_utils import lower_packed_ab_column as _lower
+from sme_packed_ab_test_utils import packed_ab_column_template as _template
+from sme_packed_ab_test_utils import packed_ab_column_wrapper as _wrapper
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.frontend.helpers import expand_helper
@@ -119,17 +117,13 @@ def test_cache_seed_source_retains_runtime_prior_extent_and_origin_guard(shape):
 @pytest.mark.parametrize("shape,vl,svl", (((64, 1, 257), 64, 64), (None, 16, 64), (None, 64, 16)))
 def test_real_cross_dynamic_prior_windows_keep_inline_sme_owners(tmp_path, shape, vl, svl):
   source = _lower(shape=shape, level="blocked", implementation="sme", vl=vl, svl=svl)
-  assembly = _cross(tmp_path, source, lambda value: _wrapper(value, shape=shape), vl=vl, svl=svl)
-  owners = _owners(assembly, vl=vl, svl=svl)
+  assembly = compile_arm_assembly(tmp_path, source, lambda value: _wrapper(value, shape=shape), vl=vl, svl=svl)
+  owners = matrix_owner_bodies(assembly, vl=vl, svl=svl)
   assert owners
   # The BK cache driver also emits raw narrow-input ZA packing owners.
   # Validate those roles separately while requiring real matrix owners.
-  _assert_inlined_owners(assembly, len(owners), vl=vl, svl=svl, allow_packing=True)
+  assert_inlined_matrix_owners(assembly, len(owners), vl=vl, svl=svl, allow_packing=True)
   assert all(not re.search(r"^\s*(?:str|ldr|stp|ldp)\s+(?:z\d|p\d)", owner, re.MULTILINE) for owner in owners)
-
-
-def test_native_runtime_singleton_prior_cache_driver_strict_oracle(tmp_path):
-  _strict_native_fixture(tmp_path)
 
 
 def _dense_template(level):

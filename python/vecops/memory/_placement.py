@@ -94,8 +94,13 @@ def runtime_pools(runtime, hint=None, *, grant=None, view=None):
   if hint is not None and not isinstance(hint, PlacementHint):
     raise TypeError('placement must be a PlacementHint')
   view = runtime.view() if view is None else view
-  candidates = (pool.id for pool in view.graph.pools if pool.id in view.allocatable_pools)
-  return select_pools(candidates if grant is None else grant,
+  granted = frozenset(view.allocatable_pools)
+  candidates = tuple(pool.id for pool in view.graph.pools if pool.id in granted)
+  if grant is not None:
+    candidates = tuple(grant)
+    if any(pool not in granted for pool in candidates):
+      raise ValueError('candidate pool is outside the allocation grant')
+  return select_pools(candidates,
       () if hint is None else (hint.record(),), all_pools=(p.id for p in view.graph.pools),
       agents=view.executable_agents)
 
@@ -146,5 +151,5 @@ def single_pool_candidates(runtime, hint=None, *, mode=None, grant=None, bytes=0
           cost += estimate.total_us
     key = placement_key(unknown, cost, order, preference=preferences.get(name, len(preferences)),
                         remote=pool_nodes.get(name) not in cpu_nodes)
-    choices.append((key, name, page, resolved.address_space))
+    choices.append(((view.allocation_tiers.get(name, 0), *key), name, page, resolved.address_space))
   return tuple((name, page, space) for _, name, page, space in sorted(choices))

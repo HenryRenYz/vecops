@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Current-frequency supplemental timing balances all four implementations."""
-import sys
 from collections import Counter
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
-import dsl_matmul_supplemental_paired as paired
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_supplemental_paired as paired
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_fresh_frontend_uses_original_guards_and_cross_snapshot_requires_proof(tmp_path):

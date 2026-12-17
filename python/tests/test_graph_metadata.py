@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-FileCopyrightText: 2026 HenryRenYz and af3-torchneo contributors
 # SPDX-License-Identifier: MIT
 """Executable construction must not evaluate real inputs or mutate RNG/state."""
 import torch
@@ -106,6 +107,29 @@ def test_metadata_storage_guard_rejects_an_unrecorded_view_of_a_produced_tensor(
       tape.encode(hidden)
 
 
+# Adapted from AF3-TorchNeo tests/test_memory_phase_contract.py.
+def test_workspace_uses_all_phases_and_unscoped_calls_keep_full_lifetime(monkeypatch):
+  from types import SimpleNamespace as Record
+  from vecops import _schema_bridge
+  from vecops.graph.metadata_regions import NativeWorkspaceRequests, memory_phase
+
+  operation = Record(_schema='test::workspace')
+  value = torch.ones(3)
+  workspace = NativeWorkspaceRequests()
+  with workspace:
+    with memory_phase('before'):
+      workspace.record(operation, (value, 1))
+      workspace.record(operation, (value, 2))
+    with memory_phase('after'):
+      workspace.record(operation, (value, 1))
+    workspace.record(operation, (value, 2))
+  monkeypatch.setattr(_schema_bridge, 'prepare_replay_plan', lambda *_a, **_kw: (Record(),))
+  scoped, unscoped = workspace.describe()
+  assert workspace.phase_order == ('before', 'after')
+  assert (scoped.model_calls, scoped.model_phases) == (2, ('before', 'after'))
+  assert (unscoped.model_calls, unscoped.model_phases) == (2, ())
+
+
 def test_metadata_disables_real_cpu_fallback():
   calls=[]
   library=torch.library.Library('vecops_metadata_no_fallback','DEF')
@@ -124,8 +148,7 @@ def test_metadata_disables_real_cpu_fallback():
   assert calls==[]
 
 
-@pytest.mark.parametrize('legacy_graph',[False,True])
-def test_metadata_template_restores_current_state_without_capture_or_execution(legacy_graph):
+def test_metadata_template_restores_current_state_without_capture_or_execution():
   import json
   from vecops.graph._template import export_capture,restore_metadata_capture
   class Owner(torch.nn.Module):
@@ -140,11 +163,17 @@ def test_metadata_template_restores_current_state_without_capture_or_execution(l
     bind_metadata(cold,(x,))
     payload=export_capture(cold,owner,(x,))
     assert payload['graph']['template_rows']==1
-    if legacy_graph:
-      payload['graph']=cold._torch_execution_graph.to_dict()
     payload=json.loads(json.dumps(payload))
     other=Owner(7.);current=torch.full_like(x,4.)
     before=current.clone();rng=torch.random.get_rng_state().clone()
+    with metadata_mode() as mode:
+      inputs = (mode.from_tensor(current),)
+      for graph in (cold._torch_execution_graph.to_dict(), dict(payload['graph'], template_rows=True)):
+        with pytest.raises(ValueError, match='unsupported replay graph template format'):
+          restore_metadata_capture(GraphCapture('old-graph-template'), dict(payload, graph=graph), other, inputs)
+      for version in (None, False, payload['version']-1):
+        with pytest.raises(ValueError, match='unsupported metadata template version'):
+          restore_metadata_capture(GraphCapture('old-version-template'), dict(payload, version=version), other, inputs)
     restored=GraphCapture('metadata-template-restored')
     with metadata_mode() as mode:
       result=restore_metadata_capture(restored,payload,other,(mode.from_tensor(current),))
@@ -154,6 +183,23 @@ def test_metadata_template_restores_current_state_without_capture_or_execution(l
     executable=restored.compile_torch(borrow_readonly_state=True,native_pointwise=False)
     assert torch.equal(current,before)and torch.equal(rng,torch.random.get_rng_state())
     torch.testing.assert_close(executable(current),other(current),rtol=0,atol=0)
+
+
+def test_metadata_template_rejects_unregistered_application_operator():
+  from vecops.graph._template import TemplateUnsupported, export_capture
+
+  owner = torch.nn.Identity()
+  library = torch.library.Library('alphafold3_native', 'FRAGMENT')
+  library.define('template_unknown_owner(Tensor input) -> Tensor')
+  library.impl('template_unknown_owner', torch.empty_like, 'Meta')
+  x = torch.empty(4)
+  capture = GraphCapture('unknown-owner')
+  with torch.inference_mode(), metadata_mode() as mode:
+    capture.capture_torch_metadata(torch.ops.alphafold3_native.template_unknown_owner.default,
+                                   mode.from_tensor(x), state_owner=owner)
+  capture.bind_torch_metadata((x,))
+  with pytest.raises(TemplateUnsupported, match='implementation/owner is not tracked'):
+    export_capture(capture, owner, (x,))
 
 
 def test_metadata_batch_shares_inventory_and_rechecks_tensor_geometry():
@@ -194,7 +240,8 @@ def test_metadata_batch_shares_inventory_and_rechecks_tensor_geometry():
 
 def test_output_layout_restores_exact_capacity_padded_slots_and_borrowed_aliases():
   import json
-  from vecops.graph._template import _restore_output_layout, export_output_layout, metadata
+  from vecops.graph._template import _restore_output_layout, export_output_layout
+  from vecops.graph.torch import tensor_binding_metadata
 
   owner = torch.nn.Module()
   owner.register_buffer('owned', torch.empty(24))
@@ -207,7 +254,7 @@ def test_output_layout_restores_exact_capacity_padded_slots_and_borrowed_aliases
   with torch.inference_mode(), metadata_mode() as mode:
     values = _restore_output_layout(packet, {'buffer:owned': owner.owned}, mode)
     for actual, original in zip(values[:-1], expected[:-1], strict=True):
-      assert is_fake(actual) and metadata(actual) == metadata(original)
+      assert is_fake(actual) and tensor_binding_metadata(actual) == tensor_binding_metadata(original)
     assert values[0] is values[2]
     assert values[0].untyped_storage()._cdata == values[1].untyped_storage()._cdata
     assert values[3].untyped_storage()._cdata != values[0].untyped_storage()._cdata
@@ -357,11 +404,22 @@ def test_compact_operands_keep_literals_and_share_immutable_references(monkeypat
   original=['e0','aten::example','default','schema',encode(args),encode(ref),'highest']
   packet=pack_instruction_rows([original])
   decoded=list(_instruction_rows(packet))[0]
-  assert decoded==list(_instruction_rows([original]))[0]
+  assert decoded == ('e0', 'aten::example', 'default', 'schema', args, ref, 'highest')
   assert decoded[4][0] is decoded[4][1] is decoded[5]
   assert decoded[4][2]=='t0'
   packet['rows'][0][0]=-1
-  with pytest.raises(ValueError,match='schema index'):
+  with pytest.raises(ValueError,match='schema index|table index'):
+    list(_instruction_rows(packet))
+  with pytest.raises(ValueError, match='unsupported replay instruction rows'):
+    list(_instruction_rows([original]))
+  packet['rows'][0][0] = 0
+  packet['rows'][0][2] = [6, 42]
+  with pytest.raises(ValueError, match='operand tag'):
+    list(_instruction_rows(packet))
+  class CustomRows(list):
+    pass
+  packet['rows'] = CustomRows(packet['rows'])
+  with pytest.raises(ValueError, match='plain sequence|compact replay row'):
     list(_instruction_rows(packet))
 def test_repeated_region_rebinds_writes_and_checks_aliases():
   from vecops.graph import GraphCapture

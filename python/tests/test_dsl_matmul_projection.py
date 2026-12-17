@@ -3,7 +3,6 @@
 """The projection experiment preserves every real reference/meta observation."""
 
 import json
-import sys
 from collections import Counter
 from pathlib import Path
 
@@ -13,9 +12,14 @@ from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmarks"))
-import dsl_matmul_projection as runner
-import dsl_matmul_source_catalog as catalog
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  import dsl_matmul_projection as runner
+  import dsl_matmul_source_catalog as catalog
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 @pytest.mark.parametrize("svl", (16, 32, 64))

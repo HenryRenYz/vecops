@@ -95,17 +95,24 @@ class TemplateStore:
     key, digest = entry
     self.save(f'{key}-{family}-v1', {'parent': digest, 'recipes': recipes})
 
-  def save(self, key, payload):
-    if key is None:
+  def save(self, key, payload, *, content_addressed=False):
+    if key is None or getattr(self, "read_only", False):
       return
+    from vecops._build_session import current_build_session
+
+    if session := current_build_session():
+      session._unseal()
     # Atomic replace makes readers and concurrent writers independent; complete
     # immutable entries need no coarse lock around expensive capture/lowering.
     temporary = None
     try:
-      destination = self._path(key)
       self.root.mkdir(parents=True, exist_ok=True)
       body=json.dumps(payload,separators=(',',':'),allow_nan=False).encode()
-      header=json.dumps(dict(key=key,digest=hashlib.sha256(body).hexdigest()),separators=(',',':')).encode()
+      digest = hashlib.sha256(body).hexdigest()
+      if content_addressed:
+        key = f"{key}-{digest}"
+      destination = self._path(key)
+      header=json.dumps(dict(key=key,digest=digest),separators=(',',':')).encode()
       data=self.format_magic+header+b'\n'+body
       with tempfile.NamedTemporaryFile(mode='wb', dir=self.root, prefix='.capture-', delete=False) as stream:
         temporary = stream.name
@@ -114,6 +121,7 @@ class TemplateStore:
         os.fsync(stream.fileno())
       os.replace(temporary, destination)
       self.writes += 1
+      return key
     except (OSError, ValueError, TypeError):
       pass  # Read-only/full cache storage cannot change model semantics.
     finally:

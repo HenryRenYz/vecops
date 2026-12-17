@@ -15,16 +15,23 @@ from .... import _dtype as DT
 from ... import ir as I
 
 
-def _aligned_units(origin, unit, facts):
+def _nonnegative(value, fact, scope):
+  if fact.lower >= 0:
+    return True
+  predicate = scope.predicate(I.binary("ge", value, I.literal(0)))
+  return predicate is not None and scope.constraints.predicate(predicate) is True
+
+
+def _aligned_units(origin, unit, facts, scope):
   proof = facts.infer(origin)
-  if proof is None or proof.lower < 0 or not proof.multiple_of(unit):
+  if proof is None or not proof.multiple_of(unit) or not _nonnegative(origin, proof, scope):
     return None
   if proof.constant is not None:
     return I.literal(proof.constant // unit)
   return I.binary("floordiv", origin, I.literal(unit))
 
 
-def aligned_packed_view(operand, family, acc_dtype, streaming_bytes, *, facts, bound_shape):
+def aligned_packed_view(operand, family, acc_dtype, streaming_bytes, *, facts, scope, bound_shape):
   value = operand
   origins = [I.literal(0), I.literal(0)]
   sliced = False
@@ -48,10 +55,11 @@ def aligned_packed_view(operand, family, acc_dtype, streaming_bytes, *, facts, b
   else:
     return None
   spatial_axis, k_axis = (0, 1) if packed.side == "A" else (1, 0)
-  extent = facts.infer(operand.type.shape[k_axis])
-  panel_origin = _aligned_units(origins[spatial_axis], span, facts)
-  reduction_origin = _aligned_units(origins[k_axis], quantum, facts)
-  if (extent is None or extent.lower < 0 or not extent.multiple_of(quantum)
+  shape_k = operand.type.shape[k_axis]
+  extent = facts.infer(shape_k)
+  panel_origin = _aligned_units(origins[spatial_axis], span, facts, scope)
+  reduction_origin = _aligned_units(origins[k_axis], quantum, facts, scope)
+  if (extent is None or not extent.multiple_of(quantum) or not _nonnegative(shape_k, extent, scope)
       or panel_origin is None or reduction_origin is None):
     return None
   spatial, k = bound_shape[spatial_axis], bound_shape[k_axis]
@@ -77,6 +85,8 @@ def aligned_packed_view(operand, family, acc_dtype, streaming_bytes, *, facts, b
     strides = (panel_stride, lit(unit), lit(1))
   # A checked physical window becomes a new indexing root. Its absolute
   # offset/strides remain those of the caller's allocation; owned stays false.
+  backing = packed.view.region
+  indices = () if backing is None else tuple((None, index, extent) for _, index, extent in backing.indices)
   region = I.ViewRegion(
     shape,
     strides,
@@ -86,5 +96,6 @@ def aligned_packed_view(operand, family, acc_dtype, streaming_bytes, *, facts, b
     tuple(range(len(shape))),
     (False,) * len(shape),
     root_offset=offset,
+    indices=indices,
   )
   return replace(packed.view, shape=shape, strides=strides, offset=offset, region=region)

@@ -47,7 +47,7 @@ extern "C" void pool_arm() {released.store(false);armed.store(true);}
 extern "C" int pool_waiting() {return waiting.load();}
 extern "C" void pool_release() {released.store(true);}
 ''')
-  compiler=shlex.split(os.environ.get('VECOPS_GRAPH_REPLAY_CXX')or os.environ.get('CXX')or'g++')
+  compiler=shlex.split(os.environ.get('CXX') or 'g++')
   subprocess.run(compiler+['-std=c++17','-shared','-fPIC',str(source),'-o',str(library)],check=True)
   owner=ctypes.CDLL(str(library))
   owner.vecops_native_thread_pool_v1.argtypes=[ctypes.c_uint32]

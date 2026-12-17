@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "vecops/memory/LinuxRuntime.h"
+#include "LinuxCgroupBudget.h"
 #include "vecops/memory/HostEvents.h"
 #include "vecops/memory/ResourceModel.h"
 #include "vecops/memory/details/CapacityLedger.h"
@@ -108,6 +109,7 @@ struct RootGrant {
   U physical_page = 0;
 };
 struct PoolQuota;
+void configure_numa_allocation(LinuxDiscovery&,const LinuxRuntimeOptions&);
 struct Core : std::enable_shared_from_this<Core> {
   ResourceModel model;
   LinuxPageStore pages;
@@ -119,6 +121,7 @@ struct Core : std::enable_shared_from_this<Core> {
   std::vector<BackendDescriptor> descriptors;
   std::shared_ptr<CapacityLedger> ledger;
   std::shared_ptr<SharedCapacityAuthority> authority;
+  LinuxCgroupBudget cgroup;
   std::map<std::pair<std::string, U>, std::shared_ptr<SharedCapacityBatch>> capacity_batches;
   mutable std::pair<U, U> budget_signature{0, 0};
   mutable U budget_epoch = 0;
@@ -146,12 +149,16 @@ struct Core : std::enable_shared_from_this<Core> {
                                              std::shared_ptr<void> lifetime = {});
   U reclaim_idle(const std::string& pool, U bytes);
   std::unique_ptr<PoolQuota> reserve_pools(const std::vector<BackingRequest>&);
+  struct ExactPlan {
+    std::optional<U> shared_epoch;
+  };
   std::unique_ptr<RootGrant> reserve_capacity(const std::map<std::string, U>&,
-                                              std::optional<U> shared_epoch = std::nullopt,
-                                              U physical_page = 0, bool allow_credit_growth = true);
+                                              std::optional<ExactPlan> plan = std::nullopt,
+                                              U physical_page = 0, bool allow_credit_growth = true,
+                                              SharedPhysicalShortfall* shortfall = nullptr);
   std::unique_ptr<RootGrant> reserve_capacity_once(const std::map<std::string, U>&,
-                                                   std::optional<U> shared_epoch, U physical_page,
-                                                   bool allow_credit_growth);
+                                                   std::optional<ExactPlan> plan, U physical_page,
+                                                   bool allow_credit_growth, SharedPhysicalShortfall* shortfall);
   bool has_physical_capacity() const;
   std::map<std::string, U> physical_free(bool require_bindings = false, U physical_page = 0) const;
   std::map<std::string, U> physical_free(bool require_bindings, U physical_page,
@@ -161,6 +168,10 @@ struct Core : std::enable_shared_from_this<Core> {
   void project_pool_budgets(const ResourceView&, BudgetSnapshot&) const;
   U capacity_hint(const ResourceView&, std::span<const std::string>) const;
   BudgetSnapshot snapshot(const ResourceView&) const;
+  BudgetSnapshot shared_snapshot(const ResourceView&, const SharedCapacitySnapshot&,
+                                 const SharedCapacityAuthority::Amounts&) const;
+  std::unique_ptr<RootGrant> reserve_planned(const SharedCapacityAuthority::Placement&,
+                                             std::optional<U> epoch = {}, SharedPhysicalShortfall* = nullptr);
 };
 struct PoolQuota {
   std::shared_ptr<Core> core;
@@ -172,6 +183,10 @@ struct ArenaBudget {
   std::unique_ptr<RootGrant> grant;
   std::unique_ptr<PoolQuota> quota;
   U redeemed = 0;
+  // An empty recipe scopes reuse without changing the arena's allocation tiers.
+  std::optional<unsigned> allocation_tier;
+  // Smallest failed growth in this exact home-tier prefix during this window.
+  std::map<std::vector<std::string>, U> pressure;
 };
 struct AllocationStorage {
   std::shared_ptr<SharedBacking> backing;
@@ -193,6 +208,15 @@ struct CachedBacking {
   std::function<void()> activate;
   std::function<std::unique_ptr<MappedRange>(U)> mapping;
 };
+struct Lease final : PlanLease {
+  std::shared_ptr<Core> issuer;
+  std::string canonical;
+  bool consumed = false;
+  std::unique_ptr<RootGrant> grant;
+  std::unique_ptr<PoolQuota> quota;
+  std::map<std::string, CachedBacking> cached;
+  std::map<std::string, std::string> cache_owners;
+};
 struct CachedBlock {
   std::string pool;
   U bytes, page_bytes;
@@ -207,6 +231,7 @@ public:
   virtual U reclaim(const std::string& pool, U bytes) = 0;
   virtual std::vector<CachedBlock> blocks() const = 0;
   virtual std::optional<CachedBacking> claim(const BackingRequest&) = 0;
+  virtual MemoryRecipe reserve_budget(U, const std::vector<std::string>&, Lease&) = 0;
   virtual bool budget_active() const = 0;
   virtual void activate_budget(std::unique_ptr<ArenaBudget>) = 0;
 };

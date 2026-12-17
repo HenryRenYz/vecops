@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-License-Identifier: MIT
+
+schema = "memory-model/0.4"
+include = "920f-lx-common.toml"
+name = "LX2 cache + RoCE"
+
+[units]
+bandwidth = "GiB/s"
+
+[require]
+addressable_memory_nodes = 16
+memory_only_nodes = 0
+
+[pools]
+ddr = { per = "cpu", capacity = "discover", bind = "cpu-attached", owner = "cpu", type = "host", service = "ddr", locality_group = "socket", ordinary = true, borrowable = true }
+
+[domains]
+ddr_domain = { per = "node", members = "ddr" }
+
+[resources]
+ddr = { per = "die", sharing = "read_write" }
+
+[paths]
+ddr_local = { agent = "cpu", pool = "ddr", within = "node", where = "local" }
+ddr_peer = { agent = "cpu", pool = "ddr", within = "node", where = "same(die)" }
+ddr_other_die = { agent = "cpu", pool = "ddr", within = "node", where = "same(socket)" }
+ddr_other_socket = { agent = "cpu", pool = "ddr", within = "node", where = "any" }
+
+[transfers]
+cpu_copy = { from = ["ddr"], to = ["ddr"], by = "request.agent", within = "node" }

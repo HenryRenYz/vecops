@@ -5,14 +5,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("norm-values")
-  return make_compiler(target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build")
 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
@@ -22,7 +15,7 @@ def test_sigmoid_and_silu_match_af3_precision_and_special_values(compiler, dtype
              S: T.Tensor((13,), dtype=dtype, access="output"),
              G: T.Tensor((13,), dtype=dtype, access="output")):
     x = T.load(A)
-    exponent = T.exp_neg(-T.abs(x), accuracy="fast")
+    exponent = T.exp(-T.abs(x), accuracy="fast")
     positive = 1.0 / (1.0 + exponent)
     T.store(R, T.where(x >= 0, positive, exponent * positive))
     T.store(S, T.library.sigmoid(x))

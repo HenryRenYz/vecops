@@ -8,121 +8,50 @@ before the next prctl, and SVCR is checked immediately before state changes.
 The original per-thread length/inheritance flags are restored in finally.
 """
 
-import ctypes
-import errno
-import os
-import platform
-import subprocess
-import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import PR_SME_GET_VL, PR_SME_SET_VL, PR_SVE_GET_VL, PR_SVE_SET_VL, native_arm
 from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
-from vecops._arm_vector_state import PR_SME_GET_VL, PR_SVE_GET_VL, VL_LEN_MASK, get_vector_state
+from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
-native_arm = pytest.mark.skipif(
-  platform.machine().lower() not in {"aarch64", "arm64"} or sys.platform != "linux",
-  reason="native Linux AArch64 vector-state test",
-)
-PR_SVE_SET_VL = 50
-PR_SME_SET_VL = 63
 
+@native_arm
+def test_native_vector_reader_tracks_independent_worker_lengths(arm_vector_control):
+  control = arm_vector_control
+  sve, sme = control.original_pair
+  choices = [length for length in control.supported(PR_SME_SET_VL) if length != sme]
+  control.restore()
+  if not choices:
+    pytest.skip("CPU/OS exposes no different SME streaming vector length")
+  worker_sme = choices[0]
+  changed = Event()
+  observed = Event()
 
-class ArmVectorControl:
-  """Change only a caller with no live vector/ZA state; preserve raw flags."""
+  def read_from_worker():
+    original = control.raw(PR_SME_GET_VL)
+    try:
+      control.select((sve, worker_sme))
+      state = get_vector_state()
+      changed.set()
+      assert observed.wait(5), "caller did not observe both vector states"
+      return state
+    finally:
+      control.set_length(PR_SME_SET_VL, original)
 
-  def __init__(self, probe):
-    self.probe = probe
-    self.libc = ctypes.CDLL(None, use_errno=True)
-    self.libc.prctl.restype = ctypes.c_int
-    self.original_sve = self.raw(PR_SVE_GET_VL)
-    self.original_sme = self.raw(PR_SME_GET_VL)
-
-  @property
-  def original_pair(self):
-    return self.original_sve & VL_LEN_MASK, self.original_sme & VL_LEN_MASK
-
-  def raw(self, option, value=0):
-    result = self.libc.prctl(
-      ctypes.c_int(option), ctypes.c_ulong(value), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0)
-    )
-    if result < 0:
-      error = ctypes.get_errno()
-      raise OSError(error, os.strerror(error))
-    return result
-
-  def assert_no_streaming_owner(self):
-    assert self.probe.read_svcr() & 3 == 0, "changing VL/SVL with a live SM/ZA region would be unsafe"
-
-  def set_length(self, option, value):
-    self.assert_no_streaming_owner()
-    return self.raw(option, value)
-
-  def supported(self, option):
-    lengths = set()
-    for requested in (16, 32, 64, 128, 256):
-      try:
-        lengths.add(self.set_length(option, requested) & VL_LEN_MASK)
-      except OSError as error:
-        if error.errno != errno.EINVAL:
-          raise
-    return sorted(lengths)
-
-  def select(self, pair):
-    assert self.set_length(PR_SVE_SET_VL, pair[0]) & VL_LEN_MASK == pair[0]
-    assert self.set_length(PR_SME_SET_VL, pair[1]) & VL_LEN_MASK == pair[1]
-    self.assert_pair(pair)
-
-  def assert_pair(self, pair):
-    self.assert_no_streaming_owner()
-    current = get_vector_state()
-    assert (current.sve_bytes, current.sme_bytes) == pair
-
-  def restore(self):
-    self.set_length(PR_SVE_SET_VL, self.original_sve)
-    self.set_length(PR_SME_SET_VL, self.original_sme)
-    assert self.raw(PR_SVE_GET_VL) == self.original_sve
-    assert self.raw(PR_SME_GET_VL) == self.original_sme
-
-
-@pytest.fixture
-def arm_vector_control(tmp_path):
-  state = get_vector_state()
-  if state.sve_bytes is None or state.sme_bytes is None:
-    pytest.skip("current CPU/OS must support SVE and SME")
-  # This read-only scalar probe contains no Vec/ZA values and no SMSTART.
-  # It guards every SET operation, including exceptional-path restoration.
-  source = tmp_path / "svcr.c"
-  source.write_text(
-    '#include <stdint.h>\nuint64_t read_svcr(void) { uint64_t v; __asm__ __volatile__("mrs %0, svcr" : "=r"(v)); return v; }\n',
-    encoding="utf-8",
-  )
-  probe_path = tmp_path / "svcr.so"
-  subprocess.run(
-    [
-      os.environ.get("CC", "clang"),
-      "-march=armv9-a+sve2+sme",
-      "-O2",
-      "-shared",
-      "-fPIC",
-      str(source),
-      "-o",
-      str(probe_path),
-    ],
-    check=True,
-    capture_output=True,
-    text=True,
-  )
-  probe = ctypes.CDLL(str(probe_path))
-  probe.read_svcr.restype = ctypes.c_uint64
-  control = ArmVectorControl(probe)
-  try:
-    yield control
-  finally:
-    control.restore()
+  with ThreadPoolExecutor(max_workers=1) as workers:
+    worker = workers.submit(read_from_worker)
+    try:
+      assert changed.wait(5), "worker did not report its changed SVL"
+      assert get_vector_state() == VectorState(sve, sme)
+    finally:
+      observed.set()
+    assert worker.result(timeout=5) == VectorState(sve, worker_sme)
 
 
 @native_arm
@@ -153,7 +82,7 @@ def test_native_jit_distinguishes_vl_svl_and_restores_original_state(tmp_path, a
     ):
       T.copy(T.reshape(A, (851,)), V)
       with T.sme.region():
-        T.transpose_copy(A, C, implementation="sme")
+        T.library.transpose_copy(A, C, implementation="sme")
 
     return kernel
 

@@ -252,12 +252,6 @@ public:
     }
   }
 
-  /** Compatibility form for a phase whose logical task count is still runtime. */
-  template <typename Fn>
-  void parallel_tasks(nint_t task_count, Fn&& body) const {
-    execution::parallel_tasks(thread_pool_, task_count, std::forward<Fn>(body));
-  }
-
   /**
    * Execute exactly @p Parallelism logical lanes through this call's executor.
    *

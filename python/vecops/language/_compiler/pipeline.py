@@ -8,7 +8,7 @@ import threading
 from .passes.manager import PassGroup, PassInvocation, PassManager, registered_passes
 
 _builtin_lock = threading.RLock()
-_builtins_loaded = False
+_builtin_registry = None
 _BUILTIN_MODULES = (
   "passes.kernel.canonicalize",
   "passes.kernel.cleanup",
@@ -54,12 +54,38 @@ def load_builtin_passes():
   All builtin registration imports are owned here. Removing a registered pass
   deliberately does not cause a later compile to silently register it again.
   """
-  global _builtins_loaded
+  global _builtin_registry
   with _builtin_lock:
-    if not _builtins_loaded:
+    if _builtin_registry is None:
       for module in _BUILTIN_MODULES:
         importlib.import_module(f"{__package__}.{module}")
-      _builtins_loaded = True
+      _builtin_registry = registered_passes()
+
+
+def uses_builtin_passes():
+  """Only the original built-in registry can be reconstructed by a worker."""
+  load_builtin_passes()
+  current = registered_passes()
+  return len(current) == len(_builtin_registry) and all(
+    known is actual for known, actual in zip(_builtin_registry, current)
+  )
+
+
+_PERSISTENT_PASS_DEFAULTS = {"loop_fusion": True, "max_fused_reductions": 2}
+
+
+def persistent_pass_options(options):
+  """Return canonical built-in values, or the first process-local option."""
+  if "loop_fusion" in options and type(options["loop_fusion"]) is not bool:
+    raise TypeError("loop_fusion must be a bool")
+  if "max_fused_reductions" in options:
+    limit = options["max_fused_reductions"]
+    if type(limit) is not int or limit < 1:
+      raise ValueError("max_fused_reductions must be a positive integer")
+  if unknown := options.keys() - _PERSISTENT_PASS_DEFAULTS.keys():
+    return None, ", ".join(sorted(map(repr, unknown)))
+  return tuple((name, options[name]) for name, default in sorted(_PERSISTENT_PASS_DEFAULTS.items())
+               if name in options and options[name] != default), None
 
 
 def kernel_pipeline(pipeline=None, *, options=None, _registry_snapshot=None):

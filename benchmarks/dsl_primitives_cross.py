@@ -141,7 +141,7 @@ def source(kind):
       rows = T.expand_dims(T.load(Idx), 1)
       columns = T.indices((7, 5), axis=1)
       x = T.gather(A, (rows, columns), mask=rows >= 0, dtype=T.float32)
-      T.store(C, T.library.masked_softmax(x, rows >= 0))
+      T.store(C, T.library.softmax(x, rows >= 0, accuracy="fast"))
 
     wrapper = """__kernel__(
       tensor::make_tensor(a,tensor::make_layout(tensor::make_shape(meta::cint<6>,meta::cint<5>),tensor::make_strides(meta::cint<10>,meta::cint<2>))),

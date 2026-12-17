@@ -149,7 +149,7 @@ struct PlanData {
   LogicalBufferPlan buffers;
   std::vector<bool> reusable;
   std::vector<VecopsKernelInplaceV1> inplace;
-
+  bool synchronous_only = false;
 };
 } // namespace kernel_plan_details
 
@@ -535,6 +535,9 @@ public:
   [[nodiscard]] std::size_t state_count() const noexcept {
     return data_->factories.size();
   }
+  [[nodiscard]] bool synchronous_only() const noexcept {
+    return data_->synchronous_only;
+  }
   [[nodiscard]] const std::vector<VecopsKernelInplaceV1>& inplace_contracts() const noexcept {
     return data_->inplace;
   }
@@ -610,6 +613,14 @@ public:
   KernelStage worker_grid(std::string_view name, Begin begin, End end, Chunk chunk, Bindings bindings, Fn body);
   template <typename Bindings, typename Fn>
   KernelStage single(std::string_view name, Bindings bindings, Fn body);
+  /** Run this one-lane plan on the calling thread outside a resident team.
+   * Use for a stage that owns a separate parallel executor. Preparing,
+   * rebinding and workspace placement follow the ordinary plan contract.
+   */
+  void require_synchronous_replay() {
+    check_open();
+    data_->synchronous_only = true;
+  }
   /** Author-audited permission to bind an output to exactly the input view.
    * Every old input value must be read before its first overwrite, whether
    * through same-index worker ordering or an existing completed grid. Other

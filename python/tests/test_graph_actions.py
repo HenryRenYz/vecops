@@ -38,12 +38,17 @@ def test_graph_action_batch_agrees_order_and_keeps_per_action_fallback(monkeypat
 
 @pytest.fixture(scope='module')
 def native_fixture():
+  import torch
   from torch.utils.cpp_extension import load
   source = Path(__file__).with_name('graph_action_fixture.cpp')
   include = source.parents[2] / 'include'
   library = load(name='vecops_test_action_fixture', sources=[str(source)],
                  extra_include_paths=[str(include)], extra_cflags=['-std=c++20', '-O1'],
                  is_python_module=False)
+  torch.library.register_fake('vecops_test_action::submit',
+                              lambda destination, source: destination.new_empty(1, dtype=torch.uint8))
+  for name in ('wait', 'grid', 'gap'):
+    torch.library.register_fake(f'vecops_test_action::{name}', lambda *args: None)
   fixture = ctypes.CDLL(library)
   fixture.action_fixture_plan.argtypes = [ctypes.c_int, ctypes.c_bool]
   fixture.action_fixture_plan.restype = ctypes.c_void_p
@@ -59,10 +64,11 @@ def native_fixture():
 
 
 def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=False, views=False,
-            scratch_aux=False, repeated=0, return_capture=False, input_override=None,
+            scratch_aux=False, return_capture=False, input_override=None,
             overlap=False, view_while_live=False, optional_grid=None, alias_receipts=None,
             unrelated_view=False, bound_alias=None, bitcast_alias=False, unknown_effect=False,
-            boxed_view=None, fresh_target=False, factory_out=False):
+            boxed_view=None, fresh_target=False, factory_out=False, structured=False,
+            row_operand=None):
   import torch
   from vecops import _schema_bridge
   from vecops import graph
@@ -89,7 +95,7 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
   def pair(start, wait, describe, *, describe_only=False):
     assert describe_only and len(start) == 2 and len(wait) == 3
     assert describe(start[0]).shape == (6,)
-    row=pair_rows.setdefault(start[0].id,len(pair_rows)) if repeated or overlap else 0
+    row=pair_rows.setdefault(start[0].id,len(pair_rows)) if overlap else 0
     return ((lease(5*row+1, ('0', '1'), 'test.submit'), [2, 1], [0, 0], []),
             (lease(5*row+3, ('1', '2'), 'test.await'), [2, 1], [0, 0], []))
 
@@ -97,7 +103,7 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
     assert describe(arguments[0]).shape == (6,)
     role=arguments[2]
     positions=grid_rows.setdefault(role,{})
-    row=positions.setdefault(arguments[0].id,len(positions)) if repeated or overlap else 0
+    row=positions.setdefault(arguments[0].id,len(positions)) if overlap else 0
     return lease(5*row+role, ('0', '1')), [2, 1], [0, 0], []
 
   _schema_bridge.register_replay_action_pair('vecops_test_action::submit', 'vecops_test_action::wait', pair)
@@ -158,12 +164,7 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
 
   native_size = 8 if views else 6
   inputs = input_override if input_override is not None else tuple(
-      torch.zeros(native_size,dtype=torch.int32) for _ in range(4*(2 if overlap else repeated or 1)))
-  def scan_function(*operands):
-    def step(_, row):
-      return function(*row)
-    return graph.scan(step,operands[3],graph.ScanRows(tuple(
-        operands[i:i+4] for i in range(0,len(operands),4))),structured_replay=True)
+      torch.zeros(native_size,dtype=torch.int32) for _ in range(8 if overlap else 4))
   def overlap_function(*operands):
     row0,row1=operands[:4],operands[4:]
     tickets=[]
@@ -176,7 +177,30 @@ def prepare(monkeypatch, fixture, invalid_pool=False, *, split=False, hazard=Fal
       ops.grid(output,target,4)
     return row1[-1]
   capture = graph.GraphCapture('resident action fixture')
-  capture.capture_torch(scan_function if repeated else overlap_function if overlap else function,*inputs)
+  if structured:
+    from vecops.graph._metadata import bind_metadata, metadata_mode
+
+    def run(source, target, auxiliary, initial):
+      def step(carry, row=None):
+        local_source = row if row_operand == 'source' else torch.empty_like(source)
+        local_auxiliary = auxiliary if split else torch.empty_like(auxiliary)
+        if row_operand == 'auxiliary':
+          local_auxiliary = row
+          local_source = source.new_empty((source.numel() + 1,))[1:]
+        output = function(local_source, torch.empty_like(target),
+                          local_auxiliary, torch.empty_like(initial))
+        return carry + output
+      if row_operand == 'source':
+        return graph.scan(step, initial, graph.ScanRows((source, torch.empty_like(source))))
+      if row_operand == 'auxiliary':
+        return graph.scan(step, initial, graph.ScanRows((auxiliary, source)))
+      return graph.scan(step, initial, length=3)
+
+    with metadata_mode() as mode:
+      capture.capture_torch_metadata(run, *(mode.from_tensor(value) for value in inputs))
+    bind_metadata(capture, inputs)
+  else:
+    capture.capture_torch(overlap_function if overlap else function,*inputs)
   owners={f'vecops_test_action::{name}':getattr(ops,name) for name in ('submit','wait','grid','gap')}
   if return_capture:
     return capture,inputs,owners,binding
@@ -381,40 +405,13 @@ def test_action_rejects_unproved_storage_on_dynamic_rebind(monkeypatch,native_fi
     graph.close()
 
 
-@pytest.mark.parametrize('split', [False, True])
-def test_repeated_communication_keeps_structured_replay_and_per_row_tokens(
-    monkeypatch,native_fixture,split):
-  repeats=12
-  graph,inputs=prepare(monkeypatch,native_fixture,split=split,repeated=repeats)
-  try:
-    scans=graph.allocator_policy['structured_scans']
-    assert scans[0]['iterations']==repeats, scans
-    assert graph.ir.count('prim::Loop')==1
-    assert ('vecops_scan_resident' in graph.ir) != split
-    before=graph.native_graph_actions()
-    assert len(before)==2*repeats
-    for submit,await_ in zip(before[::2],before[1::2],strict=True):
-      assert submit[2]=='submit' and await_[2]=='await'
-      assert await_[3]==submit[0] and submit[0] in await_[5]
-    for _ in range(2):
-      native_fixture.action_fixture_reset(False,split,False)
-      assert graph.run_tensors(inputs).tolist()==[7,7,7,8,8,8]
-      assert native_fixture.action_fixture_stat(2)==2*repeats
-      assert native_fixture.action_fixture_stat(3)==2*repeats
-      assert native_fixture.action_fixture_stat(0)==(repeats+1 if split else 1)
-      for output in inputs[3::4]:
-        assert output.tolist()==[7,7,7,8,8,8]
-  finally:
-    graph.close()
-
-
-@pytest.mark.parametrize('repeated,split', [(0,False), (12,False), (12,True)])
+@pytest.mark.parametrize('structured,split', [(False,False), (True,False), (True,True)])
 def test_warm_action_recipe_restores_guarded_effects_and_all_plan_addresses(
-    monkeypatch,native_fixture,repeated,split):
+    monkeypatch,native_fixture,structured,split):
   import copy
   import re
   capture,inputs,owners,binding=prepare(monkeypatch,native_fixture,split=split,
-                                       repeated=repeated,return_capture=True)
+                                       structured=structured,return_capture=True)
   capture._executor_recipe_enabled=True
   capture._torch_replay_tape.resource_output_prototypes=inputs[-1]
   irs=[]
@@ -424,14 +421,13 @@ def test_warm_action_recipe_restores_guarded_effects_and_all_plan_addresses(
     try:
       assert capture._executor_recipe_hit is expected_hit
       native_fixture.action_fixture_reset(False,split,False)
-      assert graph.run_tensors(inputs).tolist()==[7,7,7,8,8,8]
+      output = [21,21,21,24,24,24] if structured else [7,7,7,8,8,8]
+      assert graph.run_tensors(inputs).tolist()==output
       layout=graph.allocator_policy['structured_scans']
-      assert (layout[0]['iterations'] if layout else 0)==repeated
+      assert (layout[0]['iterations'] if layout else 0)==(3 if structured else 0)
       packet=capture._executor_recipe
       assert packet['version']==2
       assert set(re.findall(r'vecops_plan_address=(\d+)',packet['ir']))=={'0'}
-      assert all(set(column.split(','))=={'0'} for column in
-                 re.findall(r'vecops_scan_plan_addresses="([0-9,]+)"',packet['ir']))
       irs.append(graph.ir)
     finally:
       graph.close()
@@ -508,9 +504,33 @@ def test_boxed_metadata_alias_between_submit_and_await_replays_cold_and_warm(
 ])
 def test_boxed_unproved_payload_between_submit_and_await_is_rejected(
     monkeypatch,native_fixture,kind,effect):
+  import torch
+
+  inputs = None
+  if kind == 'copy':
+    # Private Torch allocations carry a replay-checked disjointness proof.
+    # Exercise the external-operand case where the backend has no receipt.
+    from vecops.memory import _physical
+    monkeypatch.setattr(_physical, 'describe_host_ranges', lambda _, __, ranges:
+                        tuple(None for _ in ranges))
+    inputs = tuple(torch.frombuffer(bytearray(6 * 4), dtype=torch.int32) if index == 2
+                   else torch.zeros(6, dtype=torch.int32) for index in range(4))
   with pytest.raises(ValueError,match='before its await') as error:
-    prepare(monkeypatch,native_fixture,boxed_view=kind)
+    prepare(monkeypatch,native_fixture,boxed_view=kind,input_override=inputs)
   assert f':{effect}, reason=unproved-physical-range' in str(error.value)
+
+
+def test_boxed_reshape_copy_can_read_a_proven_disjoint_private_input(monkeypatch, native_fixture):
+  import torch
+
+  graph, inputs = prepare(monkeypatch, native_fixture, boxed_view='copy', split=True)
+  try:
+    native_fixture.action_fixture_reset(False, True, False)
+    output, copied = graph.run_tensors((*inputs[:2], torch.arange(6, dtype=torch.int32), inputs[3]))
+    assert output.tolist() == [7, 7, 7, 8, 8, 8]
+    assert copied.tolist() == [0, 3, 1, 4, 2, 5]
+  finally:
+    graph.close()
 
 
 def test_overlapping_cross_island_tokens_retire_and_cancel_by_actual_entry_order(monkeypatch,native_fixture):
@@ -528,6 +548,41 @@ def test_overlapping_cross_island_tokens_retire_and_cancel_by_actual_entry_order
     assert native_fixture.action_fixture_stat(4)==0
   finally:
     graph.close()
+
+
+def test_structured_scan_reuses_cross_island_actions(monkeypatch, native_fixture):
+  graph, inputs = prepare(monkeypatch, native_fixture, split=True, structured=True)
+  try:
+    assert graph.ir.count('prim::Loop') == 1
+    for _ in range(2):
+      native_fixture.action_fixture_reset(False, True, False)
+      assert graph.run_tensors(inputs).tolist() == [21, 21, 21, 24, 24, 24]
+      assert native_fixture.action_fixture_stat(0) == 6
+      assert native_fixture.action_fixture_stat(5) == 0
+  finally:
+    graph.close()
+
+
+def test_structured_scan_rejects_actions_that_need_distinct_physical_sources(monkeypatch, native_fixture):
+  with pytest.raises(ValueError, match='resident action operand changes its physical binding'):
+    prepare(monkeypatch, native_fixture, split=True, structured=True, row_operand='source')
+
+
+def test_action_view_can_overlap_an_effect_reading_each_scan_row(monkeypatch, native_fixture):
+  capture, inputs, owners, _ = prepare(
+      monkeypatch, native_fixture, split=True, structured=True, row_operand='auxiliary',
+      return_capture=True)
+  capture._executor_recipe_enabled = True
+  capture._torch_replay_tape.resource_output_prototypes = inputs[-1]
+  for hit in (False, True):
+    replay = capture.compile_torch(native_operators=owners)
+    try:
+      assert capture._executor_recipe_hit is hit
+      native_fixture.action_fixture_reset(False, True, False)
+      assert replay.run_tensors(inputs).tolist() == [14, 14, 14, 16, 16, 16]
+      assert [row[1] for row in replay.native_graph_actions()] == ['test.submit', 'test.await']
+    finally:
+      replay.close()
 
 
 @pytest.mark.parametrize('offer', [False,True])

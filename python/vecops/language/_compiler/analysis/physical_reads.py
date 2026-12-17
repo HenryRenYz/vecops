@@ -7,7 +7,7 @@ from .effects import ARCH_MEMORY_READS, ARCH_MEMORY_WRITES, ARCH_REGISTER_ONLY, 
 from ..ir.iteration import FoldLoop
 from ..ir.traversal import children, nodes, walk_unique
 from ..operations import Trait
-from .view_footprints import covered_by_root, entry_tensor_root
+from .view_footprints import covered_by_root, disjoint_by_ownership, entry_tensor_root
 
 
 def physical_reads(ir, catalog):
@@ -55,11 +55,11 @@ def physical_reads(ir, catalog):
       break
 
   def disjoint_read(view, other):
-    return view.storage != other.storage and (
-      view.owned or other.owned or any(
-        covered_by_root(view, a) and covered_by_root(other, b)
-        for a, b in disjoint_inputs.get((view.storage, other.storage), ())
-      )
+    if disjoint_by_ownership(view, other):
+      return True
+    return view.storage != other.storage and any(
+      covered_by_root(view, a) and covered_by_root(other, b)
+      for a, b in disjoint_inputs.get((view.storage, other.storage), ())
     )
 
   effects = {}

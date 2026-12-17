@@ -11,6 +11,7 @@ from dsl_test_utils import make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.storage import branch_buffer_scopes
+from workspace_test_utils import branch_local_buffer_template as template
 
 
 def view():
@@ -71,25 +72,6 @@ def test_worker_private_declaration_policy_is_unchanged(worker):
   body = I.Block([branch([I.Allocate(storage), use(storage)])])
   region = I.Grid(("program",), (I.literal(4),), body) if worker == "grid" else I.Team("team", I.literal(2), body)
   assert branch_buffer_scopes(I.Block([branch([region])])) == {}
-
-
-def template():
-  n = T.dynamic(lower=1)
-
-  @T.template
-  def kernel(A: T.Tensor((n,), dtype=T.float32), C: T.Tensor((n,), dtype=T.float32, access="output"), flag: int):
-    old = T.load(A)
-    if flag > 0:
-      scratch = T.alloc((n,), dtype=T.float32)
-      for _ in T.serial(3, unroll=1):
-        T.store(scratch, old + 1)
-      T.store(C, T.load(scratch))
-    else:
-      T.store(C, old)
-    # An overlapping C write must not make old observe the updated input.
-    T.store(C, T.load(C) + old)
-
-  return kernel
 
 
 @pytest.mark.parametrize("enabled", (False, True))

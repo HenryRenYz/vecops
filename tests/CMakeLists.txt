@@ -291,13 +291,6 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
         FOLDER ops/matmul
         ARCH ${VECOPS_SME_TEST_ARCH})
     if(VECOPS_NATIVE_HAS_SME AND CMAKE_OBJDUMP)
-        # BiSheng/Clang 19 keeps predicate-tuple accessors behind an SVE2.1
-        # target boundary.  The helpers only regroup predicate registers, but
-        # cannot be inlined into the base-SVE caller.  Allow exactly these
-        # compiler boundary calls while rejecting every other call in an SME
-        # interval.
-        set(_VECOPS_SME_PREDICATE_TUPLE_CALL_REGEX
-            "(make_word_groupEu10__SVBool_tS2_|get_wordILl[01]EEEu10__SVBool_t10svboolx2_t)")
         set(_VECOPS_SME_PACK_TARGETS MatmulPackTest-Native)
         if(VECOPS_NATIVE_FIXED_STREAMING_SVE_BITS)
             list(APPEND _VECOPS_SME_PACK_TARGETS
@@ -310,8 +303,7 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
                     "-DOBJDUMP=${CMAKE_OBJDUMP}"
                     "-DBINARY=$<TARGET_FILE:${_TARGET}>"
                     -DREQUIRE_MOPA=OFF
-                    "-DALLOWED_CALL_REGEX=${_VECOPS_SME_PREDICATE_TUPLE_CALL_REGEX}"
-                    -DREQUIRE_ALLOWED_CALL=ON
+                    "-DBOUND_BODY_REGEX=<_ZN6vecops3vec7details3smeL17streaming_za_body"
                     -P "${CMAKE_CURRENT_LIST_DIR}/cmake/VerifyManualSMEDisassembly.cmake")
             set_tests_properties(
                 ${_TARGET}-Disassembly
@@ -321,11 +313,7 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
             MatmulTest-Native MatmulBatchTest-Native)
         # A real split-K loop intentionally outlines one routed tile traversal
         # so first/middle/last share the same matrix-compute body.  The call is
-        # made while StreamingZA is active and the callee contains the SME
-        # leaves; keep this exact symbol alongside the predicate-tuple helpers
-        # rather than weakening the interval-wide call audit.
-        set(_VECOPS_SME_MATMUL_CALL_REGEX
-            "(${_VECOPS_SME_PREDICATE_TUPLE_CALL_REGEX}|run_tiles_phased_shared)")
+        # made while StreamingZA is active and the callee contains the SME leaves.
         if(VECOPS_NATIVE_FIXED_STREAMING_SVE_BITS)
             list(APPEND _VECOPS_SME_MATMUL_TARGETS
                 MatmulTest-NativeFixedStreamingSVE
@@ -335,7 +323,7 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
             set(_VECOPS_SME_MATMUL_CALL_ARGS "")
             if(_TARGET MATCHES "^MatmulTest-")
                 list(APPEND _VECOPS_SME_MATMUL_CALL_ARGS
-                    "-DALLOWED_CALL_REGEX=${_VECOPS_SME_MATMUL_CALL_REGEX}")
+                    "-DALLOWED_CALL_REGEX=run_tiles_phased_shared")
             endif()
             add_test(
                 NAME ${_TARGET}-Disassembly
@@ -358,7 +346,7 @@ elseif(VECOPS_ARCH_FAMILY STREQUAL "ARM")
                 MatmulFusionTest-NativeFixedStreamingSVE)
         endif()
         set(_VECOPS_SME_FUSION_CALL_REGEX
-            "(${_VECOPS_SME_PREDICATE_TUPLE_CALL_REGEX}|numeric_limitsI(i|f)E(3(min|max)|8infinity)Ev|sve_exp_f32_(special|core))")
+            "(numeric_limitsI(i|f)E(3(min|max)|8infinity)Ev|sve_exp_f32_(special|core))")
         foreach(_TARGET IN LISTS _VECOPS_SME_FUSION_TARGETS)
             add_test(
                 NAME ${_TARGET}-Disassembly

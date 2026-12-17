@@ -1,15 +1,11 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Subset scope and deterministic coverage contracts, without native compilation."""
-import importlib.util
-from pathlib import Path
 
 import pytest
+from dsl_test_utils import load_benchmark
 
-path = Path(__file__).resolve().parents[2] / 'benchmarks/dsl_matmul_regression_subsets.py'
-spec = importlib.util.spec_from_file_location('regression_subsets_test', path)
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
+module = load_benchmark("dsl_matmul_regression_subsets")
 
 
 def rows():

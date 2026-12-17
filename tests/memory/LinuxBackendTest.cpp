@@ -27,6 +27,7 @@ namespace {
 // Deterministic syscall-boundary failures in this test executable only. All
 // non-injected calls use the actual Linux syscall, including real page moves.
 std::atomic<unsigned> injected_move_countdown{0};
+std::atomic<bool> inject_split{false};
 bool injected_foreign_target = false;
 void* foreign_target = nullptr;
 }
@@ -34,6 +35,11 @@ extern "C" void* mremap(void* old_address, std::size_t old_bytes, std::size_t ne
   void* target = nullptr;
   if (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) { va_list args; va_start(args, flags); target=va_arg(args,void*); va_end(args); }
   if ((flags & (MREMAP_FIXED | MREMAP_DONTUNMAP)) == (MREMAP_FIXED | MREMAP_DONTUNMAP)) {
+    if (inject_split.exchange(false)) {
+      if (::munmap(target, new_bytes)) ::_exit(61);
+      errno = EFAULT;
+      return MAP_FAILED;
+    }
     const auto count=injected_move_countdown.load();
     if(count && injected_move_countdown.fetch_sub(1)==1) {
       if(::munmap(target,new_bytes)) ::_exit(61);
@@ -75,9 +81,9 @@ TEST(LinuxPageStore, PrivateBankGrowsAndReusesInteriorRangeAfterLastMapping) {
   const auto q = quantum();
   auto earlier = take(os.allocate(request(4*q, BackingMode::private_memory)));
   auto later = take(os.allocate(request(q, BackingMode::private_memory)));
-  const auto inode = take(LinuxPageStore::physical_identity(*later));
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*earlier)), inode);
-  EXPECT_EQ(take(LinuxPageStore::physical_offset(*later)), 4*q);
+  const auto inode = take(later->physical_location()).identity;
+  EXPECT_EQ(take(earlier->physical_location()).identity, inode);
+  EXPECT_EQ(take(later->physical_location()).offset_bytes, 4*q);
 
   auto va = take(os.reserve(5*q, q));
   auto a = take(os.map(*va, earlier, {0, 0, 4*q}));
@@ -87,12 +93,12 @@ TEST(LinuxPageStore, PrivateBankGrowsAndReusesInteriorRangeAfterLastMapping) {
   *live = 87;
   earlier.reset();
   auto still_pinned = take(os.allocate(request(q, BackingMode::private_memory)));
-  EXPECT_EQ(take(LinuxPageStore::physical_offset(*still_pinned)), 5*q);
+  EXPECT_EQ(take(still_pinned->physical_location()).offset_bytes, 5*q);
 
   a.reset();
   auto reused = take(os.allocate(request(4*q, BackingMode::private_memory)));
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*reused)), inode);
-  EXPECT_EQ(take(LinuxPageStore::physical_offset(*reused)), 0u);
+  EXPECT_EQ(take(reused->physical_location()).identity, inode);
+  EXPECT_EQ(take(reused->physical_location()).offset_bytes, 0u);
   auto reused_view = take(os.map(*va, reused, {0, 0, 4*q}));
   EXPECT_EQ(*static_cast<unsigned char*>(take(reused_view->data())), 0);
   EXPECT_EQ(take(e->data()), live);
@@ -210,8 +216,8 @@ TEST(LinuxPageStore, ForkedChildDestructionDoesNotUnpublishParentBacking) {
   ASSERT_EQ(WEXITSTATUS(status), 0);
   auto imported = os.import_backing(handle);
   ASSERT_TRUE(imported);
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*imported.value())),
-            take(LinuxPageStore::physical_identity(*backing)));
+  EXPECT_EQ(take(imported.value()->physical_location()).identity,
+            take(backing->physical_location()).identity);
 }
 TEST(LinuxPageStore, LargeLogicalQuantumAlignsSmallPhysicalPages) {
   auto os = store();
@@ -278,7 +284,7 @@ TEST(LinuxPageStore, ExportImportCertifiesIdentityAndRetainsPagesAfterExporterRe
   auto backing = take(os.allocate(request()));
   auto handle = std::any_cast<LinuxBackingHandle>(take(backing->export_handle()));
   auto imported = take(os.import_backing(handle));
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*backing)), take(LinuxPageStore::physical_identity(*imported)));
+  EXPECT_EQ(take(backing->physical_location()).identity, take(imported->physical_location()).identity);
   handle.physical_identity += "forged";
   EXPECT_FALSE(os.import_backing(handle));
   backing.reset();
@@ -484,15 +490,15 @@ TEST(LinuxPageStore, NestedSliceExportImportPreservesNonzeroFileOffset) {
     data[i * q + 9] = static_cast<unsigned char>(30 + i);
   auto first = take(os.slice(root, q, 4 * q, "first"));
   auto nested = take(os.slice(first, 2 * q, q, "nested"));
-  EXPECT_EQ(take(LinuxPageStore::physical_offset(*nested)), 3 * q);
-  EXPECT_EQ(take(LinuxPageStore::physical_identity(*nested)), take(LinuxPageStore::physical_identity(*root)));
+  EXPECT_EQ(take(nested->physical_location()).offset_bytes, 3 * q);
+  EXPECT_EQ(take(nested->physical_location()).identity, take(root->physical_location()).identity);
   auto handle = std::any_cast<LinuxBackingHandle>(take(nested->export_handle()));
   EXPECT_EQ(handle.backing_offset_bytes, 3 * q);
   EXPECT_EQ(handle.allocation.mapped_bytes, q);
   ASSERT_EQ(handle.allocation.segments.size(), 1u);
   EXPECT_EQ(handle.allocation.segments[0].offset_bytes, 0u);
   auto imported = take(os.import_backing(handle));
-  EXPECT_EQ(take(LinuxPageStore::physical_offset(*imported)), 3 * q);
+  EXPECT_EQ(take(imported->physical_location()).offset_bytes, 3 * q);
   auto va = take(os.reserve(2 * q, q));
   auto mapped = take(os.map(*va, imported, {0, q, q}));
   auto* alias = static_cast<unsigned char*>(take(mapped->data()));
@@ -584,7 +590,7 @@ TEST(LinuxPageStore, ExternalSharedAliasesUseCertifiedIdentityAndFileOffsets) {
   auto db = take(LinuxPageStore::describe_external(external(pb + 17, q, b, true), "b", 10));
   ASSERT_EQ(da.spans.size(), 1u);
   ASSERT_EQ(db.spans.size(), 1u);
-  EXPECT_EQ(da.spans[0].physical_identity, take(LinuxPageStore::physical_identity(*backing)));
+  EXPECT_EQ(da.spans[0].physical_identity, take(backing->physical_location()).identity);
   EXPECT_EQ(da.spans[0].physical_identity, db.spans[0].physical_identity);
   EXPECT_EQ(da.spans[0].physical_offset_bytes, q + 17);
   EXPECT_EQ(db.spans[0].physical_offset_bytes, q + 17);
@@ -612,7 +618,7 @@ TEST(LinuxPageStore, ExternalSpanSplitsMixedPermissionVmasWithoutLosingIdentity)
     EXPECT_EQ(described.spans[i].offset_bytes, i * q);
     EXPECT_EQ(described.spans[i].size_bytes, q);
     EXPECT_EQ(described.spans[i].physical_offset_bytes, i * q);
-    EXPECT_EQ(described.spans[i].physical_identity, take(LinuxPageStore::physical_identity(*backing)));
+    EXPECT_EQ(described.spans[i].physical_identity, take(backing->physical_location()).identity);
   }
   EXPECT_EQ(described.spans[1].access, (std::vector{AccessMode::read}));
   EXPECT_EQ(described.spans[0].access.size(), 2u);
@@ -813,6 +819,56 @@ TEST(LinuxPageStore, PrivateMovableRealFailedFixedMoveNeverReturnsWithLostReserv
 }
 
 #if defined(MREMAP_DONTUNMAP) && defined(MAP_FIXED_NOREPLACE)
+TEST(LinuxPageStore, PrivateMovableAcrossSplitVmasPreservesContents) {
+  if (!LinuxPageStore::private_movable_supported()) GTEST_SKIP();
+  auto os = store();
+  const auto q = quantum(), n = 7*q;
+  auto root = take(os.allocate(request(n, BackingMode::private_movable)));
+  auto other = take(os.allocate(request(n)));
+  auto va = take(os.reserve(n, q));
+  auto mapping = take(os.map(*va, root, {0, 0, n}));
+  auto* address = static_cast<unsigned char*>(take(mapping->data()));
+  for (std::uint64_t i = 0; i < n; ++i) address[i] = i % 251;
+  // Split at non-power-of-two offsets without changing access or fork policy.
+  ASSERT_EQ(::madvise(address + 3*q, 2*q, MADV_DONTDUMP), 0);
+  const auto before = mapping->generation();
+  const auto parked = os.replace_quiescent(*mapping, other, {0, 0, n});
+  if (!parked) ASSERT_EQ(::madvise(address + 3*q, 2*q, MADV_DODUMP), 0);
+  ASSERT_TRUE(parked);
+  ASSERT_TRUE(os.replace_quiescent(*mapping, root, {0, 0, n}));
+  ASSERT_EQ(take(mapping->data()), address);
+  EXPECT_EQ(mapping->generation(), before + 2);
+  for (std::uint64_t i = 0; i < n; ++i) ASSERT_EQ(address[i], i % 251);
+  mapping.reset();
+}
+
+TEST(LinuxPageStore, PrivateMovableSplitRollsBackOnSuffixFailure) {
+  if (!LinuxPageStore::private_movable_supported()) GTEST_SKIP();
+  auto os = store();
+  const auto q = quantum(), n = 5*q;
+  auto root = take(os.allocate(request(n, BackingMode::private_movable)));
+  auto other = take(os.allocate(request(n)));
+  auto va = take(os.reserve(n, q));
+  auto mapping = take(os.map(*va, root, {0, 0, n}));
+  auto* address = static_cast<unsigned char*>(take(mapping->data()));
+  std::memset(address, 83, n);
+  const auto generation = mapping->generation();
+  inject_split = true;
+  injected_move_countdown = 2; // The prefix moves, then the suffix fails.
+  auto failed = os.replace_quiescent(*mapping, other, {0, 0, n});
+  const auto remaining = injected_move_countdown.exchange(0);
+  EXPECT_FALSE(failed);
+  EXPECT_EQ(remaining, 0u);
+  EXPECT_EQ(mapping->generation(), generation);
+  EXPECT_EQ(take(mapping->data()), address);
+  for (std::uint64_t i = 0; i < n; ++i) ASSERT_EQ(address[i], 83);
+  std::memset(address, 29, n);
+  inject_split = true;
+  ASSERT_TRUE(os.replace_quiescent(*mapping, other, {0, 0, n}));
+  ASSERT_TRUE(os.replace_quiescent(*mapping, root, {0, 0, n}));
+  for (std::uint64_t i = 0; i < n; ++i) ASSERT_EQ(address[i], 29);
+}
+
 TEST(LinuxPageStore, PrivateMovableFailedIncomingMoveRestoresOldAnonymousContentAndGeneration) {
   if(!LinuxPageStore::private_movable_supported())GTEST_SKIP();
   auto os=store();const auto n=4*quantum();

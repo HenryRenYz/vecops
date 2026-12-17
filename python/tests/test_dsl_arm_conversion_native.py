@@ -42,7 +42,7 @@ def _transpose_kernel(source_dtype, destination_dtype):
     A: T.Tensor((M, N), (AS0, AS1), source_dtype),
     C: T.Tensor((N, M), (CS0, CS1), destination_dtype, access="output"),
   ):
-    T.transpose_copy(A, C, compute_dtype=T.float32)
+    T.library.transpose_copy(A, C, compute_dtype=T.float32)
 
   return kernel
 

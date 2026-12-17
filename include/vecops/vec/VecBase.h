@@ -9,6 +9,7 @@
 
 #include "vecops/CoreDefs.h"
 #include "vecops/util/TypeTraits.h"
+#include "vecops/vec/Capabilities.h"
 #include "vecops/vec/Tag.h"
 #include "vecops/vec/details/Backend.h"
 #include "vecops/vec/details/Representation.h"
@@ -47,6 +48,25 @@ VECOPS_ALWAYS_INLINE constexpr nint_t representation_word_lanes() {
 }
 
 } // namespace details
+
+/** A logical vector needs splitting to fit a variable-length SVE register type.
+ *
+ * Query the extent without instantiating `Vec<Tag>` or `Mask<Tag>`.
+ * Fixed extents must fit the minimum architectural 128-bit VL. Scalable
+ * extents can use the available sizeless word tuples. Sized backends can
+ * represent these widened extents with arrays of fixed words.
+ */
+template <VectorTag Tag>
+inline constexpr bool requires_vla_split_v = [] {
+#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
+  if constexpr (is_fixed_tag_v<Tag>)
+    return fixed_lanes_v<Tag> > 16 / static_cast<nint_t>(sizeof(ElementOf<Tag>));
+  else
+    return scale_power_v<Tag> > VEC_MAX_POW;
+#else
+  return false;
+#endif
+}();
 
 /**
  * Vector representation selected unambiguously from a complete Tag.

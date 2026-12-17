@@ -3,6 +3,8 @@ include_guard(GLOBAL)
 # Framework-neutral ISA policy shared by ordinary Vecops targets and generated
 # kernel modules. More specialized targets may add feature-specific libraries
 # after applying this baseline.
+include("${CMAKE_CURRENT_LIST_DIR}/VecopsScalableSinkProbe.cmake")
+
 function(vecops_configure_target_arch)
     set(options)
     set(oneValueArgs TARGET ARCH OUT_MARCH)
@@ -167,39 +169,21 @@ function(_vecops_scalable_sink_compatibility TARGET_NAME MARCH)
         string(SHA256 _COMPILER_SHA "${_WRAPPER_SHA};${_COMPILER_VERSION};${_INSTALLED_SHA}")
         set_property(GLOBAL PROPERTY VECOPS_SCALABLE_SINK_COMPILER_IDENTITY "${_COMPILER_SHA}")
     endif()
+    file(SHA256 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VecopsScalableSinkProbe.cmake" _RUNNER_SHA)
+    file(SHA256 "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/VecopsScalableSinkProbe.cpp" _SOURCE_SHA)
     string(SHA256 _POLICY_KEY
-        "${_COMPILER_SHA};${CMAKE_CXX_COMPILER_ARG1};${CMAKE_CXX_FLAGS};${MARCH};scalable-sink-v2")
+        "${_COMPILER_SHA};${CMAKE_CXX_COMPILER_ARG1};${CMAKE_CXX_FLAGS};${MARCH};${_RUNNER_SHA};${_SOURCE_SHA}")
     set(_CACHE_VAR "VECOPS_SCALABLE_SINK_${_POLICY_KEY}")
     if(NOT DEFINED ${_CACHE_VAR})
         set(_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles/scalable-sink-${_POLICY_KEY}")
-        file(MAKE_DIRECTORY "${_DIRECTORY}")
-        file(WRITE "${_DIRECTORY}/probe.cpp" "#include <arm_sve.h>\n#if defined(__ARM_FEATURE_SVE)\nvoid repro(bool cond, char* p) {\n if (cond) *reinterpret_cast<svint16_t*>(p) = svdup_s16(0);\n else *reinterpret_cast<svint16_t*>(p + 320) = svdup_s16(0);\n}\n#endif\n")
         separate_arguments(_FLAGS NATIVE_COMMAND "${CMAKE_CXX_FLAGS}")
         separate_arguments(_ARG1 NATIVE_COMMAND "${CMAKE_CXX_COMPILER_ARG1}")
-        # An affected compiler is expected to crash here. Retain its stderr
-        # attestation without leaving a preprocessed crash reproducer per build.
-        set(_COMMAND "${CMAKE_CXX_COMPILER}" ${_ARG1} ${_FLAGS}
-            -fno-crash-diagnostics -O3 "-march=${MARCH}" -msve-vector-bits=scalable
-            -c "${_DIRECTORY}/probe.cpp" -o "${_DIRECTORY}/probe.o")
-        execute_process(COMMAND ${_COMMAND} RESULT_VARIABLE _BASE_RESULT
-            OUTPUT_VARIABLE _BASE_STDOUT ERROR_VARIABLE _BASE_STDERR TIMEOUT 45)
-        set(_OPTION "")
-        if(NOT "${_BASE_RESULT}" STREQUAL "0")
-            if(_BASE_STDERR MATCHES "Invalid size request on a scalable vector")
-                set(_OPTION "-mllvm=-simplifycfg-sink-common=false")
-                execute_process(COMMAND ${_COMMAND} "${_OPTION}"
-                    RESULT_VARIABLE _FIXED_RESULT OUTPUT_VARIABLE _FIXED_STDOUT
-                    ERROR_VARIABLE _FIXED_STDERR TIMEOUT 45)
-                if(NOT "${_FIXED_RESULT}" STREQUAL "0")
-                    message(FATAL_ERROR "Scalable sinking compatibility probe still fails (${_FIXED_RESULT}): ${_FIXED_STDERR}")
-                endif()
-            else()
-                message(FATAL_ERROR "Scalable sinking probe failed (${_BASE_RESULT}): ${_BASE_STDERR}")
-            endif()
-        endif()
+        vecops_probe_scalable_sinking("${_DIRECTORY}" "${MARCH}" TRUE
+            "${CMAKE_CXX_COMPILER}" ${_ARG1} ${_FLAGS})
+        file(READ "${_DIRECTORY}/base.stderr" _BASE_STDERR)
         file(WRITE "${_DIRECTORY}/attestation.txt"
-            "compiler_sha=${_COMPILER_SHA}\nbase_exit=${_BASE_RESULT}\nflags=${_OPTION}\n${_BASE_STDERR}")
-        set(${_CACHE_VAR} "${_OPTION}" CACHE INTERNAL "Attested scalable sinking policy")
+            "compiler_sha=${_COMPILER_SHA}\nbase_exit=${VECOPS_SCALABLE_SINK_STATUS}\nflags=${VECOPS_SCALABLE_SINK_OPTION}\n${_BASE_STDERR}")
+        set(${_CACHE_VAR} "${VECOPS_SCALABLE_SINK_OPTION}" CACHE INTERNAL "Attested scalable sinking policy")
     endif()
     if(${_CACHE_VAR})
         target_compile_options(${TARGET_NAME} PRIVATE "${${_CACHE_VAR}}")

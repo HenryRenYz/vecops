@@ -6,18 +6,31 @@
 execute_process(
     COMMAND "${Python_EXECUTABLE}" -c [=[
 import json
+import runpy
+import sys
 import sysconfig
+from pathlib import Path
 import torch
 from torch.utils.cpp_extension import include_paths, library_paths
+parallel = torch.__config__.parallel_info()
+openmp = ''
+openmp_library = ''
+if 'ATen parallel backend: OpenMP' in parallel:
+    helpers = runpy.run_path(sys.argv[1])
+    runtime = helpers['torch_openmp_library'](tuple(map(Path, library_paths('cpu'))))
+    openmp_library = str(runtime)
+    openmp = helpers['_openmp_runtime_kind'](runtime.name)
 print(json.dumps({
     'torch': str(torch.__version__),
     'git': torch.version.git_version,
     'cxx11_abi': int(torch.compiled_with_cxx11_abi()),
     'python_soabi': sysconfig.get_config_var('SOABI'),
+    'openmp': openmp,
+    'openmp_library': openmp_library,
     'include': include_paths('cpu'),
     'lib': library_paths('cpu'),
 }))
-]=]
+]=] "${VECOPS_SOURCE_DIR}/python/vecops/_torch_openmp.py"
     OUTPUT_VARIABLE _vecops_torch_config
     OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY
@@ -66,26 +79,48 @@ set(_replay_source "${VECOPS_SOURCE_DIR}/python/vecops/graph/_replay.cpp")
 file(SHA256 "${_replay_source}" _replay_digest)
 string(SUBSTRING "${_replay_digest}" 0 24 _replay_key)
 set(_namespace "vecops_graph_replay_installed_${_replay_key}")
-_vecops_torch_module(vecops_torch_replay executor "${_replay_source}")
-target_include_directories(vecops_torch_replay PRIVATE "${VECOPS_SOURCE_DIR}/include")
-target_compile_definitions(vecops_torch_replay PRIVATE VECOPS_GRAPH_REPLAY_NAMESPACE=${_namespace})
-target_compile_options(vecops_torch_replay PRIVATE
+set(_bridge_source "${VECOPS_SOURCE_DIR}/python/vecops/_torch_bridge.cpp")
+file(STRINGS "${_bridge_source}" _bridge_symbol REGEX "vecops_torch_bridge_register_v[0-9]+\\(")
+string(REGEX MATCH "vecops_torch_bridge_register_v([0-9]+)" _matched "${_bridge_symbol}")
+if(NOT _matched)
+    message(FATAL_ERROR "Could not identify the Torch operator bridge registration ABI")
+endif()
+set(_bridge_abi "${CMAKE_MATCH_1}")
+_vecops_torch_module(vecops_torch_rt libvecops_torch_rt "${_replay_source}" "${_bridge_source}")
+target_include_directories(vecops_torch_rt PRIVATE "${VECOPS_SOURCE_DIR}/include")
+target_link_libraries(vecops_torch_rt PRIVATE Python::Module "${_library_torch_python}")
+target_compile_definitions(vecops_torch_rt PRIVATE VECOPS_GRAPH_REPLAY_NAMESPACE=${_namespace})
+set_property(SOURCE "${_replay_source}" APPEND PROPERTY COMPILE_OPTIONS
     "$<$<AND:$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang,AppleClang>>:-O2>")
 
+string(JSON _torch_openmp GET "${_vecops_torch_config}" openmp)
+set(_direct_gomp false)
+if(_torch_openmp STREQUAL "gomp")
+    # Use the already loaded Torch runtime through the adapter function table.
+    set(_direct_gomp true)
+elseif(_torch_openmp)
+    string(JSON _torch_openmp_library GET "${_vecops_torch_config}" openmp_library)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "The Torch runtime requires a compiler compatible with libomp")
+    endif()
+    set_property(SOURCE "${_bridge_source}" APPEND PROPERTY COMPILE_OPTIONS "-fopenmp=libomp")
+    target_link_libraries(vecops_torch_rt PRIVATE "${_torch_openmp_library}")
+endif()
+
+set(_allocator_built false)
 if(TARGET vecops::memory)
-    _vecops_torch_module(vecops_torch_allocator _allocator
-        "${VECOPS_SOURCE_DIR}/python/vecops/memory/TorchAllocator.cpp")
-    # MemoryArena crosses the _C/allocator binding boundary. Both modules must
-    # see the SDK's pybind11 headers before the headers bundled with Torch.
-    target_include_directories(vecops_torch_allocator SYSTEM BEFORE PRIVATE "${pybind11_INCLUDE_DIR}")
-    target_link_libraries(vecops_torch_allocator PRIVATE vecops::memory pybind11::module)
+    set(_allocator_built true)
+    target_sources(vecops_torch_rt PRIVATE "${VECOPS_SOURCE_DIR}/python/vecops/memory/TorchAllocator.cpp")
+    # The allocator and _C must share the SDK's pybind11 type registry.
+    target_include_directories(vecops_torch_rt SYSTEM BEFORE PRIVATE "${pybind11_INCLUDE_DIR}")
+    target_link_libraries(vecops_torch_rt PRIVATE vecops::memory pybind11::module)
 endif()
 
 set(_mpi_wrapper "")
 set(_communication_built false)
 if(TARGET vecops_comm)
     set(_communication_built true)
-    _vecops_torch_module(vecops_torch_comm _vecops_comm ${VECOPS_COMM_torch})
+    _vecops_torch_module(vecops_torch_comm libvecops_torch_comm ${VECOPS_COMM_torch})
     target_link_libraries(vecops_torch_comm PRIVATE vecops_comm Python::Module "${_library_torch_python}")
     target_compile_definitions(vecops_torch_comm PRIVATE TORCH_EXTENSION_NAME=_vecops_comm)
     if(TARGET vecops_comm_mpi)
@@ -98,9 +133,14 @@ endif()
 
 string(JSON _vecops_torch_config REMOVE "${_vecops_torch_config}" include)
 string(JSON _vecops_torch_config REMOVE "${_vecops_torch_config}" lib)
+string(JSON _vecops_torch_config REMOVE "${_vecops_torch_config}" openmp_library)
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" executor_namespace "\"${_namespace}\"")
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" mpi_wrapper "\"${_mpi_wrapper}\"")
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" communication ${_communication_built})
+string(JSON _vecops_torch_config SET "${_vecops_torch_config}" allocator ${_allocator_built})
+string(JSON _vecops_torch_config SET "${_vecops_torch_config}" direct_gomp ${_direct_gomp})
+string(JSON _vecops_torch_config SET "${_vecops_torch_config}" bridge_abi ${_bridge_abi})
+string(JSON _vecops_torch_config SET "${_vecops_torch_config}" tensor_metadata_abi 1)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/vecops-torch-runtime.json" "${_vecops_torch_config}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vecops-torch-runtime.json" DESTINATION "${_torch_runtime_dest}"
     RENAME runtime.json COMPONENT python)

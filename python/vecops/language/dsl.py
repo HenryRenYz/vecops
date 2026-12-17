@@ -12,6 +12,7 @@ import functools
 import operator
 from dataclasses import dataclass
 
+from . import fp
 from ._compiler.operations import Trait
 from ._compiler.operations import snapshot as operation_snapshot
 from ._compiler.operations.register_intrinsics import REGISTER_INTRINSICS
@@ -47,6 +48,9 @@ class Vector:
     if self.N is not None and self.pow != 0:
       raise ValueError("Vector N and nonzero pow are alternative extents")
 
+  def canonical(self):
+    return ("vector", self.dtype.canonical(), self.N, self.pow)
+
 
 @dataclass(frozen=True)
 class Intrinsic:
@@ -59,6 +63,12 @@ class Intrinsic:
 class _CeilDiv(Intrinsic):
   def __call__(self, a, b):
     """Compute integer ceiling division when called from a host factory."""
+    from .expr import Const, Dynamic, IntExpr, SymbolicInt
+
+    if isinstance(a, (Dynamic, IntExpr)) or isinstance(b, (Dynamic, IntExpr)):
+      left = a if isinstance(a, SymbolicInt) else Const(operator.index(a))
+      right = b if isinstance(b, SymbolicInt) else Const(operator.index(b))
+      return IntExpr("ceildiv", left, right)
     return -(-operator.index(a) // operator.index(b))
 
 
@@ -99,6 +109,9 @@ class ExecutionLayout:
       raise TypeError("vector_axis must be an integer or None")
     if not isinstance(self.vector, Vector):
       raise TypeError("execution vector must be a Vector descriptor")
+
+  def canonical(self):
+    return ("execution-layout", self.order, self.vector_axis, self.vector.canonical())
 
 
 class DSLFunction:
@@ -168,14 +181,17 @@ _OPERATIONS = (
   "dot",
   "matmul",
   "pack",
+  "pack_into",
   "packed_size",
   "packed_view",
+  "packed_panel_width",
   "cache_bytes",
-  "_packing_offset",
   "alloc",
   "zeros",
   "full",
   "cast",
+  "canonical_nan",
+  "assume",
   "bitcast",
   "lower_half",
   "upper_half",
@@ -194,13 +210,14 @@ _OPERATIONS = (
   "block_shuffle",
   "static_log2",
   "where",
+  "as_predicate",
+  "exp_options",
   "as_value",
   "as_vector",
   "as_mask",
   "map_rows",
   "max",
   "min",
-  "fma",
   "widening_dot",
   "ceildiv",
   "arange",
@@ -222,6 +239,7 @@ _OPERATIONS = (
   "local_shuf",
   "element_at",
   "expand_dims",
+  "shape_product",
   "squeeze",
   "indices",
   "worker_capacity",
@@ -251,7 +269,10 @@ _OPERATIONS += tuple(
   name for name, op in operation_snapshot().definitions.items() if op.pointwise is not None and name not in _OPERATIONS
 )
 globals().update({name: Intrinsic(name) for name in _OPERATIONS})
-_schedule_policy = Intrinsic("_schedule_policy")
+_attention_schedule = Intrinsic("_attention_schedule")
+_attention_blocks = Intrinsic("_attention_blocks")
+_validate_attention_blocks = Intrinsic("_validate_attention_blocks")
+_packing_offset = Intrinsic("_packing_offset")
 ceildiv = _CeilDiv("ceildiv")
 _REGISTER_INTRINSICS = tuple(name for name in REGISTER_INTRINSICS if "." not in name)
 globals().update({name: Intrinsic(name) for name in _REGISTER_INTRINSICS})

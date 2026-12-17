@@ -10,8 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 import vecops.language as T
+from arm_sme_asm_utils import assert_packing_owner, matrix_owner_bodies
 from dsl_test_utils import arm_cross_cxx_include_flags, assert_no_vec_mask_arrays, make_compiler
-from test_dsl_sme_family_owners import _assert_packing_owner, _owners
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
@@ -43,7 +43,7 @@ def packing_template(dtype):
     A: T.Tensor((spatial, reduction), dtype=dtype),
     O: T.Tensor((capacity,), dtype=dtype, access="output"),
   ):
-    T.pack(A, O, side="A", format="sme")
+    T.pack_into(A, O, side="A", format="sme")
 
   return kernel
 
@@ -299,7 +299,7 @@ def test_native_sme_library_pack_bits_pitches_tails_and_empty(dtype, side, const
 
   @T.template
   def kernel(A: T.Tensor(shape, strides, dtype), O: T.Tensor((capacity,), dtype=dtype, access="output")):
-    T.pack(A, O, side=side, format="sme")
+    T.pack_into(A, O, side=side, format="sme")
 
   compiler = make_compiler(jobs=4, cache_dir=tmp_path / "cache", build_dir=tmp_path / "build")
   compiled = T.compile(kernel, compiler=compiler)
@@ -397,10 +397,10 @@ def test_sme_packing_arm_cross_codegen(dtype, svl, tmp_path):
   cpp.with_suffix(".log").write_text(result.stdout + result.stderr)
   assert result.returncode == 0, result.stderr[-6000:]
   code = assembly.read_text()
-  owners = _owners(code, vl=16, svl=svl)
+  owners = matrix_owner_bodies(code, vl=16, svl=svl)
   assert owners
   for index, body in enumerate(owners):
-    _assert_packing_owner(body, index)
+    assert_packing_owner(body, index)
     # Fringes load through the storage-width horizontal view and extract
     # packed words vertically. They need no second ping-pong pair ZA2/3.
     storage = {"uint8": ("b", "b"), "float16": ("h", "h"), "float64": ("d", "d")}[dtype]

@@ -35,11 +35,11 @@ def install_cpu_allocator(runtime, *, preferred_pool, allowed_pools=()):
   global _binding, _installed
   with _lock:
     if _binding is None:
-      installed = installed_extension('_allocator.so', torch)
-      if installed is None:
+      installed = installed_extension('libvecops_torch_rt.so', torch)
+      if installed is None or not installed[1].get('allocator'):
         raise RuntimeError('the VecOps SDK must include the native Torch CPU allocator')
       extension, _ = installed
-      spec = spec_from_file_location('vecops.memory._allocator', extension)
+      spec = spec_from_file_location('vecops.libvecops_torch_rt', extension)
       module = module_from_spec(spec)
       spec.loader.exec_module(module)
       _binding = module
@@ -49,3 +49,27 @@ def install_cpu_allocator(runtime, *, preferred_pool, allowed_pools=()):
     candidates = pool.allocation_pools(preferred_pool=preferred_pool, allowed_pools=allowed)
     _binding.install(pool.native, preferred_pool, candidates)
     _installed = (os.getpid(), runtime.native, candidates, pool.native)
+
+
+def install_framework_cpu_allocator(runtime):
+  """Install the CPU Storage allocator using the active framework pool grant."""
+  from ._placement import single_pool_candidates
+  from ._resource import native
+  from .placement import _managed_framework_pools, default_working_pools, framework_preferred_pool
+
+  preferred = framework_preferred_pool()
+  if preferred is None:
+    (preferred, *_) = default_working_pools(runtime, include_domain_fallback=False)
+  candidates = _managed_framework_pools(runtime, preferred)
+  if preferred not in candidates:
+    candidates = (preferred, *candidates)
+  configured = runtime.configured_pool(preferred)
+  if configured is None:
+    backing = native.BackingMode.shareable_remappable
+  else:
+    backing = configured.native.backing_mode
+    candidates = tuple(pool for pool in candidates if pool in configured.native.allowed_pools)
+  ordered = tuple(pool for pool, _, _ in single_pool_candidates(runtime, grant=candidates, mode=backing))
+  if preferred not in ordered:
+    raise ValueError('preferred framework pool cannot back the CPU Storage arena')
+  install_cpu_allocator(runtime, preferred_pool=preferred, allowed_pools=ordered)

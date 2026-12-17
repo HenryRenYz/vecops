@@ -14,18 +14,34 @@ def region(x):
 
 
 @pytest.mark.parametrize("borrow", [False, True])
-def test_fake_region_collects_without_executing_or_binding_storage(borrow):
+@pytest.mark.parametrize("has_offset", [False, True])
+@pytest.mark.parametrize("recorded", [False, True])
+def test_fake_region_collects_without_executing_or_binding_storage(borrow, has_offset, recorded):
+  from vecops.graph._discovery import discover_recorded_requests
+  from vecops.graph.torch import metadata_mode
+
   x = torch.ones(3, 64)
-  with vecops.BuildSession(reuse_sdk=False) as build, FakeTensorMode() as mode:
-    fake = mode.from_tensor(x)
+  seed = torch.tensor([23])
+
+  def apply(value, offset):
+    return region(value) + (offset + 5).float() if has_offset else region(value)
+
+  with vecops.BuildSession(reuse_sdk=False) as build, metadata_mode() as mode:
     with vecops.collect_compile_requests() as collector:
       collector.discover_graph_artifacts = True
-      result = discover_pointwise_requests(region, fake, borrow_outputs=borrow, include_grid_seed=True)
+      inputs = mode.from_tensor(x), mode.from_tensor(seed)
+      if recorded:
+        capture = GraphCapture("integer-offset-discovery")
+        result = capture.capture_torch_metadata(apply, *inputs)
+        discover_recorded_requests(capture, borrow_outputs=borrow)
+      else:
+        result = discover_pointwise_requests(apply, *inputs, borrow_outputs=borrow)
     assert isinstance(result, FakeTensor)
     assert result.shape == x.shape
     assert collector.graph_kernels
     assert collector.requests
-    assert any(kernel.source.name == "_IntScalar.cpp" for kernel in collector.graph_kernels.values())
+    assert any(kernel.source.name == "_IntScalar.cpp"
+               for kernel in collector.graph_kernels.values()) is has_offset
     # Earlier tests or invocations may already have prepared an interned
     # kernel. Discovery must not initiate builds, irrespective of that state.
     assert not any(event['kind'] in {'native', 'bridges', 'sdk', 'graph-executor'}
@@ -102,13 +118,14 @@ def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, le
   capture.capture_torch(model, torch.ones(2, 3))
   graph = capture._torch_execution_graph
   store = TemplateStore(tmp_path, identity="discovery")
-  full_key = "discovery-full-rows"
 
   with vecops.collect_compile_requests() as collector:
     writer = DiscoveryCache(model, MetadataRegions(), store, planning_summary=True)
     writer.save(collector, graph)
   assert store.writes == 2, writer.reason
+  full_key = store.load("discovery")["full_graph_key"]
   assert store.load(full_key)["graph"]["template_rows"] == 1
+  assert full_key == "discovery-full-rows-" + store.loaded_entry[1]
   if legacy_full_graph:
     payload = store.load("discovery")
     full_key = "discovery-full"

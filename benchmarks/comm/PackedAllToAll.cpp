@@ -200,18 +200,11 @@ void run_rank(const Job& job,const Shared& shared,unsigned rank) {
     require(pool && pool->team_executor,"resident provider unavailable");
     const auto topology=take(mm::probe_linux_topology());
     auto hardware=std::optional<mm::HardwareExpansion>{};
-    auto profile=mm::LinuxCpuProfile::generic_cpu;
-    if(const auto* path=std::getenv("VECOPS_BENCH_HARDWARE")) {
-        std::ifstream file(path);
-        require(bool(file),"cannot open benchmark hardware template");
-        const std::string source((std::istreambuf_iterator<char>(file)),{});
-        hardware=take(mm::expand_hardware_template(source,{{"node",1}}));
-        if(const auto* binding=std::getenv("VECOPS_BENCH_LINUX_BACKEND")) {
-            require(std::string_view(binding)=="lx2_flat","unknown benchmark Linux backend profile");
-            profile=mm::LinuxCpuProfile::lx2_flat;
-        }
+    if (const auto* path = std::getenv("VECOPS_BENCH_HARDWARE")) {
+        const auto source = take(mm::read_hardware_template(path));
+        hardware = take(mm::expand_hardware_template(source, {{"node", 1}}));
     }
-    auto discovered=take(mm::discover_linux_cpu(topology,hardware?&*hardware:nullptr,profile));
+    auto discovered = take(mm::discover_linux_cpu(topology, hardware ? &*hardware : nullptr));
     vc::Options options;
     options.threads=placement.ids.size();
     for(const auto& binding:discovered.pool_bindings)

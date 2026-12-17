@@ -25,7 +25,7 @@ rank = int(os.environ.get("WORK_RANK", "0"))
 np_args = np.arange(4, dtype=np.float32), np.empty(4, dtype=np.float32)
 definition = vecops.KernelDef("single_writer", [
     vecops.TensorDef("x", [4], [1], dtype=vecops.float32),
-    vecops.TensorDef("y", [4], [1], dtype=vecops.float32, output=True)], runtime_parallelism=True)
+    vecops.TensorDef("y", [4], [1], dtype=vecops.float32, access=vecops.TensorAccess.output)], runtime_parallelism=True)
 
 def declaration(build):
     compiler = vecops.Compiler(target="Scalar", cache_dir=root/"cache", build_dir=root/build, jobs=1)

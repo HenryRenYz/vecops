@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /** Major version accepted by this runtime; a mismatch is never compatible. */
-#define VECOPS_KERNEL_ABI_VERSION_MAJOR 2u
+#define VECOPS_KERNEL_ABI_VERSION_MAJOR 3u
 /** Minor version implemented by this runtime; newer compatible minors may be accepted. */
 #define VECOPS_KERNEL_ABI_VERSION_MINOR 0u
 /** Exported v1 descriptor-query symbol name. */
@@ -118,6 +118,40 @@ typedef struct VecopsParameterDescriptor {
   } constraint;
 } VecopsParameterDescriptor;
 
+/** A dimension read in a specialization whose tensor is present. */
+typedef struct VecopsAxisRef {
+  uint32_t parameter;
+  uint32_t axis;
+  uint32_t stride;
+} VecopsAxisRef;
+
+/** Operations in the postfix expression for a dimension relation. */
+typedef enum VecopsDimensionOp {
+  VECOPS_DIM_OP_LITERAL,
+  VECOPS_DIM_OP_AXIS,
+  VECOPS_DIM_OP_ADD,
+  VECOPS_DIM_OP_SUB,
+  VECOPS_DIM_OP_MUL,
+  VECOPS_DIM_OP_FLOOR_DIV,
+  VECOPS_DIM_OP_MOD,
+  VECOPS_DIM_OP_MIN,
+  VECOPS_DIM_OP_MAX,
+  VECOPS_DIM_OP_CEIL_DIV
+} VecopsDimensionOp;
+
+typedef struct VecopsDimensionNode {
+  uint32_t op;
+  VecopsAxisRef axis;
+  int64_t literal;
+} VecopsDimensionNode;
+
+/** The axis must equal the checked evaluation of the nonempty expression. */
+typedef struct VecopsDimensionRelation {
+  VecopsAxisRef target;
+  uint32_t count;
+  const VecopsDimensionNode* expression;
+} VecopsDimensionRelation;
+
 /** External workspace requested by an artifact. Alignment is a power of
  * two in bytes and applies to the provided base address.
  */
@@ -168,6 +202,9 @@ typedef struct VecopsKernelDescriptorV1 {
   VecopsRunFn run;
   /** Optional artifact capabilities. */
   uint64_t flags;
+  /** Exact relations between sizes and strides, validated before invocation. */
+  uint32_t num_dimension_relations;
+  const VecopsDimensionRelation* dimension_relations;
 } VecopsKernelDescriptorV1;
 
 /** @brief Function type of `vecops_kernel_query_v1`. */

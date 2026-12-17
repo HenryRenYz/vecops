@@ -61,7 +61,8 @@ bool library_file(const fs::path& path) {
 std::string input_identity(const ArtifactProviderConfig& config, const BoundKernelRecipe& recipe) {
   const auto identity =
     recipe.artifact_key.empty() ? recipe.recipe_id + ";" + recipe.specialization_key : recipe.artifact_key;
-  return std::to_string(config.namespace_key.size()) + ":" + config.namespace_key + identity;
+  return "kernel-abi:" + std::to_string(VECOPS_KERNEL_ABI_VERSION_MAJOR) + ";" +
+         std::to_string(config.namespace_key.size()) + ":" + config.namespace_key + identity;
 }
 
 } // namespace
@@ -140,13 +141,22 @@ fs::path ArtifactExecutableProvider::write_lease_path(const BoundKernelRecipe& r
 }
 
 std::string ArtifactExecutableProvider::key(const BoundKernelRecipe& recipe) const {
-  const auto recipe_key =
-    recipe.artifact_key.empty() ? recipe.recipe_id + ";" + recipe.specialization_key : recipe.artifact_key;
-  return hash_key(config_.namespace_key, recipe_key);
+  return hash_key(config_.namespace_key, input_identity(config_, recipe));
 }
 
 Result<std::shared_ptr<Executable>> ArtifactExecutableProvider::load_cached(const BoundKernelRecipe& recipe,
                                                                             std::string_view cache_key) const {
+  if (!config_.installed_libraries.empty()) {
+    const auto found = config_.installed_libraries.find(recipe.specialization_key);
+    if (found == config_.installed_libraries.end())
+      return status(StatusCode::NotFound, "specialization is absent from the installation manifest");
+    auto executable = Executable::load(found->second);
+    if (!executable)
+      return executable.status();
+    if (executable.value()->specialization_key() != recipe.specialization_key)
+      return status(StatusCode::AbiMismatch, "installed artifact specialization key mismatch");
+    return executable;
+  }
   if (config_.cache_directory.empty())
     return status(StatusCode::NotFound, "artifact cache directory is not configured");
   const auto directory =

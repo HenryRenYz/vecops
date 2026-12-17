@@ -13,6 +13,8 @@ import threading
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from ...._build_session import invalidate_kernel_bindings
+
 
 @dataclass(frozen=True)
 class PassResult:
@@ -27,6 +29,9 @@ class PassContext:
   options: dict = field(default_factory=dict)
   analyses: dict = field(default_factory=dict)
   trace: list[str] = field(default_factory=list)
+  # State belongs to one invocation in one fixed-point group. Data used
+  # across iterations must validate its own inputs after intervening passes.
+  iteration_cache: dict | None = None
 
   @property
   def environment(self):
@@ -124,6 +129,7 @@ def register_pass(name, *, stage="kernel", before=(), after=()):
       if name in _registry:
         raise ValueError(f"compiler pass {name!r} is already registered")
       _registry[name] = PassSpec(name, callback, stage, before, after)
+      invalidate_kernel_bindings()
     return callback
 
   return decorate
@@ -133,6 +139,7 @@ def unregister_pass(name):
   """Remove a plugin pass; existing pipeline snapshots remain valid."""
   with _lock:
     del _registry[name]
+    invalidate_kernel_bindings()
 
 
 def registered_passes(*, stage=None):
@@ -231,17 +238,18 @@ class PassManager:
     context = PassContext(self.stage, dict(self.options))
     session = self.options.get("_debug_session")
 
-    def run_steps(steps, value, path=()):
+    def run_steps(steps, value, path=(), iteration_caches=None):
       changed = False
-      for step in steps:
+      for index, step in enumerate(steps):
         if isinstance(step, _Group):
           previous_stage = context.stage
           if previous_stage != step.stage:
             context.analyses.clear()
           context.stage = step.stage
           try:
+            caches = {} if step.max_iterations > 1 else None
             for iteration in range(step.max_iterations):
-              value, round_changed = run_steps(step.steps, value, (*path, (step.name, iteration)))
+              value, round_changed = run_steps(step.steps, value, (*path, (step.name, iteration)), caches)
               changed |= round_changed
               if not round_changed:
                 break
@@ -259,6 +267,7 @@ class PassManager:
         # semantics/target snapshot or debug session.
         context.options["_compiler_environment"] = self.options["_compiler_environment"]
         context.stage = spec.stage
+        context.iteration_cache = None if iteration_caches is None else iteration_caches.setdefault(index, {})
         begin = session.begin_pass(spec.name, value) if session is not None else None
         try:
           result = spec.callback(value, context)
@@ -269,6 +278,7 @@ class PassManager:
           raise
         finally:
           context.options, context.stage = previous_options, previous_stage
+          context.iteration_cache = None
         if isinstance(result, PassResult):
           value = result.ir
           pass_changed = result.changed

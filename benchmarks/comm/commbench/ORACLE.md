@@ -10,7 +10,7 @@ selection and benchmark measurements.
 
 ```sh
 export PYTHONPATH=benchmarks/comm
-machine=configs/memory/hardware/920f-lx.toml
+machine=configs/memory/hardware/920f-lx-flat.toml
 layout='2x{0,1,4,5,8,9,12,13}'
 case='row-gather-768.*.graph.cc'
 python -m commbench bound --machine "$machine" --topology "$layout" \

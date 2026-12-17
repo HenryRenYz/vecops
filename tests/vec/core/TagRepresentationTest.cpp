@@ -369,6 +369,49 @@ TYPED_TEST(VecTagRepresentationElementTest, ScalableVectorAndMaskHaveCompileTime
 #endif
 }
 
+#if defined(CPU_CAPABILITY_SVE) && !defined(HAS_FIXED_SVE_BITS)
+TEST(VecTagRepresentationTest, ScalablePredicateTupleRoundTripsWords) {
+  using Two = vec::ScalableTag<vecops::uint8_t, 1>;
+  using Four = vec::ScalableTag<vecops::uint8_t, 2>;
+  const auto first = svwhilelt_b8_u64(0, 1);
+  const auto second = svpfalse_b();
+  const auto third = svptrue_b16();
+  const auto fourth = svnot_b_z(svptrue_b8(), svwhilelt_b8_u64(0, svcntb() - 1));
+  const auto same = [](svbool_t lhs, svbool_t rhs) {
+    const auto all = svptrue_b8();
+    return !svptest_any(all, sveor_b_z(all, lhs, rhs));
+  };
+
+  const auto pair = vec::mask_from_words(Two{}, first, second);
+  EXPECT_TRUE(same(vec::get_word<0>(Two{}, pair), first));
+  EXPECT_TRUE(same(vec::get_word<1>(Two{}, pair), second));
+  const auto updated_pair = vec::set_word<0>(Two{}, pair, third);
+  EXPECT_TRUE(same(vec::get_word<0>(Two{}, updated_pair), third));
+  EXPECT_TRUE(same(vec::get_word<1>(Two{}, updated_pair), second));
+  const auto replaced_pair = vec::set_word<1>(Two{}, updated_pair, fourth);
+  EXPECT_TRUE(same(vec::get_word<0>(Two{}, replaced_pair), third));
+  EXPECT_TRUE(same(vec::get_word<1>(Two{}, replaced_pair), fourth));
+
+  const auto group = vec::mask_from_words(Four{}, first, second, third, fourth);
+  const auto expect_group = [&](vec::Mask<Four> value, svbool_t word0,
+                                svbool_t word1, svbool_t word2, svbool_t word3) {
+    EXPECT_TRUE(same(vec::get_word<0>(Four{}, value), word0));
+    EXPECT_TRUE(same(vec::get_word<1>(Four{}, value), word1));
+    EXPECT_TRUE(same(vec::get_word<2>(Four{}, value), word2));
+    EXPECT_TRUE(same(vec::get_word<3>(Four{}, value), word3));
+  };
+  expect_group(group, first, second, third, fourth);
+  expect_group(
+      vec::set_word<0>(Four{}, group, second), second, second, third, fourth);
+  expect_group(
+      vec::set_word<1>(Four{}, group, third), first, third, third, fourth);
+  expect_group(
+      vec::set_word<2>(Four{}, group, fourth), first, second, fourth, fourth);
+  expect_group(
+      vec::set_word<3>(Four{}, group, first), first, second, third, first);
+}
+#endif
+
 #if !defined(CPU_CAPABILITY_SVE) || defined(HAS_FIXED_SVE_BITS)
 
 template <typename T>

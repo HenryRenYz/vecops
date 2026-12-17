@@ -1,50 +1,41 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+# SPDX-FileCopyrightText: 2026 HenryRenYz and af3-torchneo contributors
 # SPDX-License-Identifier: MIT
 """Real capture/lowering consumes resource recipes and native workspace plans."""
-import gc
 
 import pytest
 import torch
-
+from graph_test_utils import committed_after_collection as committed
+from graph_test_utils import graph_resource_runtime as runtime  # noqa: F401 - shared pytest fixture
+from graph_test_utils import memory_value as value
 from vecops.graph import GraphCapture
 from vecops.memory import native as m
 from vecops.planner.compiler import BufferRequirement, GraphMemoryCompiler, ProgramCall, requirements_from_graph
 
 
-def value(name, **fields):
-  result = getattr(m, name)()
-  for key, item in fields.items():
-    setattr(result, key, item)
-  return result
+# Adapted from AF3-TorchNeo tests/test_memory_state_resources.py.
+def test_resident_replica_prefix_spends_shared_capacity_once():
+  from types import SimpleNamespace as Row
+  from vecops.graph.resident_state import _replica_prefix_limit
 
-
-@pytest.fixture
-def runtime(monkeypatch):
-  monkeypatch.setenv('VECOPS_NUM_THREADS', '1')
-  monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
-  graph = value('ResourceGraph', agents=[value('Agent', id='executor', capabilities=['host_load_store'], address_space='host')],
-    pools=[value('MemoryPool', id='opaque-bank', capacity_bytes=1<<20, address_space='host', granularity_bytes=4096,
-                 page_sizes_bytes=[4096], capacity_group='capacity')],
-    capacity_groups=[value('CapacityGroup', id='capacity', capacity_bytes=1<<20)],
-    access=[value('AccessConnection', id='direct', rule='arbitrary', agent='executor', pool='opaque-bank',
-                  access=[m.AccessMode.read,m.AccessMode.write], mapping=m.MappingMode.direct)])
-  discovery = value('LinuxDiscovery', graph=graph,
-    scope=value('Scope', executable_agents=['executor'], allocatable_pools=['opaque-bank'],
-                accessible_pools=['opaque-bank'], execution_slots={'executor':1}),
-    pool_bindings=[value('LinuxPoolBinding',pool='opaque-bank',numa_nodes=[])],
-    pool_available_bytes={'opaque-bank':1<<20})
-  return m.make_linux_runtime(discovery,value('LinuxRuntimeOptions',participant='test'))
-
-
-def committed(runtime):
-  gc.collect()
-  view=runtime.view(runtime.current_scope())
-  return sum(group.committed_bytes for group in runtime.snapshot(view).groups)
+  pools = {key: Row(capacity_group=group)
+           for key, group in [('local-a', 'local'), ('local-b', 'local'), ('peer', 'remote')]}
+  local = Row(capacity_group='local', available=90, idle_available_bytes=30)
+  remote = Row(capacity_group='remote', available=200, idle_available_bytes=0)
+  ledger = Row(
+      pools=[Row(pool=key, allocatable_bytes=100) for key in pools],
+      groups=[local, remote],
+      constraints=[Row(capacity_groups=['local', 'remote'], remaining_bytes=100)])
+  candidates = [(0, Row(placement=Row(weights={pool: 1}), bytes=size), ())
+                for pool, size in [('local-a', 40), ('local-b', 40),
+                                   ('peer', 50), ('peer', 1), ('local-a', 5)]]
+  authority = Row(budget_available=lambda group: group.available)
+  assert _replica_prefix_limit(candidates, ledger, pools, authority) == 3
 
 
 def test_runtime_contract_fingerprint_covers_limits_and_configuration(runtime, monkeypatch):
-  from hashlib import sha256
   import json
+  from hashlib import sha256
 
   from vecops.memory import Runtime
 
@@ -71,7 +62,7 @@ def test_runtime_contract_fingerprint_covers_limits_and_configuration(runtime, m
   assert wrapper.contract_fingerprint() == expected() != second
 
 
-def test_layout_cache_restores_compact_and_legacy_bindings(runtime, monkeypatch):
+def test_layout_cache_restores_current_bindings(runtime, monkeypatch):
   import json
 
   class Cache:
@@ -99,14 +90,16 @@ def test_layout_cache_restores_compact_and_legacy_bindings(runtime, monkeypatch)
   variant, = cache.payload['variants']
   assert variant['binding_rows_version'] == 2
   assert all(len(row) == 3 for row in variant['bindings'])
-  for older in (False, True):
-    if older:
-      variant.pop('binding_rows_version')
-      variant['bindings'] = [list(vars(b).values()) for b in cold.bindings.values()]
-    warm = compile_model()
-    assert compiler.query_counts['layout_cache_hits'] == 1
-    assert warm.bindings == cold.bindings and warm.requirements == cold.requirements
-    assert warm.dumps() == cold.dumps()
+  warm = compile_model()
+  assert compiler.query_counts['layout_cache_hits'] == 1
+  assert warm.bindings == cold.bindings and warm.requirements == cold.requirements
+  assert warm.dumps() == cold.dumps()
+
+  variant.pop('binding_rows_version')
+  variant['bindings'] = [list(vars(b).values()) for b in cold.bindings.values()]
+  rebuilt = compile_model()
+  assert compiler.query_counts['layout_cache_misses'] == 1
+  assert rebuilt.bindings == cold.bindings
 
   # A missing or invalid offset row must use ordinary planning.
   variant['binding_rows_version'] = 2
@@ -273,8 +266,7 @@ def external_state_windows():
   import os
   import subprocess
   import sys
-
-  from contextlib import contextmanager, ExitStack
+  from contextlib import ExitStack, contextmanager
 
   libc = ctypes.CDLL(None, use_errno=True)
   libc.memfd_create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
@@ -352,6 +344,7 @@ def test_materialize_state_rejects_inaccessible_source_before_copy(runtime, exte
 
 def test_materialize_state_rejects_distinct_va_alias_of_target_backing(runtime, monkeypatch):
   from dataclasses import replace
+
   from vecops import _byte_transfer
 
   plan, view = state_initializations(runtime, [('state', 4096)], shared=True)
@@ -464,12 +457,12 @@ def test_imported_view_and_last_reader_limit_physical_reuse(runtime):
   assert location('shared') != location('early')
   prepared = plan.prepare(runtime,view)
   prepared.materialize()
-  prepared.export_shared_range(bindings['shared'])
+  prepared.export_backing_range(bindings['shared'])
   prepared.close()
   assert committed(runtime) == 0
 
 
-def test_real_native_workspace_describe_compile_activate_and_replay(runtime,tmp_path,monkeypatch):
+def test_real_native_workspace_describe_compile_activate_and_replay(runtime,tmp_path,monkeypatch, torch_threads):
   import vecops.language as T
   from dsl_test_utils import make_compiler
   compiler=make_compiler(target='Native',jobs=1,cache_dir=tmp_path/'kernel',build_dir=tmp_path/'build')
@@ -501,7 +494,7 @@ void __kernel__(execution::KernelBuilder& b, auto x, auto y) {
       pass
     return kernel
   kernel=factory()
-  torch.set_num_threads(1)
+  torch_threads(1)
   native_call=kernel.explicit_torch_function()
   def function(x,out):
     native_call(x,out)
@@ -751,6 +744,7 @@ def test_metadata_prepare_precedes_real_payload_or_virtual_binding(runtime, monk
 
 def test_metadata_state_source_identities_survive_weak_conversion_cache_collection():
   import gc
+
   import torch
   from vecops.graph import GraphCapture
   from vecops.graph._metadata import metadata_mode
@@ -771,6 +765,7 @@ def test_metadata_state_source_identities_survive_weak_conversion_cache_collecti
 
 def test_produced_storage_identity_receipts_belong_to_graph_storage_not_live_token_table():
   import gc
+
   import torch
   from vecops.graph import GraphCapture
   from vecops.graph._metadata import metadata_mode
@@ -843,6 +838,7 @@ def test_planned_placement_is_available_without_capacity_or_physical_backing(run
 
 def test_model_transport_provision_deduplicates_without_short_circuit():
   from types import SimpleNamespace
+
   from vecops.graph import provision_communication_capacity
   calls=[]
   def lease(identity,grows):
@@ -860,6 +856,7 @@ def test_model_transport_provision_deduplicates_without_short_circuit():
 
 def test_eager_transport_is_provisioned_without_any_captured_graph():
   from types import SimpleNamespace
+
   from vecops.graph import provision_communication_capacity
   calls=[]
   def provision(*, allow_growth):
@@ -869,3 +866,140 @@ def test_eager_transport_is_provisioned_without_any_captured_graph():
       provision_capacity=provision)
   assert provision_communication_capacity([],providers=[provider]) is True
   assert calls==[('eager',True)]
+
+
+@pytest.mark.parametrize("synchronous", [True, False])
+def test_framework_repeat_budget_preserves_linked_and_retained_storage(synchronous):
+  from vecops.planner.framework_budget import framework_call_requirements
+
+  call = "replay:1"
+  requirements = (
+      BufferRequirement("a", 6, lifetimes=((1, 4),)),
+      BufferRequirement("b", 7, lifetimes=((3, 5),)),
+      BufferRequirement("c", 10, lifetimes=((5, 9),)),
+      BufferRequirement("linked", 11, lifetimes=((2, 6),)),
+      BufferRequirement("result", 12, lifetimes=((8, 10),),
+                        boundary="external", external_role="output"),
+      BufferRequirement("retained", 13, lifetimes=((1, 2),), retained=True),
+  )
+  bindings = {req.id: f"{call}/{req.id}" for req in requirements}
+  bindings["linked"] = "storage:replay:0/input"
+  rows = framework_call_requirements(requirements, bindings, call=call, begin=10,
+                                     duration=10, repeats=3, asynchronous=set() if synchronous else {"a", "b", "c"})
+  by_id = {req.id: req for req in rows}
+  assert by_id[bindings["linked"]].lifetimes == ((12, 36),)
+  assert by_id[bindings["result"]].retained
+  assert by_id[bindings["retained"]].retained
+  if synchronous:
+    peak = by_id[f"{call}/framework-local-peak"]
+    assert peak.bytes == 13
+    assert peak.lifetimes == ((11, 39),)
+    assert len(rows) == 4
+  else:
+    assert by_id[bindings["a"]].lifetimes == ((11, 34),)
+    assert by_id[bindings["c"]].lifetimes == ((15, 39),)
+    assert len(rows) == 6
+
+
+def test_framework_windows_admit_only_allocations_born_in_the_window():
+  from vecops.planner.framework_budget import phase_budget_bound
+
+  phases = [
+      dict(begin=0, end=2, phase=None),
+      dict(begin=2, end=6, phase="trunk"),
+      dict(begin=6, end=8, phase=None),
+      dict(begin=8, end=12, phase="head"),
+  ]
+  captured = [
+      dict(id="carried", bytes=30, lifetimes=((3, 4),), retained=True, phase="trunk"),
+      dict(id="temporary", bytes=17, lifetimes=((5, 6),), retained=False, phase="head"),
+  ]
+  eager = dict(version=2, records=[
+      dict(bytes=4, begin=1, end=11),
+      dict(bytes=7, begin=3, end=9),
+      dict(bytes=6, begin=7, end=9),
+      dict(bytes=3, begin=8, end=11),
+  ])
+  bounds = phase_budget_bound(captured, eager, phases, observer_end=12,
+                              partition_complete=True, captured_sequence_verified=True)
+  assert [w["new_allocation_bytes"] for w in bounds["windows"]] == [4, 37, 6, 20]
+  assert bounds["windows"][-1]["combined_upper_bytes"] == 67
+
+  captured[0]["phase"] = None
+  unproved = phase_budget_bound(captured, eager, phases, observer_end=12,
+                                partition_complete=True, captured_sequence_verified=True)
+  assert all(w["new_allocation_bytes"] is None for w in unproved["windows"])
+
+
+@pytest.mark.parametrize('fragmented', [False, True])
+def test_unbound_prototypes_retain_cpu_ownership_with_meta_factory_context(runtime, monkeypatch, fragmented):
+  from types import SimpleNamespace
+
+  from vecops.graph.prepared import _AddressPrototypes
+  from vecops.graph.torch import tensor_metadata
+
+  view = runtime.view(runtime.current_scope())
+  prepared = SimpleNamespace(program=SimpleNamespace(bindings={}))
+  pool = view.graph.pools[0]
+  owner = torch.arange(30, dtype=torch.int16)
+  tensor = owner[1:14:3]
+  bytes_per_pool = committed(runtime)
+  prototypes = _AddressPrototypes(runtime, view, pool, prepared, {})
+  reserve = prototypes._reserve
+  # Emulate fragmented process VA. Unbound roots still get unique addresses
+  # and no backing capacity is committed.
+  def reserve_each_page(size):
+    if size > 4096:
+      raise RuntimeError('os_error: reserve aligned address: Cannot allocate memory')
+    return reserve(size)
+  if fragmented:
+    monkeypatch.setattr(prototypes, '_reserve', reserve_each_page)
+  prototypes.reserve_unbound({'first': 57, 'second': 41}, {})
+  with torch.device('meta'):
+    alias = prototypes.tensor('input', tensor_metadata(tensor), owner.untyped_storage().nbytes(), tensor)
+    empty = prototypes.tensor('empty', tensor_metadata(owner[:0]), 0)
+    first = prototypes.tensor('first', tensor_metadata(torch.empty(12, device='cpu', dtype=torch.uint8)), 57)
+    second = prototypes.tensor('second', tensor_metadata(torch.empty(12, device='cpu', dtype=torch.uint8)), 41)
+  assert (first.device.type, second.device.type, alias.device.type, empty.device.type) == ('cpu',) * 4
+  assert first.untyped_storage().nbytes() == 57 and second.untyped_storage().nbytes() == 41
+  one, two = (value.untyped_storage().data_ptr() for value in (first, second))
+  assert one + 57 <= two or two + 41 <= one
+  assert empty.numel() == empty.untyped_storage().nbytes() == 0
+  assert torch._C._is_alias_of(alias, owner)
+  assert alias.storage_offset() == tensor.storage_offset() and alias.stride() == tensor.stride()
+  torch.testing.assert_close(alias, tensor, atol=0, rtol=0)
+  assert committed(runtime) == bytes_per_pool
+
+
+def test_detached_graph_carry_copies_owned_roots_and_borrows_input_views():
+  from vecops.graph.prepared import _clone
+
+  backing = torch.arange(20, dtype=torch.float32)
+  data, work = backing.split(10)
+  view, empty = data[1::3], data[:0]
+  result = _clone((view, work, empty), preserve=(data,))
+  assert torch._C._is_alias_of(result[0], data) and torch._C._is_alias_of(result[2], data)
+  assert not torch._C._is_alias_of(result[1], work)
+  work.fill_(-1.)
+  torch.testing.assert_close(result[1], torch.arange(10., 20.), atol=0, rtol=0)
+
+
+def test_relocating_resident_graph_state_preserves_view_alias_identity():
+  from types import SimpleNamespace
+
+  from vecops.graph.prepared import _rebind_resident_views
+
+  saved = torch.arange(20., dtype=torch.float32)
+  moved = torch.arange(20., dtype=torch.float32) * 2
+  view = saved[1::3].requires_grad_()
+  state = {'value': saved}
+  tape = SimpleNamespace(tensors={10: view})
+  capture = SimpleNamespace(_torch_replay_tape=tape, _metadata_sources={22: view})
+  _rebind_resident_views([dict(capture=capture)], state,
+                        {saved.untyped_storage()._cdata: moved.untyped_storage()})
+  alias = tape.tensors[10]
+  assert alias is capture._metadata_sources[22]
+  assert alias.requires_grad
+  assert alias.storage_offset() == 1 and alias.stride() == (3,)
+  assert torch._C._is_alias_of(alias, state['value'])
+  torch.testing.assert_close(alias, moved[1::3], atol=0, rtol=0)

@@ -26,7 +26,7 @@ struct Header {
   size_t stride = 0;
 
   struct Epochs { uint64_t arrived, done; };
-  struct Termination { uint64_t aborted, stopped; };
+  struct Termination { uint64_t aborted, stopped, close_failed; };
   struct Publication {
     uint64_t capacity, payload_generation, descriptor, logical_site;
     uint64_t workspace_generation, workspace_site;
@@ -64,9 +64,12 @@ inline void hint() { barriers::detail::pause(); }
 // A failed operation and a completed shutdown are independent facts. During
 // close every peer must still drop aliases and publish stopped, even if abort
 // has already poisoned data operations. Never substitute abort for that proof.
-inline void wait_stopped(const uint64_t* token,const std::chrono::steady_clock::time_point& deadline) {
+inline void wait_stopped(const uint64_t* token,const std::chrono::steady_clock::time_point& deadline,
+                         const uint64_t* failed=nullptr) {
   size_t spin=0;
   while(!load(token)) {
+    if(failed && load(failed))
+      throw std::runtime_error("vecops comm peer failed to close");
     hint();
     if((++spin&1023)==0) {
       if(std::chrono::steady_clock::now()>deadline)
@@ -89,7 +92,7 @@ inline void system_check(bool ok, const char* operation) {
 // Payload metadata is in a separate part of the existing control mapping.
 // No root descriptor is interpreted on an unchanged hot replay generation.
 struct PayloadWire {
-  uint64_t bytes=0,page=0,offset=0,physical_page=0;
+  uint64_t bytes=0,page=0,offset=0,physical_page=0,parts=0;
   char name[128]{},identity[256]{},pool[512]{},address_space[256]{};
 };
 inline constexpr size_t payload_offset=7<<20;

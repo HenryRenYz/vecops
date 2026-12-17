@@ -13,7 +13,7 @@ from .ir import AccessKind
 
 
 # Bump when a serialized capture's effects or a prepared lowering can change.
-EFFECTS_VERSION = 3
+EFFECTS_VERSION = 4
 
 
 def schema_key(schema):

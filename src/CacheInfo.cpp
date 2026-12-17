@@ -220,14 +220,7 @@ const Isolation& isolation() {
 #if defined(__cpp_lib_hardware_interference_size)
     local = std::max(local, std::hardware_destructive_interference_size);
 #endif
-    const char* profile = std::getenv("VECOPS_PLATFORM_PROFILE");
     auto remote = local;
-    if (profile && *profile) {
-      if (std::string_view(profile) != "lx2")
-        throw std::invalid_argument("unknown VECOPS_PLATFORM_PROFILE");
-      // LX2 experiments observe coupling of two adjacent 64-byte lines.
-      remote = std::max(local, std::size_t{128});
-    }
     if (const char* override_bytes = std::getenv("VECOPS_INTER_NUMA_BYTES")) {
       const std::string_view text(override_bytes);
       const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), remote);

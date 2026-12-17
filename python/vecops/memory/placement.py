@@ -52,7 +52,7 @@ def _linux_allocation_policy():
   get, count, bits, mask_type = _linux_policy_api()
   def query(flags):
     mode, mask = ctypes.c_int(), mask_type()
-    if get(ctypes.byref(mode), mask, count, None, flags):
+    if get(ctypes.byref(mode), mask, len(mask) * bits + 1, None, flags):
       error = ctypes.get_errno()
       raise OSError(error, os.strerror(error))
     nodes = tuple(i for i in range(count) if mask[i // bits] & (1 << (i % bits)))
@@ -75,12 +75,13 @@ def _linux_framework_pools(runtime, preferred_pool, signature):
   else:
     raise ValueError('unsupported Linux framework allocation policy')
   view = runtime.view()
-  granted = set(view.allocatable_pools)
+  granted = set(view.allocatable_pools) - set(view.borrow_pools)
   pools = {pool.id: pool for pool in view.graph.pools}
   preferred = pools[preferred_pool]
   matches = {}
   for binding in runtime.describe_bindings():
-    if binding.backend != 'linux_numa' or binding.object not in granted:
+    if (binding.backend != 'linux_numa' or binding.object not in granted
+        or binding.labels.get('ordinary_allocation') == 'false'):
       continue
     text = binding.labels.get('os_numa')
     if text is None or not text.isdecimal() or int(text) not in eligible:
@@ -102,6 +103,13 @@ class _FrameworkBudgetPolicy:
   preferred: str
   pools: tuple[str, ...]
   linux_policy: tuple | None = None
+  automatic: bool = False
+
+
+def framework_preferred_pool():
+  """Return the preferred pool declared by the active worker."""
+  policy = _framework_budget.get()
+  return None if policy is None else policy.preferred
 
 
 @contextmanager
@@ -111,9 +119,13 @@ def framework_budget_scope(runtime, preferred_pool, *, automatic=False):
   An explicit framework pool remains a single-pool budget declaration.
   Automatic Linux discovery includes the actual permitted fallback set. The
   reservation is capacity only; it does not prescribe malloc's page placement.
+  A managed allocator applies explicit backing placement within its Runtime
+  grant and accounts for those allocations in its own arena.
   Missing Linux policy support retains the conservative preferred-pool budget.
   """
   pools, signature = (preferred_pool,), None
+  if preferred_pool not in runtime.view().allocatable_pools:
+    raise ValueError('preferred framework pool is outside the allocation grant')
   if automatic:
     try:
       signature = _linux_allocation_policy()
@@ -122,7 +134,7 @@ def framework_budget_scope(runtime, preferred_pool, *, automatic=False):
     else:
       pools = _linux_framework_pools(runtime, preferred_pool, signature)
   policy = _FrameworkBudgetPolicy(getattr(runtime, 'native', runtime), preferred_pool,
-                                 tuple(pools), signature)
+                                 tuple(pools), signature, automatic)
   token = _framework_budget.set(policy)
   try:
     yield policy
@@ -142,9 +154,19 @@ def framework_budget_pools(runtime, preferred_pool):
   return policy.pools
 
 
+def _managed_framework_pools(runtime, preferred_pool):
+  """Return the grant for the allocator that explicitly places new backing."""
+  ordinary = framework_budget_pools(runtime, preferred_pool)
+  policy = _framework_budget.get()
+  if policy is not None and policy.automatic:
+    return default_working_pools(runtime)
+  return ordinary
+
+
 def _grant_key(view):
   return (tuple(sorted(view.executable_agents)), tuple(sorted(view.allocatable_pools)),
-          tuple(sorted(view.accessible_pools)), tuple(sorted(view.execution_slots.items())))
+          tuple(sorted(view.accessible_pools)), tuple(sorted(view.execution_slots.items())),
+          tuple(sorted(view.allocation_tiers.items())), tuple(view.borrow_pools))
 
 
 def default_working_pools(runtime, view=None, *, include_domain_fallback=True, requested=()):
@@ -165,6 +187,15 @@ def default_working_pools(runtime, view=None, *, include_domain_fallback=True, r
     if any(pool not in view.allocatable_pools for pool in requested):
       raise ValueError('requested working pool is outside the allocation grant')
     return tuple(requested)
+  if view.allocation_tiers and view.allocatable_pools:
+    # The launch scope already resolved locality, explicit memory targets and
+    # borrowing. Reapplying unscoped CPU proximity would discard a remote home.
+    ordered = tuple(view.allocatable_pools)
+    if include_domain_fallback:
+      return ordered
+    tier = view.allocation_tiers.get(ordered[0], 0)
+    return tuple(pool for pool in ordered
+                 if view.allocation_tiers.get(pool, 0) == tier and pool not in view.borrow_pools)
   key = _grant_key(view)
   with _capacity_lock:
     decisions = _working_pools.setdefault(runtime, {})
@@ -253,6 +284,7 @@ def framework_pool_for_linux_node(runtime, os_node):
   granted = set(runtime.view().allocatable_pools)
   matches = {descriptor.object for descriptor in runtime.describe_bindings()
              if descriptor.backend == 'linux_numa' and descriptor.object in granted
+             and descriptor.labels.get('ordinary_allocation') != 'false'
              and descriptor.labels.get('os_numa') == str(os_node)}
   if len(matches) > 1:
     raise ValueError('multiple logical pools bind this OS node; specify a framework pool explicitly')

@@ -7,7 +7,7 @@ import re
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cpp.emitter import CPUEmitter
@@ -47,12 +47,6 @@ def test_register_outputs_share_one_native_call(target, full):
   assert_no_vec_mask_arrays(artifact.source)
 
 
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  folder = tmp_path_factory.mktemp("register-intrinsics")
-  return make_compiler(jobs=2, cache_dir=folder / "cache", build_dir=folder / "build")
-
-
 def test_native_mul_lohi_tail(compiler):
   kernel = T.compile(wide_product, compiler=compiler)
   a = np.array([2**64 - n * 33 - 1 for n in range(33)], dtype=np.uint64)
@@ -75,7 +69,7 @@ def test_native_trig_and_random_register_calls(compiler):
     U: T.Tensor((33,), dtype=T.float64, access="output"),
     G: T.Tensor((33,), dtype=T.float64, access="output"),
   ):
-    s, c = T.sincospi(T.load(A), accuracy="strict", assume=(-0.5, 0.5))
+    s, c = T.sincospi(T.load(A), accuracy="strict", assume=T.fp.interval(-0.5, 0.5))
     z = T.load(Z)
     r0, r1 = T.threefry2(z, z, 0, 0)
     x, y = T.box_muller(z, z, dtype=T.float64)
@@ -198,3 +192,19 @@ def test_native_aes_key_schedule_and_counter(compiler, key_bytes, expected):
   o = np.empty_like(a)
   compiled(a, k, o)
   assert o.tobytes().hex() == expected
+
+
+def test_scalar_multi_result_uses_native_options(compiler):
+  @T.template
+  def kernel(A: T.Tensor((1,), dtype=T.float32), Y: T.Tensor((2,), dtype=T.float32, access="output")):
+    x = T.load(A[0])
+    s, c = T.sincospi(x, mask=x >= 0, other=-3, assume=T.fp.interval(0, 0.5))
+    T.store(Y[0], s)
+    T.store(Y[1], c)
+
+  compiled = T.compile(kernel, compiler=compiler)
+  assert compiled.generated_source.count("vecops::vec::sincospi(") == 1
+  out = np.empty(2, dtype=np.float32)
+  for value, expected in ((0.5, (1, 0)), (-5.0, (-3, -3))):
+    compiled(np.asarray([value], dtype=np.float32), out)
+    np.testing.assert_array_equal(out, expected)

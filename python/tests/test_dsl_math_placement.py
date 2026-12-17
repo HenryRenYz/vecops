@@ -12,7 +12,7 @@ import pytest
 import vecops
 import vecops.language as T
 from dsl_test_utils import arm_cross_cxx_include_flags, assert_no_vec_mask_arrays, make_compiler
-from test_dsl_transpose_sme_metadata import transpose_template
+from transpose_recipe_utils import sme_transpose_template as transpose_template
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES

@@ -47,6 +47,7 @@ def memory_phase(name, *, session_provider=None):
     observer._record_phase(name)
   token=_phase.set(name)
   entered=False
+  primary = None
   if session_provider is None:
     from .prepared import current_session
     session_provider = current_session
@@ -56,13 +57,20 @@ def memory_phase(name, *, session_provider=None):
       prepared.enter_phase(name)
       entered=True
     yield
-  except (ImportError, RuntimeError) as error:
-    if "cache-only" in str(error):
-      error.add_note(f"while executing prepared phase {name}")
+  except BaseException as error:
+    primary = error
+    error.add_note(f"while executing prepared phase {name}")
+    if entered:
+      prepared.fail_phase(name, error)
     raise
   finally:
     try:
-      if entered:prepared.leave_phase(name)
+      if entered:
+        prepared.leave_phase(name, completed=primary is None)
+    except BaseException as failure:
+      if primary is None:
+        raise
+      primary.add_note(f'phase {name} cleanup failed: {failure}')
     finally:
       try:
         for observer in reversed(observers):
@@ -201,6 +209,15 @@ class FrameworkStorageObserver(TorchDispatchMode):
       return key,receipt,True
     receipt.observe(storage,tensor)
     return key,receipt,False
+
+  def observed_allocation(self, tensor):
+    """Only fresh framework results may be represented by a storage receipt."""
+    if isinstance(tensor, torch.Tensor):
+      storage = tensor.untyped_storage()
+      entry = self._live.get(storage._cdata)
+      if entry is not None and entry[0].matches(storage):
+        return entry[0]
+    return None
 
   def before(self,arguments):
     if self._restored:raise RuntimeError('restored framework receipts cannot record another forward')
@@ -443,7 +460,6 @@ class _Region:
   calls: int = 1
   math_precision: str = field(default_factory=torch.get_float32_matmul_precision)
   projections: list = field(default_factory=list)
-  tensors: tuple = ()
   values: tuple = ()
   seed_counts: list = field(default_factory=list)
   tensor_metadata: tuple = ()
@@ -496,7 +512,6 @@ class RegionCapturePolicy:
   describe_context: Callable = lambda: None
   bind_context: Callable = lambda context: nullcontext()
   restore_context: Callable = lambda context: context
-  unified: Callable = lambda: True
   continuations: Mapping[str, str] = field(default_factory=dict)
   relocatable_operators: Callable = lambda name, operators: not operators
   native_operators: Callable = dict
@@ -532,10 +547,16 @@ class MetadataRegions:
     self._tokens = itertools.count()
     self._objects = {}
     self._storages = {}
+    self._input_receipts = {}
 
   @property
   def phase_order(self):
     return tuple(self._phase_order)
+
+  @property
+  def projecting(self):
+    """Whether discovery is recording executable region semantics."""
+    return self._projection is not None
 
   def _record_phase(self,name):
     if name in self._phase_order:
@@ -643,7 +664,7 @@ class MetadataRegions:
         framework_storage=self.workspaces.framework.export(),
         framework_clock=self.workspaces.framework.phase_timeline())
 
-  def restore(self, payload, model):
+  def restore(self, payload, model, *, registrations=None):
     from torch.utils._pytree import treespec_loads
     from vecops.graph._template import decode
     from vecops.graph.ir import TensorMetadata
@@ -700,7 +721,8 @@ class MetadataRegions:
     pending={}
     pending_phases={};pending_calls={}
     for i,row in enumerate(payload['workspaces']):
-      registration=_schema_bridge._registrations[tuple(row['registration'])]
+      key=tuple(row['registration'])
+      registration=(registrations or {}).get(key) or _schema_bridge._registrations[key]
       arguments=[]
       for value in row['arguments']:
         if 'tensor' in value:
@@ -734,6 +756,7 @@ class MetadataRegions:
     self.workspaces=NativeWorkspaceRequests()
     self.workspaces.framework.include=lambda:self._depth==0
     self.regions.clear()
+    self._input_receipts.clear()
     self._pending_workspace_events.clear()
     self._pending_workspaces.clear()
     self._pending_workspace_phases.clear()
@@ -802,37 +825,33 @@ class MetadataRegions:
     self._record_execution(region.call_events, name)
     self._depth += 1
     try:
-      if self.policy.unified():
-        from vecops.graph import current_capture
-        parent = current_capture()
-        if parent is not None and len(region.projections)<2:
-          if not region.projections and region.options.get('initializer') is not None:
-            self._record_region(parent,region,args)
-          return self._record_region(parent,region,args)
-        if parent is not None:
-          if (region.options.get('repeat_metadata', False)
-              and (region.options.get('initializer') is not None or region.auto_cache_split)):
-            invariant = region.options.get('invariant_args', ())
-            if all(self._same_argument(region.first_args[i], args[i]) for i in invariant):
-              from vecops.graph._metadata_repeat import MetadataInvocation, MetadataRepeatUnsupported
-              if region.repeated_body is None:
-                region.repeated_body = MetadataInvocation.from_projection(region.projections[-1])
-              invocation = region.repeated_body
-              tensors = tuple(x for x in tree_flatten((args, {}))[0] if isinstance(x, torch.Tensor))
-              seed = invocation.original_inputs[-1]
-              try:
-                return invocation.instantiate(parent, invocation.projected_arguments(
-                    (tensors, region.values, seed)))
-              except MetadataRepeatUnsupported:
-                # An unproven alias/geometry contract needs ordinary observation.
-                pass
-          if region.options.get('initializer') is not None:
-            return region.function(*args,cache_values=region.values)
-          with self.policy.cache_scope(state=region.cache_state):
-            if region.auto_cache_split:
-              return region.function(*args)
-            return discover()
-      return discover()
+      from vecops.graph import current_capture
+      if (parent := current_capture()) is None:
+        return discover()
+      if len(region.projections) < 2:
+        if not region.projections and region.options.get('initializer') is not None:
+          self._record_region(parent, region, args)
+        return self._record_region(parent, region, args)
+      if (region.options.get('repeat_metadata', False)
+          and (region.options.get('initializer') is not None or region.auto_cache_split)):
+        invariant = region.options.get('invariant_args', ())
+        if all(self._same_argument(region.first_args[i], args[i]) for i in invariant):
+          from vecops.graph._metadata_repeat import MetadataInvocation, MetadataRepeatUnsupported
+          if region.repeated_body is None:
+            region.repeated_body = MetadataInvocation.from_projection(region.projections[-1])
+          invocation = region.repeated_body
+          tensors = tuple(x for x in tree_flatten((args, {}))[0] if isinstance(x, torch.Tensor))
+          seed = invocation.original_inputs[-1]
+          try:
+            return invocation.instantiate(parent, invocation.projected_arguments(
+                (tensors, region.values, seed)))
+          except MetadataRepeatUnsupported:
+            # An unproven alias/geometry contract needs ordinary observation.
+            pass
+      if region.options.get('initializer') is not None:
+        return region.function(*args, cache_values=region.values)
+      with self.policy.cache_scope(state=region.cache_state):
+        return region.function(*args) if region.auto_cache_split else discover()
     finally:
       self._depth -= 1
 
@@ -860,7 +879,6 @@ class MetadataRegions:
     auto = first and initializer is None and region.options.get('auto_cache', False)
     if first:
       region.first_args=args
-      region.tensors=tensors
       region.tensor_metadata=tuple((tuple(x.shape),tuple(x.stride()),x.dtype,x.device,
           x.storage_offset(),x.untyped_storage().nbytes())for x in tensors)
     before=self.policy.cached_tensors(region.owner,excluded=tensors) if first and initializer is None else ()
@@ -907,13 +925,36 @@ class MetadataRegions:
       self.recording_seed=None
     if region.options.get('native_pointwise',True):
       for capture in captures:
-        discover_recorded_requests(capture,borrow_outputs=region.options.get('borrow_outputs',False),include_grid_seed=True)
+        discover_recorded_requests(capture, borrow_outputs=region.options.get('borrow_outputs', False))
+    if len(region.projections) == 2:
+      # Only invariants still participate in identity checks. The first
+      # invocation is no longer needed to synthesize a missing steady tape.
+      invariant = {i % len(region.first_args) for i in region.options.get('invariant_args', ())}
+      region.first_args = tuple(value if i in invariant else None
+                                for i, value in enumerate(region.first_args))
+      for capture in region.projections:
+        self._describe_projected_inputs(capture._torch_replay_tape)
     return result
+
+  def _describe_projected_inputs(self, tape):
+    """Remove recorder-only owners without changing the model's live views.
+
+    Repeated invocations supply their own input bindings. Keep state, seeds
+    and captured producers intact. Framework receipts already own the meta
+    storage wrapper, so no additional TensorImpl or storage owner is needed.
+    """
+    for i, (value, ref) in enumerate(zip(tape.input_leaves, tape.input_refs, strict=True)):
+      receipt = self.workspaces.framework.observed_allocation(value)
+      if (receipt is not None and getattr(value, 'constant', None) is None
+          and not (value.requires_grad or value.is_conj() or value.is_neg())
+          and value.layout == torch.strided and value.is_inference()):
+        geometry = self._describe(value)
+        self._input_receipts[geometry.storage_token] = receipt
+        tape.input_leaves[i] = tape.tensors[ref.id] = geometry
 
   def finish_discovery(self):
     """Record a necessary but unobserved steady variant outside the model IR."""
     self._finish_execution_counts()
-    if not self.policy.unified():return
     from torch._guards import detect_fake_mode
     from vecops.graph import GraphCapture
     from vecops.graph.torch import register_inputs,register_module_state,record_torch
@@ -997,7 +1038,8 @@ class MetadataRegions:
     # old FakeTensorMode's parameter memo across resource-backed state relocation.
     def prepare_regions(*, address_only=False):
       from ._metadata import template_prototype_storage
-      storages, objects = {}, {}
+      storages = {key: receipt.storage for key, receipt in self._input_receipts.items()}
+      objects = {}
       def fresh(value):
         if not isinstance(value, _TensorGeometry):
           return value
@@ -1013,16 +1055,20 @@ class MetadataRegions:
 
       for region in self.regions:
         if len(region.projections)==2:
+          for capture in region.projections:
+            tape = capture._torch_replay_tape
+            tape.input_leaves = [fresh(value) for value in tape.input_leaves]
+            tape.tensors = {key: fresh(value) for key, value in tape.tensors.items()}
           graphs._adopt_metadata_region(region)
           continue
         args, kwargs = tree_unflatten([fresh(x) for x in region.leaves], region.spec)
-        # Upstream model code may establish a different math policy before
-        # entering this boundary. Reconstruct that context as well as tensor
-        # geometry; otherwise skipping the upstream code changes recorded IR.
-        previous_precision = torch.get_float32_matmul_precision()
+        precision = torch.get_float32_matmul_precision()
+        if precision != region.math_precision:
+          raise RuntimeError(
+              f'metadata region {region.name!r} requires Torch FP32 matmul precision '
+              f'{region.math_precision}; process uses {precision}')
         phase_token = _phase.set(region.phase)
         try:
-          torch.set_float32_matmul_precision(region.math_precision)
           with self.policy.bind_context(region.shard):
             options = {key: value for key, value in region.options.items() if key != 'repeat_metadata'}
             for _ in range(region.calls):
@@ -1030,7 +1076,6 @@ class MetadataRegions:
                           **options, **kwargs)
           graphs._set_metadata_execution_count(region)
         finally:
-          torch.set_float32_matmul_precision(previous_precision)
           _phase.reset(phase_token)
 
     started = time.perf_counter()
@@ -1043,4 +1088,5 @@ class MetadataRegions:
       self.regions.clear()
       self._objects.clear()
       self._storages.clear()
+      self._input_receipts.clear()
     return self.workspaces, time.perf_counter()-started

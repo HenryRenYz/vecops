@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import assert_hardware_preflight, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.hardware import preflight
 from vecops.language._compiler.frontend.helpers import expand_helper
@@ -42,8 +42,8 @@ def test_public_terminal_group_preflight_preserves_correlated_bounds(dtype):
         if isinstance(statement, I.Assign):
           reference.environment[statement.target] = reference.value(statement.value)
         elif isinstance(statement, I.HardwareRegion):
-          for active, condition, message in preflight(statement).checks:
-            assert not reference.value(active) or reference.value(condition), (dtype, m, k, message)
+          plan = preflight(statement, available=reference.environment, streaming_bytes=64)
+          assert_hardware_preflight(reference, plan)
         else:
           raise TypeError(type(statement))
 
@@ -55,7 +55,7 @@ def packing_template(dtype, side):
 
   @T.template
   def kernel(X: T.Tensor(shape, strides, dtype), P: T.Tensor((capacity,), dtype=dtype, access="output")):
-    T.pack(X, P, side=side, format="sme")
+    T.pack_into(X, P, side=side, format="sme")
 
   return kernel
 

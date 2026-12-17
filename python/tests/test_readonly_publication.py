@@ -164,6 +164,24 @@ def test_readonly_publication_multiprocess(tmp_path):
              nprocs=2, join=True)
 
 
+def test_publication_uses_mutually_accessible_pool_outside_preferred_pair():
+    from types import SimpleNamespace
+    from vecops.distributed._publication import _cohorts
+
+    graph = SimpleNamespace(
+        pools=[SimpleNamespace(id=name, address_space='host') for name in ('a', 'b', 'shared')],
+        domains=[SimpleNamespace(members=('a', 'b', 'shared'))],
+    )
+    rows = [
+        {'pool': 'a', 'alloc': ['a', 'shared'], 'access': ['a', 'shared'], 'borrow_pools': []},
+        {'pool': 'b', 'alloc': ['b'], 'access': ['b', 'shared'], 'borrow_pools': []},
+    ]
+    assert _cohorts(graph, rows, src=0, across_domains=False) == [(0, [0, 1], (('shared',),))]
+    rows[0]['alloc'].remove('shared')
+    with pytest.raises(ValueError, match='no common allocatable publication pool'):
+        _cohorts(graph, rows, src=0, across_domains=False)
+
+
 def _striped_worker(rank, rendezvous, capacity, separate_domains=False):
     import os
     import torch

@@ -4,7 +4,9 @@
 
 import pytest
 from dsl_test_utils import assert_no_vec_mask_arrays
-from test_dsl_transpose_const_half_full_input import OPTION, OUTPUT_OPTION, template
+from transpose_recipe_utils import HALF_FULL_INPUT_OPTION as OPTION
+from transpose_recipe_utils import HALF_OUTPUT_OPTION as OUTPUT_OPTION
+from transpose_recipe_utils import half_full_input_template as template
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.cost.model import CostProfile

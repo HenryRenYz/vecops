@@ -80,6 +80,7 @@ def test_transport_capacity_authority_and_shutdown(tmp_path,case):
 ])
 def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,override,expected,fallbacks):
   from vecops import distributed, memory
+  from vecops.memory import placement
 
   # The IDs are opaque and the far pool comes first in discovery order.
   pools=[SimpleNamespace(id=name,address_space='host') for name in ('far','near')]
@@ -90,7 +91,8 @@ def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,o
       SimpleNamespace(object='far',backend='linux_numa',labels={'os_numa':'2'}),
   ]
   view=SimpleNamespace(graph=SimpleNamespace(pools=pools,agents=[cpu]),
-      allocatable_pools={'near','far'},executable_agents={'process'},epoch=1,execution_slots={})
+      allocatable_pools={'near','far'},executable_agents={'process'},epoch=1,
+      execution_slots={},allocation_tiers={})
   capability=SimpleNamespace(shareable=True,remappable=True,partial_backing_map=True,page_bytes=4096)
 
   def resolve_placement(view, plan, *_):
@@ -110,5 +112,6 @@ def test_payload_pool_prefers_cpu_locality_on_cost_ties(monkeypatch,local_cost,o
       costs=SimpleNamespace(estimate_access=estimate_access))
   runtime=SimpleNamespace(native=native,view=lambda:view)
   monkeypatch.setattr(memory,'current_runtime',lambda:runtime)
-  placement = memory.require(override) if override else None
-  assert distributed._payload_runtime(placement)==(runtime,expected,4096,fallbacks)
+  monkeypatch.setattr(placement,'default_working_pools',lambda _: ('far','near'))
+  request = memory.require(override) if override else None
+  assert distributed._payload_runtime(request)==(runtime,expected,4096,fallbacks)

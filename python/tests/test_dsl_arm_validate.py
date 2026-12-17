@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 """ARM validation runner safety and process-scoped SDK selection."""
 
-import importlib.util
 import json
 import os
 import tempfile
@@ -10,15 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from dsl_test_utils import load_benchmark
 
 
 @pytest.fixture(scope="module")
 def runner():
-  path = Path(__file__).parents[2] / "benchmarks/dsl_arm_validate.py"
-  spec = importlib.util.spec_from_file_location("vecops_test_arm_runner", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
-  return module
+  return load_benchmark("dsl_arm_validate")
 
 
 @pytest.fixture

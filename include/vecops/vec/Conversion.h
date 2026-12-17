@@ -85,7 +85,8 @@ namespace vecops::vec {
  * conversions use the destination format's backend/scalar rounding behavior.
  * cvt::wrap is accepted only for integer narrowing and keeps the low
  * destination-width bits. Ordered/unordered forms require equal logical lane
- * shapes and reject population options. Lane conversion requires a 2x/4x/8x
+ * shapes. They accept inactive population options with a destination-tag
+ * mask. Lane conversion requires a 2x/4x/8x
  * element-width ratio; phase 1 is supported only for 2x conversion, and
  * widening lane conversion rejects population options. The explicit source
  * Tag is required because Vec representation alone loses subword shape.

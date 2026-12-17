@@ -3,11 +3,14 @@
 """Strict regression evidence and individual thresholds without native execution."""
 import copy
 import json
-from pathlib import Path
-import sys
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'benchmarks'))
-from dsl_matmul_regression_compare import compare, load_main, load_supplemental, main
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  from dsl_matmul_regression_compare import compare, load_main, load_supplemental, main
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def data(dsl=100,cpp=100):return {'a':{'metadata':{'m':4},'dsl':dsl,'cpp':cpp}}

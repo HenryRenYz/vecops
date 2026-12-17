@@ -7,69 +7,23 @@ gather fallback. Native execution is deliberately ARM-only: a compile-time
 route is not evidence that streaming loads, conversions or tails are correct.
 """
 
-from pathlib import Path
 
 import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import sme_fa64_available as _available
 from dsl_test_utils import assert_no_vec_mask_arrays, assert_source_algorithms_lowered, make_compiler
-from test_dsl_sme_packing import _available, _dtype, _expected
+from sme_pack_test_utils import TRANSFORM_PIPELINES as PIPELINES
+from sme_pack_test_utils import dense_matrix as _dense
+from sme_pack_test_utils import numpy_dtype as _dtype
+from sme_pack_test_utils import packed_reference as _expected
+from sme_pack_test_utils import transform_inputs as _values
+from sme_pack_test_utils import transformed_pack_template as _template
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 DTYPES = ("bfloat16", "float16", "int8", "uint8")
-PIPELINES = ("convert", "affine", "rowstats", "params")
-
-
-def _template(dtype, side, pipeline, parameter_dtype="float32", masked=False, reference=False):
-  S, K, PS = (T.dynamic(lower=0) for _ in range(3))
-  SS, KS = T.dynamic(), T.dynamic()
-  shape, strides = ((S, K), (SS, KS)) if side == "A" else ((K, S), (KS, SS))
-  row_shape = (S, 1) if side == "A" else (1, S)
-  column_shape = (1, K) if side == "A" else (K, 1)
-
-  if reference:
-    Pipeline, SideB = T.Const(PIPELINES.index(pipeline)), T.Const(side == "B")
-    Native = T.DType(dtype)
-
-    @T.template(source=Path(__file__).with_name("dsl_sme_transformed_pack_reference.cpp"))
-    def cpp(
-      X: T.Tensor(shape, strides, T.float32),
-      Mean: T.Tensor(row_shape, dtype=parameter_dtype),
-      Rstd: T.Tensor(row_shape, dtype=T.float32),
-      Weight: T.Tensor(column_shape, dtype=T.float32),
-      Bias: T.Tensor(column_shape, dtype=T.float32),
-      P: T.Tensor((PS,), dtype=dtype, access="output"),
-    ):
-      Pipeline, SideB, Native  # noqa: B018 -- C++ specialization captures
-
-    return cpp
-
-  @T.template
-  def kernel(
-    X: T.Tensor(shape, strides, T.float32),
-    Mean: T.Tensor(row_shape, dtype=parameter_dtype),
-    Rstd: T.Tensor(row_shape, dtype=T.float32),
-    Weight: T.Tensor(column_shape, dtype=T.float32),
-    Bias: T.Tensor(column_shape, dtype=T.float32),
-    P: T.Tensor((PS,), dtype=dtype, access="output"),
-  ):
-    x = T.load(X)
-    if masked:
-      x = T.load(X, mask=x > 0, other=0.0)
-    if pipeline == "affine":
-      value = x * 0.5 + 7.0
-    elif pipeline == "rowstats":
-      value = (x - T.load(Mean, dtype=T.float32)) * T.load(Rstd) + 7.0
-    elif pipeline == "params":
-      normalized = (x - T.load(Mean, dtype=T.float32)) * T.load(Rstd)
-      value = normalized * T.load(Weight) + T.load(Bias)
-    else:
-      value = x
-    T.pack(value, P, dtype=dtype, side=side, format="sme")
-
-  return kernel
 
 
 def _uncaptured_convert_template(dtype, side):
@@ -84,7 +38,7 @@ def _uncaptured_convert_template(dtype, side):
   ):
     # Unlike _template's lexical x binding, this load has no historical
     # capture edge; canonicalization may fold its final storage conversion.
-    T.pack(T.load(X), P, dtype=dtype, side=side, format="sme")
+    T.pack_into(T.load(X), P, dtype=dtype, side=side, format="sme")
 
   return kernel
 
@@ -105,7 +59,7 @@ def test_intermediate_fp16_rounding_is_not_removed_from_a_bf16_pack():
   @T.template
   def kernel(X: T.Tensor((19, 17), dtype=T.float32), P: T.Tensor((4096,), dtype=T.bfloat16, access="output")):
     half = T.cast(T.load(X), dtype=T.float16)
-    T.pack(half, P, dtype=T.bfloat16, format="sme")
+    T.pack_into(half, P, dtype=T.bfloat16, format="sme")
 
   source = CPUBackend().lower(kernel.ir, (), target="SME").source
   assert "FP32 DAG K-contiguous SME ZA packing" not in source
@@ -120,21 +74,6 @@ def test_broadcast_fixture_keeps_the_annotations_exact_dense_strides(shape):
     assert tuple(stride // result.dtype.itemsize for stride in result.strides) == (result.shape[1], 1)
 
 
-def _values(spatial, k):
-  rows = np.arange(spatial, dtype=np.float32).reshape(-1, 1)
-  columns = np.arange(k, dtype=np.float32).reshape(1, -1)
-  table = np.array(
-    (-200, -128.75, -128, -7.5, -1.75, -0.0, 0, 0.25, 1.5, 7.75, 127, 127.75, 128, 255, 300),
-    dtype=np.float32,
-  )
-  x = table[((rows * 3 + columns * 5) % len(table)).astype(np.int32)]
-  mean = (rows % 3) - 1
-  rstd = (rows % 2) + 1
-  weight = ((columns % 2) + 1) * 0.5
-  bias = (columns % 3) + 32
-  return x, mean, rstd, weight, bias
-
-
 def _transform(inputs, pipeline):
   x, mean, rstd, weight, bias = inputs
   if pipeline == "affine":
@@ -144,19 +83,6 @@ def _transform(inputs, pipeline):
   if pipeline == "params":
     return ((x - mean) * rstd) * weight + bias
   return x
-
-
-def _dense(values):
-  """Honor exact annotation strides, including singleton and empty axes."""
-  storage = np.empty(max(1, values.size), dtype=values.dtype)
-  result = np.ndarray(
-    values.shape,
-    dtype=values.dtype,
-    buffer=storage,
-    strides=(values.shape[1] * values.dtype.itemsize, values.dtype.itemsize),
-  )
-  result[...] = values
-  return result
 
 
 @pytest.mark.skipif(not _available(), reason="SME+FA64 conversion packing requires a target ARM CPU")

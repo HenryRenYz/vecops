@@ -41,19 +41,40 @@ pending grants; the domain's `hard_limit_fraction` separately limits its
 managed capacity. `[arena].allow_domain_fallback` defaults to true. An
 allocation request may restrict the allowed pools or disable fallback.
 `MemoryArena::allocation_pools()` uses the same rule as allocation to put the
-preferred pool first. The arena searches existing aligned ranges in candidate
-order before growing backing. A request requiring one pool can disable
-fallback. When growth is needed, capacity rejection can advance the allocator
-to the next candidate.
+preferred pool first within its locality tier. The arena searches existing
+aligned ranges and tries growth within that tier before advancing on a capacity
+rejection. An active arena budget can reuse or redeem already-admitted storage
+through the furthest tier represented in its recipe. A request requiring one
+pool can disable fallback.
 
 `Pool.empty(..., allow_split=True)` can assemble page-aligned ranges from
 eligible pools at consecutive virtual offsets. A single cached range uses its
 existing address. A combination of cached ranges can be remapped into one
 contiguous virtual range without further capacity admission. When new backing
 is needed, the runtime admits the new ranges together and charges the owning
-arena until the last backing reference retires. `Allocation::export_backings()`
-returns shareable backing ranges in virtual order. Torch storage and its aliases
+arena until the last backing reference retires. `Allocation::export_range()`
+returns each backing, its byte offset and its length in virtual address order. Torch storage and its aliases
 keep the allocation alive.
+Communication publishes the same ordered backing slices. Peers map all
+slices into one consecutive virtual range and keep the owner charged until the
+last reader stops. A single slice uses the current direct descriptor. A
+multi-slice workspace uses a bounded cold manifest. Copies for split
+publications use CPU when there is no single-range SDMA contract.
+For a graph producer shared with local readers, the planner uses working
+pools that the producer may allocate from, every reader may access, and
+the backend can map with the required page geometry.
+
+An optional Linux NUMA region narrows the allocation grant independently of
+the mapping/access grant. It retains the rank's home HBM and authorized DDR
+in its home service group, then other granted DDR on the same socket.
+Linux discovery uses the template's qualified socket ancestry. Without that
+evidence only the service group is eligible within the region. Explicit DDR
+outside the job region follows these tiers. Use ResourceView.borrow_pools for
+external placement accounting. allocation_tiers describes priority only. Graph preparation tries the shared mapping
+layout and completes local planning and admission before considering a wider
+allocation scope. The physical resource graph, per-NUMA capacity accounts,
+and permissions to access existing mappings remain intact.
+
 Same-host participants pass one private job-local `capacity_directory` and consistent physical limits; the
 C++ authority admits their physical roots atomically. `capacity_authority()`
 returns its opaque launch identity, or no identity for independent accounting.
@@ -67,9 +88,20 @@ that admission by committing another root between sampling and reservation.
 Pending grants continue to cover materializations until their physical roots are
 committed. Explicit graph reservations retain the supplied budget epoch and
 reject stale plans; automatic growth does not refresh an explicit plan's epoch.
+Callers that only need a feasible exact recipe can pass an absent epoch to
+`reserve()` (`None` in Python). The authority checks current capacity and all
+overlapping limits within the same transaction that publishes the reservation.
+The graph planner uses this mode for an already chosen placement and replans
+when its exact recipe cannot be admitted.
 If admission needs to use a participant's unused automatic credit, it withdraws
 only the relevant credit when publishing the plan. A failure before publication
 restores that credit.
+
+Prepared graph sessions first admit the native layout, then try to reserve the
+whole-invocation framework bound. If that bound exceeds capacity and all ranks
+have bounded execution windows, they release the provisional grants and admit
+each window as it begins. Permission and uncertain-commit errors still fail the
+invocation. A managed framework arena consumes the reserved credit as needed.
 
 `refresh_available()` takes a new Linux free-memory sample between physical
 materialization transactions and advances the local budget epoch. Call it before
@@ -78,6 +110,12 @@ The independent-process ledger otherwise retains its last sample, minus its own
 new commitments and pending grants. A shared authority also checks a fresh Linux
 sample when admitting each new root. Neither a query nor an unbacked VA reservation
 holds physical memory; use a capacity lease or arena preallocation for that.
+
+Static cache identity uses `group_hard_limits()` and the authorized resource
+view. It does not acquire a live shared capacity sample. For a backing-only
+framework lease, `reserve_arena_budget` pins usable cached ranges and admits
+the remaining demand through the same shared placement transaction as
+split growth. Releasing a provisional lease returns both kinds of capacity.
 
 Linux free-capacity samples exclude zone high watermarks, protected low-memory
 reserves and the reported per-CPU counter uncertainty. They use the lower of
@@ -109,6 +147,11 @@ backing with local aliases; `shareable_remappable` also supports same-host
 export/import. `private_movable` owns anonymous pages with one active mapping
 per whole root. It supports ordinary Tensor views at that mapping, quiescent
 whole-root moves and transparent huge pages when the kernel provides them.
+If a source range spans multiple VMAs and the kernel rejects a whole move
+with `EFAULT`, the backend retries on page-aligned subdivisions while both
+ranges remain locked and quiescent. Failure of a later subdivision rolls
+back the earlier moves. A single-page failure propagates, and uncertain
+reservation ownership or failed rollback still triggers fail-stop.
 It excludes export, partial mappings, simultaneous VA aliases and fork
 inheritance. Acquiring any mode materializes its pages before returning;
 requesting a larger logical quantum does not promise physical huge pages.
@@ -120,7 +163,7 @@ A planned allocation separates address reservation from physical commitment:
 
 1. Validate a `MemoryRecipe` containing integer offsets, roots and mappings.
 2. `prepare_addresses()` reserves inaccessible virtual ranges without backing.
-3. `reserve()` admits the physical demand at an explicit budget epoch.
+3. `reserve()` admits the physical demand, with an optional snapshot epoch check.
 4. `acquire_backing()` commits the admitted roots, then `bind()` maps them.
 5. Fence all users before `unbind()` or quiescent remapping.
 
@@ -261,12 +304,27 @@ meaning as the C++ runtime opener. Capacity displays use GiB, not raw rates.
 `PreparedProgram.admit()` holds a pending capacity lease without acquiring
 backing pages. `materialize()` uses that lease; `close()` releases an unused
 lease. `GraphMemoryCompiler.prepare_model(..., serialized=...)` combines model
-planning, address reservation and admission. If another participant consumes
-capacity during planning, it may replan against changed available budgets
-when placement, the final physical estimate, or admission rejects capacity,
-before returning addresses to tensor bindings. Invalid recipes, permissions,
-unchanged capacity failures and actual backing failures are not retried.
+planning, address reservation and admission. A restored layout is a candidate.
+Admission checks the current native budget, and a capacity rejection of a cached
+candidate releases all provisional grants in its preparation cohort before a
+fresh placement. Verified capacity changes can also trigger replanning.
+Invalid recipes, permissions and actual backing failures propagate to callers.
 Pure `compile_model()` remains available when the caller manages admission.
+
+Linked views of a single storage charge its physical backing once. Copies and
+concurrent buffers have distinct ranges and each contributes to capacity.
+Virtual address reservation is accounted separately. Pool candidates must lie
+in the caller's allocation grant. Linux regional scopes include outside NUMA
+pools only when `borrow_numa` explicitly grants them.
+
+`PreparedProgram.export_backing_range(buffer, byte_offset=..., size_bytes=...)`
+returns page-aligned slices of a materialized, independently mapped buffer in
+logical address order. Each tuple contains the backing owner, byte offset
+within that backing, and byte count. The same validation checks single and
+multiple backing slices. It requires complete logical coverage and rejects
+overlaps, holes, misalignment, and repeated physical pages. The returned
+owners keep those physical pages charged and available after the program closes.
+Keep them until each recipient finishes importing or the transfer is abandoned.
 
 ## Runtime ownership across Python extensions
 
@@ -301,7 +359,22 @@ capture. Aliased tensor views share the hint. For a live tensor use
 returns that tensor. Existing aliases and graph bindings keep the source.
 
 An arena-backed framework budget uses the graph's bound on overlapping phase
-lifetimes. Its pending reservation is transferred to the active arena before
-execution. Arena growth converts that reservation to backing with the same
+lifetimes. When a whole-invocation reservation exceeds local capacity,
+sessions with common phase checkpoints first probe incremental allocations
+against the admitted roots. Each participant takes its maximum request between
+checkpoints, including independently scheduled tails. The vote holds all
+provisional leases concurrently and refunds them before the next probe.
+A failure rejects preparation. These probes do not reserve future physical
+pages or model every still-live eager allocation. During execution a shared
+window can reserve its bound locally when its participants enter together. If a participant cannot fund that bound, all participants
+refund the provisional credit and admit actual allocations as needed.
+Independently advancing phases also admit actual requests as needed.
+An on-demand window activates an empty arena budget. It holds no capacity
+credit and keeps the usual allocation tiers. Backing freed within the window
+can be reused by the next operation without new admission or physical page
+commit. Idle backing stays subject to pressure-driven reclaim. When the window
+ends, the arena applies its ordinary idle limit to whole unused chunks.
+A successfully reserved budget transfers to the active arena before execution.
+Arena growth converts that reservation to backing with the same
 capacity charge. End the scope with `finish_budget` to release unused credit.
 Materialized ranges retain their allocation and ordinary arena lifetimes.

@@ -379,6 +379,13 @@ void dedicated() {
 } // namespace
 
 int main() {
+  using namespace vecops::memory::model::details;
+  static_assert(!dma_receipt_result(2, 2, true, DmaQuery::pending, false));
+  static_assert(dma_receipt_result(2, 2, true, DmaQuery::completed, true) == DmaResult::unavailable);
+  static_assert(dma_receipt_result(2, 2, false, DmaQuery::completed, true) == DmaResult::completed);
+  static_assert(dma_receipt_result(2, 1, false, DmaQuery::completed, false) == DmaResult::unsafe);
+  static_assert(dma_receipt_result(2, 2, false, DmaQuery::failed, false) == DmaResult::unsafe);
+  static_assert(dma_receipt_result(2, 2, false, DmaQuery::pending, true) == DmaResult::unsafe);
   caller_driven();
   caller_notification_after_drain();
   sdma_batches();

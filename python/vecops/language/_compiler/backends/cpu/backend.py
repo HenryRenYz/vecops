@@ -19,7 +19,7 @@ from ..base import LoweredArtifact
 from .cpp.emitter import generate
 from .packing import resolve_packed_formats
 from .planning import prepare
-from .policies import source_schedule_policies
+from .policies import attention_schedule
 
 
 def _compound_vector_owner(kernel, catalog):
@@ -77,10 +77,24 @@ class CPUBackend:
       annotation = annotations.get(name)
       if isinstance(annotation, TensorType) and annotation.access == "input":
         annotations[name] = replace(annotation, access="output")
+    indices = {parameter.name: index for index, parameter in enumerate(parameters)}
+    inplace = []
+    for source, destination in template.inplace:
+      input_type, output_type = annotations.get(source), annotations.get(destination)
+      if (not isinstance(input_type, TensorType) or not isinstance(output_type, TensorType)
+          or input_type.optional or output_type.optional or input_type.access != 'input'
+          or output_type.access != 'output'):
+        raise ValueError('inplace requires a read-only tensor and a write-only tensor')
+      def geometry(annotation):
+        return (annotation.dtype, tuple(dim.canonical() for dim in annotation.shape),
+                tuple(stride.canonical() for stride in annotation.concrete_strides))
+      if geometry(input_type) != geometry(output_type):
+        raise ValueError('inplace tensor arguments require identical dtype, shape and strides')
+      inplace.append((indices[source], indices[destination]))
     # Kernels use the compiler's attested target. A schedule choice is folded
     # during helper expansion, before either recipes or workspace are planned.
     frontend = lower(replace(template, annotations=annotations), catalog=environment.operations,
-                     schedule_policies=source_schedule_policies(environment.codegen_target))
+                     attention_schedule=attention_schedule(environment.codegen_target))
     session = options.get("_debug_session")
     if session is not None:
       session.stage("frontend", frontend)
@@ -105,9 +119,12 @@ class CPUBackend:
       vector_manager = vector_manager.with_options(
         {"_cpu_compound_owner": _compound_vector_owner(kernel, environment.operations)}
       )
+    from ...analysis.facts import ValueFacts
+
+    vector_manager = vector_manager.with_options({"_cpu_abi_facts": ValueFacts.from_kernel(kernel)})
     vectors = lower_kernel(kernel, manager=vector_manager)
     prepared = prepare(vectors, memory_manager=memory_manager)
-    source, emitted_regions = generate(prepared)
+    source, emitted_regions = generate(prepared, inplace)
     source = f"// compiler environment: {environment.fingerprint}\n" + source
     vectors.regions.extend(emitted_regions)
     if session is not None:

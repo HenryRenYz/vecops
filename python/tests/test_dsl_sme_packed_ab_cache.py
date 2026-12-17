@@ -6,9 +6,14 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from arm_test_utils import sme_available
 from dsl_test_utils import make_compiler
-from test_dsl_sme_packed_ab_col import _OPTIONS, _count, _geometry, _output, _pack_template, _template
-from test_dsl_sve_packed_mmla import _sme_available
+from sme_packed_ab_test_utils import FUSED_MATRIX_OPTIONS as _OPTIONS
+from sme_packed_ab_test_utils import pack_ab_template as _pack_template
+from sme_packed_ab_test_utils import packed_ab_column_template as _template
+from sme_packed_ab_test_utils import packed_ab_geometry as _geometry
+from sme_packed_ab_test_utils import packed_count as _count
+from sme_packed_ab_test_utils import strided_column_output as _output
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -25,7 +30,7 @@ def _lower(*, enabled=None, vl=64, svl=64, cost_profiles=None, **kwargs):
   return CPUBackend().lower(_template(**kwargs).ir, (), target="SME", options=options).source
 
 
-@pytest.mark.skipif(not _sme_available(), reason="actual ARM SME required")
+@pytest.mark.skipif(not sme_available(), reason="actual ARM SME required")
 def test_native_prepacked_cache_bypass_full_tail_fusion_alias_and_fallback(tmp_path):
   """Independent exact dyadic oracle, including zero-K and boundary rejects."""
   pytest.importorskip("ml_dtypes")

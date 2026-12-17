@@ -2,16 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Inline matrix dispatch preserves native and SIMD tails, seeds and aliases."""
 
-import pytest
 import numpy as np
+import pytest
 import vecops.language as T
 from dsl_test_utils import matrix_test_target
-from test_dsl_matrix_recipe_selection import (
-  check_native_tail_seed_epilogue_and_alias,
-  nodes,
-  numeric_template,
-  template,
-)
+from matrix_recipe_test_utils import check_native_tail_seed_epilogue_and_alias, numeric_template
+from matrix_recipe_test_utils import matrix_template as template
+from matrix_recipe_test_utils import statement_nodes as nodes
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
@@ -105,7 +102,7 @@ def test_online_amx_packing_boundary_does_not_escape_to_standalone_packers(monke
       P: T.Tensor((4096,), dtype=T.bfloat16, access="output"),
       C: T.Tensor((m, n), dtype=T.float32, access="output"),
     ):
-      T.pack(B, P, side="B", format="amx")
+      T.pack_into(B, P, side="B", format="amx")
       if compute:
         b = T.packed_view(P, (k, n), side="B", format="amx")
         T.store(C, T.dot(T.load(A), b, implementation="amx"))
@@ -149,7 +146,7 @@ def test_native_online_amx_pack_calls_preserve_layouts_aliases_padding_and_canar
     P: T.Tensor((capacity,), dtype=T.bfloat16, access="output"),
     C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
-    T.pack(B, P, side="B", format="amx")
+    T.pack_into(B, P, side="B", format="amx")
     packed = T.packed_view(P, (k, n), side="B", format="amx")
     T.store(C, T.dot(T.load(A), packed, implementation="amx"))
 

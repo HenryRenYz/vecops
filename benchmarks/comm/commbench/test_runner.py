@@ -637,7 +637,7 @@ def test_failed_case_writes_rank_receipt_and_reraises(tmp_path, monkeypatch):
 def test_final_receipts_include_lazily_loaded_runtime_images(tmp_path, monkeypatch):
     cases = [_case("barrier-1r"), replace(_case("barrier-1r"), id="second")]
     calls = []
-    image = dict(path="/loaded/executor.so", sha256="a" * 64)
+    image = dict(path="/loaded/libvecops_torch_rt.so", sha256="a" * 64)
 
     def prepare(case):
         return SimpleNamespace(compute=None, description={}, reset=lambda _: None, submit=lambda *_a, **_kw: None,

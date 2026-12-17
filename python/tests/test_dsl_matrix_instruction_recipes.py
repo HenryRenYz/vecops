@@ -395,7 +395,7 @@ def test_native_converting_scalar_pack_preserves_overlapping_capture(tmp_path):
              P: T.Tensor((capacity,), dtype=T.bfloat16, access="output"),
              C: T.Tensor((m, k), dtype=T.bfloat16, access="output")):
     original = T.load(A, dtype=T.bfloat16)
-    T.pack(original, P, side="A", format="auto")
+    T.pack_into(original, P, side="A", format="auto")
     T.store(A, T.zeros(A.shape, dtype=T.float32))
     T.store(C, original)
 

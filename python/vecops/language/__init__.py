@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Tile-style Python metaprogramming frontend for vecops kernels."""
 
-from . import aes, amx, cost, library, passes, random, sme, sve
+from . import aes, amx, cost, fp, library, passes, random, sme, sve
 from ._compiler.pipeline import load_builtin_passes as _load_builtin_passes
+from ._runtime.kernel import invoke_torch, torch_tensor_specializations
 from .compile import CompiledKernel, compile, compile_pending
 from .debug import DebugOptions, lower, stderr, stdout
 from .expr import (
@@ -43,6 +44,8 @@ __all__ = [
   "compile_pending",
   "dynamic",
   "is_value",
+  "invoke_torch",
+  "torch_tensor_specializations",
   "jit",
   "lower",
   "maximum",
@@ -52,7 +55,4 @@ __all__ = [
   "template",
 ]
 __all__.extend(_dsl_exports)
-from .library import layernorm, softmax, transpose_copy
-
-__all__ += ["layernorm", "softmax", "transpose_copy"]
-__all__ += ["aes", "amx", "cost", "library", "passes", "random", "sme", "sve"]
+__all__ += ["aes", "amx", "cost", "fp", "library", "passes", "random", "sme", "sve"]

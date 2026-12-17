@@ -46,7 +46,28 @@ def test_lexical_hardware_memory_effects_are_visible_to_grid_phases(kind):
   plans = tuple(artifact.backend_ir.grids.values())
   assert len(plans) == 1 and not plans[0].opaque
   assert plans[0].reads == {"A"} and plans[0].writes == {"C"}
-  assert "vecops::execution::grid_lanes" in artifact.source
+  assert "dsl_invocation.lanes" in artifact.source
+
+
+def test_hardware_preflight_establishes_grid_phase_edges():
+  n = T.dynamic(lower=0, upper=16)
+
+  @T.template
+  def kernel(A: T.Tensor((8, n), dtype=T.float32),
+             B: T.Tensor((8,), dtype=T.int64, access="output"),
+             C: T.Tensor((8,), dtype=T.int64, access="output")):
+    for i in T.grid(8):
+      B[i] = 1
+    for i in T.grid(8):
+      with T.sme.region():
+        T.prefetch(A[i, 1])
+    for i in T.grid(8):
+      C[i] = 2
+
+  artifact = CPUBackend().lower(kernel.ir, (), target="SME", options={"_vector_state": VectorState(64, 64)})
+  assert [phase.may_fail for phase in artifact.backend_ir.grids.values()] == [False, True, False]
+  assert "before a checked phase" in artifact.source
+  assert "assertion completion" in artifact.source
 
 
 def test_unknown_hardware_effect_prevents_sharing_a_team():
@@ -173,7 +194,7 @@ def test_native_multi_output_grid_preserves_task_local_aliases(tmp_path):
   )
   if not compiled.backend_ir.hardware:
     pytest.skip("requires native matrix instructions")
-  assert compiled.generated_source.count("vecops::execution::grid_lanes(") == 1
+  assert compiled.generated_source.count("dsl_invocation.lanes(") == 1
   assert "disjoint task-local memory path" in compiled.generated_source
 
   a = (np.arange(8 * 32 * 32).reshape(8, 32, 32) % 5 - 2).astype(ml_dtypes.bfloat16)

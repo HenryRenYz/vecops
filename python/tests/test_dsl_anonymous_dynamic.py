@@ -15,7 +15,7 @@ from vecops.language._compiler.frontend.parser import lower
 def _tensor_factory(AT, BT, CT, PT):
   @T.template
   def kernel(A: AT, B: BT, C: CT, P: PT):
-    T.pack(T.load(A), P, side="A", format="dense")
+    T.pack_into(T.load(A), P, side="A", format="dense")
     T.store(C, T.dot(A, B))
 
   return kernel

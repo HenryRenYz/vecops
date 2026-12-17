@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from types import MappingProxyType, ModuleType
 
 from ... import _dtype as DT
+from ... import fp
 from ..._debug.options import PrintTarget
 from ...dsl import DSLFunction, ExecutionLayout, Intrinsic, Reducer, Vector
-from ...expr import Const, Dynamic, IntExpr
+from ...expr import Const, Dynamic, IntExpr, _float_bits
 from .. import ir as I
 from .diagnostics import DSLError
 
-VERSION = "vecops-dsl-10"
+VERSION = "vecops-dsl-11"
 DSL_MODULES = {
   "vecops",
   "vecops.language",
@@ -30,6 +31,7 @@ DSL_MODULES = {
   "vecops.language.library",
   "vecops.language.random",
   "vecops.language.debug",
+  "vecops.language.fp",
 }
 
 
@@ -76,6 +78,21 @@ def capture(function, local_scope=None, *, inline=True):
   return _capture(function, local_scope, inline, set(), {})
 
 
+class CaptureGraph:
+  """Share frozen helper bodies across expansions in one compiler pass.
+
+  A graph captures the functions' lexical environments on first use. It is
+  owned by the caller's pass and can bind the same immutable bodies to
+  different operands, overrides and names on each expansion.
+  """
+
+  def __init__(self):
+    self._bodies = {}
+
+  def capture(self, function, *, inline=True):
+    return _capture(function, None, inline, set(), self._bodies)
+
+
 def _capture(function, local_scope, inline, active, bodies):
   if function in active:
     raise DSLError("recursive DSL helper dependency")
@@ -90,6 +107,14 @@ def _capture(function, local_scope, inline, active, bodies):
     active.remove(function)
   bodies[key] = body
   return body
+
+
+def _tuple_capture_identity(value):
+  if isinstance(value, tuple):
+    return ("tuple", tuple(_tuple_capture_identity(item) for item in value))
+  if type(value) is float:
+    return ("float64", _float_bits(value))
+  return repr(value)
 
 
 def _capture_body(function, local_scope, inline, capture_dependency):
@@ -137,7 +162,7 @@ def _capture_body(function, local_scope, inline, capture_dependency):
       else:
         value = capture_dependency(value.function, inline=value.inline)
         key = value.identity
-    elif isinstance(value, type) and value in (Vector, ExecutionLayout, DT.DType):
+    elif isinstance(value, type) and value in (Vector, ExecutionLayout, DT.DType, fp.Interval, fp.Dyadic, fp.OrNaN):
       key = value.__name__
     elif isinstance(value, (Const, Dynamic, IntExpr)):
       value = symbol(value)
@@ -151,7 +176,10 @@ def _capture_body(function, local_scope, inline, capture_dependency):
     elif value is __import__("builtins").print:
       value = Intrinsic("print")
       key = "builtin.print"
-    elif isinstance(value, (str, bool, int, float, type(None), Intrinsic, Vector, ExecutionLayout, PrintTarget)):
+    elif type(value) is float:
+      key = ("float64", _float_bits(value))
+    elif isinstance(value, (str, bool, int, float, type(None), Intrinsic, Vector, ExecutionLayout, PrintTarget,
+                            fp.Interval, fp.Dyadic, fp.OrNaN, fp.Special)):
       key = repr(value)
     elif isinstance(value, tuple):
 
@@ -162,7 +190,8 @@ def _capture_body(function, local_scope, inline, capture_dependency):
           return symbol(item)
         if isinstance(item, DT.DType):
           return item
-        if isinstance(item, (str, bool, int, float, type(None), Vector, Intrinsic)):
+        if isinstance(item, (str, bool, int, float, type(None), Vector, Intrinsic,
+                             fp.Interval, fp.Dyadic, fp.OrNaN, fp.Special)):
           return item
         try:
           return DT.DType(item)
@@ -170,7 +199,7 @@ def _capture_body(function, local_scope, inline, capture_dependency):
           raise DSLError(f"capture {capture_name!r} must be immutable kernel data") from error
 
       value = freeze_tuple(value)
-      key = repr(value)
+      key = _tuple_capture_identity(value)
     else:
       try:
         value = DT.DType(value)

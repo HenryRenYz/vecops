@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
-"""Build and attest the shared adapter against the active Torch installation."""
+"""Build and attest the shared runtime against the active Torch installation."""
 
 from __future__ import annotations
 
@@ -9,21 +9,23 @@ import os
 import platform
 import shlex
 import subprocess
+import sysconfig
 import tempfile
 from pathlib import Path
 
 from ._build_session import build_frontier, compiler_launcher_command, current_build_session
 from ._cache_lock import file_lock
 from ._compiler import default_cache_dir
-from ._identity import digest, file_identity
-from ._installed_torch import torch_installation
+from ._identity import digest, file_identity, tree_identity
+from ._installed_torch import installed_extension, torch_installation
 from ._watch import content_hash
 from ._torch_openmp import (
-  _openmp_compile_flags, _torch_gomp_library, _torch_openmp_runtime, _verify_gomp_runtime, torch_cxx,
+  _is_openmp_runtime_basename, _openmp_compile_flags, _verify_gomp_runtime, torch_cxx, torch_openmp_library,
 )
 
 _SOURCE = Path(__file__).with_name('_torch_bridge.cpp')
-_LIBRARY_NAME = 'libvecops_torch_bridge.so'
+_REPLAY = _SOURCE.parent / 'graph/_replay.cpp'
+_LIBRARY_NAME = 'libvecops_torch_rt.so'
 
 
 def _bridge_include_root() -> Path:
@@ -39,29 +41,52 @@ def _bridge_include_root() -> Path:
 
 
 def _bridge_sources(include):
-  return (file_identity(_SOURCE), *(file_identity(include / 'vecops/runtime' / file)
-          for file in ('OperatorBridgeAbi.h', 'CallAbi.h')))
+  return (file_identity(_SOURCE), file_identity(_REPLAY),
+          *(file_identity(include / 'vecops/runtime' / file)
+            for file in ('OperatorBridgeAbi.h', 'KernelPlanAbi.h', 'CallAbi.h')))
 
 
-def bridge_artifact(torch, *, build):
-  """Find or publish the environment's adapter, and return its runtime table."""
+def _python_headers():
+  paths = tuple(dict.fromkeys(Path(sysconfig.get_path(key)).resolve()
+                              for key in ("include", "platinclude")))
+  identity = (sysconfig.get_config_var("SOABI"),
+              tuple((str(path), tree_identity(path, {".h"})) for path in paths))
+  return paths, identity
+
+
+def runtime_artifact(torch, *, build):
+  """Return the shared library, replay namespace, and bridge runtime table."""
+  if installed := installed_extension(_LIBRARY_NAME, torch):
+    library, info = installed
+    if info.get("tensor_metadata_abi") != 1:
+      raise ImportError("reinstall the VecOps Torch runtime with tensor metadata ABI v1")
+    table = None
+    if info['direct_gomp']:
+      from torch.utils.cpp_extension import library_paths
+
+      table = _verify_gomp_runtime(torch_openmp_library(tuple(map(Path, library_paths('cpu')))))
+    return library, info['executor_namespace'], table, False
   include = _bridge_include_root()
   headers, libraries, parallel, torch_identity = torch_installation(torch)
   sources = _bridge_sources(include)
+  python_headers, python_identity = _python_headers()
   environment = dict(os.environ)
   compile_flags = tuple(shlex.split(environment.get('CXXFLAGS', '')))
   link_flags = tuple(shlex.split(environment.get('LDFLAGS', '')))
   tool_environment = tuple((name, environment.get(name)) for name in
                            ('CPATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'COMPILER_PATH', 'GCC_EXEC_PREFIX', 'SDKROOT'))
-  kind = _torch_openmp_runtime(libraries, parallel)
+  openmp = (torch_openmp_library(libraries) if 'ATen parallel backend: OpenMP' in parallel else None)
+  kind = ('gomp' if _is_openmp_runtime_basename(openmp.name, 'gomp') else 'omp') if openmp else None
+  openmp_identity = file_identity(openmp) if openmp is not None else None
   abi = int(torch.compiled_with_cxx11_abi())
   def gomp_table():
-    return _verify_gomp_runtime(_torch_gomp_library(libraries))
+    return _verify_gomp_runtime(openmp)
 
   compiler, executable = torch_cxx(environment, kind)
-  runtime_key = digest(('torch-bridge-v3', sources, torch_identity, platform.system(), platform.machine(),
-                        kind, compile_flags, link_flags, tool_environment))
-  root = default_cache_dir() / 'torch-bridge-v3' / runtime_key
+  runtime_key = digest(('torch-runtime-v2', sources, torch_identity, python_identity,
+                        platform.system(), platform.machine(),
+                        kind, openmp_identity, compile_flags, link_flags, tool_environment))
+  root = default_cache_dir() / 'torch-runtime-v2' / runtime_key
 
   def artifact(directory):
     output = directory / _LIBRARY_NAME
@@ -71,7 +96,7 @@ def bridge_artifact(torch, *, build):
     try:
       data = json.loads(receipt.read_text())
       if isinstance(data, dict) and data.get('runtime_key') == runtime_key and data['output'] == content_hash(output):
-        return output, data['direct_gomp']
+        return output, data['namespace'], data['direct_gomp']
     except (OSError, ValueError, KeyError):
       pass
     return None
@@ -84,18 +109,21 @@ def bridge_artifact(torch, *, build):
       raise RuntimeError('multiple compatible Torch bridges are cached; select the compiler with CXX')
     if not matches:
       return None
-    library, direct_gomp = matches[0]
-    return library, gomp_table() if direct_gomp else None, False
+    library, namespace, direct_gomp = matches[0]
+    return library, namespace, gomp_table() if direct_gomp else None, False
 
   tool = file_identity(Path(executable))
   tool_key = digest((compiler, tool))
   directory = root / tool_key
+  namespace = 'vecops_graph_replay_' + digest((runtime_key, tool_key))[:24]
   if cached := artifact(directory):
-    library, direct_gomp = cached
-    return library, gomp_table() if direct_gomp else None, False
+    library, namespace, direct_gomp = cached
+    return library, namespace, gomp_table() if direct_gomp else None, False
   if not build:
     return None
 
+  if not any((path / "Python.h").is_file() for path in python_headers):
+    raise RuntimeError("building the VecOps Torch runtime requires this interpreter's Python development headers")
   omp, direct_gomp = _openmp_compile_flags(executable, kind)
   runtime_table = gomp_table() if direct_gomp else None
   if any(((flag.startswith('-fopenmp') and flag != '-fopenmp-simd') or flag in {'-openmp', '-qopenmp'})
@@ -103,13 +131,15 @@ def bridge_artifact(torch, *, build):
     raise RuntimeError('CXXFLAGS/LDFLAGS select an OpenMP runtime incompatible with the Torch bridge')
 
   directory.mkdir(parents=True, exist_ok=True)
-  with build_frontier('torch-bridge-lock', validate=False), file_lock(directory / 'build.lock'):
+  with build_frontier('torch-bridge-lock', validate=False), file_lock(
+      directory / 'build.lock', ready=lambda: artifact(directory)):
     if cached := artifact(directory):
-      library, direct_gomp = cached
-      return library, runtime_table, False
+      library, namespace, direct_gomp = cached
+      return library, namespace, runtime_table, False
     with tempfile.TemporaryDirectory(dir=directory, prefix='build-') as staging:
       staging = Path(staging)
-      obj = staging / 'bridge.o'
+      bridge = staging / 'bridge.o'
+      replay = staging / 'replay.o'
       output = staging / _LIBRARY_NAME
 
       session = current_build_session()
@@ -126,20 +156,53 @@ def bridge_artifact(torch, *, build):
           except subprocess.CalledProcessError as error:
             raise RuntimeError(f'Torch bridge failed during {phase}:\n{error.stdout}') from error
 
-      run('torch-bridge-compile', launch_compile, *compile_flags, *omp, '-std=c++20', '-O3', '-DNDEBUG', '-fPIC',
-          '-fvisibility=hidden', '-fvisibility-inlines-hidden', f'-D_GLIBCXX_USE_CXX11_ABI={abi}',
-          *(f'-I{path}' for path in (include, *headers)), '-c', _SOURCE, '-o', obj)
-      run('torch-bridge-link', launch_link, '-shared', obj, *link_flags, *omp, *(f'-L{path}' for path in libraries),
-          *(f'-Wl,-rpath,{path}' for path in libraries), '-ltorch', '-ltorch_cpu', '-lc10', '-o', output)
+      base = (*compile_flags, '-std=c++20', '-DNDEBUG', '-fPIC',
+              '-fvisibility=hidden', '-fvisibility-inlines-hidden', f'-D_GLIBCXX_USE_CXX11_ABI={abi}',
+              *(f'-I{path}' for path in (include, *headers)))
+      tasks = (
+          lambda: run('torch-bridge-compile', launch_compile, *base,
+                                             *(f'-I{path}' for path in python_headers), *omp, '-O3', '-c', _SOURCE, '-o', bridge),
+          lambda: run('torch-replay-compile', launch_compile, *base, '-O2',
+              f'-DVECOPS_GRAPH_REPLAY_NAMESPACE={namespace}', '-c', _REPLAY, '-o', replay),
+      )
+      if session is not None and session.concurrent:
+        # Local siblings share this session's launcher budget. Do not submit
+        # to its frontier executor: this builder may already be one of its tasks.
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
+
+        with ThreadPoolExecutor(max_workers=min(session.parallelism, len(tasks))) as pool:
+          futures = [pool.submit(copy_context().run, fn) for fn in tasks]
+          for future in futures:
+            future.result()
+      else:
+        for fn in tasks:
+          fn()
+      omp_link = (openmp,) if openmp is not None and not direct_gomp else ()
+      run('torch-runtime-link', launch_link, '-shared', bridge, replay,
+          *(flag for flag in link_flags if flag not in omp), *omp_link,
+          *(f'-L{path}' for path in libraries), *(f'-Wl,-rpath,{path}' for path in libraries),
+          '-ltorch', '-ltorch_cpu', '-lc10', '-ltorch_python', '-o', output)
       if session is not None:
         session.checkpoint()
-      elif torch_installation(torch)[-1] != torch_identity or _bridge_sources(include) != sources:
+      elif (torch_installation(torch)[-1] != torch_identity or _bridge_sources(include) != sources
+            or _python_headers()[1] != python_identity):
         raise RuntimeError('Torch bridge inputs changed during compilation')
       if file_identity(Path(executable)) != tool:
         raise RuntimeError('Torch bridge compiler changed during compilation')
+      if openmp is not None and file_identity(openmp) != openmp_identity:
+        raise RuntimeError('Torch OpenMP runtime changed during compilation')
       receipt = staging / 'build.json'
       receipt.write_text(json.dumps(dict(runtime_key=runtime_key, direct_gomp=direct_gomp,
-                                         output=content_hash(output), compiler=compiler)))
+                                         output=content_hash(output), compiler=compiler, namespace=namespace)))
       os.replace(output, directory / output.name)
       os.replace(receipt, directory / receipt.name)
-  return directory / output.name, runtime_table, True
+  return directory / output.name, namespace, runtime_table, True
+
+
+def bridge_artifact(torch, *, build):
+  result = runtime_artifact(torch, build=build)
+  if result is None:
+    return None
+  library, _, table, built = result
+  return library, table, built

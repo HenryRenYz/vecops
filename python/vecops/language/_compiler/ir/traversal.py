@@ -3,6 +3,8 @@
 """Shared expression DAG and structured-control traversal."""
 
 from dataclasses import fields, is_dataclass, replace
+from functools import cache
+from operator import attrgetter
 
 from . import kernel as I
 
@@ -30,29 +32,49 @@ def walk_unique(expression):
     pending.extend(reversed(value.args))
 
 
-def nodes(value, seen=None, *, skip=(), stop=()):
-  """Walk each owned IR node once, including data and shape metadata.
+@cache
+def node_fields(kind):
+  return tuple(field.name for field in fields(kind))
 
-  Expression/shape graphs share nodes heavily; recursive tree expansion would
-  make capability detection exponential for nested helper/reduction DAGs.
-  ``skip`` omits matching nodes and their descendants. ``stop`` yields the
-  matching node without descending into its owned metadata or arguments;
-  use it when a memoized semantic query already covers those dependencies.
+
+@cache
+def _node_values(kind):
+  names = node_fields(kind)
+  if len(names) > 1:
+    return attrgetter(*names)
+  if names:
+    name, = names
+    return lambda node: (getattr(node, name),)
+  return lambda node: ()
+
+
+def owned_values(node):
+  """Dataclass children in declaration order, without per-node reflection."""
+  return _node_values(type(node))(node)
+
+
+def nodes(value, seen=None, *, skip=(), stop=()):
+  """Preorder walk of owned IR, including shapes and metadata.
+
+  Shared nodes are visited once. Skip prunes a node and its children. Stop
+  yields the node and leaves its dependencies to a caller's semantic query.
   """
-  if seen is None:
-    seen = set()
-  if isinstance(value, skip):
-    return
-  if isinstance(value, (tuple, list)):
-    for item in value:
-      yield from nodes(item, seen, skip=skip, stop=stop)
-  elif isinstance(value, I.Node) and id(value) not in seen:
-    seen.add(id(value))
-    yield value
-    if isinstance(value, stop):
-      return
-    for field in fields(value):
-      yield from nodes(getattr(value, field.name), seen, skip=skip, stop=stop)
+  seen = set() if seen is None else seen
+  pending = [value]
+  while pending:
+    value = pending.pop()
+    if skip and isinstance(value, skip):
+      continue
+    if isinstance(value, (tuple, list)):
+      pending.extend(reversed(value))
+    elif isinstance(value, I.Node):
+      key = id(value)
+      if key in seen:
+        continue
+      seen.add(key)
+      yield value
+      if not stop or not isinstance(value, stop):
+        pending.extend(reversed(owned_values(value)))
 
 
 def children(statement):
@@ -143,7 +165,7 @@ def rewrite_expressions(ir, rewrite, *, with_original=False, rewrite_owned=None)
     if is_dataclass(value) and isinstance(value, I.Node):
       if rewrite_owned is not None and id(value) in memo:
         return memo[id(value)]
-      changed = {f.name: visit(getattr(value, f.name)) for f in fields(value)}
+      changed = {name: visit(getattr(value, name)) for name in node_fields(type(value))}
       result = value if all(item is getattr(value, name) for name, item in changed.items()) else replace(value, **changed)
       if rewrite_owned is not None:
         result = memo[id(value)] = rewrite_owned(result)

@@ -1,44 +1,30 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 
-schema = "memory-model/0.3"
-name = "LX2 Flat + RoCE with inter-socket DDR spill"
+schema = "memory-model/0.4"
+include = "920f-lx-common.toml"
+name = "LX2 flat + RoCE"
 
 # 带宽数值统一为 GiB/s；大小与时间显式标注。
 
 [units]
 bandwidth = "GiB/s"
 
-[require]
-cpu_model = "LX2"
-cpu_groups = 16
-cores_per_group = 38
-hbm_mode = "flat"
-
-[groups]
-node = { count = "runtime" }
-socket = { per = "node", count = 2 }
-die = { per = "socket", count = 2 }
-roce_port = { per = "die", count = 2 }
-
 [agents]
-cpu = { per = "die", count = 4, bind = "cpu-group" }
-dma = { per = "node", count = 4, bind = "sdma-role" }
+dma = { per = "node", count = 4, bind = "linux-sdma", physical_ids = [0, 1, 2, 3], transfer_min = "8 MiB", transfer_pools = ["hbm"] }
 
 [pools]
-hbm = { per = "cpu", capacity = "4 GiB", bind = "local-hbm", service = "hbm" }
-ddr = { per = "cpu", capacity = "discover", bind = "local-ddr", service = "ddr" }
+hbm = { per = "cpu", capacity = "4 GiB", bind = "memory-near-cpu", owner = "cpu", type = "HBM", service = "hbm", locality_group = "socket", owner_to_instance = [[0, 16], [1, 17], [2, 18], [3, 19], [4, 20], [5, 21], [6, 22], [7, 23], [8, 24], [9, 25], [10, 26], [11, 27], [12, 28], [13, 29], [14, 30], [15, 31]] }
+ddr = { per = "cpu", capacity = "discover", bind = "cpu-attached", owner = "cpu", type = "DDR", service = "ddr", locality_group = "socket", ordinary = true, borrowable = true }
 
 [domains]
-ddr_domain = { per = "die", members = "ddr" }
+ddr_domain = { per = "node", members = "ddr" }
 
 [resources]
 hbm = { per = "cpu", read = 291.11, write = 347.89, sharing = "read_write" }
 ddr = { per = "die", read = 149.92, write = 141.37, sharing = "read_write" }
 die_link = { between = "die", within = "socket", bandwidth = [148.84, 144.42] }
 socket_link = { between = "socket", within = "node", bandwidth = [32.08, 36.26] }
-roce_tx = { per = "roce_port", bandwidth = 23.283064365386963 }
-roce_rx = { per = "roce_port", bandwidth = 23.283064365386963 }
 
 [paths]
 hbm_local = { agent = "cpu", pool = "hbm", within = "node", use_fabric = true, where = "local", bandwidth = { read = 286.68, write = 303.55 } }
@@ -48,8 +34,9 @@ hbm_other_socket = { agent = "cpu", pool = "hbm", within = "node", use_fabric = 
 ddr_local = { agent = "cpu", pool = "ddr", within = "node", use_fabric = true, where = "local", bandwidth = { read = 148.75, write = 137.48 } }
 ddr_peer = { agent = "cpu", pool = "ddr", within = "node", use_fabric = true, where = "same(die)", bandwidth = { read = 102.76, write = 141.2 } }
 ddr_other_die = { agent = "cpu", pool = "ddr", within = "node", use_fabric = true, where = "same(socket)", bandwidth = { read = 75.9, write = 132.37 } }
-# Conservative cost estimate for ranking spill candidates.
-ddr_other_socket = { agent = "cpu", pool = "ddr", within = "node", use_fabric = true, where = "any", bandwidth = { read = 25.0, write = 25.0 } }
+# Coherent CPU reachability measured by the DDR SHM replay. Endpoint rates are
+# unspecified; the directed socket fabric remains explicit in the resource graph.
+ddr_other_socket = { agent = "cpu", pool = "ddr", within = "node", use_fabric = true, where = "any" }
 
 [transfers]
 cpu_copy = { from = ["hbm", "ddr"], to = ["hbm", "ddr"], by = "request.agent", within = "node" }

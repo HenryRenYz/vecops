@@ -5,7 +5,10 @@
 from dataclasses import replace
 
 import pytest
-from test_dsl_transpose_vla_selection import CONVERSIONS, lower, output_store, transpose_template
+from transpose_recipe_utils import VLA_CONVERSIONS as CONVERSIONS
+from transpose_recipe_utils import lower_vla_transpose as lower
+from transpose_recipe_utils import transpose_output_store as output_store
+from transpose_recipe_utils import vla_transpose_template as transpose_template
 from vecops.language._compiler.ir.vector import VectorRegion
 
 

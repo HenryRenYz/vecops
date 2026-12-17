@@ -7,18 +7,28 @@ import sysconfig
 from pathlib import Path
 
 from . import _C
+from ._build_session import snapshot_value
+
+
+TORCH_BRIDGE_ABI = 5
 
 
 def installed_extension(name, torch):
   directory = Path(_C.__file__).absolute().parent / '_sdk' / 'torch'
   manifest = directory / 'runtime.json'
-  if not manifest.is_file():
+  def read():
+    try:
+      return json.loads(manifest.read_text())
+    except FileNotFoundError:
+      return None
+  config = snapshot_value('torch-runtime-receipt', str(manifest), read, leaf=True)
+  if config is None:
     return None
-  config = json.loads(manifest.read_text())
   installed = config['torch'], config['git'], config['cxx11_abi'], config.get('python_soabi')
   active = (str(torch.__version__), torch.version.git_version, int(torch.compiled_with_cxx11_abi()),
             sysconfig.get_config_var('SOABI'))
-  if installed != active or name == '_vecops_comm.so' and not config['communication']:
+  if (installed != active or config.get('bridge_abi') != TORCH_BRIDGE_ABI
+      or name == 'libvecops_torch_comm.so' and not config['communication']):
     return None
   library = directory / name
   return (library, config) if library.is_file() else None

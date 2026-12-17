@@ -40,7 +40,9 @@ def choose_vector_chunk(region, context):
   # Grouped operations retain identity-bearing type metadata. A constant
   # extent may therefore still be written as ceildiv(K, group), rather than
   # a literal; use the shared integer analysis for the scheduling decision.
-  extent = ValueFacts().infer(region.shape[-1])
+  facts = context.options.get("_cpu_abi_facts", ValueFacts())
+  extent = facts.infer(region.shape[-1])
+  region.extent_fact = extent
   size = extent.constant if extent is not None else None
   environment = context.environment
   region.cost = estimate(

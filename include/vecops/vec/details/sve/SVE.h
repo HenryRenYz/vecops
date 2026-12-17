@@ -49,7 +49,7 @@ VECOPS_ALWAYS_INLINE Vec<WordTag<T>> row_pair(
 }
 
 // Typed overloads make unsupported dtype combinations a compile-time error.
-#if defined(__ARM_FEATURE_SVE_BF16)
+#if defined(HAS_SVE_BF16)
 VECOPS_ALWAYS_INLINE Vec<WordTag<float32_t>> mmla(
     WordTag<float32_t>, WordTag<bfloat16_t>, WordTag<bfloat16_t>,
     Vec<WordTag<bfloat16_t>> a, Vec<WordTag<bfloat16_t>> b,
@@ -60,7 +60,7 @@ VECOPS_ALWAYS_INLINE Vec<WordTag<float32_t>> mmla(
 }
 #endif
 
-#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+#if defined(HAS_SVE_MATMUL_INT8)
 VECOPS_ALWAYS_INLINE Vec<WordTag<int32_t>> mmla(
     WordTag<int32_t>, WordTag<int8_t>, WordTag<int8_t>,
     Vec<WordTag<int8_t>> a, Vec<WordTag<int8_t>> b,

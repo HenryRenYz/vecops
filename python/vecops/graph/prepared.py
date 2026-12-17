@@ -10,7 +10,6 @@ Capture/lowering is forbidden outside the explicit preparation scope.
 from __future__ import annotations
 
 import json
-from inspect import signature
 from itertools import chain
 import os
 import sys
@@ -19,7 +18,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
@@ -73,30 +72,6 @@ def _rebind_resident_views(records, sources, relocated):
   for table in tables:
     for key, tensor in table.items():
       table[key] = rebind(tensor)
-
-
-def _framework_call_budget(requirement, identity, begin, duration, repeats):
-  """One exact envelope for framework-budget accounting, independent of repeats.
-
-  framework_budget_recipe already takes each storage's minimum begin/maximum
-  end, merges linked identities by that envelope, and extends retained outputs
-  to the model finish. An explicit repetition expansion therefore has endpoints
-  begin+min(local_begin) and begin+(repeats-1)*duration+max(local_end).
-  Keeping those endpoints preserves the global finish and every storage charge,
-  including cross-program aliases and retained outputs. This is only a pending
-  framework-budget description: executable calls, traffic and time-axis length
-  are unchanged; it does not license physical-buffer reuse across a backedge.
-  """
-  from dataclasses import replace
-  if type(repeats) is not int or repeats < 1:
-    raise ValueError('framework budget repeat count must be positive')
-  if not requirement.lifetimes:
-    raise ValueError('framework budget requires a lifetime')
-  first=min(start for start,_end in requirement.lifetimes)
-  last=max(end for _start,end in requirement.lifetimes)
-  return replace(requirement,id=identity,
-      lifetimes=((begin+first,begin+(repeats-1)*duration+last),),
-      retained=requirement.external_role=='output')
 
 
 class _AddressPrototypes:
@@ -282,6 +257,119 @@ class _Program:
   memory_phase: str | None = None
   shared_body: bool = False
   auto_cache: bool = False
+  scan_calls: int = 0
+  scan_steps: int = 0
+
+
+@dataclass(slots=True)
+class _BoundPreparedCall:
+  session: PreparedSession
+  program: _Program
+  invariant_key: tuple
+  invariant_binding: tuple
+  dynamic_indices: tuple
+  dynamic_specs: tuple
+  invariant_inputs: tuple
+  _scans: dict = field(default_factory=dict, init=False)
+
+  def _check_scope(self):
+    session = self.session
+    if current_session() is not session or session._invariants.get(self.invariant_key) is not self.invariant_binding:
+      raise RuntimeError('bound prepared call expired')
+    phase = self.program.memory_phase
+    if phase is not None:
+      from .metadata_regions import current_phase
+      if session._active_phase != phase or current_phase() != phase:
+        raise RuntimeError('prepared graph executes outside its admitted memory phase')
+
+  def _arguments(self, values):
+    if len(values) != len(self.dynamic_indices):
+      raise ValueError('bound prepared call has the wrong number of dynamic arguments')
+    inputs = list(self.invariant_inputs)
+    for i, value in zip(self.dynamic_indices, values, strict=True):
+      if not isinstance(value, torch.Tensor) or (
+          tuple(value.shape), tuple(value.stride()), value.dtype, value.device,
+          value.storage_offset(), value.untyped_storage().nbytes()
+      ) != self.program.metadata[i]:
+        raise ValueError('bound prepared call input metadata changed')
+      inputs[i] = value
+    return tuple(inputs)
+
+  def __call__(self, *inputs):
+    self._check_scope()
+    if len(inputs) != len(self.dynamic_specs):
+      raise ValueError('bound prepared call has the wrong number of dynamic arguments')
+    flat = []
+    for value, expected in zip(inputs, self.dynamic_specs, strict=True):
+      leaves, spec = tree_flatten(value)
+      if spec != expected:
+        raise ValueError('bound prepared call input pytree changed')
+      flat.extend(leaves)
+    return self.session._execute_program(self.program, self._arguments(flat))
+
+  def scan(self, carry, rows, *, output=None, output_dtypes=None):
+    """Feed leading dynamic inputs from the carry, then bind an explicit row."""
+    from ._scan import ScanRows
+
+    self._check_scope()
+    if not isinstance(rows, ScanRows) or rows.packed is not None:
+      raise TypeError('a prepared scan expects explicit ScanRows bindings')
+    if not rows.rows:
+      return carry
+    program = self.program
+    if program.initial_seed_count or program.steady_seed_count:
+      raise ValueError('prepared scans require explicit per-iteration random inputs')
+
+    initial, carry_spec = tree_flatten(carry)
+    if not initial or not all(isinstance(value, torch.Tensor) for value in initial):
+      raise TypeError('prepared scan carry requires Tensor leaves')
+    first_inputs = self._arguments((*initial, *tree_flatten(rows.rows[0])[0]))
+    for row in rows.rows[1:]:
+      self._arguments((*initial, *tree_flatten(row)[0]))
+
+    def selected(result):
+      leaves, spec = tree_flatten(output(result) if output is not None else result)
+      if spec != carry_spec:
+        raise ValueError('prepared scan result changed the carry pytree')
+      return tuple(leaves)
+
+    remaining = rows.rows
+    if program.values is None:
+      initial = selected(self.session._execute_program(program, first_inputs))
+      if output_dtypes is not None:
+        initial = tuple(tensor.to(dtype) for tensor, dtype in zip(initial, output_dtypes, strict=True))
+      remaining = remaining[1:]
+    if not remaining:
+      return tree_unflatten(initial, carry_spec)
+    self._arguments((*initial, *tree_flatten(remaining[0])[0]))
+    remaining = ScanRows(remaining)
+    constants = (*self.invariant_inputs, *program.values, program.seed_input)
+    bindings = tuple(value for value in constants if value is not None)
+    carry = tree_unflatten(initial, carry_spec)
+    row_spec = tree_flatten(remaining.rows[0])[1]
+    dtypes = None if output_dtypes is None else tuple(output_dtypes)
+    key = (len(remaining.rows), carry_spec, row_spec, id(output), dtypes)
+    with _without_dispatch_modes():
+      try:
+        entry = self._scans.get(key)
+        if entry is None:
+          executable = program.steady.prepare_scan(carry, remaining,
+              dynamic_indices=self.dynamic_indices, fixed_inputs=bindings,
+              output=output, output_dtypes=dtypes)
+          self._scans[key] = (output, executable)
+        else:
+          _, executable = entry
+        result = executable(carry, remaining, fixed_inputs=bindings)
+      except BaseException:
+        if program.shared_body:
+          program.values = None
+          self._scans.clear()
+        raise
+    program.calls += len(remaining.rows)
+    program.scan_calls += 1
+    program.scan_steps += len(remaining.rows)
+    self.session.replays += len(remaining.rows)
+    return result
 
 
 def _run_program(program, tensors, seed_position, advance_seed):
@@ -339,27 +427,276 @@ def _session_rebind_cache(original, replacement):
     bindings.rebind_tensors(*cache_tensor_replacements(original, replacement))
 
 
+def _reserved_by_pool(recipe):
+  amounts = {}
+  for item in recipe.backings:
+    amounts[item.pool] = amounts.get(item.pool, 0) + item.bytes
+  return amounts
+
+
+def _reserve_framework_budget(runtime, view, arena, pools, peak, *, local_only=False,
+                              reclaim_idle=False):
+  from vecops.planner.compiler import allocation_pool_scopes, reserve_budget_latest
+
+  if local_only:
+    # Priority and authority are independent. A peer service group on this
+    # socket can fund a window before falling back to on-demand growth.
+    outside = set(view.borrow_pools)
+    pools = tuple(pool for pool in pools if pool not in outside)
+  scopes = allocation_pool_scopes(view, pools)
+  for index, eligible in enumerate(scopes):
+    def reserve():
+      return reserve_budget_latest(runtime, view, peak, eligible, arena=arena)
+    try:
+      try:
+        return reserve()
+      except MemoryError:
+        # To try the same scope again, give back only unused backing.
+        if not reclaim_idle or not arena.trim(0):
+          raise
+        return reserve()
+    except MemoryError:
+      if index + 1 == len(scopes):
+        raise
+  raise MemoryError('no allocatable framework budget pools')
+
+
 class _FrameworkArenaBudget:
-  """Carry a phase peak between admission and invocation, including retries."""
-  def __init__(self, runtime, view, arena, pools, peak, recipe, lease):
+  """Carry the whole peak from preparation and reacquire it for later calls."""
+  def __init__(self, runtime, view, arena, pools, peak, recipe, lease, *, consensus=None,
+               capacity_failure=None):
     self.runtime, self.view, self.arena = runtime, view, arena
     self.pools, self.peak = tuple(pools), peak
     self.pending = recipe, lease
+    self.consensus = consensus
+    self.capacity_failure = capacity_failure
 
   def activate(self):
-    if self.pending is None:
-      from vecops.planner.compiler import reserve_budget_latest
-      available = sum(pool.largest_cached_block_bytes for pool in self.arena.snapshot().pools
-                      if pool.pool in self.pools)
-      missing = max(0, self.peak - available)
-      if not missing:
-        return None
-      lease, recipe = reserve_budget_latest(self.runtime, self.view, missing, self.pools, arena=self.arena)
-      self.pending = recipe, lease
-    recipe, lease = self.pending
-    self.runtime.activate_arena_budget(self.arena, recipe, lease)
+    """Try local funding for the whole peak on this invocation."""
+
+    if self.pending is not None:
+      recipe, lease = self.pending
+    else:
+      admission = _admit_framework_budget(
+          lambda: _reserve_framework_budget(self.runtime, self.view, self.arena, self.pools,
+              self.peak, local_only=True),
+          fallback_available=True, consensus=self.consensus,
+          capacity_failure=self.capacity_failure)
+      if admission is None:
+        return False, None
+      lease, recipe = admission
     self.pending = None
-    return self.arena
+    if lease is None:
+      return True, None
+    try:
+      self.runtime.activate_arena_budget(self.arena, recipe, lease)
+    finally:
+      # Neither this object nor an exception traceback may keep credit alive.
+      del lease
+    return True, self.arena
+
+
+def _phase_transition(agree, phase, operation, action, *, completed=True):
+  """Announce local failure before peers start the next common phase.
+
+  A body exception is already being propagated by the phase context. In
+  that case participate in the exit vote without replacing the exception.
+  """
+  error = None
+  try:
+    action()
+  except BaseException as failure:
+    error = failure
+  if agree is not None:
+    try:
+      ok = agree((phase, operation), completed and error is None)
+    except BaseException as failure:
+      if error is None:
+        raise
+      error.add_note(f'phase agreement failed: {failure}')
+    else:
+      if not ok and completed and error is None:
+        raise RuntimeError(f'peer failed during framework phase {phase!r} ({operation})')
+  if error is not None:
+    raise error
+
+
+class _PhasedFrameworkArenaBudget:
+  """Redeem only the currently executing window from its rank's CPU arena."""
+
+  def __init__(self, runtime, view, arena, pools, windows, history, *, checkpoints=(), consensus=None,
+               capacity_failure=None):
+    self.runtime, self.view, self.arena = runtime, view, arena
+    self.pools = tuple(pools)
+    self.windows = tuple((row['phase'], row['new_allocation_bytes']) for row in windows)
+    self.history = history
+    self.checkpoints, self.consensus = tuple(checkpoints), consensus
+    self.capacity_failure = capacity_failure
+    self.cursor = 0
+    self.active = None
+
+  def preflight(self):
+    """Probe ordered reservations after native roots have been admitted.
+
+    Use one maximum per rank between shared checkpoints. Members may run
+    different tails in the same interval. Hold the provisional lease through
+    the vote, then refund it everywhere before probing the next interval.
+    This checks incremental demand at preparation time, not future MemFree.
+    """
+    if not self.checkpoints:
+      return {}
+    peaks = dict.fromkeys((None, *self.checkpoints), 0)
+    checkpoint = None
+    for phase, demand in self.windows:
+      if phase in self.checkpoints:
+        checkpoint = phase
+      peaks[checkpoint] = max(peaks[checkpoint], demand)
+    for phase, demand in peaks.items():
+      def reserve():
+        if not demand:
+          return None, None
+        return _reserve_framework_budget(self.runtime, self.view, self.arena, self.pools,
+                                         demand)
+      try:
+        admission = _admit_framework_budget(
+            reserve, fallback_available=False,
+            consensus=lambda ok: self.consensus((phase, 'preflight'), ok),
+            capacity_failure=self.capacity_failure, stage='framework capacity preflight')
+      except (MemoryError, RuntimeError) as error:
+        error.add_note(f'preflight after checkpoint {phase!r}, local incremental bytes={demand}')
+        raise
+      del admission
+      if not self.consensus((phase, 'preflight-refund'), True):
+        raise RuntimeError(f'peer failed to refund framework preflight at {phase!r}')
+    return peaks
+
+  def start(self):
+    self.cursor = 0
+    self.history.clear()
+    self._enter(None)
+
+  def advance(self, phase, *, activate_native=None):
+    coordinated = phase in self.checkpoints
+    if coordinated:
+      # Earlier credit must be refunded across the cohort before re-admission.
+      _phase_transition(self.consensus, phase, 'refund', self.finish)
+    else:
+      self.finish()
+    try:
+      self._enter(phase, coordinated=coordinated, activate_native=activate_native)
+    except BaseException:
+      self.finish()
+      raise
+
+  def _enter(self, phase, *, coordinated=False, activate_native=None):
+    if phase is None and (self.cursor == len(self.windows) or self.windows[self.cursor][0] is not None):
+      return
+    if self.cursor == len(self.windows) or self.windows[self.cursor][0] != phase:
+      raise RuntimeError('framework budget window differs from the prepared phase order')
+    index = self.cursor
+    self.cursor += 1
+    demand = self.windows[index][1]
+    row = dict(window=index, phase=phase, requested_bytes=demand)
+    self.history.append(row)
+    if not demand and not coordinated:
+      if activate_native is not None:
+        activate_native()
+      return
+    try:
+      def reserve():
+        if not demand:
+          return None, None
+        return _reserve_framework_budget(self.runtime, self.view, self.arena, self.pools, demand,
+                                         local_only=True, reclaim_idle=True)
+
+      # After a directed handoff ranks can advance independently. Actual
+      # allocations compete for capacity without holding speculative credit.
+      admission = None
+      if self.consensus is None or coordinated:
+        admission = _admit_framework_budget(reserve, fallback_available=True,
+            consensus=(lambda ok: self.consensus((phase, 'admission'), ok)) if coordinated else None,
+            capacity_failure=self.capacity_failure if coordinated else None)
+
+      def activate():
+        if admission is None:
+          from vecops.memory import native
+          row['admission'] = 'on demand'
+          recipe = native.MemoryRecipe()
+          recipe.participant = self.runtime.participant
+          recipe.layout_generation = 1
+          lease = self.runtime.reserve(self.view, recipe, None)
+        else:
+          lease, recipe = admission
+        if lease is not None:
+          try:
+            self.runtime.activate_arena_budget(self.arena, recipe, lease)
+            self.active = row
+          finally:
+            del lease
+          row['reserved_bytes'] = sum(item.bytes for item in recipe.backings)
+          row['reserved_by_pool'] = _reserved_by_pool(recipe)
+
+        if activate_native is not None:
+          activate_native()
+
+      try:
+        _phase_transition(self.consensus if coordinated else None, phase, 'activation', activate)
+      finally:
+        # A retained traceback must not retain a rejected pending lease.
+        del admission
+    except Exception as error:
+      error.add_note(f'while admitting framework budget for phase {phase!r}, window {index}')
+      row['error'] = str(error)
+      raise
+
+  def leave(self, phase, completed, *, deactivate_native=None):
+    """Refund after the last native user, including a failed suspension."""
+    def release():
+      try:
+        if deactivate_native is not None:
+          deactivate_native()
+      finally:
+        self.finish()
+      if completed:
+        self._enter(None)
+
+    try:
+      _phase_transition(self.consensus if phase in self.checkpoints else None,
+                        phase, 'exit', release, completed=completed)
+    except BaseException:
+      self.finish()
+      raise
+
+  def finish(self):
+    if self.active is not None:
+      row, self.active = self.active, None
+      row['redeemed_bytes'] = self.arena.finish_budget()
+
+
+def _admit_framework_budget(reserve, *, fallback_available, consensus, capacity_failure=None,
+                            stage='framework capacity admission'):
+  """Refund provisional credit on every rank before a capacity fallback."""
+
+  lease = recipe = error = None
+  try:
+    lease, recipe = reserve()
+  except Exception as failure:
+    error = failure
+  agree = consensus if consensus is not None else bool
+  try:
+    if agree(error is None):
+      return lease, recipe
+  finally:
+    lease = None
+  if agree(fallback_available and (error is None or isinstance(error, MemoryError))):
+    return None
+  if consensus is not None and capacity_failure is not None:
+    coordinated = capacity_failure(stage, error)
+    if coordinated is not None:
+      raise coordinated from error
+  if error is not None:
+    raise error
+  raise RuntimeError('peer framework capacity admission failed')
 
 
 @dataclass(frozen=True)
@@ -383,6 +720,8 @@ class SessionPolicy:
   phase_local_output: Callable = lambda region, phase, requirement: False
   phase_output_span: Callable = lambda region, phase, framework_pool: None
   phase_working_pools: Callable = lambda pools, framework_pool, phases, regions: pools
+  framework_phase_checkpoints: tuple[str, ...] = ()
+  report_failure: Callable[[BaseException], object] | None = None
 
 
 class PreparedSession:
@@ -423,12 +762,17 @@ class PreparedSession:
     self.resource_program = None
     self.framework_budget_lease = None
     self._managed_framework_budget = None
+    self._framework_windows = None
+    self._phased_framework_budget = None
     self._metadata_prototypes = None
     self._framework_budget_bytes = 0
     self._framework_budget_components = {}
     self._native_thread = None
     self._closed = False
     self._phase_order=()
+    self._phase_agree = None
+    self._phase_transports = ()
+    self._checkpoints = ()
     self._scoped_native=[]
     self._phase_cursor=-1
     self._active_phase=None
@@ -453,13 +797,13 @@ class PreparedSession:
           if executable is not None:
             leases.extend(owner for owner in getattr(executable,'_owners',())
                 if hasattr(owner,'suspend_buffers'))
-      for lease in leases:
+      for lease in reversed(leases):
         if id(lease) not in seen:
           seen.add(id(lease));lease.suspend_buffers()
-      for lease in self.native_metadata_plans:
+      for lease in reversed(self.native_metadata_plans):
         if hasattr(lease,'close'):lease.close()
-      for program in self.programs.values():
-        for executable in (program.initialize,program.steady):
+      for program in reversed(tuple(self.programs.values())):
+        for executable in (program.steady,program.initialize):
           if executable is not None:
             executable.close()
       self.programs.clear();self.variants.clear();self.metadata_programs.clear()
@@ -468,7 +812,11 @@ class PreparedSession:
       self.memory_program=None;self.resource_program=None
       self._metadata_prototypes=None;self.framework_budget_lease=None
       self._managed_framework_budget=None
+      self._framework_windows=None
+      self._phased_framework_budget=None
       self._prepare_resident_state=None
+      self._phase_agree = None
+      self._phase_transports = ()
       self._closed=True
     finally:
       if acquired:self._invocation_lock.release()
@@ -529,7 +877,6 @@ class PreparedSession:
   def _adopt_metadata_region(self, region):
     """Bind initializer/steady views recorded by the first model discovery."""
     from .metadata_regions import _TensorGeometry
-    tensors=region.tensors
     spec=region.spec
     static=tuple((i,x)for i,x in enumerate(region.leaves)if not isinstance(x,_TensorGeometry))
     metadata=region.tensor_metadata
@@ -554,7 +901,7 @@ class PreparedSession:
     program.logical_calls=region.logical_calls or self.logical_calls.get(region.name)
     self.programs[variant_name]=program
     self.variants.setdefault(region.name,[]).append(program)
-    self.metadata_programs.append(dict(name=region.name,phase=getattr(region,'phase',None),program=program,tensors=tensors,
+    self.metadata_programs.append(dict(name=region.name,phase=getattr(region,'phase',None),program=program,
         captures=tuple(region.projections),owner=region.owner,cache_key=cache_key,cache_hit=False,
         options=dict(borrow_readonly_state=True,native_pointwise=native_pointwise,
             native_operators=options.get('native_operators'),borrow_outputs=borrow_outputs,
@@ -577,6 +924,7 @@ class PreparedSession:
       previous_cache = copy(self.template_cache)
     self._restore_templates_only = True
     self._address_only_restore = address_only
+    self._restore_source_inventory = {}
     try:
       try:
         with _without_dispatch_modes() if address_only else nullcontext():
@@ -592,6 +940,7 @@ class PreparedSession:
     finally:
       self._restore_templates_only = False
       self._address_only_restore = False
+      self._restore_source_inventory = None
     if distributed:
       from vecops.distributed import backend
       restored = backend().preparation_consensus(restored)
@@ -635,7 +984,10 @@ class PreparedSession:
     try:
       return self._bind_metadata_programs_impl(workspace_requests)
     except BaseException as error:
-      self.close(_during_prepare=True)
+      try:
+        self.close(_during_prepare=True)
+      except Exception as cleanup_error:
+        error.add_note(f'model memory cleanup failed: {cleanup_error}')
       import traceback
       traceback.clear_frames(error.__traceback__)
       raise
@@ -657,6 +1009,7 @@ class PreparedSession:
       consensus = default_transport.preparation_consensus
       if (world := torch_dist.group.WORLD) is not None:
         graph_preparation = GraphPreparation(world,('prepared-model',))
+    capacity_failure = graph_preparation.capacity_failure if graph_preparation is not None else None
 
     def declared_group(entry):
       return getattr(entry['options'].get('native_operators'),'preparation_group',None)
@@ -750,6 +1103,7 @@ class PreparedSession:
           rebind(tape,capture._torch_execution_graph)
         capture._logical_recipe_enabled=bool(
             self.template_cache is not None and entry.get('cache_key'))
+        capture._persist_pointwise_recipe = capture._logical_recipe_enabled
         call='region:'+str(number)+':'+stage
         preparation = None if scope is None else scope.at(stage)
         plan=capture.prepare_torch(_preparation=preparation,**entry['options'])
@@ -765,7 +1119,8 @@ class PreparedSession:
           if storage_id not in bindings:
             bindings[storage_id]=identity(capture,storage_id,call)
         records.append(dict(entry=entry,stage=stage,capture=capture,plan=plan,call=call,
-                            bindings=bindings,requirements=requirements,preparation=preparation))
+                            bindings=bindings,requirements=requirements,preparation=preparation,
+                            transport_storages=plan.communication_storages()))
     # Initializer/steady cache and input aliases are an explicit frontend
     # contract, including restored templates whose spans are synthetic offsets.
     cache_scopes = []
@@ -815,17 +1170,16 @@ class PreparedSession:
     phase_enabled=bool(phase_order) and all(record['entry'].get('phase') in phase_order for record in records)
     phase_local_ids = set()
     phase_buffer_pools = {}
-    private_phase_outputs = set()
     phase_output_uses = {}
     if phase_enabled:
       for initial, steady, ids in cache_scopes:
         phase = initial['entry']['phase']
         other_records = [record for record in records if record is not initial and record is not steady]
-        if (any(record['entry']['phase'] == phase for record in other_records)
-            or initial['plan'].communication_providers() or steady['plan'].communication_providers()):
-          # Other variants can interleave at replay; transports may hold
-          # references past the recorded phase.
+        if any(record['entry']['phase'] == phase for record in other_records):
+          # Interleaved variants need a joint cache liveness proof.
           continue
+        for record in (initial, steady):
+          ids.difference_update(record['bindings'][key] for key in record['transport_storages'])
         for record in other_records:
           ids.difference_update(record['bindings'].values())
         phase_local_ids.update(ids)
@@ -861,11 +1215,11 @@ class PreparedSession:
             last_phase, requested_pools = span
             if last_phase not in phase_order or phase_order.index(last_phase) < phase_order.index(phase):
               raise ValueError('scoped output ends before its producer or outside the phase order')
-            allowed = tuple(pool for pool in requested_pools if pool in req.allowed_pools)
-            if not allowed:
-              raise ValueError('scoped output has no feasible requested pool')
-            phase_buffer_pools[identity] = allowed
-            private_phase_outputs.add(identity)
+            if requested_pools:
+              allowed = tuple(pool for pool in requested_pools if pool in req.allowed_pools)
+              if not allowed:
+                raise ValueError('scoped output has no feasible requested pool')
+              phase_buffer_pools[identity] = allowed
             scoped_count += 1
           phase_local_ids.add(identity)
           # A borrowed use at the final eager consumer holds this slot across
@@ -888,6 +1242,7 @@ class PreparedSession:
       if tensor_refs:
         seed_id=record['plan'].execution.tensors[tensor_refs[-1].id].storage_id
         seed_ids.add(record['bindings'][seed_id])
+    from vecops.planner.framework_budget import framework_call_requirements
     programs={};calls=[];framework=[];framework_phases=[];cursor=0
     for record in records:
       call=record['call'];plan=record['plan'];entry=record['entry']
@@ -898,9 +1253,9 @@ class PreparedSession:
           req = replace(req, ownership='runtime_owned', retained=True)
         elif identity in phase_local_ids:
           allowed = phase_buffer_pools.get(identity, req.allowed_pools)
-          backing = (memory.native.BackingMode.private_movable
-                     if identity in private_phase_outputs else req.backing)
-          req = replace(req, retained=False, allowed_pools=allowed, backing=backing)
+          # The recorded use governs liveness. Backing still follows the
+          # ordinary planner, including stripes when one bank cannot fit.
+          req = replace(req, retained=False, allowed_pools=allowed)
         elif req.external_role == 'output' and req.allocated:
           req = replace(req, retained=True)
         requirements.append(req)
@@ -914,10 +1269,12 @@ class PreparedSession:
       calls.append(planner.ProgramCall(call,call,bindings={key:value for key,value in record['bindings'].items()
           if key in requirement_ids},repeat_count=repeats))
       duration=max((end for req in requirements+plan.framework_requirements for _begin,end in req.lifetimes),default=1)
-      for req in plan.framework_requirements:
-        framework.append(_framework_call_budget(req,record['bindings'][req.id],
-            cursor,duration,repeats))
-        framework_phases.append(entry.get('phase'))
+      framework_call = framework_call_requirements(
+          plan.framework_requirements, record['bindings'], call=call, begin=cursor,
+          duration=duration, repeats=repeats,
+          asynchronous=record['transport_storages'])
+      framework.extend(framework_call)
+      framework_phases.extend([entry.get('phase')] * len(framework_call))
       cursor+=duration*repeats
     eager=workspace_requests.describe()
     from vecops.planner.compiler import ScopedNativeLease,call_time_domains
@@ -1004,23 +1361,16 @@ class PreparedSession:
         preferred_alignment_bytes=contract.buffer_alignment)
     # Placement-aware communication can add publication/relay roots. Close that
     # cold resource fixed point before graph capacity is admitted or mapped.
-    from vecops.graph._replay import provision_communication_capacity
-    workspaces = None
-    if consensus is not None:
-      from vecops.distributed._workspace import CollectiveWorkspaces
-      workspaces = CollectiveWorkspaces(((record['call'],record['plan']) for record in records),
-          programs,calls,consensus)
+    from vecops.graph._resources import GraphMemoryPreparation
     communication_storages = set()
     unresolved_communication_state = False
-    def configure_resources(proposed):
+    def observe_placements(references):
       nonlocal unresolved_communication_state
       communication_storages.clear()
       unresolved_communication_state = False
-      for record in records:
-        referenced = record['plan'].configure_communication_placements(proposed,
-            memory_call=record['call'],runtime=native,view=view)
-        if prepare_resident_state is None:
-          continue
+      if prepare_resident_state is None:
+        return
+      for record, referenced in zip(records, references, strict=True):
         if referenced is None:
           unresolved_communication_state = True
           continue
@@ -1045,62 +1395,65 @@ class PreparedSession:
                 communication_storages.add(value.untyped_storage()._cdata)
           if storage.persistent and not found:
             unresolved_communication_state = True
-    def provision_resources(_proposed,*,allow_growth):
-      changed=provision_communication_capacity((record['plan'] for record in records),
-          providers=(default_transport,) if default_transport is not None else (),
-          allow_growth=allow_growth, planned=workspaces.ids if workspaces is not None else ())
-      if not changed:
-        for record in records:record['plan'].finalize_communication_contract()
-      return changed
-    def shared_storage_rewrites():
-      return {key:value for record in records for key,value in record['plan'].shared_rewrites.items()}
     # The default-group coordinator spans all model participants, including
     # graphs whose individual communication providers use smaller subgroups.
-    layout_options={}
-    if (self.template_cache is not None and self.template_cache.identity is not None
-        and 'layout_cache' in signature(compiler.prepare_model).parameters):
-      from copy import copy
-      layout_cache=copy(self.template_cache)
-      layout_cache.root=layout_cache.root/'memory-layouts'
-      # Small gains in free bytes can invalidate the packing search history
-      # without affecting the already feasible layout. Native reservations
-      # and every accepted capacity lower bound remain exact.
-      layout_cache.headroom_slack_bytes=1 << 20
-      layout_cache.budget_quantum_bytes=4 << 20
-      layout_options['layout_cache']=layout_cache
-    prepared=compiler.prepare_model(programs,calls,serialized=True,
-        scoped_requirements=tuple(eager_requirements),configure_resources=configure_resources,
-        probe_resources=lambda p:provision_resources(p,allow_growth=False),
-        finalize_resources=lambda p:provision_resources(p,allow_growth=True),
-        resource_requirements=workspaces.requirements if workspaces is not None else None,
-        resource_rewrites=shared_storage_rewrites if workspaces is not None else None,
-        preparation_consensus=consensus,**layout_options)
+    preparation = GraphMemoryPreparation(compiler,
+        ((record['call'], record['plan']) for record in records), programs, calls,
+        consumers=consumers, working_pools=working_pools,
+        providers=(default_transport,) if default_transport is not None else (),
+        cohort=world, consensus=consensus, observe_placements=observe_placements)
+    prepared = preparation.admit(scoped_requirements=eager_requirements,
+        layout_cache=compiler.model_layout_cache(self.template_cache))
     resource_program=prepared.program
     self.memory_program,self.resource_program=prepared,resource_program
-    # Admit placement-constrained graph/native buffers before the framework
-    # budget that can spill across its permitted domain. Otherwise a greedy
-    # framework reservation can exhaust a graph's only usable local pool while
-    # other eligible framework pools still have free capacity. prepare_model's
-    # consensus completes every participant's native admission first. Both
-    # stages still hold pending capacity only; no graph backing is acquired.
-    budget_lease=None;budget_error=None
+    # Native placement is admitted first. Prefer the whole-invocation
+    # reservation while it fits, then try proved windows under pressure.
     framework_peak = sum(request.bytes for request in budget_recipe.backings)
-    try:
-      budget_lease,budget_recipe=planner.reserve_budget_latest(native,view,
-          framework_peak,framework_pools,
-          native_module=memory.native,arena=managed_arena)
-    except Exception as error:budget_error=error
-    if consensus is not None and not consensus(budget_error is None):
-      budget_lease=None
-      raise budget_error if budget_error is not None else RuntimeError('peer framework capacity admission failed')
-    if budget_error is not None:raise budget_error
-    self._framework_budget_components['reserved_by_pool']={
-        request.pool:request.bytes for request in budget_recipe.backings}
-    if managed_arena is not None:
-      self._managed_framework_budget = _FrameworkArenaBudget(
-          native, view, managed_arena, framework_pools, framework_peak, budget_recipe, budget_lease)
+    windows = self._framework_budget_components.get('joint_bound', {}).get('windows', ())
+    windows_available = bool(managed_arena is not None and windows
+                             and all(row['new_allocation_bytes'] is not None for row in windows))
+    if consensus is not None:
+      windows_available = consensus(windows_available)
+    if graph_preparation is not None:
+      from vecops.distributed._control import for_backend
+      control = for_backend(default_transport)
+      checkpoints = tuple(self.policy.framework_phase_checkpoints)
+      local_order = tuple(phase for phase in self._phase_order if phase in checkpoints)
+      if control.agree(('model checkpoints', checkpoints), local_order == checkpoints):
+        self._checkpoints = checkpoints
+      self._phase_agree = control.agree
+    if windows_available:
+      self._framework_windows = _PhasedFrameworkArenaBudget(
+          native, view, managed_arena, framework_pools, windows, [],
+          checkpoints=self._checkpoints, consensus=self._phase_agree, capacity_failure=capacity_failure)
+    demand_available = windows_available or (managed_arena is not None if consensus is None
+                                              else consensus(managed_arena is not None))
+    admission = _admit_framework_budget(
+        lambda: _reserve_framework_budget(native, view, managed_arena, framework_pools,
+            framework_peak, local_only=demand_available),
+        fallback_available=demand_available, consensus=consensus, capacity_failure=capacity_failure)
+    if admission is None:
+      framework_budget_bytes = framework_peak
+      if windows_available:
+        framework_budget_bytes = max(row['new_allocation_bytes'] for row in windows)
+        self._framework_budget_components['preflight_intervals'] = [
+            dict(checkpoint=name, incremental_bytes=demand)
+            for name, demand in self._framework_windows.preflight().items()]
+        self._record_framework_windows()
+      else:
+        self._framework_budget_components['admission'] = 'on demand'
     else:
-      self.framework_budget_lease = budget_lease
+      budget_lease, budget_recipe = admission
+      del admission
+      self._framework_budget_components['reserved_by_pool'] = _reserved_by_pool(budget_recipe)
+      framework_budget_bytes = sum(request.bytes for request in budget_recipe.backings)
+      if managed_arena is not None:
+        self._managed_framework_budget = _FrameworkArenaBudget(
+            native, view, managed_arena, framework_pools, framework_peak, budget_recipe, budget_lease,
+            consensus=consensus if demand_available else None,
+            capacity_failure=capacity_failure if demand_available else None)
+      else:
+        self.framework_budget_lease = budget_lease
     if prepare_resident_state is not None:
       state_error = None
       try:
@@ -1114,95 +1467,97 @@ class PreparedSession:
         raise state_error if state_error is not None else RuntimeError('peer resident state binding failed')
       if state_error is not None:
         raise state_error
-    prototypes=_AddressPrototypes(native,view,pools[framework_pool],prepared,{})
-    # Reserve repeated graph argument/output prototypes in disjoint slices.
-    # The first reference still determines each unbound storage's byte extent.
-    prototype_sizes = {}
-    for record in records:
-      execution = record['plan'].execution
-      tape = record['capture']._torch_replay_tape
-      inputs = (ref for _, ref in zip(tape.input_leaves, tape.input_refs))
-      for ref in chain(inputs, tape.output_leaves):
-        if isinstance(ref, _Ref):
-          storage_id = execution.tensors[ref.id].storage_id
-          key = record['bindings'][storage_id]
-          prototype_sizes.setdefault(key, execution.storages[storage_id].bytes)
-    prototypes.reserve_unbound(prototype_sizes, sources)
-    external={}
-    def tensor(record,tensor_id):
-      info=record['plan'].execution.tensors[tensor_id]
-      key=record['bindings'][info.storage_id]
-      result=prototypes.tensor(key,info.metadata,record['plan'].execution.storages[info.storage_id].bytes,
-          source=sources.get(key))
-      if key in resource_program.bindings and resource_program.bindings[key].external is not None:
-        external[key]=result
-      return result
-    for record in records:
-      tape=record['capture']._torch_replay_tape
-      leaves=[tensor(record,ref.id) if isinstance(ref,_Ref) else value
-              for value,ref in zip(tape.input_leaves,tape.input_refs)]
-      arguments,keywords=tree_unflatten(leaves,tape.input_spec)
-      bind_projected_sources(record['capture'],arguments)
-      record['plan'].bind_metadata(arguments,keywords)
-      output=tree_unflatten([tensor(record,ref.id) if isinstance(ref,_Ref) else ref
-                            for ref in tape.output_leaves],tape.output_spec)
-      tape.resource_output_prototypes=output
-      record['arguments'],record['output']=arguments,output
-      entry=record['entry'];cache=self.template_cache
-      if cache is not None and entry.get('cache_key') and not entry.get('cache_hit'):
-        from vecops.graph._template import export_capture,TemplateUnsupported
-        try:
-          record['template']=export_capture(record['capture'],entry['owner'],arguments)
-          record['template']['pointwise_recipe']=getattr(record['capture'],'_pointwise_recipe',None)
-        except (TemplateUnsupported,ValueError,KeyError) as error:
-          cache.reason='metadata template bypassed: '+str(error)
+    with preparation_phase(graph_preparation, 'metadata-prototypes'):
+      prototypes=_AddressPrototypes(native,view,pools[framework_pool],prepared,{})
+      # Reserve repeated graph argument/output prototypes in disjoint slices.
+      # The first reference still determines each unbound storage's byte extent.
+      prototype_sizes = {}
+      for record in records:
+        execution = record['plan'].execution
+        tape = record['capture']._torch_replay_tape
+        inputs = (ref for _, ref in zip(tape.input_leaves, tape.input_refs))
+        for ref in chain(inputs, tape.output_leaves):
+          if isinstance(ref, _Ref):
+            storage_id = execution.tensors[ref.id].storage_id
+            key = record['bindings'][storage_id]
+            prototype_sizes.setdefault(key, execution.storages[storage_id].bytes)
+      prototypes.reserve_unbound(prototype_sizes, sources)
+      external={}
+      def tensor(record,tensor_id):
+        info=record['plan'].execution.tensors[tensor_id]
+        key=record['bindings'][info.storage_id]
+        result=prototypes.tensor(key,info.metadata,record['plan'].execution.storages[info.storage_id].bytes,
+            source=sources.get(key))
+        if key in resource_program.bindings and resource_program.bindings[key].external is not None:
+          external[key]=result
+        return result
+      for record in records:
+        tape=record['capture']._torch_replay_tape
+        leaves=[tensor(record,ref.id) if isinstance(ref,_Ref) else value
+                for value,ref in zip(tape.input_leaves,tape.input_refs)]
+        arguments,keywords=tree_unflatten(leaves,tape.input_spec)
+        bind_projected_sources(record['capture'],arguments)
+        record['plan'].bind_metadata(arguments,keywords)
+        output=tree_unflatten([tensor(record,ref.id) if isinstance(ref,_Ref) else ref
+                              for ref in tape.output_leaves],tape.output_spec)
+        tape.resource_output_prototypes=output
+        record['arguments'],record['output']=arguments,output
+        entry=record['entry'];cache=self.template_cache
+        if cache is not None and entry.get('cache_key') and not entry.get('cache_hit'):
+          from vecops.graph._template import export_capture,TemplateUnsupported
+          try:
+            record['template']=export_capture(record['capture'],entry['owner'],arguments)
+            record['template']['pointwise_recipe']=getattr(record['capture'],'_pointwise_recipe',None)
+          except (TemplateUnsupported,ValueError,KeyError) as error:
+            cache.reason='metadata template bypassed: '+str(error)
 
-    pending_external={}
-    for record in records:
-      for req in record['requirements']:
-        if req.allocated:
-          continue
-        key=record['bindings'][req.id]
-        if key in resource_program.bindings and resource_program.bindings[key].external is not None and key not in external:
-          storage=record['plan'].execution.storages[req.id]
-          pending_external.setdefault(key,(record,storage))
-    prototypes.reserve_unbound({key:storage.bytes for key,(_record,storage) in pending_external.items()},sources)
-    for record,storage in pending_external.values():
-      tensor(record,storage.tensors[0])
+      pending_external={}
+      for record in records:
+        for req in record['requirements']:
+          if req.allocated:
+            continue
+          key=record['bindings'][req.id]
+          if key in resource_program.bindings and resource_program.bindings[key].external is not None and key not in external:
+            storage=record['plan'].execution.storages[req.id]
+            pending_external.setdefault(key,(record,storage))
+      prototypes.reserve_unbound({key:storage.bytes for key,(_record,storage) in pending_external.items()},sources)
+      for record,storage in pending_external.values():
+        tensor(record,storage.tensors[0])
     # Both native and framework capacity are now admitted. Acquire and map
     # graph roots using their accepted reservations.
-    try:
-      if workspaces is None:
-        prepared.materialize(external=external)
+    preparation.materialize(prepared, external=external)
+    with preparation_phase(graph_preparation, 'eager-bindings'):
+      scoped_ids={id(scope.lease) for scope,_first,_last in scoped}
+      for index,lease in enumerate(eager):
+        if id(lease) not in scoped_ids:
+          planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
+    for record in records:
+      capture=record['capture']
+      capture._executor_recipe_enabled=bool(
+          self.template_cache is not None and record['entry'].get('cache_key'))
+      executable=record['plan'].compile(runtime=native,view=view,memory_program=prepared,
+                                        memory_call=record['call'],_preparation=record['preparation'])
+      program=record['entry']['program']
+      if record['stage']=='initialize':
+        program.initialize=executable
+        program.seed_input=record['arguments'][-1]
+        tensors=record['arguments'][0]
+        program.metadata=tuple((tuple(x.shape),tuple(x.stride()),x.dtype,x.device,
+            x.storage_offset(),x.untyped_storage().nbytes())for x in tensors)
       else:
-        workspaces.materialize(prepared,external=external)
-      with preparation_phase(graph_preparation, 'eager-bindings'):
-        scoped_ids={id(scope.lease) for scope,_first,_last in scoped}
-        for index,lease in enumerate(eager):
-          if id(lease) not in scoped_ids:
-            planner.activate_native_buffers(lease,prepared,prefix='eager:'+str(index))
-      for record in records:
-        capture=record['capture']
-        capture._executor_recipe_enabled=bool(
-            self.template_cache is not None and record['entry'].get('cache_key'))
-        executable=record['plan'].compile(runtime=native,view=view,memory_program=prepared,
-                                          memory_call=record['call'],_preparation=record['preparation'])
-        program=record['entry']['program']
-        if record['stage']=='initialize':
-          program.initialize=executable
-          program.seed_input=record['arguments'][-1]
-          tensors=record['arguments'][0]
-          program.metadata=tuple((tuple(x.shape),tuple(x.stride()),x.dtype,x.device,
-              x.storage_offset(),x.untyped_storage().nbytes())for x in tensors)
-        else:
-          program.steady=executable
-        program.values=None
-    except BaseException:
-      for lease in eager:
-        lease.suspend_buffers()
-        if hasattr(lease,'close'):lease.close()
-      prepared.close()
-      raise
+        program.steady=executable
+      program.values=None
+    from vecops._build_session import current_build_session
+    if session := current_build_session():
+      session.events.append(dict(kind='graph-recipe-restore', regions=[
+          dict(name=record['entry']['name'], stage=record['stage'],
+               template_hit=record['entry'].get('cache_hit', False),
+               pointwise=getattr(record['capture'], '_pointwise_restore', None),
+               logical_hit=getattr(record['capture'], '_logical_recipe_hit', None),
+               executor_hit=getattr(record['capture'], '_executor_recipe_hit', None),
+               executor_reason=getattr(record['capture'], '_executor_recipe_reason', None),
+               executor_packet_present=getattr(record['capture'], '_executor_recipe', None) is not None)
+          for record in records]))
     if self.template_cache is not None:
       from vecops.graph._template import export_output_layout,TemplateUnsupported
       for initial,steady in zip(records[::2],records[1::2]):
@@ -1241,9 +1596,13 @@ class PreparedSession:
         except (TemplateUnsupported,ValueError,KeyError) as error:
           self.template_cache.reason='metadata template bypassed: '+str(error)
     self.resource_program,self.memory_program=resource_program,prepared
-    self._framework_budget_bytes=sum(request.bytes for request in budget_recipe.backings)
+    self._framework_budget_bytes=framework_budget_bytes
     self._metadata_prototypes=prototypes
     self.native_metadata_plans=eager
+    self._phase_transports = tuple({
+        transport._routing_id: transport
+        for scope in graph_scopes.values() for transport in scope.transports()
+    }.values())
     self.metadata_programs.clear()
 
   def _metadata_call(self, name, owner, function, args, kwargs, *, native_operators,
@@ -1294,7 +1653,9 @@ class PreparedSession:
         if not auto_cache and shared_body != (initializer is not None):
           raise ValueError('prepared graph initializer contract changed')
         initial,steady = GraphCapture(variant_name+':initialize'),GraphCapture(variant_name+':steady')
-        restore = (_template._metadata_restorer(owner) if hasattr(_template, '_metadata_restorer')
+        inventory = getattr(self, '_restore_source_inventory', None)
+        restore = (_template._metadata_restorer(owner, inventory=inventory)
+                   if hasattr(_template, '_metadata_restorer')
                    else partial(_template.restore_metadata_capture, owner=owner))
         restore_options = dict(bind_sources=True)
         if prototype_storage is not None:
@@ -1435,6 +1796,13 @@ class PreparedSession:
     for program in self.programs.values():
       program.values = None
       program.calls = 0
+      program.scan_calls = program.scan_steps = 0
+
+  def _record_framework_windows(self):
+    budget = self._framework_windows
+    self._framework_budget_components.update(
+        admission='execution windows', execution_windows=budget.history,
+        collective_checkpoints=budget.checkpoints)
 
   def stats(self):
     return dict(preparation_mode=self.preparation_mode,
@@ -1461,6 +1829,7 @@ class PreparedSession:
                 replays=self.replays, prepare_seconds=self.prepare_seconds,
                 regions={key: dict(calls=p.calls, initialized=p.values is not None,
                            shared_body=p.shared_body,
+                           scan_calls=p.scan_calls, scan_steps=p.scan_steps,
                            structured_scans={stage: executable.allocator_policy.get('structured_scans', ())
                                for stage, executable in (('initialize', p.initialize), ('steady', p.steady))},
                            donation_counts={stage: {kind: executable.allocator_policy.get(kind, 0)
@@ -1495,27 +1864,61 @@ class PreparedSession:
       finally:self._invocation_lock.release()
       raise
     arena = None
+    phased_budget = None
+    primary = None
     try:
-      if not prepare and self._managed_framework_budget is not None:
-        arena = self._managed_framework_budget.activate()
+      if not prepare:
+        def start_budget():
+          nonlocal arena, phased_budget
+          whole = self._managed_framework_budget
+          funded = False
+          if whole is not None:
+            funded, arena = whole.activate()
+            if funded:
+              for name in ('execution_windows', 'collective_checkpoints', 'redeemed_bytes'):
+                self._framework_budget_components.pop(name, None)
+              self._framework_budget_components['admission'] = 'whole invocation'
+          if not funded:
+            if self._framework_windows is not None:
+              phased_budget = self._phased_framework_budget = self._framework_windows
+              self._record_framework_windows()
+              phased_budget.start()
+            elif whole is not None:
+              self._framework_budget_components['admission'] = 'on demand'
+        _phase_transition(self._phase_agree if self._checkpoints else None,
+                          'invocation', 'activation', start_budget)
       yield self
+    except BaseException as error:
+      primary = error
+      raise
     finally:
       _session.reset(token)
       self.preparing = False
+      def release_budget():
+        for program in self.programs.values():
+          program.values = None
+        self._invariants.clear()
+        self._active_phase = None
+        if phased_budget is not None:
+          self._phased_framework_budget = None
+          phased_budget.finish()
+        elif arena is not None:
+          self._framework_budget_components['redeemed_bytes'] = arena.finish_budget()
+
+      failure = primary
       try:
-        self._stop_scoped_native()
-      finally:
-        try:self._unselect_native()
-        finally:
+        for cleanup in (self._stop_scoped_native, self._unselect_native, release_budget):
           try:
-            for program in self.programs.values():
-              program.values = None
-            self._invariants.clear()
-            self._active_phase=None
-            if arena is not None:
-              self._framework_budget_components['redeemed_bytes'] = arena.finish_budget()
-          finally:
-            self._invocation_lock.release()
+            cleanup()
+          except BaseException as error:
+            if failure is None:
+              failure = error
+            else:
+              failure.add_note(f'invocation cleanup failed: {error}')
+      finally:
+        self._invocation_lock.release()
+      if failure is not None and primary is None:
+        raise failure
 
   def _unselect_native(self):
     error=None
@@ -1528,7 +1931,7 @@ class PreparedSession:
 
   def _stop_scoped_native(self):
     error=None
-    for scope,_first,_last in self._scoped_native:
+    for scope,_first,_last in reversed(self._scoped_native):
       try:scope.suspend()
       except BaseException as failure:
         if error is None:error=failure
@@ -1544,31 +1947,83 @@ class PreparedSession:
     index=self._phase_order.index(name)
     if self._active_phase is not None or index<=self._phase_cursor:
       raise RuntimeError('model memory phases must follow their prepared order')
+    def activate():
+      for scope, first, last in self._scoped_native:
+        if last < index:
+          scope.suspend()
+        if first <= index <= last:
+          scope.activate(self.memory_program)
     try:
-      for scope,first,last in self._scoped_native:
-        if last<index:scope.suspend()
-        if first<=index<=last:scope.activate(self.memory_program)
-    except BaseException:
-      self._stop_scoped_native()
+      if self._phased_framework_budget is not None:
+        self._phased_framework_budget.advance(name, activate_native=activate)
+      else:
+        _phase_transition(self._phase_agree if name in self._checkpoints else None,
+                          name, 'activation', activate)
+    except BaseException as error:
+      try:
+        self._stop_scoped_native()
+      except BaseException as cleanup:
+        error.add_note(f'native activation rollback failed: {cleanup}')
       raise
     self._phase_cursor=index
     self._active_phase=name
 
-  def leave_phase(self,name):
+  def fail_phase(self, name, error):
+    """Break data waits before the independent exit vote.
+
+    Cancellation does not release any operand. The communicator retains its
+    outstanding transfers through shutdown and the normal scope still unwinds.
+    """
+    # A job supervisor can interrupt remote work even when a missing peer
+    # prevents the exit vote. A launcher can terminate this worker directly
+    # from its callback, so attach the source event before notifying it.
+    if self._phase_transports:
+      try:
+        import torch.distributed as dist
+        error.add_note(f'VecOps phase failure rank={dist.get_rank()} phase={name} time_ns={time.time_ns()}')
+      except Exception as diagnostic:
+        error.add_note(f'phase failure identity unavailable: {diagnostic}')
+    if self.policy.report_failure is not None:
+      try:
+        self.policy.report_failure(error)
+      except Exception as diagnostic:
+        error.add_note(f'phase failure publication failed: {diagnostic}')
+    if not self._phase_transports:
+      return
+    import traceback
+    try:
+      traceback.print_exception(error)
+      sys.stderr.flush()
+    except Exception as diagnostic:
+      error.add_note(f'phase failure report failed: {diagnostic}')
+    for transport in self._phase_transports:
+      try:
+        transport.abort()
+      except Exception as abort_error:
+        error.add_note(f'communicator cancellation failed: {abort_error}')
+
+  def leave_phase(self,name,*,completed=True):
     """Stop the last native user before another phase may reuse its pages."""
     if not self._phase_order or self.preparing or self.metadata_preparing:return
     if self._active_phase!=name:
       raise RuntimeError('model memory phase leave does not match its entry')
-    try:
-      for scope,_first,last in self._scoped_native:
-        if last==self._phase_cursor:scope.suspend()
-    finally:
-      for region, variants in self.variants.items():
-        if variants and all(program.memory_phase==name for program in variants):
-          for program in variants:
-            program.values=None
-            self._invariants.pop((region,program.owner_id),None)
-      self._active_phase=None
+    def deactivate():
+      try:
+        for scope, _, last in self._scoped_native:
+          if last == self._phase_cursor:
+            scope.suspend()
+      finally:
+        for region, variants in self.variants.items():
+          if variants and all(program.memory_phase == name for program in variants):
+            for program in variants:
+              program.values = None
+              self._invariants.pop((region, program.owner_id), None)
+        self._active_phase = None
+    if self._phased_framework_budget is not None:
+      self._phased_framework_budget.leave(name, completed, deactivate_native=deactivate)
+    else:
+      _phase_transition(self._phase_agree if name in self._checkpoints else None,
+                        name, 'exit', deactivate, completed=completed)
 
   def release_region_cache(self, name, owner):
     """Drop invocation values when a nested sampling scope exits."""
@@ -1582,18 +2037,21 @@ class PreparedSession:
   def bind_call(self, name, owner, function, *args, dynamic_args, **policy):
     """Bind invariant positional arguments for a single prepared invocation.
 
-    The returned callable accepts only replacement tensors for the specified
-    positional indices, in their supplied order. Binding retains the original
-    invariant leaves under the normal, read-only prepared graph contract.
+    The returned callable accepts replacement Tensor pytrees for the specified
+    positional indices, in their supplied order. Invariants keep their original
+    bindings for the life of the invocation.
     """
     if self.preparing or self.metadata_preparing:
       raise RuntimeError('bind_call requires a prepared inference invocation')
     dynamic_args = tuple(dynamic_args)
     invariant_args = tuple(i for i in range(len(args)) if i not in dynamic_args)
     if (not dynamic_args or not invariant_args or len(set(dynamic_args)) != len(dynamic_args)
-        or any(type(i) is not int or not 0 <= i < len(args) or not isinstance(args[i], torch.Tensor)
-               for i in dynamic_args)):
-      raise ValueError('bind_call requires distinct dynamic tensor arguments and invariant arguments')
+        or any(type(i) is not int or not 0 <= i < len(args) for i in dynamic_args)):
+      raise ValueError('bind_call requires distinct dynamic arguments and invariant arguments')
+    for i in dynamic_args:
+      leaves = tree_flatten(args[i])[0]
+      if not leaves or any(not isinstance(value, torch.Tensor) for value in leaves):
+        raise ValueError('bound dynamic arguments require Tensor pytrees')
     return self.call(name, owner, function, *args, invariant_args=invariant_args,
                      _bind_dynamic_args=dynamic_args, **policy)
 
@@ -1806,33 +2264,15 @@ class PreparedSession:
     if not _bind_dynamic_args:
       return self._execute_program(program, tensors)
 
-    if kwargs or not cache_read_only:
-      raise ValueError('bound prepared calls require positional inputs and read-only caching')
-    indices = tuple(sum(isinstance(x, torch.Tensor) for x in leaves[:starts[i]])
-                    for i in _bind_dynamic_args)
+    if kwargs:
+      raise ValueError('bound prepared calls require positional inputs')
+    dynamic_specs = tuple(arg_specs[i] for i in _bind_dynamic_args)
+    indices = []
+    for i, argument_spec in zip(_bind_dynamic_args, dynamic_specs, strict=True):
+      start = sum(isinstance(x, torch.Tensor) for x in leaves[:starts[i]])
+      indices.extend(range(start, start + argument_spec.num_leaves))
     bound_inputs = list(tensors)
     for i in indices:
       bound_inputs[i] = None
-    binding = self._invariants[key]
-    phase = program.memory_phase
-
-    def run_bound(*new):
-      if current_session() is not self or self._invariants.get(key) is not binding:
-        raise RuntimeError('bound prepared call expired')
-      if phase is not None:
-        from .metadata_regions import current_phase
-        if self._active_phase != phase or current_phase() != phase:
-          raise RuntimeError('prepared graph executes outside its admitted memory phase')
-      if len(new) != len(indices):
-        raise ValueError('bound prepared call has the wrong number of dynamic arguments')
-      inputs = bound_inputs.copy()
-      for i, value in zip(indices, new, strict=True):
-        if not isinstance(value, torch.Tensor) or (
-            tuple(value.shape), tuple(value.stride()), value.dtype, value.device,
-            value.storage_offset(), value.untyped_storage().nbytes()
-        ) != metadata[i]:
-          raise ValueError('bound prepared call input metadata changed')
-        inputs[i] = value
-      return self._execute_program(program, tuple(inputs))
-
-    return run_bound
+    return _BoundPreparedCall(self, program, key, self._invariants[key], tuple(indices),
+                              dynamic_specs, tuple(bound_inputs))

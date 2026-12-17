@@ -3,13 +3,16 @@
 """Native replay requires source, ABI, specialization and policy equality."""
 
 import copy
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
-from dsl_matmul_source_equivalence import compare_documents
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  from dsl_matmul_source_equivalence import compare_documents
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def document():

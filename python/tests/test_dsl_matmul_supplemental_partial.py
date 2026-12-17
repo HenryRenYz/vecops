@@ -3,17 +3,20 @@
 """Pure-data partial native admission and performance-denominator regressions."""
 import hashlib
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'benchmarks'))
-from dsl_matmul_supplemental_aggregate import aggregate, validate_batch
-from dsl_matmul_supplemental_catalog import supplemental_cases
-from dsl_matmul_supplemental_summary import summarize
-from dsl_matmul_supplemental_timing import admit_pending, check_inputs, measure_rows, verify_timing_chains
-from dsl_matmul_supplemental_validate import batch_lock, result_document
+from dsl_test_utils import benchmark_imports
+
+with benchmark_imports():
+  from dsl_matmul_supplemental_aggregate import aggregate, validate_batch
+  from dsl_matmul_supplemental_catalog import supplemental_cases
+  from dsl_matmul_supplemental_summary import summarize
+  from dsl_matmul_supplemental_timing import admit_pending, check_inputs, measure_rows, verify_timing_chains
+  from dsl_matmul_supplemental_validate import batch_lock, result_document
+
+
+pytestmark = pytest.mark.usefixtures("benchmark_path")
 
 
 def test_partial_completion_is_distinct_from_all_passed():

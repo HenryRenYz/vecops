@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "vecops/runtime/Argument.h"
+#include "vecops/runtime/KernelAbi.h"
 #include "vecops/runtime/Status.h"
 
 namespace vecops::runtime {
@@ -53,7 +54,13 @@ enum class SpecializationType {
 class DimensionExpr {
 public:
   /** @brief One postfix instruction. */
-  enum class Op { Literal, ConstSymbol, RuntimeSymbol, Add, Sub, Mul, FloorDiv, Mod, Min, Max };
+  enum class Op {
+    Literal = VECOPS_DIM_OP_LITERAL,
+    Add = VECOPS_DIM_OP_ADD, Sub = VECOPS_DIM_OP_SUB, Mul = VECOPS_DIM_OP_MUL,
+    FloorDiv = VECOPS_DIM_OP_FLOOR_DIV, Mod = VECOPS_DIM_OP_MOD,
+    Min = VECOPS_DIM_OP_MIN, Max = VECOPS_DIM_OP_MAX, CeilDiv = VECOPS_DIM_OP_CEIL_DIV,
+    ConstSymbol, RuntimeSymbol,
+  };
 
   /** @brief Owned postfix instruction payload. */
   struct Node {

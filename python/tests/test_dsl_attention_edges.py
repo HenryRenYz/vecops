@@ -6,15 +6,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_available_for_test, make_compiler
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-attention-edges")
-  return make_compiler(
-    target="Native", jobs=4, cache_dir=root / "cache", build_dir=root / "build"
-  )
+from dsl_test_utils import amx_available_for_test
 
 
 def test_indexed_attention_in_grid(compiler, monkeypatch):
@@ -73,10 +65,10 @@ def test_attention_default_bfloat16_probabilities(compiler):
   ):
     T.library.scaled_dot_product_attention(Q, K, V, C, block_k=8, accuracy="strict", implementation="amx")
 
-  torch.manual_seed(16)
-  q = torch.randn(2, 16).bfloat16()
-  k = torch.randn(9, 16).bfloat16()
-  v = torch.randn(9, 7).bfloat16()
+  rng = torch.Generator().manual_seed(16)
+  q = torch.randn(2, 16, generator=rng).bfloat16()
+  k = torch.randn(9, 16, generator=rng).bfloat16()
+  v = torch.randn(9, 7, generator=rng).bfloat16()
   c = torch.empty(2, 7)
   T.compile(kernel, compiler=compiler)(q, k, v, c)
   expected = torch.softmax(q.float() @ k.float().T / 4, dim=-1) @ v.float()
@@ -107,7 +99,7 @@ def test_attention_dynamic_empty_axes(compiler):
 def test_reused_attention_key_mask_layout(target, widen):
   from dsl_test_utils import matrix_test_target
   from vecops.language._compiler import ir as I
-  from vecops.language._compiler.backends.cpu.policies import source_schedule_policies
+  from vecops.language._compiler.backends.cpu.policies import attention_schedule
   from vecops.language._compiler.frontend.parser import lower
   from vecops.language._compiler.ir.traversal import nodes
 
@@ -117,10 +109,10 @@ def test_reused_attention_key_mask_layout(target, widen):
     mask = T.library.prepare_attention_key_mask(Mask)
     for tile in T.serial(2, unroll=1):
       keep = T.load(mask)
-      T.store(Output[tile], T.mask_count(keep if mask.dtype == T.bool_ else keep != 0))
+      T.store(Output[tile], T.mask_count(T.as_predicate(keep)))
 
-  policy = source_schedule_policies(matrix_test_target(target))
-  frontend = lower(kernel.ir, schedule_policies=policy)
+  policy = attention_schedule(matrix_test_target(target))
+  frontend = lower(kernel.ir, attention_schedule=policy)
   temporaries = [node.view for node in nodes(frontend.body) if isinstance(node, I.Allocate)]
   assert [view.dtype for view in temporaries] == ([T.int32] if widen else [])
   if widen:

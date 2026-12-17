@@ -21,7 +21,7 @@ def transpose_template(dtype, output_dtype=None):
     A: T.Tensor((m, n), (T.dynamic(), T.dynamic()), dtype),
     C: T.Tensor((n, m), (T.dynamic(), T.dynamic()), output_dtype or dtype, access="output"),
   ):
-    T.transpose_copy(A, C, implementation="vector")
+    T.library.transpose_copy(A, C, implementation="vector")
 
   return kernel
 

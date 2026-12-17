@@ -6,15 +6,9 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops._arm_vector_state import VectorState
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  directory = tmp_path_factory.mktemp("dsl-grid")
-  return make_compiler(target="Native", jobs=4, cache_dir=directory / "cache", build_dir=directory / "build")
 
 
 def test_default_schedule_groups_static_reduction_rows():
@@ -36,11 +30,47 @@ def test_host_ceildiv_uses_python_integer_precision():
     T.ceildiv(1, 0)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_grid_root_contract_eliminates_redundant_alias_version(dynamic):
-  rows = T.dynamic(lower=0) if dynamic else 32
-  width = T.dynamic(lower=64) if dynamic else 64
-  stride = (width, 1) if dynamic else None
+def test_grid_projection_skips_unit_axes():
+  rows = T.dynamic(lower=0)
+
+  @T.template
+  def kernel(output: T.Tensor((1, rows, 1), dtype=T.int32, access="output")):
+    for first, row, last in T.grid(1, rows, 1):
+      T.store(output[first, row, last], row)
+
+  source = CPUBackend().lower(kernel.ir, (), target="AVX512").source
+  program = source.split("vecops::execution::grid_programs(", 1)[1].split("\n      });", 1)[0]
+  coordinates = [line for line in program.splitlines() if "const vecops::nint_t dsl_f_" in line]
+  assert len(coordinates) == 3
+  assert sum("=(0);" in line for line in coordinates) == 2
+  assert not any(" / " in line or " % " in line for line in coordinates)
+
+
+def test_resident_grid_extents_can_use_entry_worker_capacity(compiler, monkeypatch):
+  monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
+
+  @T.template
+  def kernel(output: T.Tensor((1,), dtype=T.int32, access="output")):
+    parts = T.min(T.worker_capacity(), 3)
+    partial = T.alloc((parts,), dtype=T.int32)
+    for part in T.grid(parts):
+      T.store(partial[part], 1)
+    for _ in T.grid(1):
+      T.store(output[0], T.reduce_add(T.load(partial)))
+
+  compiled = T.compile(kernel, compiler=compiler)
+  assert "__vecops_dsl_resident_capacity__" in compiled.generated_source
+  output = np.full(1, -1, dtype=np.int32)
+  compiled(output)
+  np.testing.assert_array_equal(output, [3])
+
+
+@pytest.mark.parametrize("layout", ["static", "named", "derived"])
+def test_grid_root_contract_eliminates_redundant_alias_version(layout):
+  rows = 32 if layout == "static" else T.dynamic(lower=0)
+  width = 64 if layout == "static" else T.dynamic(lower=64)
+  pitch = T.ceildiv(width, 16) * 16 if layout == "derived" else width
+  stride = None if layout == "static" else (pitch, 1)
 
   @T.template
   def kernel(A: T.Tensor((rows, width), stride, dtype=T.float32),
@@ -58,11 +88,15 @@ def test_grid_root_contract_eliminates_redundant_alias_version(dynamic):
   assert "preserve task-local overlapping reads" not in body
 
 
-def test_grid_window_contract_does_not_certify_abi_roots():
+@pytest.mark.parametrize("reindexed", [False, True])
+def test_grid_window_contract_does_not_certify_abi_roots(reindexed):
   @T.template
   def kernel(A: T.Tensor((32, 64), dtype=T.float32),
              Y: T.Tensor((32, 64), dtype=T.float32, access="output")):
-    assert T.view_disjoint(A[0, :], Y[0, :]), "first rows overlap"
+    if reindexed:
+      assert T.view_disjoint(T.reshape(A[0, :], (1, 64)), T.reshape(Y[0, :], (1, 64))), "first rows overlap"
+    else:
+      assert T.view_disjoint(A[0, :], Y[0, :]), "first rows overlap"
     for i in T.grid(32):
       T.copy(A[i, :32], Y[i, :32])
       T.copy(A[i, 32:], Y[i, 32:])
@@ -101,7 +135,7 @@ def test_grid_rows_dynamic_sizes_layouts_and_private_scratch(compiler, monkeypat
     for row in T.grid(M, schedule=schedule, chunk=3):
       scratch = T.alloc((N,), dtype=T.float32)
       T.store(scratch, T.load(A[row, :]) + 1)
-      T.store(C[row, :], T.softmax(T.load(scratch)))
+      T.store(C[row, :], T.library.softmax(T.load(scratch)))
 
   compiled = T.compile(kernel, compiler=compiler)
   assert "dsl_invocation.lanes(" in compiled.generated_source
@@ -209,6 +243,27 @@ def test_grid_metadata_worker_limit_and_serial_workspace(compiler):
       np.testing.assert_array_equal(out, a + np.arange(n)[:, None])
   with pytest.raises((ValueError, RuntimeError), match="grid worker limit"):
     compiled(a, out, -1)
+
+
+@pytest.mark.parametrize("from_payload", [False, True])
+def test_grid_worker_limit_checks_the_source_of_a_scalar_capture(from_payload):
+  rows = T.dynamic(lower=1)
+
+  @T.template
+  def kernel(A: T.Tensor((rows,), dtype=T.int64), C: T.Tensor((rows,), dtype=T.int64, access="output")):
+    if from_payload:
+      extent = T.load(A[0])
+    else:
+      extent = A.shape[0]
+    workers = T.where(extent < 32, 1, 0)
+    for i in T.grid(A.shape[0], workers=workers):
+      C[i] = T.load(A[i])
+
+  if from_payload:
+    with pytest.raises(TypeError, match="grid workers must be available from invocation metadata"):
+      CPUBackend().lower(kernel.ir, ())
+  else:
+    assert "grid_workers(" in CPUBackend().lower(kernel.ir, ()).source
 
 
 def test_grid_rejects_nested_launch():
@@ -373,7 +428,7 @@ def test_grid_exception_cancels_resident_team_and_recovers(compiler, monkeypatch
   np.testing.assert_array_equal(c, np.full_like(c, 3))
 
 
-def test_multiple_grid_phases_reuse_graph_team_with_independent_cursors(compiler, monkeypatch):
+def test_multiple_grid_phases_reuse_graph_team_with_independent_cursors(compiler, monkeypatch, torch_threads):
   torch = pytest.importorskip("torch")
   from vecops.graph import GraphCapture
 
@@ -408,30 +463,26 @@ def test_multiple_grid_phases_reuse_graph_team_with_independent_cursors(compiler
     b(partial, result)
     return result
 
-  previous = torch.get_num_threads()
-  torch.set_num_threads(4)
-  try:
-    with torch.inference_mode():
-      x = torch.arange(size, dtype=torch.int32)
-      fail = torch.zeros(1, dtype=torch.bool)
-      buffers = torch.empty_like(x), torch.empty_like(x)
-      graph = GraphCapture("resident-phased-grid")
-      graph.capture_torch(run, x, fail, *buffers)
-      replay = graph.compile_torch()
-      assert 2 in replay.allocator_policy["resident_island_sizes"]
-      for i in range(3):
-        active = x + i
-        if i == 1:
-          fail.fill_(True)
-          with pytest.raises(RuntimeError, match="resident grid failure probe|cancelled"):
-            replay.run_tensors((active, fail, *buffers))
-          fail.zero_()
-        torch.testing.assert_close(replay.run_tensors((active, fail, *buffers)), (active.flip(0) + 1) * 2 + size + 4)
-  finally:
-    torch.set_num_threads(previous)
+  torch_threads(4)
+  with torch.inference_mode():
+    x = torch.arange(size, dtype=torch.int32)
+    fail = torch.zeros(1, dtype=torch.bool)
+    buffers = torch.empty_like(x), torch.empty_like(x)
+    graph = GraphCapture("resident-phased-grid")
+    graph.capture_torch(run, x, fail, *buffers)
+    replay = graph.compile_torch()
+    assert 2 in replay.allocator_policy["resident_island_sizes"]
+    for i in range(3):
+      active = x + i
+      if i == 1:
+        fail.fill_(True)
+        with pytest.raises(RuntimeError, match="resident grid failure probe|cancelled"):
+          replay.run_tensors((active, fail, *buffers))
+        fail.zero_()
+      torch.testing.assert_close(replay.run_tensors((active, fail, *buffers)), (active.flip(0) + 1) * 2 + size + 4)
 
 
-def test_resident_conditional_grids_rebind_uniform_predicates(compiler, monkeypatch):
+def test_resident_conditional_grids_rebind_uniform_predicates(compiler, monkeypatch, torch_threads):
   torch = pytest.importorskip("torch")
   from vecops.graph import GraphCapture
 
@@ -460,31 +511,27 @@ def test_resident_conditional_grids_rebind_uniform_predicates(compiler, monkeypa
     choose_op(result, flag, -1, x)
     return x
 
-  previous = torch.get_num_threads()
-  torch.set_num_threads(4)
-  try:
-    with torch.inference_mode():
-      x = torch.arange(size, dtype=torch.int32)
-      flag = torch.zeros(1, dtype=torch.bool)
-      result = torch.empty_like(x)
-      graph = GraphCapture("resident-conditional-grid")
-      graph.capture_torch(run, x, flag, result)
-      replay = graph.compile_torch()
-      assert 2 in replay.allocator_policy["resident_island_sizes"]
-      original = torch.arange(size, dtype=torch.int32)
-      for active in (False, True, False):
-        x.copy_(original)
-        flag.fill_(active)
-        if active:
-          with pytest.raises(RuntimeError, match="DSL scratch shape overflow|cancelled"):
-            replay.run_tensors((x, flag, result))
-        else:
-          torch.testing.assert_close(replay.run_tensors((x, flag, result)), original - 8)
-      flag.fill_(True)
-      choose_op(original, flag, size, result)
-      torch.testing.assert_close(result, original.flip(0) + 5)
-  finally:
-    torch.set_num_threads(previous)
+  torch_threads(4)
+  with torch.inference_mode():
+    x = torch.arange(size, dtype=torch.int32)
+    flag = torch.zeros(1, dtype=torch.bool)
+    result = torch.empty_like(x)
+    graph = GraphCapture("resident-conditional-grid")
+    graph.capture_torch(run, x, flag, result)
+    replay = graph.compile_torch()
+    assert 2 in replay.allocator_policy["resident_island_sizes"]
+    original = torch.arange(size, dtype=torch.int32)
+    for active in (False, True, False):
+      x.copy_(original)
+      flag.fill_(active)
+      if active:
+        with pytest.raises(RuntimeError, match="DSL scratch shape overflow|cancelled"):
+          replay.run_tensors((x, flag, result))
+      else:
+        torch.testing.assert_close(replay.run_tensors((x, flag, result)), original - 8)
+    flag.fill_(True)
+    choose_op(original, flag, size, result)
+    torch.testing.assert_close(result, original.flip(0) + 5)
 
 
 def test_resident_branch_requires_disjoint_control_read():
@@ -523,7 +570,7 @@ def test_resident_grid_extent_from_checked_scalar_tensor(prove_disjoint):
     assert "Count.data()" in preflight
 
 
-def test_resident_grid_reloads_checked_count_on_each_replay(compiler, monkeypatch):
+def test_resident_grid_reloads_checked_count_on_each_replay(compiler, monkeypatch, torch_threads):
   torch = pytest.importorskip("torch")
   from vecops.graph import GraphCapture
 
@@ -554,32 +601,28 @@ def test_resident_grid_reloads_checked_count_on_each_replay(compiler, monkeypatc
     finish_op(partial, output)
     return output
 
-  previous = torch.get_num_threads()
-  torch.set_num_threads(4)
-  try:
-    with torch.inference_mode():
-      first_count = torch.zeros(1, dtype=torch.int64)
-      partial = torch.empty(size, dtype=torch.int64)
-      output = torch.empty_like(partial)
-      graph = GraphCapture("resident-checked-count")
-      graph.capture_torch(run, first_count, partial, output)
-      replay = graph.compile_torch()
-      assert 2 in replay.allocator_policy["resident_island_sizes"]
+  torch_threads(4)
+  with torch.inference_mode():
+    first_count = torch.zeros(1, dtype=torch.int64)
+    partial = torch.empty(size, dtype=torch.int64)
+    output = torch.empty_like(partial)
+    graph = GraphCapture("resident-checked-count")
+    graph.capture_torch(run, first_count, partial, output)
+    replay = graph.compile_torch()
+    assert 2 in replay.allocator_policy["resident_island_sizes"]
 
-      for extent in (0, 1, 7, size, -1, size + 1, 2):
-        count = torch.tensor([extent], dtype=torch.int64)
-        if 0 <= extent <= size:
-          expected = (torch.arange(size) < extent).to(torch.int64) + 1
-          torch.testing.assert_close(replay.run_tensors((count, partial, output)), expected)
-        else:
-          partial.fill_(-1)
-          output.fill_(-1)
-          with pytest.raises(RuntimeError, match="grid count exceeds its bound"):
-            replay.run_tensors((count, partial, output))
-          torch.testing.assert_close(partial, torch.full_like(partial, -1))
-          torch.testing.assert_close(output, torch.full_like(output, -1))
-  finally:
-    torch.set_num_threads(previous)
+    for extent in (0, 1, 7, size, -1, size + 1, 2):
+      count = torch.tensor([extent], dtype=torch.int64)
+      if 0 <= extent <= size:
+        expected = (torch.arange(size) < extent).to(torch.int64) + 1
+        torch.testing.assert_close(replay.run_tensors((count, partial, output)), expected)
+      else:
+        partial.fill_(-1)
+        output.fill_(-1)
+        with pytest.raises(RuntimeError, match="grid count exceeds its bound"):
+          replay.run_tensors((count, partial, output))
+        torch.testing.assert_close(partial, torch.full_like(partial, -1))
+        torch.testing.assert_close(output, torch.full_like(output, -1))
 
 
 def test_grid_metadata_not_hoisted_across_new_scalar():
@@ -685,7 +728,7 @@ def test_grid_budget_changes_do_not_create_jit_artifacts(compiler):
   @T.template
   def kernel(A: T.Tensor((37, 2048), dtype=T.float32), C: T.Tensor((37, 2048), dtype=T.float32, access="output")):
     for i in T.grid(37):
-      T.store(C[i, :], T.softmax(T.load(A[i, :])))
+      T.store(C[i, :], T.library.softmax(T.load(A[i, :])))
 
   compiled = T.compile(kernel, compiler=compiler)
   assert compiled.kernel_def.runtime_parallelism
@@ -754,35 +797,30 @@ def test_grid_transposed_and_negative_stride_outputs(compiler, monkeypatch):
 
 
 @pytest.mark.parametrize("provider", ["torch", "native"])
-def test_torch_logical_tasks_and_native_team_fallbacks(compiler, monkeypatch, provider):
+def test_torch_logical_tasks_and_native_team_fallbacks(compiler, monkeypatch, provider, torch_threads):
   import torch
 
   monkeypatch.setenv("VECOPS_THREAD_POOL", provider)
   monkeypatch.setenv("VECOPS_NUM_THREADS", "4")
   M, N = 37, 2048
-  previous = torch.get_num_threads()
   schedule = "dynamic" if provider == "native" else "static"
-  torch.set_num_threads(4)
-  try:
+  torch_threads(4)
+  @T.template
+  def kernel(
+    A: T.Tensor((M, N), dtype=T.float32),
+    B: T.Tensor((M, N), dtype=T.float32, access="inout"),
+    C: T.Tensor((M, N), dtype=T.float32, access="output"),
+  ):
+    for i in T.grid(M, schedule=schedule):
+      T.store(B[i, :], T.library.softmax(T.load(A[i, :])))
+    for i in T.grid(M, schedule=schedule):
+      T.store(C[i, :], T.load(B[i, :]) * 2)
 
-    @T.template
-    def kernel(
-      A: T.Tensor((M, N), dtype=T.float32),
-      B: T.Tensor((M, N), dtype=T.float32, access="inout"),
-      C: T.Tensor((M, N), dtype=T.float32, access="output"),
-    ):
-      for i in T.grid(M, schedule=schedule):
-        T.store(B[i, :], T.softmax(T.load(A[i, :])))
-      for i in T.grid(M, schedule=schedule):
-        T.store(C[i, :], T.load(B[i, :]) * 2)
-
-    compiled = T.compile(kernel, compiler=compiler)
-    a = torch.randn(M, N)
-    b, c = torch.empty_like(a), torch.empty_like(a)
-    compiled(a, b, c)
-    torch.testing.assert_close(c, a.softmax(-1) * 2, rtol=4e-5, atol=3e-6)
-  finally:
-    torch.set_num_threads(previous)
+  compiled = T.compile(kernel, compiler=compiler)
+  a = torch.randn(M, N)
+  b, c = torch.empty_like(a), torch.empty_like(a)
+  compiled(a, b, c)
+  torch.testing.assert_close(c, a.softmax(-1) * 2, rtol=4e-5, atol=3e-6)
 
 
 def test_grid_extent_read_cannot_move_before_an_earlier_write(compiler):

@@ -32,6 +32,8 @@ KernelPlan KernelBuilder::finish() {
   nint_t active = 1;
   for (const auto& action : data_->actions)
     active = std::max(active, action->active);
+  if (data_->synchronous_only && active != 1)
+    throw std::invalid_argument("synchronous replay requires one-lane stages");
   data_->workers = active;
   // Factories can retain pointers or initialized packing across replays.
   // Without a separately audited state contract these buffers remain pinned.
@@ -271,6 +273,8 @@ void KernelInstance::replay() {
   release();
 }
 void KernelInstance::run_synchronous() {
+  if (plan_.synchronous_only() && pool_ && pool_->in_parallel_region && pool_->in_parallel_region(pool_->context))
+    throw std::logic_error("synchronous replay requires the calling thread outside a resident team");
   const auto& actions = plan_.data_->actions;
   if (actions.size() == 1) {
     const auto& action = *actions.front();
@@ -298,6 +302,8 @@ void KernelInstance::run_synchronous() {
   }
 }
 void KernelInstance::enter() {
+  if (plan_.synchronous_only())
+    throw std::logic_error("synchronous replay does not enter a resident team");
   acquire();
   try {
     validate_bindings();
@@ -349,9 +355,12 @@ void KernelSequence::replay() {
     if (!instances_.empty()) {
       auto& first = *instances_.front();
       nint_t workers = 1;
-      for (auto* instance : unique_)
+      bool resident = true;
+      for (auto* instance : unique_) {
         workers = std::max(workers, instance->plan_.workers());
-      if (workers == 1 || supports_grid_team(first.pool_)) {
+        resident &= !instance->plan_.synchronous_only();
+      }
+      if (resident && (workers == 1 || supports_grid_team(first.pool_))) {
         grid_team(first.pool_, workers, [&](GridTeam team) {
           for (const auto& instance : instances_)
             instance->run_lane(team.worker_id(), team);

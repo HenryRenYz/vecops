@@ -84,9 +84,14 @@ struct ToolchainSpec {
   std::optional<std::filesystem::path> toolchain_file;
   /** @brief Optional CMake generator name. */
   std::optional<std::string> generator;
+  /** @brief Shared directory for configured native build rules. */
+  std::filesystem::path configuration_cache;
+  std::filesystem::path installed_configuration_cache;
+  /** @brief Optional content attestation of the SDK, compiler, and target. */
+  std::string configuration_identity;
   /** @brief CMake build type supplied to single-config generators. */
   std::string build_type = "Release";
-  /** @brief Requested parallel jobs; zero leaves parallelism to CMake. */
+  /** @brief Requested parallel jobs; zero uses the build tool default. */
   std::size_t parallel_jobs = 0;
 
   /**
@@ -105,8 +110,7 @@ struct ToolchainSpec {
  * @brief Reusable policy for compiling declarative `__kernel__` source files.
  *
  * The config is copied into `Compiler`. `work_directory` is an attempt root,
- * not a cache: each `compile_kernel` call creates a fresh child project below
- * it. Persistent artifact lookup and publication remain a runtime-provider
+ * not a cache: each `compile_kernel` call creates a fresh child build below it. Persistent artifact lookup and publication remain a runtime-provider
  * responsibility.
  */
 struct KernelCompilerConfig {
@@ -114,7 +118,7 @@ struct KernelCompilerConfig {
   SdkSpec sdk;
   /** @brief CMake executable, compilers, and subprocess environment. */
   ToolchainSpec toolchain;
-  /** Fresh per-attempt projects are created below this non-cache directory. */
+  /** Fresh per-attempt build graphs are created below this directory. */
   std::filesystem::path work_directory;
   /** @brief Optional vecops target architecture override for generated kernels. */
   std::optional<std::string> target_arch;
@@ -124,6 +128,8 @@ struct KernelCompilerConfig {
   std::vector<std::string> compile_definitions;
   /** @brief Extra compiler options appended to the generated target. */
   std::vector<std::string> compile_options;
+  /** @brief Per-translation-unit flags applied after configured compile options. */
+  std::vector<std::string> translation_unit_options;
   /** @brief Extra library search paths appended to the generated target. */
   std::vector<std::filesystem::path> link_directories;
   /** @brief Extra libraries appended to the generated target. */
@@ -136,9 +142,8 @@ struct KernelCompilerConfig {
  * @brief Complete, cache-independent description of one kernel module build.
  *
  * The request is a value object.  Paths are interpreted by the local process;
- * source and include inputs are read, while generated/build/artifact paths may
- * be created and written by `compile`.  The three output directories must be
- * distinct, and non-empty reuse requires the corresponding explicit opt-in.
+ * source and include inputs are read, while the distinct build and artifact
+ * directories may be created and written by `compile`.
  */
 struct KernelBuildRequest {
   /** @brief CMake-safe target identifier for the generated kernel library. */
@@ -174,29 +179,26 @@ struct KernelBuildRequest {
   /** @brief Linker options added to the generated kernel target. */
   std::vector<std::string> link_options;
 
-  /**
-   * @brief Compiler-owned generated project directory.
+  /** @brief Batch-private include directory for generated headers. */
+  std::optional<std::filesystem::path> generated_include_directory;
+  /** @brief Specialization-specific definitions and options. */
+  std::vector<std::string> generated_compile_definitions;
+  std::vector<std::string> generated_compile_options;
+
+  /** @brief Stable header prefix of the first translation unit, if supplied by its generator.
    *
-   * `compile` writes the generated `CMakeLists.txt` here.
+   * Clang caches this prefix under the configured toolchain. The generator must
+   * preserve the include order and macro state of the textual translation unit.
    */
-  std::filesystem::path generated_source_directory;
-  /** @brief CMake binary directory created or reused by `compile`. */
+  std::string precompiled_header;
+
+  /** @brief Ninja work directory for this build. */
   std::filesystem::path build_directory;
-  /** @brief Install destination populated by the generated project. */
+  /** @brief Destination of the linked kernel module. */
   std::filesystem::path artifact_directory;
 
   /** @brief Extra `-D` entries passed as literal CMake cache values. */
   std::map<std::string, std::string> cmake_cache_variables;
-
-  /**
-   * @brief Permit reuse of an existing CMake binary tree.
-   *
-   * This is opt-in because compiler and SDK selection are sticky CMake cache
-   * properties.
-   */
-  bool reuse_build_directory = false;
-  /** @brief Permit overwriting an existing generated `CMakeLists.txt`. */
-  bool reuse_generated_source_directory = false;
 };
 
 /** @brief Progress stage reached by a compiler invocation. */
@@ -258,20 +260,9 @@ struct BuildResult {
   std::optional<std::filesystem::path> kernel_library;
 };
 
-/**
- * @brief One CMake invocation containing independently-addressable kernel targets.
- *
- * Every task keeps its own generated CMake fragment, binary subdirectory, and
- * artifact directory.  The batch owns the only top-level CMake project and
- * therefore imports the Vecops SDK once and exposes every translation unit to
- * one native build-system scheduler.
- */
+/** Independently linked kernel modules scheduled in one Ninja build. */
 struct KernelBuildBatchRequest {
-  /** @brief Non-empty task list built by one CMake project. */
   std::vector<KernelBuildRequest> tasks;
-  /** @brief Directory receiving the top-level project and task fragments. */
-  std::filesystem::path generated_source_directory;
-  /** @brief Single CMake binary tree shared by every task. */
   std::filesystem::path build_directory;
 };
 
@@ -292,13 +283,10 @@ struct BuildBatchResult {
 };
 
 /**
- * @brief Generate a minimal CMake project and invoke CMake without a shell.
+ * @brief Reuse CMake-configured SDK rules and compile kernel modules with Ninja.
  *
- * The compiler performs no artifact lookup cache across calls.  It never reads
- * `CC`/`CXX` itself: without explicit compiler paths, CMake applies its normal
- * inherited environment and platform selection rules.  Instances hold no
- * mutable state, but calls targeting the same output paths must be externally
- * serialized.
+ * Configuring rules is serialized per toolchain identity. Build attempts own
+ * separate output directories and artifact lookup is handled by the provider.
  */
 class Compiler {
 public:
@@ -312,18 +300,20 @@ public:
    * @param request Complete source, SDK, toolchain, and output-path description.
    * @return Detailed build result; errors are represented in the result.
    *
-   * Creates/writes the request's generated, build, artifact, and log files and
-   * launches CMake child processes.  It does not invoke a shell or mutate the
-   * parent process environment.
+   * Creates the build, artifact and log files. Configures the toolchain only
+   * if no matching build rules have been published.
    */
   [[nodiscard]] BuildResult compile(const KernelBuildRequest& request) const;
 
+  /** Prepare the configured rules used by subsequent kernel builds. */
+  void prepare(bool common_headers = false) const;
+
   /**
-   * @brief Build many kernel module targets through one CMake/Ninja graph.
+   * @brief Build many kernel module targets through one Ninja graph.
    *
    * Tasks must share one SDK and toolchain. Target-specific architecture,
    * sources, compile/link options, and output directories remain independent.
-   * No per-task CMake subprocess is launched.
+   * Cached toolchain rules are reused across independent build graphs.
    */
   [[nodiscard]] BuildBatchResult compile_batch(const KernelBuildBatchRequest& request) const;
 
@@ -361,7 +351,7 @@ public:
   }
 
   /**
-   * @brief Canonical grouping key for one generated-project build domain.
+   * @brief Canonical grouping key for one native build domain.
    *
    * Compiler instances with equal non-empty keys can contribute source
    * recipes to the same batch even when they are distinct C++ objects.
@@ -369,6 +359,8 @@ public:
   [[nodiscard]] std::string batch_key() const;
 
 private:
+  static std::string dsl_header_prefix(bool streaming);
+  [[nodiscard]] KernelBuildRequest kernel_build_request() const;
   std::optional<KernelCompilerConfig> kernel_config_;
 };
 

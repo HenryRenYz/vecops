@@ -63,6 +63,12 @@ class ViewRegion(Node):
   # Physical origin of this logical root. None means provenance is unavailable.
   # It is independent of offsets captured later by a tile load.
   root_offset: Expr | None = None
+  # The root is the caller's ABI mapping and uses admitted tensor metadata.
+  abi_root: bool = False
+  # A scalar index into a previously clipped axis must fit that immediate
+  # view. Its projected root coordinate alone cannot establish containment.
+  # Reindexing retains these obligations with no axis in the new root.
+  indices: tuple[tuple[int | None, Expr, Expr], ...] = ()
 
 
 @dataclass(frozen=True)

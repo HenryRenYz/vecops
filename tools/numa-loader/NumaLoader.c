@@ -318,11 +318,15 @@ static const char* object_group(const char* path, const char* base) {
   return NULL;
 }
 static const char* prepare_private_dir(const char* path) {
-  if (mkdir(path, 0700) && errno != EEXIST)
-    return "cannot create directory";
   struct stat s;
-  if (lstat(path, &s))
-    return "cannot inspect directory";
+  if (lstat(path, &s)) {
+    if (errno != ENOENT)
+      return "cannot inspect directory";
+    if (mkdir(path, 0700) && errno != EEXIST)
+      return "cannot create directory";
+    if (lstat(path, &s))
+      return "cannot inspect directory";
+  }
   if (S_ISLNK(s.st_mode))
     return "directory path is a symbolic link";
   if (!S_ISDIR(s.st_mode))
@@ -407,12 +411,12 @@ EXPORT unsigned int la_version(unsigned int version) {
   const char* policy = getenv("VECOPS_NUMA_RULES");
   if (!policy || !*policy)
     return 0;
-#if defined(__aarch64__) && LAV_CURRENT < 2
+#if defined(__aarch64__)
   /* glibc BZ#26643: old AArch64 audit trampolines corrupt the indirect
    * result register x8, even with no PLT callbacks. Eager binding bypasses
    * that trampoline. Never leave an unsafe auditor active on fallback. */
   const char* bind_now = getenv("LD_BIND_NOW");
-  if (!bind_now || !*bind_now) {
+  if ((version < 2 || LAV_CURRENT < 2) && (!bind_now || !*bind_now)) {
     warn_once(256, "AArch64 audit ABI v1 needs LD_BIND_NOW=1 (glibc BZ#26643); auditor disabled");
     return 0;
   }
@@ -432,7 +436,7 @@ EXPORT unsigned int la_version(unsigned int version) {
   enabled = 1;
   if (verbose)
     dprintf(2, "[vecops-numa-loader] rules=%zu selection=initial-affinity cache=%s\n", nrules, root);
-  return LAV_CURRENT;
+  return version < LAV_CURRENT ? version : LAV_CURRENT;
 }
 static int same_version(const struct stat* a, const struct stat* b) {
   return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
@@ -582,17 +586,66 @@ static int copy_bytes(int in, int out) {
     at += n;
   }
 }
-static int valid_copy(const char* path, const struct stat* source, const char* digest) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+static int open_copy(const char* path, const struct stat* source, struct stat* placed) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd >= 0 && (fstat(fd, placed) || !S_ISREG(placed->st_mode) || placed->st_uid != geteuid() ||
+                 (placed->st_mode & 0777) != 0500 || placed->st_nlink != 1 || placed->st_size != source->st_size ||
+                 (placed->st_dev == source->st_dev && placed->st_ino == source->st_ino))) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+static int valid_copy(const char* path, const struct stat* source, const char* digest, struct stat* placed) {
+  int fd = open_copy(path, source, placed);
   if (fd < 0)
     return 0;
   struct stat st;
   char sum[65];
-  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-           st.st_nlink == 1 && st.st_size == source->st_size &&
-           !(st.st_dev == source->st_dev && st.st_ino == source->st_ino) && file_hash(fd, sum) && !strcmp(sum, digest);
+  int ok = file_hash(fd, sum) && !strcmp(sum, digest) && !fstat(fd, &st) && same_version(placed, &st);
   close(fd);
   return ok;
+}
+typedef struct {
+  uint64_t dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
+} FileVersion;
+typedef struct {
+  FileVersion placed;
+  char digest[65];
+} Receipt;
+static FileVersion file_version(const struct stat* st) {
+  return (FileVersion){st->st_dev, st->st_ino, st->st_size, st->st_mtim.tv_sec, st->st_mtim.tv_nsec,
+                       st->st_ctim.tv_sec, st->st_ctim.tv_nsec};
+}
+static int receipt_hit(const char* receipt_path, const char* copy, const struct stat* source, Receipt* receipt) {
+  int fd = open(receipt_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0)
+    return 0;
+  struct stat st;
+  int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0400 &&
+           st.st_nlink == 1 && st.st_size == (off_t)sizeof(*receipt) &&
+           read(fd, receipt, sizeof(*receipt)) == sizeof(*receipt);
+  close(fd);
+  if (!ok || receipt->digest[64] || strspn(receipt->digest, "0123456789abcdef") != 64)
+    return 0;
+  fd = open_copy(copy, source, &st);
+  if (fd < 0)
+    return 0;
+  close(fd);
+  FileVersion current = file_version(&st);
+  return !memcmp(&receipt->placed, &current, sizeof(current));
+}
+static void publish_receipt(const char* path, const Receipt* receipt) {
+  char temp[PATH_MAX];
+  int n = snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+  int fd = n >= 0 && (size_t)n < sizeof(temp) ? mkostemp(temp, O_CLOEXEC) : -1;
+  if (fd < 0)
+    return;
+  int ok = write(fd, receipt, sizeof(*receipt)) == sizeof(*receipt) && !fchmod(fd, 0400) && !fsync(fd);
+  if (close(fd))
+    ok = 0;
+  if (!ok || rename(temp, path))
+    unlink(temp);
 }
 static Object* prepare(const char* path, const char* group_name) {
   int source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -614,12 +667,6 @@ static Object* prepare(const char* path, const char* group_name) {
     return NULL;
   }
   uint64_t begin = nanos();
-  char digest[65];
-  if (!file_hash(source, digest) || fstat(source, &after) || !same_version(&before, &after)) {
-    close(source);
-    warn_once(32, "source changed while hashing");
-    return NULL;
-  }
   Object* o = calloc(1, sizeof(*o));
   if (!o) {
     close(source);
@@ -627,12 +674,12 @@ static Object* prepare(const char* path, const char* group_name) {
   }
   strcpy(o->original, path);
   o->identity = before;
-  char version[PATH_MAX], dir[PATH_MAX], lockpath[PATH_MAX], temp[PATH_MAX];
-  int n = snprintf(version, sizeof(version), "%s/v1/%s/%s/%jx-%jx-%jx-%jx.%jx-%jx.%jx-%s", root, host, group_name,
+  char version[PATH_MAX], dir[PATH_MAX], lockpath[PATH_MAX], receipt_path[PATH_MAX], temp[PATH_MAX];
+  int n = snprintf(version, sizeof(version), "%s/v2/%s/%s/%jx-%jx-%jx-%jx.%jx-%jx.%jx", root, host, group_name,
                    (uintmax_t)before.st_dev, (uintmax_t)before.st_ino, (uintmax_t)before.st_size,
                    (uintmax_t)before.st_mtim.tv_sec, (uintmax_t)before.st_mtim.tv_nsec,
-                   (uintmax_t)before.st_ctim.tv_sec, (uintmax_t)before.st_ctim.tv_nsec, digest);
-  if (n < 0 || (size_t)n >= sizeof(version) || !descendants(version))
+                   (uintmax_t)before.st_ctim.tv_sec, (uintmax_t)before.st_ctim.tv_nsec);
+  if (n < 0 || (size_t)n >= sizeof(version))
     goto fail;
   n = snprintf(o->tree, sizeof(o->tree), "%s/root", version);
   if (n < 0 || (size_t)n >= sizeof(o->tree))
@@ -644,6 +691,21 @@ static Object* prepare(const char* path, const char* group_name) {
   *strrchr(dir, '/') = 0;
   if (!descendants(dir))
     goto fail;
+  /* Multiple hard-linked source paths can share a version directory. Publish
+   * one receipt for each original path, outside the mirrored ORIGIN tree. */
+  Sha256 name_sha;
+  char path_key[65];
+  sha_init(&name_sha);
+  sha_add(&name_sha, path, strlen(path));
+  sha_end(&name_sha, path_key);
+  n = snprintf(receipt_path, sizeof(receipt_path), "%s/.verified-%s", version, path_key);
+  if (n < 0 || (size_t)n >= sizeof(receipt_path))
+    goto fail;
+  Receipt receipt = {0};
+  const char* action = "hit";
+  if (receipt_hit(receipt_path, o->copy, &before, &receipt))
+    goto ready;
+
   n = snprintf(lockpath, sizeof(lockpath), "%s/.lock", version);
   if (n < 0 || (size_t)n >= sizeof(lockpath))
     goto fail;
@@ -657,29 +719,48 @@ static Object* prepare(const char* path, const char* group_name) {
     warn_once(64, "cache lock unavailable or timed out");
     goto fail;
   }
-  int hit = valid_copy(o->copy, &before, digest), ok = hit;
-  if (!hit) {
+  /* A peer can have published the verified copy while this rank waited. */
+  if (receipt_hit(receipt_path, o->copy, &before, &receipt)) {
+    close(lock);
+    goto ready;
+  }
+  if (!file_hash(source, receipt.digest) || fstat(source, &after) || !same_version(&before, &after)) {
+    close(lock);
+    warn_once(32, "source changed while hashing");
+    goto fail;
+  }
+  struct stat placed;
+  int ok = valid_copy(o->copy, &before, receipt.digest, &placed);
+  action = ok ? "verify" : "publish";
+  if (!ok) {
     n = snprintf(temp, sizeof(temp), "%s/.copy-%ld-XXXXXX", dir, (long)getpid());
     int out = (n >= 0 && (size_t)n < sizeof(temp)) ? mkostemp(temp, O_CLOEXEC) : -1;
     if (out >= 0) {
       char copied[65];
       struct stat named;
-      ok = copy_bytes(source, out) && !fchmod(out, 0500) && file_hash(out, copied) && !strcmp(copied, digest) &&
+      ok = copy_bytes(source, out) && !fchmod(out, 0500) && file_hash(out, copied) && !strcmp(copied, receipt.digest) &&
            !fstat(source, &after) && same_version(&before, &after) && !stat(path, &named) &&
            same_version(&before, &named) && !fsync(out);
+      /* Record the identity from the verified descriptor after rename, which
+       * can update ctime. Never stamp a different inode found at the name. */
+      if (ok)
+        ok = !rename(temp, o->copy) && !fstat(out, &placed);
       if (close(out))
         ok = 0;
-      if (ok)
-        ok = !rename(temp, o->copy);
       if (!ok)
         unlink(temp);
     }
   }
+  if (ok) {
+    receipt.placed = file_version(&placed);
+    publish_receipt(receipt_path, &receipt);
+  }
   close(lock);
   if (!ok)
     goto fail;
-  /* The published cache is complete, immutable by this implementation, and on
-   * an executable mount. A changed source is not redirected to an old image. */
+ready:
+  ;
+  /* A changed source is not redirected to an old image. */
   struct stat named_final;
   if (fstat(source, &after) || !same_version(&before, &after) || stat(path, &named_final) ||
       !same_version(&before, &named_final))
@@ -690,7 +771,7 @@ static Object* prepare(const char* path, const char* group_name) {
   if (verbose)
     dprintf(2,
             "[vecops-numa-loader] %s source=%s copy=%s sha256=%s file_bytes=%jd executable_bytes=%ju elapsed_ms=%.3f\n",
-            hit ? "hit" : "publish", path, o->copy, digest, (intmax_t)before.st_size, (uintmax_t)exec_bytes,
+            action, path, o->copy, receipt.digest, (intmax_t)before.st_size, (uintmax_t)exec_bytes,
             (nanos() - begin) / 1e6);
   return o;
 fail:

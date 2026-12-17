@@ -8,25 +8,28 @@ same optimization/legalization pipeline as user-written DSL code.
 """
 
 from dataclasses import replace
+from functools import partial
 
 from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.affine import simplify_loop_metadata
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts
+from ...analysis.physical_reads import physical_reads
 from ...analysis.projection import pointwise_matrix_projection, pointwise_scalar_projection
+from ...analysis.scoped_geometry import ScopedGeometry
 from ...cost import estimate
+from ...frontend.capture import CaptureGraph
 from ...frontend.helpers import ValueFunction, expand_helper
 from ...ir.matmul import packed_contract
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
 from ...passes.manager import PassResult, register_pass
-from .matrix_values import matrix_epilogue_products
+from .geometry import GeometryDAG
 from .matrix_selection import native_matrix_family, prefer_native_matrix
+from .matrix_values import matrix_epilogue_products
 from .packed_views import aligned_packed_view
-from .packing import packed_operands
-from ...analysis.physical_reads import physical_reads
-from ...analysis.scoped_geometry import ScopedGeometry
+from .packing import packed_operands, packed_validation_key
 from .policies import prefer_amx_stream_b, prefer_sme_paired_fringe, recompute_limit, sme_narrow_fp32
 
 
@@ -35,6 +38,8 @@ def expand_dot_recipes(ir, context):
   from ...._library.matmul import blocked_dot_into, vector_dot_into, vector_gemv_into, vector_short_k_into, vector_tile_dot
 
   environment = context.environment
+  captures = CaptureGraph()
+  expand_recipe = partial(expand_helper, catalog=environment.operations, captures=captures)
   target = environment.codegen_target
   shape_facts = ValueFacts.from_kernel(ir)
   vector_state = environment.vector_state
@@ -146,7 +151,7 @@ def expand_dot_recipes(ir, context):
         for value in product.args[:2]
       )
       if hint != "auto" or prefer_native_matrix(
-        product, family, scope, shape_facts, packed, vector_state=environment.vector_state
+        product, family, scope, scope.value_facts(shape_facts.bindings), packed, vector_state=environment.vector_state
       ):
         return family
       if not product.data.tiled:
@@ -177,9 +182,15 @@ def expand_dot_recipes(ir, context):
   def packed_checks(product, destination):
     # The native recipe replaces packed_load with separate hardware reads.
     # Preserve the same contract used by the generic decoder at that boundary.
-    output = []
+    output, seen = [], set()
+    packed_geometry = GeometryDAG()
     for packed in packed_operands(*product.args):
-      output.append(packed_contract(packed)[1])
+      _, contract = packed_contract(packed)
+      key = packed_validation_key(contract.condition, packed_geometry)
+      if key in seen:
+        continue
+      seen.add(key)
+      output.append(contract)
       if not packed.view.owned and not disjoint_read(packed.view, destination):
         output.append(I.Assert(
           I.Expr(I.ScalarType(DT.bool_), "view_disjoint", data=(packed.view, destination)),
@@ -342,11 +353,10 @@ def expand_dot_recipes(ir, context):
                 "matrix output layout overlaps",
               )
             )
-            _, body = expand_helper(
+            _, body = expand_recipe(
               direct_dot,
               (*[operand.data for operand in product.args], statement.destination),
               keyword_arguments={"paired_fringe": paired_fringe},
-              catalog=environment.operations,
               prefix=f"dsl_recipe_sme_dot_{serial}",
             )
             output.extend(body)
@@ -385,11 +395,11 @@ def expand_dot_recipes(ir, context):
                     statement.value, product, reference, row, column, extent, environment.operations, axis=axis,
                   ),
                 )
-                _, body = expand_helper(
+                _, body = expand_recipe(
                   vector_short_k_into, (product.args, statement.destination),
                   keyword_arguments={"axis": axis, "k_extent": k_extent, "short_extent": short_extent,
                                      "epilogue": finish},
-                  catalog=environment.operations, prefix=f"dsl_recipe_short_k_{serial}",
+                  prefix=f"dsl_recipe_short_k_{serial}",
                 )
                 output.extend(body)
                 rewritten.add(id(product))
@@ -406,11 +416,10 @@ def expand_dot_recipes(ir, context):
               if (projected is not None and scope.same_extents(shape, statement.destination.shape)
                   and scope.same_extents(shape, statement.value.type.shape)):
                 finish = None if statement.value is product else ValueFunction((reference, row, column), projected)
-                _, body = expand_helper(
+                _, body = expand_recipe(
                   vector_gemv_into,
                   (product.args, statement.destination),
                   keyword_arguments={"vary_rows": I.constant(shape[1]) == 1, "epilogue": finish, "unroll": unroll},
-                  catalog=environment.operations,
                   prefix=f"dsl_recipe_gemv_{serial}",
                 )
                 output.extend(body)
@@ -522,16 +531,15 @@ def expand_dot_recipes(ir, context):
                 from ...._library.matrix_recipe import blocked_matrix
                 from ...._library.sme_matmul import prepare_a as sme_prepare_a
                 from ...._library.sme_matmul import prepare_b as sme_prepare_b
-                from ...frontend.capture import capture
 
-                arguments += (capture(recipe.function),)
+                arguments += (captures.capture(recipe.function, inline=recipe.inline),)
                 recipe = blocked_matrix
                 kwargs.update(BM=product.data.block_m, BN=product.data.block_n, BK=product.data.block_k,
                               packing=product.data.packing,
-                              prepare_a=(capture(sme_prepare_a.function) if family == "sme" and
+                              prepare_a=(captures.capture(sme_prepare_a.function) if family == "sme" and
                                          product.type.dtype != DT.int64 and product.type.dtype.itemsize >
                                          product.args[0].type.dtype.itemsize else None),
-                              prepare_b=(capture((amx_prepare_b if family == "amx" else sme_prepare_b).function)
+                              prepare_b=(captures.capture((amx_prepare_b if family == "amx" else sme_prepare_b).function)
                                          if product.type.dtype != DT.int64 and
                                          (family == "amx" or product.type.dtype.itemsize >
                                           product.args[0].type.dtype.itemsize) else None),
@@ -605,7 +613,6 @@ def expand_dot_recipes(ir, context):
                   == I.constant(statement.destination.strides[1]) == 1
                 ):
                   from ...._library.sme_matmul import bounded_raw_fp32
-                  from ...frontend.capture import capture
 
                   scope = geometry.at(block, statement_index)
                   m, n, k = (I.constant(scope.normalized(extent))
@@ -617,7 +624,7 @@ def expand_dot_recipes(ir, context):
                     finish is None
                     or all(node not in finish.parameters[1:] for node in walk_unique(finish.result))
                   ):
-                    kwargs["bounded_raw"] = capture(bounded_raw_fp32.function)
+                    kwargs["bounded_raw"] = captures.capture(bounded_raw_fp32.function)
                     kwargs["resident_a"] = resident_a and not resident_b
                     ir.diagnostics.append("SME matrix has a bounded full-K cache candidate")
               # Native aligned windows borrow physical panels with the
@@ -625,7 +632,7 @@ def expand_dot_recipes(ir, context):
               # logical decoder; never reinterpret them using child K.
               prepared = {
                 side: aligned_packed_view(operand, family, product.type.dtype, vector_state.sme_bytes,
-                                          facts=effects.facts, bound_shape=bound_operand.type.shape)
+                                          facts=effects.facts, scope=scope, bound_shape=bound_operand.type.shape)
                 if current(operand) else None
                 for side, operand, bound_operand in zip(("a", "b"), (a, b), arguments[0], strict=True)
               }
@@ -679,28 +686,31 @@ def expand_dot_recipes(ir, context):
                     operand.type.dtype == DT.float32 and f"packed_{'b' if side == 'a' else 'a'}" in kwargs
                     and type(extent) is int and 0 < extent <= (vector_state.sme_bytes or 0)
                   )
-                  panel, preparation = expand_helper(
+                  panel, preparation = expand_recipe(
                     prepare_converted, (source,),
                     keyword_arguments={"side": side.upper(), "dtype": operand.type.dtype,
                                        "acc_dtype": product.type.dtype, "other_extent": other_extent,
                                        "defer_widening": defer_widening},
-                    catalog=environment.operations, prefix=f"dsl_recipe_convert_pack_{serial}_{side}",
+                    prefix=f"dsl_recipe_convert_pack_{serial}_{side}",
                   )
                   native_bindings.extend(preparation)
                   kwargs[f"prepared_{side}"] = panel
                   route = "deferred native panel widening" if defer_widening else "fused native panel conversion"
                   ir.diagnostics.append(f"{route} for matrix operand {side.upper()}")
-            result, body = expand_helper(
+            # The late metadata pass already specializes these guarded native
+            # recipes to the captured streaming length. Give the helper the
+            # same fact so it can choose literal branches before emitting IR.
+            svl = vector_state.sme_bytes if family == "sme" and static_dimensions else None
+            result, body = expand_recipe(
               recipe,
               arguments,
               keyword_arguments=kwargs,
-              catalog=environment.operations,
               prefix=f"dsl_recipe_dot_{serial}",
+              streaming_bytes=svl,
             )
             if family != "blocked" and static_dimensions:
               # Specialize architectural addresses while the recipe's
               # logical and physical tile domains are still explicit.
-              svl = vector_state.sme_bytes if family == "sme" else None
               body = simplify_loop_metadata(I.Block(native_bindings + body), streaming_bytes=svl).statements
               native_bindings = []
             if family in {"amx", "sme"}:

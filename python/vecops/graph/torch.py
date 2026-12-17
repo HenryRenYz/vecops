@@ -81,6 +81,18 @@ def tensor_metadata(tensor: Any) -> TensorMetadata:
   )
 
 
+def tensor_binding_metadata(tensor: Any) -> list:
+  """Return the tensor layout and backing capacity needed to rebind a recipe."""
+  return [list(tensor.shape), list(tensor.stride()), str(tensor.dtype), str(tensor.device),
+          tensor.storage_offset(), tensor.untyped_storage().nbytes(), tensor.requires_grad]
+
+
+def metadata_mode():
+  """Capture Torch tensor geometry with numeric fallback disabled."""
+  from ._metadata import metadata_mode as mode
+  return mode()
+
+
 def is_tensor(value: Any) -> bool:
   import torch
 
@@ -389,5 +401,6 @@ __all__ = [
   "register_module_state",
   "register_tensor",
   "tensor_leaves",
+  "tensor_binding_metadata",
   "tensor_metadata",
 ]

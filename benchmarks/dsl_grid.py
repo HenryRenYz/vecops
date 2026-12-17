@@ -36,13 +36,13 @@ def kernel(compiler, width, operation, schedule="static", serial=False):
         x = T.load(A[row, :])
         if operation == "imbalance":
           if row < M // 4:
-            T.store(B[row, :], T.softmax(x))
+            T.store(B[row, :], T.library.softmax(x))
           else:
             T.store(B[row, :], x + 1)
         elif operation == "softmax":
-          y = T.softmax(x)
+          y = T.library.softmax(x)
         elif operation == "layernorm":
-          y = T.layernorm(x, variance="moments")
+          y = T.library.layernorm(x, variance="moments")
         else:
           y = x + 1
         if operation != "imbalance":

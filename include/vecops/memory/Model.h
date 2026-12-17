@@ -208,6 +208,9 @@ struct ResourceView {
   std::vector<std::string> accessible_pools; // may include import/protocol-only pools
   std::map<std::string, std::uint64_t> execution_slots;
   std::uint64_t epoch;
+  std::map<std::string, unsigned> allocation_tiers;
+  // A slower allocation tier may still be inside the authorized home socket.
+  std::vector<std::string> borrow_pools{};
 };
 /** private_movable is process-private, whole-root and single-active-VA only.
  * It cannot be exported, sliced, inherited across fork, or mapped concurrently.
@@ -433,11 +436,16 @@ struct Scope {
   std::vector<std::string> allocatable_pools;
   std::vector<std::string> accessible_pools; // may include import/protocol-only pools
   std::map<std::string, std::uint64_t> execution_slots;
+  std::map<std::string, unsigned> allocation_tiers;
+  // A slower allocation tier may still be inside the authorized home socket.
+  std::vector<std::string> borrow_pools{};
 };
 struct BackendDescriptor {
   std::string object;
   std::string backend;
-  std::map<std::string, std::string> labels; // diagnostics only: OS NUMA, CPU set…
+  // Backend observations, keyed by the backend's descriptor contract.
+  // Runtime scope and capabilities govern execution and allocation.
+  std::map<std::string, std::string> labels;
 };
 struct Limit {
   // Exactly one alternative. Fraction base: unique capacity in the arena view.
@@ -448,11 +456,11 @@ struct Preallocate {
   std::variant<std::uint64_t, double> bytes_or_limit_fraction;
 };
 struct ArenaOptions {
-  std::string domain; // AllocationDomain ID, or Pool ID for a singleton arena
+  std::string domain; // AllocationDomain ID, singleton Pool ID, or empty for an explicit pool grant
   std::vector<std::string> allowed_pools; // empty = all permitted domain members
   Limit hard_limit;
   Preallocate initial;
-  std::uint64_t grow_by_bytes;
+  std::uint64_t grow_by_bytes; // zero grows only by the requested backing
   std::uint64_t retain_idle_bytes;
   std::uint64_t page_bytes; // fixed Q; 0 = use resolved pool quantum
   BackingMode backing;
@@ -471,6 +479,7 @@ struct AllocateRequest {
   /// Zero requests a page-aligned range with the arena's backing permissions.
   /// A nonzero alignment up to the arena page size permits a non-exportable slice.
   std::uint64_t suballocation_alignment_bytes = 0;
+  std::uint64_t base_alignment_bytes = 0; // alignment of the continuous VA, independent of page charge
 };
 struct CompletionToken {
   std::string id;
@@ -556,6 +565,13 @@ struct MemoryObservation {
 };
 
 class SharedBacking;
+/** An ordered slice of physical backing in a logical range. */
+struct BackingSlice {
+  std::shared_ptr<SharedBacking> backing;
+  std::uint64_t offset_bytes;
+  std::uint64_t size_bytes;
+};
+using BackingRange = std::vector<BackingSlice>;
 class VirtualReservation;
 class MappedRange;
 class PlanLease;
@@ -576,9 +592,10 @@ public:
   const AllocationInfo& info() const;
   // A successful pointer belongs to address_space and meets the requested alignment.
   Result<void*> data() const;
-  /// Export a single backing. Split allocations may export ranges in VA order.
+  /// Export the backing of a single physical range.
   Result<std::shared_ptr<SharedBacking>> export_backing() const;
-  Result<std::vector<std::shared_ptr<SharedBacking>>> export_backings() const;
+  /** Export the exact mapped range in virtual address order. */
+  Result<BackingRange> export_range() const;
 
 private:
   friend struct details::AllocationAccess;
@@ -586,10 +603,16 @@ private:
   explicit Allocation(std::unique_ptr<Impl>) noexcept;
   std::unique_ptr<Impl> impl_;
 };
+struct PhysicalBackingLocation {
+  std::string identity;
+  std::uint64_t offset_bytes;
+};
 class SharedBacking {
 public:
   virtual ~SharedBacking() = default;
   virtual const AllocationInfo& info() const = 0;
+  /** Physical identity and offset certified by the backing's owning backend. */
+  virtual Result<PhysicalBackingLocation> physical_location() const = 0;
   // Backend-specific export handle; lifetime owned by SharedBacking.
   virtual Result<std::any> export_handle() const = 0;
   /** Remove the import name from an owned root after peers have imported it.
@@ -727,6 +750,8 @@ public:
   /// Resolve the preferred pool and permitted domain fallback for a new allocation.
   virtual Result<std::vector<std::string>> allocation_pools(const AllocateRequest&) const = 0;
   virtual BudgetSnapshot snapshot() const = 0;
+  /// Largest reusable, page-aligned interval per pool, without live admission.
+  virtual std::map<std::string, std::uint64_t> cached_intervals() const = 0;
   virtual std::uint64_t page_bytes() const = 0;
   /// Reuse eligible backing in candidate order before any growth.
   /// A split request can combine cached ranges into one virtual allocation.
@@ -824,10 +849,18 @@ public:
    */
   virtual Result<Allocation> allocate(const ResourceView&, const BackingRequest&,
                                       std::uint64_t base_alignment_bytes = 0) = 0;
-  /** An empty cache list uses the runtime's compatible registered arenas.
+  /** Allocate one logical range using ordered placement tiers. Try single pool
+   * and optional split placement within each tier before extending the grant.
+   * A zero page quantum uses the backend's pool geometry. */
+  virtual Result<Allocation> allocate_range(const ResourceView&, const AllocateRequest&,
+                                            BackingMode, std::uint64_t page_bytes = 0) = 0;
+  /** Admit the supplied recipe under the runtime's capacity constraints.
+   * A supplied epoch requires the caller's snapshot to remain current. An
+   * absent epoch checks the exact recipe against live capacity at admission.
+   * An empty cache list uses the runtime's compatible registered arenas.
    * Reclaiming idle physical capacity is independent of direct cache reuse. */
   virtual Result<std::unique_ptr<PlanLease>> reserve(const ResourceView&, const MemoryRecipe&,
-                                                     std::uint64_t budget_epoch,
+                                                     std::optional<std::uint64_t> budget_epoch,
                                                      std::span<MemoryArena* const> caches = {}) = 0;
   virtual Result<std::shared_ptr<ImportedMemory>> import_memory(const ResourceView&, const ExternalMemoryView&) = 0;
   /** Import a complete, live backend mapping using its recorded access rights
@@ -877,10 +910,22 @@ public:
    * not query other ranks or refresh physical capacity. Allocation still
    * requires admission under the current budget.
    */
+  // Local advisory capacity for a potentially split range, deduplicated by capacity group.
   virtual std::uint64_t capacity_hint(const ResourceView&, std::span<const std::string> pools) const = 0;
   /// Transfer a backing-only lease to an arena. Growth can redeem bytes once
   /// without taking a second physical-capacity reservation.
+  /// An empty backing recipe scopes cache reuse without reserving capacity or
+  /// narrowing the arena's allocation tiers.
   virtual Result<void> activate_arena_budget(MemoryArena&, const MemoryRecipe&, PlanLease&) = 0;
+  using ArenaReservation = std::pair<std::unique_ptr<PlanLease>, MemoryRecipe>;
+  /// Hold reusable arena ranges and fresh page credit as one backing-only
+  /// lease. Placement and admission use the same shared physical observation.
+  /// No new pages are mapped until activation and subsequent redemption.
+  virtual Result<ArenaReservation> reserve_arena_budget(
+      const ResourceView&, MemoryArena&, std::uint64_t bytes, std::span<const std::string> pools) = 0;
+  /// Static per-group capacity limits for contract identity. No shared
+  /// admission, physical sampling or consultation of outstanding grants.
+  virtual std::map<std::string, std::uint64_t> group_hard_limits() const = 0;
 };
 // The runtime policy installs shared domain caps before any arena/direct allocation.
 Result<std::unique_ptr<MemoryRuntime>>

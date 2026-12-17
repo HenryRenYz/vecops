@@ -43,6 +43,11 @@ def event_execution_weights(graph) -> dict[str, Fraction]:
       ranges.append((bisect_left(positions, begin), bisect_right(positions, end)))
     if not isinstance(loop.trip_count, int) or loop.trip_count <= 0 or not samples:
       continue
+    if loop.attributes.get("scan_body"):
+      (begin, end), = ranges
+      for _position, identity in ordered[begin:end]:
+        weights[identity] *= loop.trip_count
+      continue
     explicit = sum(sample.role in {'prologue', 'epilogue'} or index == 0
                    for index, sample in enumerate(samples))
     steady = len(samples) - explicit

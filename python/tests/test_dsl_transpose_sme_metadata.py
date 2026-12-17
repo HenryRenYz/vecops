@@ -17,9 +17,10 @@ from dsl_test_utils import (
   make_compiler,
   parameter_snapshot_name,
 )
+from transpose_recipe_utils import sme_transpose_template as transpose_template
+from transpose_recipe_utils import transpose_cross_wrapper as cross_wrapper
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.backends.cpu.capabilities import CPP_TYPES
 
 TYPES = (
   ("float32", "float32", "float32"),
@@ -27,30 +28,6 @@ TYPES = (
   ("float16", "float32", "float32"),
   ("float32", "float16", "float32"),
 )
-
-
-def transpose_template(source="float32", output="float32", compute="float32", *, batch=False, scope=False):
-  m, n, b = (T.dynamic(lower=0) for _ in range(3))
-  rank = 3 if batch else 2
-  source_shape = (b, m, n) if batch else (m, n)
-  output_shape = (b, n, m) if batch else (n, m)
-  source_strides = tuple(T.dynamic() for _ in range(rank))
-  output_strides = tuple(T.dynamic() for _ in range(rank))
-
-  @T.template
-  def kernel(
-    A: T.Tensor(source_shape, source_strides, source),
-    C: T.Tensor(output_shape, output_strides, output, access="output"),
-  ):
-    if scope:
-      with T.sme.region():
-        T.store(C, T.load(T.transpose(A), dtype=compute), implementation="sme")
-    elif batch:
-      T.store(C, T.load(T.transpose(A, axes=(0, 2, 1)), dtype=compute))
-    else:
-      T.store(C, T.load(T.transpose(A), dtype=compute))
-
-  return kernel
 
 
 def owned_template():
@@ -67,7 +44,7 @@ def owned_template():
       temporary[0] = 0  # Force real scratch, not promoted producer forwarding.
       matrix = T.reshape(temporary[: m * n], (m, n))
       T.store(matrix, T.load(A))
-      T.transpose_copy(matrix, C)
+      T.library.transpose_copy(matrix, C)
 
   return kernel
 
@@ -194,29 +171,12 @@ def test_dynamic_pitch_unroll_hint_is_opt_in_and_does_not_change_constant_pitche
 
   @T.template
   def constant(A: T.Tensor((17, 19), dtype=T.float64), C: T.Tensor((19, 17), dtype=T.float64, access="output")):
-    T.transpose_copy(A, C, implementation="sme")
+    T.library.transpose_copy(A, C, implementation="sme")
 
   assert "#pragma clang loop unroll_count(2)" not in lower(constant, dynamic_unroll=True).source
   for invalid in (None, 0, 2, "true"):
     with pytest.raises(TypeError, match="cpu_transpose_sme_dynamic_unroll must be bool"):
       lower(transpose_template(), dynamic_unroll=invalid)
-
-
-def cross_wrapper(source, source_dtype, output_dtype):
-  return (
-    "#include <vecops/Kernel.h>\n"
-    "namespace vecops::spec { inline constexpr auto Parallelism=vecops::meta::cint<1>; }\n"
-    + source
-    + '\nextern "C" void transpose_ssa(void* ap,void* cp,vecops::nint_t m,vecops::nint_t n,'
-    "vecops::nint_t as0,vecops::nint_t as1,vecops::nint_t cs0,vecops::nint_t cs1) {\n"
-    + f"auto A=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(source_dtype)]}*>(ap),"
-    "vecops::tensor::make_shape(vecops::meta::Any{m},vecops::meta::Any{n}),"
-    "vecops::tensor::make_strides(vecops::meta::Any{as0},vecops::meta::Any{as1}));\n"
-    + f"auto C=vecops::tensor::make_tensor(static_cast<{CPP_TYPES[T.DType(output_dtype)]}*>(cp),"
-    "vecops::tensor::make_shape(vecops::meta::Any{n},vecops::meta::Any{m}),"
-    "vecops::tensor::make_strides(vecops::meta::Any{cs0},vecops::meta::Any{cs1}));\n"
-    "__kernel__(A,C);\n}\n"
-  )
 
 
 def _assembly_functions(assembly):

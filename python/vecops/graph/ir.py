@@ -260,6 +260,11 @@ class ExecutionGraph:
     keep = {key for key,storage in self.storages.items() if storage.external or storage.persistent}
     keep.update(self.tensors[key].storage_id for loop in self.loops for sample in loop.samples
                 for key in (*sample.input_tensors,*sample.output_tensors))
+    keep.update(self.tensors[key].storage_id for loop in self.loops
+                for field in ('scan_selects', 'scan_packed_selects')
+                for key in loop.attributes.get(field, ()))
+    keep.update(self.tensors[key].storage_id for loop in self.loops
+                for column in loop.attributes.get("scan_rows", ()) for key in column)
     tensors = {key:value for key,value in self.tensors.items() if value.storage_id in keep}
     storages = {key:value for key,value in self.storages.items() if key in keep}
     anchors = {value.producer_event for value in tensors.values()}
@@ -401,6 +406,18 @@ class ExecutionGraph:
       if tensor_id not in self.tensors:
         raise ValueError(f"graph boundary references unknown tensor {tensor_id}")
     for loop in self.loops:
+      if loop.attributes.get("scan_body"):
+        selects = loop.attributes.get("scan_selects", ())
+        packed = loop.attributes.get('scan_packed_selects', ())
+        rows = loop.attributes.get("scan_rows", ())
+        if (type(loop.trip_count) is not int or loop.trip_count < 1 or len(loop.samples) != 1
+            or type(loop.attributes.get("reverse")) is not bool
+            or len(rows) != len(selects)):
+          raise ValueError(f"loop {loop.id} has an invalid structured scan contract")
+        if (any(len(column) != loop.trip_count for column in rows)
+            or any(key not in self.tensors for key in (*selects, *packed))
+            or any(key not in self.tensors for column in rows for key in column)):
+          raise ValueError(f"loop {loop.id} has invalid scan row bindings")
       if loop.begin_event is not None and loop.begin_event not in event_ids:
         raise ValueError(f"loop {loop.id} has an unknown begin event")
       if loop.end_event is not None and loop.end_event not in event_ids:

@@ -10,58 +10,28 @@ from pathlib import Path
 
 import arm_sme_asm_utils as asm_utils
 import numpy as np
-from dsl_test_utils import assert_snapshot_selected_loads
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import arm_cross_cxx_include_flags, assert_no_vec_mask_arrays, make_compiler
-from test_dsl_arm_vector_state_native import PR_SME_SET_VL, PR_SVE_SET_VL
-from test_dsl_arm_vector_state_native import arm_vector_control as _arm_vector_control
-from test_dsl_transpose_sme_metadata import cross_wrapper
+from arm_test_utils import PR_SME_SET_VL, PR_SVE_SET_VL
+from dsl_test_utils import (
+  arm_cross_cxx_include_flags,
+  assert_no_vec_mask_arrays,
+  assert_snapshot_selected_loads,
+  make_compiler,
+)
+from transpose_recipe_utils import HALF_FULL_INPUT_OPTION as OPTION
+from transpose_recipe_utils import HALF_OUTPUT_OPTION as OUTPUT_OPTION
 from transpose_recipe_utils import assert_static_pairs, static_schedule, transpose_plan
+from transpose_recipe_utils import half_full_input_template as template
+from transpose_recipe_utils import transpose_cross_wrapper as cross_wrapper
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.ir.traversal import nodes
 
-OPTION = "cpu_transpose_sme_const_half_full_input"
-OUTPUT_OPTION = "cpu_transpose_sme_const_half_output"
 MARKER = "/* full ZA input: named constant-pitch F32 pairs */"
 FRINGE = "else /* typed input fringe: retain predicated ZA loads */"
-
-
-def template(
-  *, source_pitch=131, output_pitch=64, capture=False, batch=False, shape=None, types=None, transformed=False
-):
-  m, n = (T.dynamic(lower=0), T.dynamic(lower=0)) if shape is None else shape
-  source_pitch = T.dynamic() if source_pitch is None else source_pitch
-  output_pitch = T.dynamic() if output_pitch is None else output_pitch
-  memory, destination, compute = ("float32", "float16", "float32") if types is None else types
-  if batch:
-    a_shape, c_shape = (4, m, n), (4, n, m)
-    a_strides, c_strides = (T.dynamic(), source_pitch, 1), (T.dynamic(), output_pitch, 1)
-  else:
-    a_shape, c_shape = (m, n), (n, m)
-    a_strides, c_strides = (source_pitch, 1), (output_pitch, 1)
-
-  @T.template
-  def kernel(
-    A: T.Tensor(a_shape, a_strides, memory, access="inout" if capture else "input"),
-    C: T.Tensor(c_shape, c_strides, destination, access="output"),
-  ):
-    if batch:
-      for item in T.grid(4, schedule="static"):
-        T.store(C[item], T.load(T.transpose(A[item]), dtype=compute), implementation="sme")
-    else:
-      value = T.load(T.transpose(A), dtype=compute)
-      if capture:
-        T.store(A, 42)
-      if transformed:
-        T.store(C, value + 1)
-      else:
-        T.store(C, value, implementation="sme")
-
-  return kernel
 
 
 def lower(kernel, *, vl=64, svl=64, enabled=True, output=True, target="SME", **options):
@@ -387,8 +357,8 @@ def test_arm_native_named_full_input_alias_tails_signed_pitch_and_capture(
 
 
 @pytest.fixture
-def arm_control(tmp_path):
-  yield from _arm_vector_control.__wrapped__(tmp_path)
+def arm_control(arm_vector_control):
+  return arm_vector_control
 
 
 @pytest.mark.skipif(os.uname().machine.lower() not in {"aarch64", "arm64"}, reason="actual ARM unequal worker gate")

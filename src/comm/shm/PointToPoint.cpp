@@ -195,7 +195,7 @@ void Communicator::State::prepare_eager_messages(size_t small_slots,size_t small
     }))throw std::runtime_error("point-to-point staging retirement agreement failed");
   } catch(...) {
     // If preparation was interrupted, peers may retain unproven aliases.
-    if(next.backing && !discard_confirmed)retain_unproven({std::move(next)},payload->runtime);
+    if(!next.backing.empty() && !discard_confirmed)retain_unproven({std::move(next)},payload->runtime);
     throw;
   }
   p2p.eager_root=std::move(next);
@@ -260,12 +260,14 @@ void Communicator::prepare_point_to_point_edges(const std::vector<PointToPointEd
   const auto pending_publication=std::any_of(c.p2p.paired_messages.begin(),c.p2p.paired_messages.end(),
       [&](const auto& entry){
         const auto& message=entry.second;
-        return message.root.backing && message.sent!=load(
+        return !message.root.backing.empty() && message.sent!=load(
             reinterpret_cast<uint64_t*>(message.address+c.control_stride));
       });
   const bool unavailable=c.p2p.messages_pending || pending_publication || c.closed || (!reuse && c.sealed) ||
       load(&c.peers[c.rank].header.termination().aborted);
   const auto readiness=c.exchange(signature+(unavailable ? "busy" : reuse ? "reuse" : "new"));
+  if(readiness.size()!=static_cast<size_t>(c.size))
+    throw std::runtime_error("vecops point-to-point edge agreement misses a rank");
   if(std::all_of(readiness.begin(),readiness.end(),[&](const auto& entry){return entry==signature+"reuse";}))
     return;
   if(!std::all_of(readiness.begin(),readiness.end(),[&](const auto& entry){return entry==signature+"new";}))
@@ -299,7 +301,22 @@ void Communicator::prepare_point_to_point_edges(const std::vector<PointToPointEd
     if(!wires.empty())
       result.assign(reinterpret_cast<const char*>(wires.data()),wires.size()*sizeof(PayloadWire));
   } catch(const std::exception& error) {result=error.what();}
-  const auto publications=c.exchange(result);
+  auto retain_new_roots=[&] {
+    std::vector<Root> roots;
+    for(auto& [key,message]:prepared) {
+      message.read_window.reset();
+      message.window.reset();
+      if(!message.root.backing.empty())roots.push_back(std::move(message.root));
+    }
+    if(!roots.empty())retain_unproven(std::move(roots),c.payload->runtime);
+    abort();
+  };
+  std::vector<std::string> publications;
+  try {
+    publications=c.exchange(result);
+    if(publications.size()!=static_cast<size_t>(c.size))
+      throw std::runtime_error("vecops point-to-point edge publication misses a rank");
+  } catch(...) {retain_new_roots();throw;}
   for(const auto& row:publications)
     if(row.size()!=wires.size()*sizeof(PayloadWire))
       throw std::runtime_error("vecops point-to-point edge allocation failed: "+row);
@@ -326,16 +343,38 @@ void Communicator::prepare_point_to_point_edges(const std::vector<PointToPointEd
       }
     }
   } catch(const std::exception& error) {map_error=error.what();}
-  const auto mapped=c.exchange(map_error);
-  for(const auto& error:mapped)
-    if(!error.empty())throw std::runtime_error("vecops point-to-point edge mapping failed: "+error);
+  std::string mapping_failure;
+  try {
+    const auto mapped=c.exchange(map_error);
+    if(mapped.size()!=static_cast<size_t>(c.size))
+      throw std::runtime_error("vecops point-to-point edge mapping misses a rank");
+    const auto failure=std::ranges::find_if(mapped,[](const auto& error){return !error.empty();});
+    if(failure!=mapped.end()) {
+      mapping_failure=*failure;
+      for(auto& [key,message]:prepared) {
+        message.read_window.reset();
+        message.window.reset();
+      }
+      const std::string discarded="vecops/p2p-pair/v2/new-mappings-discarded";
+      const auto peers=c.exchange(discarded);
+      if(peers.size()!=static_cast<size_t>(c.size) ||
+          std::ranges::any_of(peers,[&](const auto& peer){return peer!=discarded;}))
+        throw std::runtime_error("vecops point-to-point edge mapping rollback is incomplete");
+    }
+  } catch(...) {retain_new_roots();throw;}
+  if(!mapping_failure.empty())
+    throw std::runtime_error("vecops point-to-point edge mapping failed: "+mapping_failure);
   for(auto& [key,message]:c.p2p.paired_messages) {
     message.read_window.reset();
     message.window.reset();
   }
-  const std::string stopped="vecops/p2p-pair/v1/stopped";
-  for(const auto& status:c.exchange(stopped))
-    if(status!=stopped)throw std::runtime_error("vecops point-to-point edge replacement order mismatch");
+  const std::string stopped="vecops/p2p-pair/v2/stopped";
+  try {
+    const auto peers=c.exchange(stopped);
+    if(peers.size()!=static_cast<size_t>(c.size) ||
+        std::ranges::any_of(peers,[&](const auto& peer){return peer!=stopped;}))
+      throw std::runtime_error("vecops point-to-point edge replacement order mismatch");
+  } catch(...) {retain_new_roots();throw;}
   c.p2p.paired_edges=edges;
   c.p2p.paired_messages=std::move(prepared);
   c.p2p.paired_graph_payloads=graph_payloads;

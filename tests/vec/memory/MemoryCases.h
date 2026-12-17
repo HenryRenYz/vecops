@@ -562,10 +562,10 @@ void run_filtered_access_test() {
   vec::store(tag, pointer, by_mask, vec::opt::masked(prefix));
 }
 
-template <typename T>
-void run_filtered_indexed_access_test() {
+template <typename T, typename Index>
+void verify_filtered_indexed_access() {
   using Tag = vec::ScalableTag<T>;
-  using IndexTag = vec::Rebind<int32_t, Tag>;
+  using IndexTag = vec::Rebind<Index, Tag>;
   Tag tag;
   vec_test::GuardPageStorage guard;
   ASSERT_TRUE(guard.valid());
@@ -580,7 +580,7 @@ void run_filtered_indexed_access_test() {
   // Inactive lanes address a valid, observable sentinel slot: a masked access
   // must leave it byte-for-byte untouched.
   const int32_t inactive_index = protected_index - 2;
-  std::array<int32_t, 4096> index_values{};
+  std::array<Index, 4096> index_values{};
   ASSERT_LT(static_cast<std::size_t>(vec::size(tag)), index_values.size());
   const vecops::nint_t active_count =
       std::max<vecops::nint_t>(1, vec::size(tag) / 2);
@@ -589,9 +589,12 @@ void run_filtered_indexed_access_test() {
   pointer[inactive_index] = inactive_sentinel;
   for (vecops::nint_t lane = 0; lane < vec::size(tag); ++lane) {
     const bool active = lane < active_count;
-    index_values[static_cast<std::size_t>(lane)] =
-        active ? (lane == 0 ? boundary_index : static_cast<int32_t>(lane))
-               : inactive_index;
+    auto& index = index_values[static_cast<std::size_t>(lane)];
+    index = active ? (lane == 0 ? boundary_index : lane) : inactive_index;
+    if constexpr (sizeof(Index) == 8) {
+      if (!active && lane % 3 == 1) index = std::numeric_limits<Index>::max();
+      if (!active && lane % 3 == 2) index = std::numeric_limits<Index>::min();
+    }
     mask = vec::set(tag, mask, lane, active);
     if (active)
       pointer[index_values[static_cast<std::size_t>(lane)]] =
@@ -625,6 +628,15 @@ void run_filtered_indexed_access_test() {
   EXPECT_TRUE(
       vec_test::values_identical(inactive_sentinel, pointer[inactive_index]))
       << "masked indexed store wrote an inactive address";
+}
+
+template <typename T>
+void run_filtered_indexed_access_test() {
+  verify_filtered_indexed_access<T, int32_t>();
+#if defined(ARCH_X86_FAMILY)
+  if constexpr (sizeof(T) < 4)
+    verify_filtered_indexed_access<T, int64_t>();
+#endif
 }
 
 

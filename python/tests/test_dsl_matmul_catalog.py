@@ -2,18 +2,15 @@
 # SPDX-License-Identifier: MIT
 from __future__ import annotations
 
-import importlib.util
-import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import pytest
+
+from dsl_test_utils import load_benchmark
+
 ROOT = Path(__file__).resolve().parents[2]
-MODULE_PATH = ROOT / "benchmarks" / "dsl_matmul_catalog.py"
-SPEC = importlib.util.spec_from_file_location("dsl_matmul_catalog", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-catalog = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = catalog
-SPEC.loader.exec_module(catalog)
+catalog = load_benchmark("dsl_matmul_catalog")
 
 
 def test_dtype_names_match_complete_tokens():
@@ -99,13 +96,21 @@ def test_manifest_keeps_arm_sources_and_registration_families():
   assert len(cases) > 900
 
 
-def test_vector_length_is_an_explicit_catalog_input():
-  narrow = catalog.load_cases(ROOT, svl_bytes=32)
-  wide = catalog.load_cases(ROOT, svl_bytes=128)
-  assert {case.svl_bytes for case in narrow} == {32}
-  assert {case.svl_bytes for case in wide} == {128}
-  assert {case.lane for case in narrow} == {8}
-  assert {case.lane for case in wide} == {32}
+@pytest.mark.parametrize(("svl_bytes", "lanes", "below_tile_rows"), [(32, 8, 7), (64, 16, 15), (128, 32, 31)])
+def test_vector_length_is_an_explicit_catalog_input(svl_bytes, lanes, below_tile_rows):
+  cases = catalog.load_cases(ROOT, svl_bytes=svl_bytes)
+  assert {case.svl_bytes for case in cases} == {svl_bytes}
+  assert {case.lane for case in cases} == {lanes}
+  below_tile = next(
+    case for case in cases
+    if case.catalog == "MatmulShape" and case.name == "workload_shape_cases/shape_coverage/below_tile"
+  )
+  assert below_tile.m == below_tile_rows
+
+
+def test_catalog_rejects_unsupported_streaming_vector_length():
+  with pytest.raises(ValueError, match="svl_bytes"):
+    catalog.load_cases(ROOT, svl_bytes=48)
 
 
 def test_orientation_cases_retain_rank2_strides_and_dtype_overrides():

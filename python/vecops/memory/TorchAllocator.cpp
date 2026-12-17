@@ -118,7 +118,7 @@ private:
 };
 } // namespace
 
-PYBIND11_MODULE(_allocator, module) {
+PYBIND11_MODULE(libvecops_torch_rt, module) {
   module.def("install", &TorchAllocator::install, pybind11::arg("arena"),
              pybind11::arg("preferred"), pybind11::arg("allowed"));
 }

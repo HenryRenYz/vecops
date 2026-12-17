@@ -181,11 +181,11 @@ public:
     std::size_t workspace_alignment() const noexcept;
     void bind_workspace(void*,std::size_t);
     bool supports_direct_source() const noexcept;
-    bool accepts_producer_pool(const std::string&) const;
+    std::vector<std::string> producer_pools(std::span<const std::string>) const;
     /** Size of a complete input shard that can publish from graph-owned
      * backing with the current local route and exact remote transport mode. */
     std::size_t direct_source_bytes() const noexcept;
-    void bind_direct_source(const SharedWorkspaceRange&,void*);
+    void bind_direct_source(const memory::model::BackingRange&,void*);
     bool has_direct_source() const noexcept;
     bool stages_operand(bool output,std::size_t operand) const noexcept;
     bool direct_layout_output(std::size_t operand) const noexcept;

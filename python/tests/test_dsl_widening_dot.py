@@ -50,7 +50,7 @@ def test_same_type_dot_reuses_pointwise_fma():
 
   for target in ("AVX512", "SVE"):
     source = T.lower(kernel, target=target).artifact.source
-    assert "vecops::vec::fmadd(" in source
+    assert "vecops::vec::fmadd" in source
     assert "vecops::vec::widening_dot(" not in source
 
 

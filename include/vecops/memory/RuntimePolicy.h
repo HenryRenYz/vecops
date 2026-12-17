@@ -25,6 +25,11 @@ struct RuntimeArenaPolicy {
 struct RuntimePolicy {
   RuntimeArenaPolicy arena;
 };
+/** Bind a machine to this Linux host and apply its memory authorization
+ * without creating a shared ledger, allocating arenas or opening transfers.
+ */
+Result<LinuxDiscovery> inspect_linux_runtime(const std::optional<std::string>& hardware_file = std::nullopt,
+                                            LinuxRuntimeOptions = {});
 /** Strict TOML schema; rejects unknown fields, ambiguous byte/fraction pairs,
  * nonfinite fractions, invalid enums and implicit size units. */
 Result<RuntimePolicy> parse_runtime_policy(std::string_view);

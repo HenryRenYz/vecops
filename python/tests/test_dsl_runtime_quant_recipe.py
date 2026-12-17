@@ -21,7 +21,7 @@ def template(fused=False, public_helper=False):
     C: T.Tensor((m, n), dtype=T.float32, access="output"),
   ):
     affine = (
-      T.fma(T.load(A), T.load(R), T.load(Z, dtype=T.float32))
+      T.fmadd(T.load(A), T.load(R), T.load(Z, dtype=T.float32))
       if fused
       else T.load(A) * T.load(R) + T.load(Z, dtype=T.float32)
     )

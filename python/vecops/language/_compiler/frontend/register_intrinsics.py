@@ -8,7 +8,7 @@ from ... import _dtype as DT
 from .. import ir as I
 from ..operations.pointwise import PointwiseOptions
 from ..operations.register_intrinsics import REGISTER_INTRINSICS, RegisterCall, RegisterResult
-from .pointwise import pointwise_inactive, pointwise_population, pointwise_prefix, static_pointwise_options
+from .pointwise import math_input, pointwise_inactive, pointwise_population, pointwise_prefix, static_pointwise_options
 
 
 class RegisterIntrinsicsFrontend:
@@ -30,9 +30,10 @@ class RegisterIntrinsicsFrontend:
       self.error(node, f"{operation} expects {signature.arity} positional arguments")
     values = tuple(self.value(arg, node) for arg in args)
     shaped = tuple(value for value in values if isinstance(value.type, I.TileType))
-    if not shaped:
+    if not shaped and signature.block_lanes > 1:
       self.error(node, f"{operation} requires a tile or explicit vector operand")
-    dtype = shaped[0].type.dtype
+    seed = shaped[0] if shaped else next((value for value in values if not value.type.weak), values[0])
+    dtype = seed.type.dtype
     domain = signature.domain
     valid = {
       "integer": dtype.is_integer,
@@ -57,7 +58,7 @@ class RegisterIntrinsicsFrontend:
         arguments.append(I.Expr(I.ScalarType(dtype), "cast", (value,)))
       else:
         self.error(node, f"{operation} operands must have the same dtype")
-    shape = shaped[0].type.shape
+    shape = shaped[0].type.shape if shaped else ()
     if signature.block_lanes > 1:
       if len(shaped) != len(values):
         self.error(node, f"{operation} requires byte tiles or explicit byte vectors")
@@ -87,7 +88,7 @@ class RegisterIntrinsicsFrontend:
       if not result_dtype.is_floating:
         self.error(node, f"{operation} result dtype must be floating-point")
     mask, first, merge, zero = pointwise_population(self, kwargs, node)
-    merge = pointwise_inactive(self, result_dtype, False, merge, zero, node)
+    merge = pointwise_inactive(self, result_dtype, False, merge, False, node)
     for operand in (mask, merge):
       if operand is not None and isinstance(operand.type, I.TileType):
         shape = I.broadcast_shape(shape, operand.type.shape)
@@ -110,7 +111,7 @@ class RegisterIntrinsicsFrontend:
       ),
       None,
     )
-    typ = I.shaped_type(result_dtype, shape, prototype, keep_tag=True)
+    typ = I.shaped_type(result_dtype, shape, prototype, keep_tag=True) if shape else I.ScalarType(result_dtype)
     if first is not None:
       mask = pointwise_prefix(typ, result_dtype, first)
     options = None
@@ -118,11 +119,19 @@ class RegisterIntrinsicsFrontend:
       accuracy, assumptions, preserve = static_pointwise_options(
         self, operation, result_dtype, signature.subnormals, kwargs, node
       )
-      options = PointwiseOptions(accuracy, assumptions, preserve, mask is not None, merge is not None)
+      if operation in {"sincos", "sincospi"}:
+        arguments[0], assumptions = math_input(arguments[0], assumptions)
+      options = PointwiseOptions(accuracy, assumptions, preserve, mask is not None, merge is not None, zero=zero)
     arguments.extend(arg for arg in (mask, merge) if arg is not None)
     call = RegisterCall(signature, self.unique("register_call"), options, before_key, shared_key, rounds)
     op = "block_intrinsic_result" if signature.block_lanes > 1 else "intrinsic_result"
     results = tuple(I.Expr(typ, op, tuple(arguments), RegisterResult(call, i)) for i in range(signature.outputs))
+    if isinstance(typ, I.ScalarType) and len(results) > 1:
+      # Bind the result tuple at the call site. All projections see the same
+      # input values, even if the caller changes a local before using one.
+      names = tuple(self.unique("register_result") for result in results)
+      self.block.statements.extend(I.Assign(name, result) for name, result in zip(names, results, strict=True))
+      return tuple(I.Expr(typ, "local", data=name) for name in names)
     return results[0] if len(results) == 1 else results
 
   def expand_aes_key(self, key, node):

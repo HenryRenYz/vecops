@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import contextlib
-import platform
 import sys
 import threading
 import time
@@ -56,6 +55,8 @@ class PrecompileResult:
     Preparation covers calls observed by the declared workload. A subsequent
     cache-only execution scope also rejects genuinely unseen eager calls.
     """
+    if not self._artifact_requests:
+      return
     import torch
 
     missing = _load_cached_requests(self._artifact_requests, int(torch.get_num_threads()))
@@ -314,15 +315,13 @@ def maybe_collect_call(
         graph_capture.tensor_id(argument)
       except KeyError:
         register_tensor(graph_capture, argument, kind="external", external=True)
-      access_name = str(parameter.access).lower()
-      if "inout" in access_name:
-        access = AccessKind.read_write
-      elif parameter.output:
-        access = AccessKind.write
-      else:
-        access = AccessKind.read
+      access = {
+          _C.TensorAccess.input: AccessKind.read,
+          _C.TensorAccess.output: AccessKind.write,
+          _C.TensorAccess.inout: AccessKind.read_write,
+      }[parameter.access]
       graph_inputs.append((argument, access, parameter.name))
-      if parameter.output:
+      if access.writes:
         graph_outputs.append(argument)
     graph_capture.record_operator(
       request_name,
@@ -375,6 +374,34 @@ def _independent_native_requests(requests):
   return independent, pending
 
 
+def _build_native(requests, parallelism, execution_parallelism, frontier="native"):
+  from ._build_cost import order_requests
+  from ._build_session import build_frontier, current_build_session
+  from ._identity import compiler_identity, operator_inputs
+  from ._operator import declaration_for
+
+  if not requests:
+    return
+  session = current_build_session()
+  scope = session.publication_scope() if session is not None else contextlib.nullcontext()
+  with scope, build_frontier(frontier, validate=False, requests=len(requests), parallelism=parallelism):
+    if session is not None:
+      # These are existing snapshots. Record their transitive leaves before
+      # the first native provider invokes the cohort-wide publication check.
+      for operator in {request.operator for request in requests}:
+        declaration = declaration_for(operator)
+        if declaration is None:
+          session.checkpoint()
+          continue
+        compiler = declaration.compiler
+        operator_inputs(compiler, declaration.source, declaration._dependencies, declaration._translation_units)
+        compiler_identity(compiler)
+        compiler_identity(compiler._configuration_policy())
+      session._native_validation_required = True
+    _C.prepare_batch([(request.operator, request.call) for request in order_requests(requests)],
+                     parallel_jobs=parallelism, execution_parallelism=execution_parallelism)
+
+
 def compile_batch(
     requests: Iterable[CompileRequest],
     *,
@@ -386,7 +413,6 @@ def compile_batch(
 
   require_native_build_api()
   unique = {request.key: request for request in requests}
-  from ._build_cost import order_requests
   pending = tuple(unique.values())
   from ._build_session import build_frontier, build_parallelism, current_build_session
   parallelism = build_parallelism(parallelism)
@@ -408,14 +434,7 @@ def compile_batch(
     session = current_build_session()
 
     def build(requests, frontier):
-      requests = order_requests(requests)
-      # Providers invoke the input validator only for real cache misses.
-      if session is not None:
-        session._native_validation_required = True
-      with build_frontier(frontier, validate=False, requests=len(requests), parallelism=parallelism):
-        _C.prepare_batch(
-            [(request.operator, request.call) for request in requests],
-            parallel_jobs=parallelism, execution_parallelism=execution_parallelism)
+      _build_native(requests, parallelism, execution_parallelism, frontier)
 
     try:
       independent, waiting = (_independent_native_requests(pending)
@@ -470,7 +489,7 @@ def _load_cached_requests(requests, execution_parallelism):
 
 def _prepare_distributed(requests, rank, exchange, parallelism, execution_parallelism):
   """Probe local caches collectively, then coordinate only the misses."""
-  from ._build_session import build_parallelism, current_build_session
+  from ._build_session import build_frontier, build_parallelism, current_build_session
   from ._prepare_exchange import compiler_grant, exchange_requests, shared_cache_domains
   from ._schema_bridge import _build_missing_torch_bridges, _load_pending_torch_bridges
 
@@ -483,14 +502,25 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
       return session.run_tasks(tasks)
     return [function() for _, function in tasks]
 
-  def agree(error, **counts):
-    statuses = exchange(dict(error=None if error is None else str(error), **counts))
-    if not 0 <= rank < len(statuses):
+  def timed_exchange(phase, status):
+    started = time.perf_counter()
+    try:
+      return exchange(phase, status)
+    finally:
+      if session is not None:
+        session.record_timing(f'preparation-agreement:{phase}', started)
+
+  def agree(phase, error, **counts):
+    statuses = timed_exchange(phase, dict(error=None if error is None else str(error), **counts))
+    if not isinstance(statuses, (list, tuple)) or not 0 <= rank < len(statuses):
       raise ValueError('invalid preparation exchange rank order')
+    check_statuses(statuses, error)
+    return statuses
+
+  def check_statuses(statuses, error):
     for peer, status in enumerate(statuses):
       if status['error'] is not None:
         raise RuntimeError(f'distributed preparation failed on rank {peer}: {status["error"]}') from error
-    return statuses
 
   native_misses, bridge_misses = (), ()
   error = None
@@ -505,40 +535,63 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
     ])
   except Exception as caught:
     error = caught
-  readiness = agree(error, native_misses=len(native_misses), bridge_misses=len(bridge_misses),
-                    cache_host=platform.node() if native_misses else None)
+  readiness = agree('compile.cache-readiness', error,
+                    native_misses=len(native_misses), bridge_misses=len(bridge_misses))
 
   selected, owners, parallel_owners = (), (), False
-  domains = {}
+  domains, queue_token, task_queues = {}, None, {}
+  build_grant = None
   if any(peer['native_misses'] for peer in readiness):
-    hosts = {peer['cache_host'] for peer in readiness if peer['cache_host']}
-    if len(hosts) > 1:
-      domains = shared_cache_domains(native_misses, rank, exchange)
-    selected, owners, parallel_owners = exchange_requests(
-        native_misses, rank, exchange, execution_parallelism,
-        build_grant=compiler_grant(session), cache_domains=domains)
+    if len(readiness) > 1:
+      with build_frontier('preparation-cache-visibility', validate=False):
+        domains = shared_cache_domains(requests, rank, exchange)
+    with build_frontier('preparation-assign-artifacts', validate=False, misses=len(native_misses)):
+      build_grant = compiler_grant(session)
+      selected, owners, parallel_owners, queue_token, task_queues = exchange_requests(
+          native_misses, rank, exchange, execution_parallelism,
+          build_grant=build_grant, cache_domains=domains, available=requests)
   if session is not None:
     session.events.append(dict(kind='distributed-prepare', rank=rank, requests=len(requests),
         native_misses=len(native_misses), bridge_misses=len(bridge_misses),
         assigned_requests=len(selected), owners=list(owners), parallel_owners=parallel_owners,
-        shared_cache_roots=len(domains)))
+        build_grant=build_grant, shared_cache_roots=len(domains),
+        queue_candidates=sum(map(len, task_queues.values()))))
 
   if owners or any(peer['bridge_misses'] for peer in readiness):
-    phases = (owners,) if parallel_owners or not owners else tuple((owner,) for owner in owners)
-    for phase_index, phase in enumerate(phases):
-      tasks = []
-      if rank in phase:
-        tasks.append(('native-build-misses', lambda: compile_batch(selected,
-            parallelism=parallelism, execution_parallelism=execution_parallelism)))
-      if phase_index == 0 and bridge_misses:
-        tasks.append(('bridge-build-misses',
-                      lambda: _build_missing_torch_bridges(bridge_misses)))
-      error = None
-      try:
-        run(tasks)
-      except Exception as caught:
-        error = caught
-      agree(error)
+    from ._prepare_queue import PreparationQueue, drain_queues
+
+    queues = []
+    def shared_build():
+      for root, pending in task_queues.items():
+        queues.append(PreparationQueue(root, queue_token, pending))
+      lowering_workers = min(parallelism, session.lowering_pool().workers)
+      drain_queues(queues, parallelism=parallelism, lowering_workers=lowering_workers,
+                   materialize=_materialize_requests,
+                   build=lambda ready: _build_native(ready, parallelism, execution_parallelism))
+    tasks = []
+    if task_queues:
+      tasks.append(('native-shared-queue', shared_build))
+    if selected:
+      tasks.append(('native-build-misses', lambda: compile_batch(selected,
+          parallelism=parallelism, execution_parallelism=execution_parallelism)))
+    if bridge_misses:
+      tasks.append(('bridge-build-misses', lambda: _build_missing_torch_bridges(bridge_misses)))
+    error = None
+    try:
+      run(tasks)
+    except BaseException as caught:
+      error = caught
+    # After the cohort has joined, remove this rank's claims even when a
+    # peer reported failure. A failed exchange alone cannot prove peers
+    # have stopped using their queue directories.
+    statuses = timed_exchange('compile.build', dict(error=None if error is None else repr(error)))
+    if not isinstance(statuses, (list, tuple)) or len(statuses) != len(readiness):
+      raise ValueError('preparation build did not return the full cohort')
+    try:
+      check_statuses(statuses, error)
+    finally:
+      for queue in queues:
+        queue.cleanup()
 
     error = None
     try:
@@ -547,7 +600,7 @@ def _prepare_distributed(requests, rank, exchange, parallelism, execution_parall
       _build_missing_torch_bridges(_load_pending_torch_bridges())
     except Exception as caught:
       error = caught
-    agree(error)
+    agree('compile.load-artifacts', error)
 
   return PrecompileResult(len(requests), len(requests), parallelism if requests else 0,
                           time.perf_counter() - started)
@@ -577,7 +630,7 @@ def precompile(
     _graph_state_owner: Any | None = None,
     _torch_call_observer: Callable | None = None,
     prepare_rank: int | None = None,
-    prepare_exchange: Callable[[Any], list[Any]] | None = None,
+    prepare_exchange: Callable[[str, Any], list[Any]] | None = None,
     _discovery_cache: Any | None = None,
     _discovery_scope: Callable | None = None,
     **kwargs: Any,
@@ -648,17 +701,27 @@ def precompile(
       mark_graph_outputs(graph_capture, result)
       return result
 
-  from ._build_session import profile_phase
+  from ._build_session import current_build_session, profile_phase
+  session = current_build_session()
+  if session is not None:
+    session.manifest_implementation = None
   with profile_phase("discovery", "model"), collect_compile_requests() as collector:
     collector.discover_graph_artifacts = not use_real_tensors
     collector.torch_call_observer = _torch_call_observer
     cache_hit = False
     workspace_allocations = None
     if _discovery_cache is not None:
+      if prepare_exchange is not None and hasattr(_discovery_cache, 'set_verification_group'):
+        _discovery_cache.set_verification_group(prepare_rank, prepare_exchange)
       captured_graph = _discovery_cache.load(collector)
       cache_hit = _discovery_cache.hit
       if prepare_exchange is not None:
-        cache_hit = all(prepare_exchange(cache_hit))
+        if hasattr(_discovery_cache, 'native_manifest'):
+          local = (cache_hit, _discovery_cache.native_manifest is not None)
+          statuses = prepare_exchange('compile.discovery-manifest', local)
+          cache_hit = local[0] and all(tuple(status) == local for status in statuses)
+        else:
+          cache_hit = all(prepare_exchange('compile.discovery-hit', cache_hit))
       if not cache_hit:
         _discovery_cache.discard(collector)
         captured_graph = None
@@ -700,7 +763,7 @@ def precompile(
       graph_capture.attributes["workspace_allocations"] = workspace_allocations
     captured_graph = graph_capture.finish()
 
-  from ._build_session import build_frontier, current_build_session
+  from ._build_session import build_frontier
   from ._schema_bridge import compile_pending_torch_bridges
   if session := current_build_session():
     session.events.append({'kind': 'graph-discovery', 'start_seconds': discovery_started-session._started,
@@ -708,7 +771,29 @@ def precompile(
                            'requests': len(collector),
                            'discovery_cache': None if _discovery_cache is None else _discovery_cache.stats()})
 
-  if prepare_exchange is not None:
+  manifest = getattr(_discovery_cache, 'native_manifest', None) if cache_hit else None
+  if manifest is not None:
+    from ._schema_bridge import _load_pending_torch_bridges, publish_manifest_registrations
+
+    registrations, count = manifest
+    error = None
+    try:
+      with build_frontier('native-manifest-bind', validate=False, requests=count):
+        publish_manifest_registrations(registrations)
+        if _load_pending_torch_bridges():
+          raise ImportError('native manifest requires the installed Torch bridge')
+    except Exception as caught:
+      error = caught
+    if prepare_exchange is not None:
+      for failure in prepare_exchange('compile.bind-manifest', None if error is None else str(error)):
+        if failure is not None:
+          raise RuntimeError(f'native manifest registration failed: {failure}') from error
+    elif error is not None:
+      raise error
+    if session is not None:
+      session.manifest_implementation = _discovery_cache.cache.runtime_installation[2]
+    result = PrecompileResult(count, count, 0, time.perf_counter()-discovery_started)
+  elif prepare_exchange is not None:
     result = _prepare_distributed(collector.requests, prepare_rank, prepare_exchange,
                                   parallelism, int(torch.get_num_threads()))
   elif session is not None:
@@ -718,8 +803,11 @@ def precompile(
     ])
   else:
     result = compile_batch(collector.requests, parallelism=parallelism)
-  if prepare_exchange is None:
+  if manifest is None and prepare_exchange is None:
     compile_pending_torch_bridges()
+  if manifest is None:
+    from ._schema_bridge import use_prepared_source_operators
+    use_prepared_source_operators(collector.requests)
   if _discovery_cache is not None and not cache_hit:
     with build_frontier("discovery-cache-publication", validate=False):
       _discovery_cache.save(collector, captured_graph)

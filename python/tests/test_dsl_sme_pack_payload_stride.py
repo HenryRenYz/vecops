@@ -15,7 +15,7 @@ def template(dtype, side):
   @T.template
   def kernel(X:T.Tensor((rows,cols),(rs,cs),dtype=dtype),
              P:T.Tensor((capacity,),dtype=dtype,access="output")):
-    T.pack(T.load(X),P,side=side,format="sme")
+    T.pack_into(T.load(X),P,side=side,format="sme")
   return kernel
 
 

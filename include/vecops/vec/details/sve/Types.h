@@ -9,8 +9,8 @@
  * and vector-length-specific (VLS) compilation modes.
  *
  * In sizeless mode, SVEScalableVector<T, P> wraps sv<T>_t for single-word
- * Tags and sv<T>x2_t / sv<T>x4_t for multi-word Tags. Masks use svbool_t,
- * svboolx2_t, or svboolx4_t. VLA FixedTag blocks up to the architectural
+ * Tags and sv<T>x2_t / sv<T>x4_t for multi-word Tags. Masks use svbool_t
+ * or a backend-specific multi-word tuple. VLA FixedTag blocks up to the architectural
  * minimum 16 bytes occupy one sizeless register with an exact lane prefix.
  * Larger fixed blocks require VLS. In VLS mode SVEFixedVector<T> is sized.
  */
@@ -88,10 +88,73 @@ struct SVEScalableMask;
 #if !defined(HAS_FIXED_SVE_BITS)
 
 #if !defined(HAS_SVE_PREDICATE_TUPLES)
-#error "VLA multiword SVE masks require predicate-tuple support; use GCC 13 or newer, Clang, or compile with -msve-vector-bits=<bits> to select the fixed-SVE array representation"
+#error "VLA multiword SVE masks require predicate-tuple support; use GCC 15 or a supported Clang, or select fixed SVE with -msve-vector-bits=<bits>."
 #endif
 
 template <> struct SVEScalableMask<0> { using type = svbool_t; };
+
+#if defined(COMPILER_CLANG) && __clang_major__ == 20 && !defined(HAS_SVE2P1)
+#error "Clang 20 cannot build base-SVE VLA predicate tuples. Use Clang 21 or newer, or select fixed SVE with -msve-vector-bits=<bits>."
+#endif
+
+#if defined(COMPILER_CLANG) && __clang_major__ >= 21 && \
+    !defined(HAS_SVE2P1) && !defined(HAS_SME2)
+
+// Since Clang 20, ACLE tuples use aggregates of separate scalable values. The
+// LLVM vector.insert/extract bridge below requires the old wide-vector ABI.
+// Starting in Clang 21, base SVE permits mfloat8 data tuple access without
+// SVE2.1 or SME2. Store each predicate as one byte per lane in a data tuple.
+// The mfloat8 type gives mask groups distinct C++ types without using any FP8
+// operations or requiring the FP8 ISA extension.
+template <> struct SVEScalableMask<1> { using type = svmfloat8x2_t; };
+template <> struct SVEScalableMask<2> { using type = svmfloat8x4_t; };
+
+VECOPS_ALWAYS_INLINE svmfloat8_t encode_predicate_word(svbool_t mask) {
+  // The vector conditional lets Clang fold a round trip through the tuple.
+  const svuint8_t bytes = mask ? svdup_n_u8(255) : svdup_n_u8(0);
+  return svreinterpret_mf8_u8(bytes);
+}
+
+VECOPS_ALWAYS_INLINE svbool_t decode_predicate_word(svmfloat8_t word) {
+  return svcmpne_n_u8(svptrue_b8(), svreinterpret_u8_mf8(word), 0);
+}
+
+template <nint_t Index>
+VECOPS_ALWAYS_INLINE svbool_t get_word(svmfloat8x2_t value) {
+  static_assert(Index >= 0 && Index < 2);
+  return decode_predicate_word(svget2_mf8(value, Index));
+}
+
+template <nint_t Index>
+VECOPS_ALWAYS_INLINE svmfloat8x2_t set_word(svmfloat8x2_t value, svbool_t word) {
+  static_assert(Index >= 0 && Index < 2);
+  return svset2_mf8(value, Index, encode_predicate_word(word));
+}
+
+template <nint_t Index>
+VECOPS_ALWAYS_INLINE svbool_t get_word(svmfloat8x4_t value) {
+  static_assert(Index >= 0 && Index < 4);
+  return decode_predicate_word(svget4_mf8(value, Index));
+}
+
+template <nint_t Index>
+VECOPS_ALWAYS_INLINE svmfloat8x4_t set_word(svmfloat8x4_t value, svbool_t word) {
+  static_assert(Index >= 0 && Index < 4);
+  return svset4_mf8(value, Index, encode_predicate_word(word));
+}
+
+VECOPS_ALWAYS_INLINE svmfloat8x2_t make_word_group(svbool_t word0, svbool_t word1) {
+  return svcreate2_mf8(encode_predicate_word(word0), encode_predicate_word(word1));
+}
+
+VECOPS_ALWAYS_INLINE svmfloat8x4_t make_word_group(
+    svbool_t word0, svbool_t word1, svbool_t word2, svbool_t word3) {
+  return svcreate4_mf8(encode_predicate_word(word0), encode_predicate_word(word1),
+                      encode_predicate_word(word2), encode_predicate_word(word3));
+}
+
+#else
+
 template <> struct SVEScalableMask<1> { using type = svboolx2_t; };
 template <> struct SVEScalableMask<2> { using type = svboolx4_t; };
 
@@ -104,8 +167,10 @@ template <> struct SVEScalableMask<2> { using type = svboolx4_t; };
 // (scaled by vscale, not by a captured physical VL). No LLVM runtime is linked.
 // https://llvm.org/docs/LangRef.html#llvm-vector-extract-intrinsic
 // https://llvm.org/docs/LangRef.html#llvm-vector-insert-intrinsic
-// GCC and actual SVE2.1 targets retain the ordinary ACLE entry points below.
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+// Keep the tuple in SSA form. On base SVE, the native code generator
+// cannot scalarize a spilled multiword predicate load with scalable length.
+// GCC and SVE2.1 targets use the ordinary ACLE entry points below.
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
 namespace predicate_tuple_bridge {
 extern "C" svbool_t vecops_predicate_extract2(svboolx2_t, std::uint64_t)
     noexcept asm("llvm.vector.extract.nxv16i1.nxv32i1");
@@ -123,7 +188,7 @@ extern "C" svboolx4_t vecops_predicate_insert4(
 template <nint_t Index>
 VECOPS_ALWAYS_INLINE svbool_t get_word(svboolx2_t value) {
   static_assert(Index >= 0 && Index < 2);
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   return predicate_tuple_bridge::vecops_predicate_extract2(value, 16 * Index);
 #else
   return svget2(value, static_cast<uint64_t>(Index));
@@ -134,7 +199,7 @@ template <nint_t Index>
 VECOPS_ALWAYS_INLINE svboolx2_t set_word(
     svboolx2_t value, svbool_t word) {
   static_assert(Index >= 0 && Index < 2);
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   return predicate_tuple_bridge::vecops_predicate_insert2(value, word, 16 * Index);
 #else
   return svset2(value, static_cast<uint64_t>(Index), word);
@@ -144,7 +209,7 @@ VECOPS_ALWAYS_INLINE svboolx2_t set_word(
 template <nint_t Index>
 VECOPS_ALWAYS_INLINE svbool_t get_word(svboolx4_t value) {
   static_assert(Index >= 0 && Index < 4);
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   return predicate_tuple_bridge::vecops_predicate_extract4(value, 16 * Index);
 #else
   return svget4(value, static_cast<uint64_t>(Index));
@@ -155,7 +220,7 @@ template <nint_t Index>
 VECOPS_ALWAYS_INLINE svboolx4_t set_word(
     svboolx4_t value, svbool_t word) {
   static_assert(Index >= 0 && Index < 4);
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   return predicate_tuple_bridge::vecops_predicate_insert4(value, word, 16 * Index);
 #else
   return svset4(value, static_cast<uint64_t>(Index), word);
@@ -164,7 +229,7 @@ VECOPS_ALWAYS_INLINE svboolx4_t set_word(
 
 VECOPS_ALWAYS_INLINE svboolx2_t make_word_group(
     svbool_t word0, svbool_t word1) {
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   svboolx2_t result{};
   result = predicate_tuple_bridge::vecops_predicate_insert2(result, word0, 0);
   return predicate_tuple_bridge::vecops_predicate_insert2(result, word1, 16);
@@ -175,7 +240,7 @@ VECOPS_ALWAYS_INLINE svboolx2_t make_word_group(
 
 VECOPS_ALWAYS_INLINE svboolx4_t make_word_group(
     svbool_t word0, svbool_t word1, svbool_t word2, svbool_t word3) {
-#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1)
+#if defined(COMPILER_CLANG) && !defined(HAS_SVE2P1) && __clang_major__ < 20
   svboolx4_t result{};
   result = predicate_tuple_bridge::vecops_predicate_insert4(result, word0, 0);
   result = predicate_tuple_bridge::vecops_predicate_insert4(result, word1, 16);
@@ -185,6 +250,8 @@ VECOPS_ALWAYS_INLINE svboolx4_t make_word_group(
   return svcreate4(word0, word1, word2, word3);
 #endif
 }
+
+#endif // Clang 21+ base-SVE mask representation
 
 #endif // !defined(HAS_FIXED_SVE_BITS)
 
@@ -542,8 +609,8 @@ VECOPS_VEC_REGISTER_SVE_VECTOR(uint64_t, uint64);
 template <> struct IsMaskRepresentation<svbool_t> : std::true_type {};
 
 #if !defined(HAS_FIXED_SVE_BITS)
-template <> struct IsMaskRepresentation<svboolx2_t> : std::true_type {};
-template <> struct IsMaskRepresentation<svboolx4_t> : std::true_type {};
+template <> struct IsMaskRepresentation<SVEScalableMask<1>::type> : std::true_type {};
+template <> struct IsMaskRepresentation<SVEScalableMask<2>::type> : std::true_type {};
 #endif
 
 #if defined(HAS_FIXED_SVE_BITS)

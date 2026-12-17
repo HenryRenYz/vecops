@@ -6,15 +6,7 @@ import pytest
 import torch
 import vecops
 import vecops.language as T
-from dsl_test_utils import amx_available_for_test, make_compiler
-
-
-@pytest.fixture(scope="module")
-def compiler(tmp_path_factory):
-  root = tmp_path_factory.mktemp("dsl-amx-pipeline-tail")
-  return make_compiler(
-    target="Native", jobs=4, build_dir=root / "build", cache_dir=root / "cache"
-  )
+from dsl_test_utils import amx_available_for_test
 
 
 @pytest.mark.parametrize("mode", ["prefetch", "staged"])

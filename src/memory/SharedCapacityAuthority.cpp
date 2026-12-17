@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
 #include "vecops/memory/details/SharedCapacityAuthority.h"
+#include "details/LinuxCgroupBudget.h"
 #include "../../third_party/tomlplusplus/toml.hpp"
 #include <algorithm>
 #include <array>
@@ -332,7 +333,7 @@ std::string serialize(const Metadata& m) {
                 {"constraints", std::move(constraints)}, {"grants", std::move(grants)}, {"roots", std::move(roots)}};
   std::ostringstream out; out << toml::toml_formatter{t}; return out.str();
 }
-SharedCapacitySnapshot summarize(const Metadata& m, bool owners,
+SharedCapacitySnapshot summarize(const Metadata& m, bool owners, bool cgroup,
                                  const std::function<std::pair<U, U>(const SharedCapacityGrantReceipt&, U)>& credit) {
   SharedCapacitySnapshot result{}; result.epoch = m.epoch;
   std::map<std::string, U> committed, pending;
@@ -349,6 +350,10 @@ SharedCapacitySnapshot summarize(const Metadata& m, bool owners,
       const auto [unissued, live] = grant.batch ? credit(grant, n) : std::pair<U, U>{n, 0};
       pending[group] = add(pending[group], unissued);
       pending_pages[group][grant.physical_page] = add(pending_pages[group][grant.physical_page], unissued);
+      if (cgroup && !grant.physical_page && unissued) {
+        auto& owner_pending = result.ordinary_pending_by_pid[grant.owner.pid];
+        owner_pending = add(owner_pending, unissued);
+      }
       committed[group] = add(committed[group], live);
     }
   }
@@ -384,10 +389,12 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   Config config;
   SharedCapacityOwner owner;
   std::string boot, host, instance, namespace_id;
-  Fd directory, lock_file;
+  Fd directory, lock_file, admission_file;
   mutable std::mutex mutex;
+  std::mutex admission_mutex;
   U serial = 0;
   std::optional<Error> cleanup_failure;
+  LinuxCgroupBudget cgroup;
   std::map<std::string, std::unique_ptr<CreditPage>> credit_pages;
   SharedCapacityState(std::filesystem::path path, Config c, std::string participant) : config(std::move(c)) {
     check(!participant.empty(), "config", "participant cannot be empty");
@@ -410,6 +417,10 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
     secure_file(lock_file.value);
     if (::fstat(lock_file.value, &info)) os_error("fstat capacity lock");
     namespace_id = host + ":" + boot + ":" + std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino);
+    admission_file.value = ::openat(directory.value, "admission", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (admission_file.value < 0) os_error("open capacity admission lock");
+    secure_file(admission_file.value);
+    Lock admission(admission_file.value);
     Lock lock(lock_file.value);
     auto existing = load(false);
     if (!existing) {
@@ -472,7 +483,7 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   }
   SharedCapacitySnapshot summary(const Metadata& m, bool owners) {
     std::erase_if(credit_pages, [&](const auto& item) { return !m.grants.contains(item.first); });
-    return summarize(m, owners, [&](const SharedCapacityGrantReceipt& grant, U limit) {
+    return summarize(m, owners, cgroup.observed(), [&](const SharedCapacityGrantReceipt& grant, U limit) {
       auto it = credit_pages.find(grant.id);
       if (it == credit_pages.end()) {
         auto name = credit_name(grant.id);
@@ -506,6 +517,23 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       throw;
     }
   }
+  struct GrowthAdmission {
+    std::unique_lock<std::mutex> local;
+    Lock host;
+    explicit GrowthAdmission(SharedCapacityState& state)
+      : local(state.admission_mutex), host(state.admission_file.value) {}
+  };
+  SharedCapacitySnapshot growth_snapshot(std::optional<U> epoch) {
+    return transaction([&](Metadata& m) {
+      check(!epoch || *epoch == m.epoch, "stale", "stale shared capacity snapshot");
+      return summary(m, false);
+    }, false);
+  }
+  // Hold GrowthAdmission from the pre-sample accounting read through receipt
+  // publication. Other issuers cannot add pending capacity in that interval.
+  // Materialization and refunds may proceed under the ledger lock. Charging the
+  // earlier pending upper bound is conservative even if pages materialize
+  // before or during the Linux observation.
   bool refund(const std::string& id, bool root) {
     if (owner.pid != static_cast<U>(::getpid())) return false; // inherited copies never own a child's refund
     auto result = checked([&] {
@@ -531,15 +559,19 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
   std::unique_ptr<SharedCapacityGrant> reserve(
       const std::map<std::string, U>& bytes, std::optional<U> epoch,
       const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page = 0) {
+    check_process();
+    check(!bytes.empty(), "request", "empty shared capacity reservation");
+    const GrowthAdmission admission(*this);
+    const auto snapshot = growth_snapshot(epoch);
+    if (auto remaining = physical_page ? std::optional<U>{} : cgroup.remaining(snapshot.ordinary_pending_by_pid)) {
+      U demand = 0;
+      for (const auto& [group, amount] : bytes) demand = add(demand, amount);
+      check(demand <= *remaining, "exhausted", "Linux cgroup memory hard limit exhausted");
+    }
+    const auto samples = take(sampler());
     std::unique_ptr<SharedCapacityGrant> grant;
     transaction([&](Metadata& m) {
       check(!epoch || *epoch == m.epoch, "stale", "stale shared capacity snapshot");
-      check(!bytes.empty(), "request", "empty shared capacity reservation");
-      // Sampling before taking this lock, then refreshing the epoch, would miss
-      // roots materialized and committed between those operations. Sampling
-      // here keeps all simultaneous uncommitted materializations pending.
-      const auto snapshot = summary(m, false);
-      const auto samples = take(sampler());
       for (const auto& [group, sample] : samples) {
         auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
         check(g != snapshot.groups.end() && sample <= g->capacity_bytes, "sample", "unknown or oversized physical free sample");
@@ -571,15 +603,20 @@ struct SharedCapacityState : std::enable_shared_from_this<SharedCapacityState> {
       grant = std::unique_ptr<SharedCapacityGrant>(new SharedCapacityGrant(shared_from_this(), key));
       m.grants.emplace(key, SharedCapacityGrantReceipt{key, owner, bytes, physical_page});
       return 0;
-    }, true);
+    }, true, [&](bool replaced) {
+      if (replaced && grant)
+        grant->active_ = true;
+    });
     grant->active_ = true;
     return grant;
   }
   std::unique_ptr<SharedCapacityBatch> reserve_batch(const std::string&, U required, U preferred,
-      const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page);
-  std::map<std::string, std::shared_ptr<SharedCapacityBatch>> reserve_exact_batches(
-      const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler,
-      std::span<SharedCapacityBatch* const> releasable);
+      const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page,
+      SharedPhysicalShortfall* shortfall);
+  std::map<std::string, std::shared_ptr<SharedCapacityBatch>> reserve_planned_batches(
+      const SharedCapacityAuthority::Placement& place, std::optional<U> epoch,
+      const std::function<Result<std::map<std::string, U>>()>& sampler,
+      std::span<SharedCapacityBatch* const> releasable, SharedPhysicalShortfall* shortfall);
   void register_batch(Metadata&, SharedCapacityBatchState&, const std::string&, U capacity, U physical_page);
   void reap_dead_batches(Metadata& m, std::vector<std::string>& removed) {
     for (auto it = m.grants.begin(); it != m.grants.end();) {
@@ -679,57 +716,85 @@ void SharedCapacityState::register_batch(Metadata& m, SharedCapacityBatchState& 
 
 std::unique_ptr<SharedCapacityBatch> SharedCapacityState::reserve_batch(
     const std::string& group, U required, U preferred,
-    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page) {
+    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page,
+    SharedPhysicalShortfall* shortfall) {
+  check_process();
   check(required && preferred >= required, "request", "invalid capacity batch request");
+  const GrowthAdmission admission(*this);
+  const auto limits = [&] {
+    const auto snapshot = growth_snapshot(std::nullopt);
+    const auto samples = take(sampler());
+    const auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
+    const auto physical = samples.find(group);
+    check(g != snapshot.groups.end() && physical != samples.end() && physical->second <= g->capacity_bytes,
+          "sample", "missing or oversized physical free sample for batch");
+    const auto configured = std::find_if(config.groups.begin(), config.groups.end(), [&](const auto& x) { return x.id == group; });
+    const U floor = physical_page ? 0 : configured->min_free_bytes;
+    const U free = physical->second > floor ? physical->second - floor : 0;
+    const auto page = g->pending_pages.find(physical_page);
+    const U pending = page == g->pending_pages.end() ? 0 : page->second;
+    const U physical_available = free > pending ? free - pending : 0;
+    U headroom = std::min(physical_available, g->hard_remaining_bytes);
+    for (const auto& constraint : snapshot.constraints)
+      if (std::find(constraint.capacity_groups.begin(), constraint.capacity_groups.end(), group) != constraint.capacity_groups.end())
+        headroom = std::min(headroom, constraint.remaining_bytes);
+    if (auto remaining = physical_page ? std::optional<U>{} : cgroup.remaining(snapshot.ordinary_pending_by_pid))
+      headroom = std::min(headroom, *remaining);
+    return std::array{headroom, physical_available, free, pending};
+  };
+  auto admitted = limits();
+  if (required > admitted[0]) {
+    std::vector<std::string> reaped;
+    transaction([&](Metadata& m) {
+      reap_dead_batches(m, reaped);
+      if (!reaped.empty()) {
+        advance(m);
+        store(m);
+      }
+      return 0;
+    }, false);
+    for (const auto& name : reaped)
+      ::unlinkat(directory.value, name.c_str(), 0);
+    if (!reaped.empty())
+      admitted = limits();
+  }
+  const auto [headroom, physical_available, free, pending] = admitted;
+  if (required > physical_available) {
+    if (shortfall)
+      *shortfall = {group, required, physical_available};
+    fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
+         ", requested_bytes=" + std::to_string(required) + ", sampled_free_bytes=" + std::to_string(free) +
+         ", pending_bytes=" + std::to_string(pending));
+  }
+  check(required <= headroom, "exhausted", "shared hard capacity exhausted for batch");
   auto credit = std::make_shared<SharedCapacityBatchState>();
   credit->authority = shared_from_this();
   auto batch = std::unique_ptr<SharedCapacityBatch>(new SharedCapacityBatch(credit));
-  std::vector<std::string> reaped;
   transaction([&](Metadata& m) {
-    // Read pending quantities before sampling. Consumption between the two
-    // observations may double-charge temporary bytes, but cannot add capacity.
-    const auto limits = [&] {
-      const auto snapshot = summary(m, false);
-      const auto samples = take(sampler());
-      const auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
-      const auto physical = samples.find(group);
-      check(g != snapshot.groups.end() && physical != samples.end() && physical->second <= g->capacity_bytes,
-            "sample", "missing or oversized physical free sample for batch");
-      const auto configured = std::find_if(config.groups.begin(), config.groups.end(), [&](const auto& x) { return x.id == group; });
-      const U floor = physical_page ? 0 : configured->min_free_bytes;
-      const U free = physical->second > floor ? physical->second - floor : 0;
-      const auto page = g->pending_pages.find(physical_page);
-      const U pending = page == g->pending_pages.end() ? 0 : page->second;
-      const U physical_available = free > pending ? free - pending : 0;
-      U headroom = std::min(physical_available, g->hard_remaining_bytes);
-      for (const auto& constraint : snapshot.constraints)
-        if (std::find(constraint.capacity_groups.begin(), constraint.capacity_groups.end(), group) != constraint.capacity_groups.end())
-          headroom = std::min(headroom, constraint.remaining_bytes);
-      return std::array{headroom, physical_available, free, pending};
-    };
-    auto admitted = limits();
-    if (required > admitted[0]) {
-      reap_dead_batches(m, reaped);
-      if (!reaped.empty()) admitted = limits();
-    }
-    const auto [headroom, physical_available, free, pending] = admitted;
-    if (required > physical_available)
-      fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
-           ", requested_bytes=" + std::to_string(required) + ", sampled_free_bytes=" + std::to_string(free) +
-           ", pending_bytes=" + std::to_string(pending));
-    check(required <= headroom, "exhausted", "shared hard capacity exhausted for batch");
     register_batch(m, *credit, group, std::min(preferred, headroom), physical_page);
     return 0;
-  }, true);
+  }, true, [&](bool replaced) {
+    if (replaced)
+      credit->registered = true;
+    else if (credit->witness.value >= 0)
+      ::unlinkat(directory.value, credit->file_name.c_str(), 0);
+  });
   credit->registered = true;
-  for (const auto& name : reaped)
-    ::unlinkat(directory.value, name.c_str(), 0);
   return batch;
 }
 
-std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState::reserve_exact_batches(
-    const std::map<std::string, U>& bytes, U epoch, const std::function<Result<std::map<std::string, U>>()>& sampler,
-    std::span<SharedCapacityBatch* const> releasable) {
+std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState::reserve_planned_batches(
+    const SharedCapacityAuthority::Placement& place, std::optional<U> epoch,
+    const std::function<Result<std::map<std::string, U>>()>& sampler,
+    std::span<SharedCapacityBatch* const> releasable, SharedPhysicalShortfall* shortfall) {
+  check_process();
+  const GrowthAdmission admission(*this);
+  auto snapshot = growth_snapshot(epoch);
+  snapshot.cgroup_remaining_bytes = cgroup.remaining(snapshot.ordinary_pending_by_pid);
+  const auto cgroup_remaining = snapshot.cgroup_remaining_bytes;
+  const auto samples = take(sampler());
+  const auto bytes = take(place(snapshot, samples));
+  if (bytes.empty()) return {};
   std::map<std::string, std::shared_ptr<SharedCapacityBatch>> batches;
   struct Credit {
     SharedCapacityBatchState& state;
@@ -772,7 +837,7 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
     }
   };
   transaction([&](Metadata& m) {
-    check(epoch == m.epoch, "stale", "stale shared capacity snapshot");
+    check(!epoch || *epoch == m.epoch, "stale", "stale shared capacity snapshot");
     for (auto* batch : releasable) {
       const auto& state = *batch->batch_;
       auto receipt = m.grants.find(state.id);
@@ -782,10 +847,6 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
       check(credits.try_emplace(state.group, *batch->batch_).second,
             "request", "duplicate group in automatic credit return");
     }
-    // Snapshot pending before observing physical memory. Concurrent commits
-    // can conservatively double-charge a page, never increase availability.
-    const auto snapshot = summary(m, false);
-    const auto samples = take(sampler());
     for (const auto& [group, amount] : bytes) {
       const auto g = std::find_if(snapshot.groups.begin(), snapshot.groups.end(), [&](const auto& x) { return x.id == group; });
       const auto sample = samples.find(group);
@@ -804,10 +865,14 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
           hard = add(hard, credit->second.available);
         }
       check(amount && amount <= hard, "exhausted", "shared group hard capacity exhausted");
-      if (pending > free || amount > free - pending)
+      const U available = free > pending ? free - pending : 0;
+      if (available < amount) {
+        if (shortfall)
+          *shortfall = {group, amount, available};
         fail("physical_free", "physical free sample minus pending reservations is exhausted: group=" + group +
              ", requested_bytes=" + std::to_string(amount) + ", sampled_free_bytes=" + std::to_string(free) +
              ", pending_bytes=" + std::to_string(pending));
+      }
     }
     for (const auto& constraint : snapshot.constraints) {
       U demand = 0;
@@ -828,6 +893,22 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
         }
       }
       check(demand <= available, "exhausted", "overlapping shared capacity constraint exhausted");
+    }
+    if (cgroup_remaining) {
+      U demand = 0;
+      for (const auto& [group, amount] : bytes) demand = add(demand, amount);
+      if (demand > *cgroup_remaining) {
+        auto pending = snapshot.ordinary_pending_by_pid;
+        for (auto& [group, credit] : credits) {
+          if (!credit.available) continue;
+          auto& own = pending[owner.pid];
+          check(credit.available <= own, "metadata", "unaccounted cgroup automatic credit");
+          own -= credit.available;
+          credit.selected = true;
+        }
+        const auto available = cgroup.remaining(pending);
+        check(!available || demand <= *available, "exhausted", "Linux cgroup memory hard limit exhausted");
+      }
     }
     for (const auto& [group, amount] : bytes) {
       auto credit = std::make_shared<SharedCapacityBatchState>();
@@ -940,7 +1021,13 @@ SharedCapacityAuthority::open(const std::filesystem::path& directory, std::vecto
   });
 }
 Result<SharedCapacitySnapshot> SharedCapacityAuthority::snapshot() const {
-  return checked([&] { return state_->transaction([&](Metadata& m) { return state_->summary(m, true); }, false); });
+  return checked([&] {
+    return state_->transaction([&](Metadata& m) {
+      auto snapshot = state_->summary(m, true);
+      snapshot.cgroup_remaining_bytes = state_->cgroup.remaining(snapshot.ordinary_pending_by_pid);
+      return snapshot;
+    }, false);
+  });
 }
 Result<std::unique_ptr<SharedCapacityGrant>>
 SharedCapacityAuthority::reserve(const std::map<std::string, U>& bytes, U epoch, const std::map<std::string, U>& samples) {
@@ -956,14 +1043,21 @@ Result<std::unique_ptr<SharedCapacityGrant>> SharedCapacityAuthority::reserve_cu
 }
 Result<std::unique_ptr<SharedCapacityBatch>> SharedCapacityAuthority::reserve_batch(
     const std::string& group, U required, U preferred,
-    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page) {
-  return checked([&] { return state_->reserve_batch(group, required, preferred, sampler, physical_page); });
+    const std::function<Result<std::map<std::string, U>>()>& sampler, U physical_page,
+    SharedPhysicalShortfall* shortfall) {
+  return checked([&] { return state_->reserve_batch(group, required, preferred, sampler, physical_page, shortfall); });
 }
 Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> SharedCapacityAuthority::reserve_exact_batches(
-    const std::map<std::string, U>& bytes, U epoch,
+    const std::map<std::string, U>& bytes, std::optional<U> epoch,
     const std::function<Result<std::map<std::string, U>>()>& sampler,
-    std::span<SharedCapacityBatch* const> releasable) {
-  return checked([&] { return state_->reserve_exact_batches(bytes, epoch, sampler, releasable); });
+    std::span<SharedCapacityBatch* const> releasable, SharedPhysicalShortfall* shortfall) {
+  return reserve_planned_batches([&](const auto&, const auto&) -> Result<Amounts> { return {bytes}; },
+                                 epoch, sampler, releasable, shortfall);
+}
+Result<std::map<std::string, std::shared_ptr<SharedCapacityBatch>>> SharedCapacityAuthority::reserve_planned_batches(
+    const Placement& place, std::optional<U> epoch, const std::function<Result<Amounts>()>& sampler,
+    std::span<SharedCapacityBatch* const> releasable, SharedPhysicalShortfall* shortfall) {
+  return checked([&] { return state_->reserve_planned_batches(place, epoch, sampler, releasable, shortfall); });
 }
 const std::string& SharedCapacityAuthority::participant() const noexcept { return state_->owner.participant; }
 const std::string& SharedCapacityAuthority::namespace_id() const noexcept { return state_->namespace_id; }

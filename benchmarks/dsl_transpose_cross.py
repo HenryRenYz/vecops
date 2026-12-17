@@ -32,9 +32,9 @@ def source(ad, cd, compute, implementation, *, mode="Const", explicit=False, pai
     if explicit:
       with T.sme.region():
         T.sme.zero_za()
-        T.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
+        T.library.transpose_copy(A, C, compute_dtype=compute, implementation="sme")
     else:
-      T.transpose_copy(A, C, compute_dtype=compute, implementation=implementation)
+      T.library.transpose_copy(A, C, compute_dtype=compute, implementation=implementation)
   artifact = CPUBackend().lower(kernel.ir, (), target="SME" if explicit or implementation == "sme" else "SVE")
   cpp_m, cpp_n = (f"meta::Any{{{m}}}", f"meta::Any{{{n}}}") if mode == "Any" else (
       f"meta::dyn<16>({m})", f"meta::dyn<32>({n})") if mode == "Aligned" else (

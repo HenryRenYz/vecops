@@ -5,9 +5,11 @@
 import platform
 
 import pytest
-from test_dsl_sme_packed_ab_col import _OPTIONS, _run_native_column_cases, _template
-from test_dsl_sme_packed_col import _template as _single_packed_template
-from test_dsl_sme_packed_row import _run_native_row_cases
+from sme_packed_ab_test_utils import FUSED_MATRIX_OPTIONS as _OPTIONS
+from sme_packed_ab_test_utils import check_native_column_cases as _run_native_column_cases
+from sme_packed_ab_test_utils import packed_ab_column_template as _template
+from sme_single_packed_test_utils import check_native_row_cases as _run_native_row_cases
+from sme_single_packed_test_utils import packed_b_template as _single_packed_template
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
