@@ -1,0 +1,189 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors -->
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>920f-lx · 34 组冷热对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fa;color:#182c41;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1490px;margin:auto;padding:26px 3.6vw}h1{font-size:clamp(26px,3vw,42px);letter-spacing:-.8px;line-height:1.25;margin:9px 0}
+h2{font-size:20px;margin:22px 0 8px}p{margin:6px 0 13px;color:#475d72}a{color:#105899;text-underline-offset:3px}
+nav{display:flex;gap:16px;flex-wrap:wrap}nav b{margin-right:auto;letter-spacing:.12em;color:#265b69}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:14px}
+article{background:#143552;color:white;padding:14px 20px;border-radius:9px}article+article{background:#105655}
+article p,article small,article div{color:#e2eef2;margin:0}article strong{font-size:clamp(23px,2.3vw,33px);margin-right:12px}
+small{font-size:12px;color:#567087}article div{font-size:14px}
+form{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:15px 0}label{font-size:13px;color:#495f71}
+select,button{font:inherit;font-size:14px;color:#23394d;padding:7px 11px;border-radius:6px;border:1px solid #b8c8d5;background:white;display:block}
+button{cursor:pointer}button:hover,select:hover{background:#e3eff8}output{font-weight:600;margin-left:auto;padding:6px}
+.scroll{overflow:auto;max-height:74vh;border:1px solid #d9e3ec;border-radius:9px;background:white}
+table{font-size:14px;width:100%;min-width:1080px;border-spacing:0;white-space:nowrap}
+td,th{padding:10px;text-align:right;border-bottom:1px solid #e2e8ef}td:nth-child(-n+4),th:nth-child(-n+4){text-align:left}
+thead th{position:sticky;top:0;background:#e8eef6;z-index:1}tbody tr:hover{background:#f1f7fd}
+td small,th small{display:block;font-weight:400}.job small{font-size:11px}
+td span{font-size:13px;font-weight:600;border-radius:4px;padding:3px 6px}
+.complete{background:#d9f2ed;color:#126051}.mem{background:#f7ebd8;color:#804707}.time,.dma{background:#f9e2e5;color:#8c2337}
+td.why{text-align:left;color:#5e6b7c;font-size:13px}
+.value{position:relative;width:100%;min-width:120px;padding:3px 6px;background:#f3f6fa}
+.value b{position:relative;font-weight:600}.value i{position:absolute;left:0;top:0;height:100%;border-radius:3px}
+.cold{background:#c9dff7}.warm{background:#a8e5d7}footer{font-size:13px;margin:16px 0 36px;color:#465d71}
+@media print{form,nav{display:none}.scroll{max-height:none;overflow:visible}table{min-width:0;font-size:10px}td,th{padding:4px}.value{min-width:69px}tr{break-inside:avoid}*{print-color-adjust:exact}main{padding:0}@page{size:landscape}}
+</style></head>
+<body><main>
+<nav><b>920f-lx　/　2026.12.16</b><a href="MATRIX.md">完整记录</a><a href="COMPLETION.md">重构验收</a><a href="../../build/completion-1215/acceptance/p2/timings.tsv" download>下载 TSV</a></nav>
+<h1>Flat 与 Cache 冷热耗时</h1>
+<p>10 次 recycle，5 个样本各 200 步。每项作业限时 4 小时，包含同一分配内的冷轮和新进程热轮。时间单位均为秒。</p>
+<h2>开发版 P6　·　740aa 8r SP2</h2>
+<section><article><p>Flat　·　cn11282　·　2591177</p>
+ <strong>721.97 / 242.86</strong><small>秒　冷 / 热</small>
+ <div>预编译 364.32 / 51.21　　推理 62.43 / 63.16</div></article><article><p>Cache　·　cn11204　·　2591178</p>
+ <strong>724.03 / 239.94</strong><small>秒　冷 / 热</small>
+ <div>预编译 356.87 / 42.50　　推理 67.68 / 68.54</div></article></section>
+<p>冷、热轮各有 16/16 项与同节点 P5 一致，热轮编译命令均为零。Cache 的比对脚本路径有误，调度记录为失败，模型已跑完，另用原始数据复核通过。下表保留较早的正式 34 组 P2 实测。</p>
+<h2>正式矩阵 P2　·　14 组冷热完整，17 组容量拒绝，1 组 SDMA 中止，2 组超时</h2>
+<form id="filters">
+<label>输入<select id="model"><option value="">全部输入</option><option>740aa</option><option>T1044</option><option>DMD</option><option>1AON</option></select></label>
+<label>内存模式<select id="mode"><option value="">全部模式</option><option value="flat">Flat</option><option value="cache">Cache</option></select></label>
+<label>结果<select id="status"><option value="">全部结果</option><option value="complete">冷热完整</option><option value="mem">容量拒绝</option><option value="dma">SDMA 中止</option><option value="time">超时</option></select></label>
+<label>按耗时从短到长<select id="sort"><option value="idx">原始顺序</option><option value="cold">冷端到端</option><option value="warm">热端到端</option><option value="pure">热推理</option></select></label>
+<button type="reset">重置</button><output id="count" aria-live="polite">34 组，14 组完整</output></form>
+<div class="scroll" tabindex="0" aria-label="冷热作业明细"><table>
+<thead><tr><th>输入和布局</th><th>模式</th><th>作业与节点</th><th>结果</th><th>冷端到端</th><th>热端到端</th><th>预编译　冷 / 热</th><th>推理　冷 / 热</th><th>编译数</th></tr></thead>
+<tbody><tr data-model="740aa" data-mode="flat" data-status="complete" data-idx="0" data-cold="792.291" data-warm="254.243" data-pure="84.9"><th scope="row">740aa<small>4r DP+PP</small></th><td>Flat</td>
+ <td class="job" title="cn11308 · 调度墙钟 1,083 秒">2586764<small>cn11308</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:36.24302%"></i><b>792.29</b></div></td><td><div class="value"><i class="warm" style="width:11.63024%"></i><b>254.24</b></div></td><td>414.99 / 48.86</td><td>88.01 / 84.90</td>
+  <td>370 / 0</td></tr>
+<tr data-model="740aa" data-mode="flat" data-status="complete" data-idx="1" data-cold="708.62" data-warm="236.648" data-pure="60.53"><th scope="row">740aa<small>8r DP</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 983 秒">2586958<small>cn11284</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:32.41553%"></i><b>708.62</b></div></td><td><div class="value"><i class="warm" style="width:10.82537%"></i><b>236.65</b></div></td><td>349.95 / 42.29</td><td>60.23 / 60.53</td>
+  <td>368 / 0</td></tr>
+<tr data-model="740aa" data-mode="flat" data-status="complete" data-idx="2" data-cold="740.353" data-warm="250.27" data-pure="69.06"><th scope="row">740aa<small>8r SP2</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 1,024 秒">2586959<small>cn11284</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16 · 历史 4/16，P6 已恢复</small></td><td><div class="value"><i class="cold" style="width:33.86714%"></i><b>740.35</b></div></td><td><div class="value"><i class="warm" style="width:11.44850%"></i><b>250.27</b></div></td><td>371.01 / 51.55</td><td>68.64 / 69.06</td>
+  <td>374 / 0</td></tr>
+<tr data-model="T1044" data-mode="flat" data-status="complete" data-idx="3" data-cold="1359.711" data-warm="835.301" data-pure="629.44"><th scope="row">T1044<small>8r DP</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 2,234 秒">2586960<small>cn11284</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:62.19942%"></i><b>1,359.71</b></div></td><td><div class="value"><i class="warm" style="width:38.21050%"></i><b>835.30</b></div></td><td>371.74 / 53.79</td><td>625.38 / 629.44</td>
+  <td>376 / 0</td></tr>
+<tr data-model="T1044" data-mode="flat" data-status="complete" data-idx="4" data-cold="1332.672" data-warm="817.684" data-pure="597.43"><th scope="row">T1044<small>8r SP2</small></th><td>Flat</td>
+ <td class="job" title="cn11280 · 调度墙钟 2,188 秒">2586961<small>cn11280</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:60.96253%"></i><b>1,332.67</b></div></td><td><div class="value"><i class="warm" style="width:37.40462%"></i><b>817.68</b></div></td><td>390.52 / 59.07</td><td>593.70 / 597.43</td>
+  <td>382 / 0</td></tr>
+<tr data-model="T1044" data-mode="flat" data-status="complete" data-idx="5" data-cold="1624.896" data-warm="888.241" data-pure="611.06"><th scope="row">T1044<small>4+4 SP2</small></th><td>Flat</td>
+ <td class="job" title="cn[11302,11304] · 调度墙钟 2,554 秒">2586842<small>cn[11302,11304]</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:74.33020%"></i><b>1,624.90</b></div></td><td><div class="value"><i class="warm" style="width:40.63222%"></i><b>888.24</b></div></td><td>627.24 / 80.68</td><td>609.41 / 611.06</td>
+  <td>384 / 0</td></tr>
+<tr data-model="T1044" data-mode="flat" data-status="dma" data-idx="6" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">T1044<small>16r SP4</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 826 秒">2586962<small>cn11284</small></td>
+ <td><span class="dma">SDMA 中止</span></td><td colspan="5" class="why">未确认复制完成，进程中止</td></tr>
+<tr data-model="T1044" data-mode="flat" data-status="complete" data-idx="7" data-cold="1178.507" data-warm="638.753" data-pure="394.51"><th scope="row">T1044<small>8+8 SP4</small></th><td>Flat</td>
+ <td class="job" title="cn[11320-11321] · 调度墙钟 1,856 秒">2586973<small>cn[11320-11321]</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:53.91032%"></i><b>1,178.51</b></div></td><td><div class="value"><i class="warm" style="width:29.21949%"></i><b>638.75</b></div></td><td>424.76 / 79.57</td><td>394.49 / 394.51</td>
+  <td>388 / 0</td></tr>
+<tr data-model="DMD" data-mode="flat" data-status="time" data-idx="8" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>8r SP2</small></th><td>Flat</td>
+ <td class="job" title="cn11306 · 调度墙钟 14,410 秒">2586950<small>cn11306</small></td>
+ <td><span class="time">4 h 超时</span></td><td colspan="5" class="why">扩散阶段超时，未启动热轮</td></tr>
+<tr data-model="DMD" data-mode="flat" data-status="mem" data-idx="9" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>8r SP4</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 792 秒">2586963<small>cn11284</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 4.223–4.440 GB</td></tr>
+<tr data-model="DMD" data-mode="flat" data-status="complete" data-idx="10" data-cold="2186.051" data-warm="1562.21" data-pure="1202.66"><th scope="row">DMD<small>16r SP4</small></th><td>Flat</td>
+ <td class="job" title="cn11280 · 调度墙钟 3,795 秒">2586951<small>cn11280</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:100.00000%"></i><b>2,186.05</b></div></td><td><div class="value"><i class="warm" style="width:71.46265%"></i><b>1,562.21</b></div></td><td>483.90 / 93.94</td><td>1,200.99 / 1,202.66</td>
+  <td>380 / 0</td></tr>
+<tr data-model="DMD" data-mode="flat" data-status="mem" data-idx="11" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>4+4 SP2</small></th><td>Flat</td>
+ <td class="job" title="cn[11320-11321] · 调度墙钟 830 秒">2586976<small>cn[11320-11321]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">框架预留失败，原日志未记录缺口</td></tr>
+<tr data-model="DMD" data-mode="flat" data-status="complete" data-idx="12" data-cold="1996.05" data-warm="1432.983" data-pure="1105.82"><th scope="row">DMD<small>8+8 SP4</small></th><td>Flat</td>
+ <td class="job" title="cn[11302,11304] · 调度墙钟 3,471 秒">2586977<small>cn[11302,11304]</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:91.30848%"></i><b>1,996.05</b></div></td><td><div class="value"><i class="warm" style="width:65.55122%"></i><b>1,432.98</b></div></td><td>451.60 / 80.01</td><td>1,098.22 / 1,105.82</td>
+  <td>382 / 0</td></tr>
+<tr data-model="1AON" data-mode="flat" data-status="mem" data-idx="13" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8r SP2</small></th><td>Flat</td>
+ <td class="job" title="cn11284 · 调度墙钟 905 秒">2586952<small>cn11284</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 10.315–10.334 GB</td></tr>
+<tr data-model="1AON" data-mode="flat" data-status="mem" data-idx="14" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8r SP4</small></th><td>Flat</td>
+ <td class="job" title="cn11280 · 调度墙钟 901 秒">2586964<small>cn11280</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 3.213–3.290 GB</td></tr>
+<tr data-model="1AON" data-mode="flat" data-status="time" data-idx="15" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>16r SP4</small></th><td>Flat</td>
+ <td class="job" title="cn11205 · 调度墙钟 14,413 秒">2586953<small>cn11205</small></td>
+ <td><span class="time">4 h 超时</span></td><td colspan="5" class="why">扩散阶段超时，未启动热轮</td></tr>
+<tr data-model="1AON" data-mode="flat" data-status="mem" data-idx="16" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8+8 SP4</small></th><td>Flat</td>
+ <td class="job" title="cn[11320-11321] · 调度墙钟 834 秒">2586978<small>cn[11320-11321]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">框架预留失败，原日志未记录缺口</td></tr>
+<tr data-model="740aa" data-mode="cache" data-status="complete" data-idx="17" data-cold="796.143" data-warm="270.247" data-pure="105.02"><th scope="row">740aa<small>4r DP+PP</small></th><td>Cache</td>
+ <td class="job" title="cn11204 · 调度墙钟 1,104 秒">2586965<small>cn11204</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:36.41923%"></i><b>796.14</b></div></td><td><div class="value"><i class="warm" style="width:12.36234%"></i><b>270.25</b></div></td><td>397.16 / 45.52</td><td>105.25 / 105.02</td>
+  <td>370 / 0</td></tr>
+<tr data-model="740aa" data-mode="cache" data-status="complete" data-idx="18" data-cold="748.637" data-warm="234.259" data-pure="66.66"><th scope="row">740aa<small>8r DP</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 1,022 秒">2586966<small>cn11203</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:34.24609%"></i><b>748.64</b></div></td><td><div class="value"><i class="warm" style="width:10.71608%"></i><b>234.26</b></div></td><td>393.47 / 43.15</td><td>64.81 / 66.66</td>
+  <td>368 / 0</td></tr>
+<tr data-model="740aa" data-mode="cache" data-status="complete" data-idx="19" data-cold="725.202" data-warm="245.845" data-pure="75.64"><th scope="row">740aa<small>8r SP2</small></th><td>Cache</td>
+ <td class="job" title="cn11204 · 调度墙钟 1,010 秒">2586967<small>cn11204</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16 · 历史 4/16，P6 已恢复</small></td><td><div class="value"><i class="cold" style="width:33.17407%"></i><b>725.20</b></div></td><td><div class="value"><i class="warm" style="width:11.24608%"></i><b>245.84</b></div></td><td>356.05 / 45.57</td><td>74.46 / 75.64</td>
+  <td>374 / 0</td></tr>
+<tr data-model="T1044" data-mode="cache" data-status="mem" data-idx="20" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">T1044<small>8r DP</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 684 秒">2586968<small>cn11203</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 0.487 GB</td></tr>
+<tr data-model="T1044" data-mode="cache" data-status="mem" data-idx="21" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">T1044<small>8r SP2</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 686 秒">2586969<small>cn11203</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 1.190 GB</td></tr>
+<tr data-model="T1044" data-mode="cache" data-status="mem" data-idx="22" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">T1044<small>4+4 SP2</small></th><td>Cache</td>
+ <td class="job" title="cn[11201-11202] · 调度墙钟 802 秒">2586841<small>cn[11201-11202]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">模型容量准入失败，原日志未记录缺口</td></tr>
+<tr data-model="T1044" data-mode="cache" data-status="complete" data-idx="23" data-cold="1366.286" data-warm="834.13" data-pure="594.78"><th scope="row">T1044<small>16r SP4</small></th><td>Cache</td>
+ <td class="job" title="cn11204 · 调度墙钟 2,239 秒">2586970<small>cn11204</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:62.50019%"></i><b>1,366.29</b></div></td><td><div class="value"><i class="warm" style="width:38.15693%"></i><b>834.13</b></div></td><td>396.12 / 65.82</td><td>598.82 / 594.78</td>
+  <td>386 / 0</td></tr>
+<tr data-model="T1044" data-mode="cache" data-status="complete" data-idx="24" data-cold="1546.846" data-warm="1054.054" data-pure="736.9"><th scope="row">T1044<small>8+8 SP4</small></th><td>Cache</td>
+ <td class="job" title="cn[11201-11202] · 调度墙钟 2,643 秒">2586979<small>cn[11201-11202]</small></td>
+ <td><span class="complete">完整</span><small>冷热 16/16</small></td><td><div class="value"><i class="cold" style="width:70.75983%"></i><b>1,546.85</b></div></td><td><div class="value"><i class="warm" style="width:48.21726%"></i><b>1,054.05</b></div></td><td>411.95 / 115.00</td><td>730.85 / 736.90</td>
+  <td>388 / 0</td></tr>
+<tr data-model="DMD" data-mode="cache" data-status="mem" data-idx="25" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>8r SP2</small></th><td>Cache</td>
+ <td class="job" title="cn11204 · 调度墙钟 801 秒">2586954<small>cn11204</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 0.079–0.247 GB</td></tr>
+<tr data-model="DMD" data-mode="cache" data-status="mem" data-idx="26" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>8r SP4</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 827 秒">2586971<small>cn11203</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 0.375–0.548 GB</td></tr>
+<tr data-model="DMD" data-mode="cache" data-status="mem" data-idx="27" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>16r SP4</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 790 秒">2586955<small>cn11203</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 4.120 GB</td></tr>
+<tr data-model="DMD" data-mode="cache" data-status="mem" data-idx="28" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>4+4 SP2</small></th><td>Cache</td>
+ <td class="job" title="cn[11201-11202] · 调度墙钟 886 秒">2586980<small>cn[11201-11202]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">模型容量准入失败，原日志未记录缺口</td></tr>
+<tr data-model="DMD" data-mode="cache" data-status="mem" data-idx="29" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">DMD<small>8+8 SP4</small></th><td>Cache</td>
+ <td class="job" title="cn[11201-11202] · 调度墙钟 910 秒">2586981<small>cn[11201-11202]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">模型容量准入失败，原日志未记录缺口</td></tr>
+<tr data-model="1AON" data-mode="cache" data-status="mem" data-idx="30" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8r SP2</small></th><td>Cache</td>
+ <td class="job" title="cn11204 · 调度墙钟 872 秒">2586956<small>cn11204</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 1.449–1.490 GB</td></tr>
+<tr data-model="1AON" data-mode="cache" data-status="mem" data-idx="31" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8r SP4</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 896 秒">2586972<small>cn11203</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">模型容量准入失败，原日志未记录缺口</td></tr>
+<tr data-model="1AON" data-mode="cache" data-status="mem" data-idx="32" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>16r SP4</small></th><td>Cache</td>
+ <td class="job" title="cn11203 · 调度墙钟 842 秒">2586957<small>cn11203</small></td>
+ <td><span class="mem">容量不足</span></td><td colspan="5" class="why">原始请求仍缺 3.872 GB</td></tr>
+<tr data-model="1AON" data-mode="cache" data-status="mem" data-idx="33" data-cold="999999" data-warm="999999" data-pure="999999"><th scope="row">1AON<small>8+8 SP4</small></th><td>Cache</td>
+ <td class="job" title="cn[11201-11202] · 调度墙钟 875 秒">2586982<small>cn[11201-11202]</small></td>
+ <td><span class="mem">对端拒绝</span></td><td colspan="5" class="why">模型容量准入失败，原日志未记录缺口</td></tr></tbody></table></div>
+<footer>蓝色和绿色的条形共用同一秒数标尺。双机按每节点 rank 数相加。冷、热按顺序列出，预编译取最慢 rank，推理不含结果提取。拒绝或超时的作业没有完整速度。1AON 使用历史 5120 tokens 截取输入。
+GB 按十进制计。历史同布局、跨模式比对、显式借用、故障复验和最终版其他结果见<a href="MATRIX.md">详细报告</a>及<a href="COMPLETION.md">最终模型表</a>。</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id)
+const body = document.querySelector('tbody')
+const rows = Array.from(body.rows)
+function render() {
+  let shown=0, complete=0
+  const key = byId('sort').value
+  rows.sort((a,b)=>a.dataset[key]-b.dataset[key]||a.dataset.idx-b.dataset.idx)
+  for (const row of rows) {
+    row.hidden=['model','mode','status'].some(k=>byId(k).value && byId(k).value!==row.dataset[k])
+    if (!row.hidden) {shown++; if(row.dataset.status==='complete')complete++}
+    body.append(row)
+  }
+  byId('count').textContent=shown+' 组，'+complete+' 组完整'
+  body.parentElement.scrollTop=0
+}
+byId('filters').addEventListener('change',render)
+byId('filters').addEventListener('reset',()=>queueMicrotask(render))
+render()
+</script></body></html>
