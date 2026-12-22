@@ -1145,8 +1145,10 @@ void add_target(std::ostream& graph, const KernelBuildRequest& task, const Confi
       arguments.insert(arguments.end(), objects.begin(), objects.end());
     else if (arg == rules.library)
       arguments.push_back(pending.string());
-    else if (arg.starts_with("-Wl,--dependency-file="))
-      arguments.push_back("-Wl,--dependency-file=" + (outputs / "link.d").string());
+    // CMake can pass the depfile through either -Wl, or a separate
+    // -Xlinker argument. The configured SDK is shared and may be read-only.
+    else if (arg.starts_with("-Wl,--dependency-file=") || arg.starts_with("--dependency-file="))
+      arguments.push_back(arg.substr(0, arg.find('=') + 1) + (outputs / "link.d").string());
     else
       arguments.push_back(arg);
   }

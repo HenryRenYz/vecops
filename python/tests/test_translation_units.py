@@ -40,7 +40,11 @@ void __kernel__(auto x, auto y) {
 float companion(float x) { return x + static_cast<float>(vecops::spec::N); }
 """
   )
-  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache", build_dir=tmp_path / "build", jobs=2)
+  # Exercise Clang's split linker argument even with a GNU host compiler.
+  shared = tmp_path / "shared.d"
+  compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache",
+                             build_dir=tmp_path / "build", jobs=2,
+                             ldflags=("-Xlinker", f"--dependency-file={shared}"))
 
   @T.jit(out_idx=[1])
   def factory(N):
@@ -61,6 +65,8 @@ float companion(float x) { return x + static_cast<float>(vecops::spec::N); }
   np.testing.assert_array_equal(operation(x), x + 5)
   names = _compiled_sources(tmp_path / "build")
   assert {"vecops_adapter.cpp", "stage.cpp"} <= names
+  assert not shared.exists()
+  assert list((tmp_path / "build").glob("kernel-batch-*/build/tasks/*/link.d"))
 
   stage.write_text(stage.read_text().replace("return x +", "return x -"))
   with pytest.raises(ValueError, match="source inputs changed"):
