@@ -68,7 +68,7 @@ def captured(monkeypatch, **options):
 
 def test_raw_unconfigured_auto_bf16_passes_resident_b_layout(monkeypatch):
   options = captured(monkeypatch)
-  assert options["raw_b"].dtype == "bfloat16"
+  assert options["raw_b"].dtype == T.bfloat16
   assert options["raw_b"] is options["cache_raw_b"]
 
 

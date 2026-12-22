@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Coordinate projections and enclosing byte spans for memory views."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
+from ... import _dtype as DT
 from .. import ir as I
 
 
@@ -19,6 +20,109 @@ def disjoint_by_ownership(first, second):
 def index_in_axis(index, extent):
   """Express an active scalar index's logical view contract."""
   return I.binary("and", I.binary("ge", index, I.literal(0)), I.binary("lt", index, extent))
+
+
+@dataclass(frozen=True)
+class ClippedSpan:
+  first: I.Expr
+  last: I.Expr
+  backing: I.Expr
+  step: int
+
+  @property
+  def requested(self):
+    return I.binary("sub", self.last, self.first)
+
+  def window_width(self):
+    """Recognize s:s+width and s:min(s+width,E) under the same clip."""
+    if self.step != 1:
+      return None
+    end = self.last
+    if end.op == "min":
+      end = next((x for x, y in (end.args, end.args[::-1]) if I.same_expr(y, self.backing)), None)
+    if end is None or end.op != "add":
+      return None
+    width = next((x for x, y in (end.args, end.args[::-1]) if I.same_expr(y, self.first)), None)
+    if width is None or any(v.type.dtype != DT.int64 for v in (width, self.first, self.backing, end)):
+      return None
+    return width
+
+
+def clipped_span(length):
+  """Recover requested and backed widths before projecting their common origin."""
+  step = 1
+  if length.op == "floordiv":
+    length, divisor = length.args
+    step = I.constant(divisor)
+    if type(step) is not int or step <= 0:
+      return None
+    if step != 1:
+      if length.op != "add" or I.constant(length.args[1]) != step - 1:
+        return None
+      length = length.args[0]
+  if length.op != "sub" or length.type.dtype != DT.int64:
+    return None
+  end, start = length.args
+  if end.op != "max" or start.op != "max":
+    return None
+  clipped_stop = next((b for a, b in (end.args, end.args[::-1]) if I.same_expr(a, start)), None)
+  clipped_start = next((b for a, b in (start.args, start.args[::-1]) if I.constant(a) == 0), None)
+  if clipped_stop is None or clipped_start is None or clipped_stop.op != "min" or clipped_start.op != "min":
+    return None
+  for extent, first in (clipped_start.args, clipped_start.args[::-1]):
+    for candidate, last in (clipped_stop.args, clipped_stop.args[::-1]):
+      if I.same_expr(extent, candidate):
+        return ClippedSpan(first, last, extent, step)
+  return None
+
+
+@dataclass(frozen=True)
+class TileLength:
+  coordinate: I.Expr
+  last: int
+  full: int
+  tail: int
+
+
+def tile_length(value, extents):
+  """Recover min(B, E - i*B) after affine normalization, for emission only.
+
+  Require the exact Cartesian coverage. Then i*B <= E-1, even for the
+  last coordinate, so all signed intermediates fit. Never turn a padded
+  capacity, halo, excess grid or dynamic limit into a two-way choice.
+  """
+  def literal(v):
+    if v.op == "literal" and v.type.dtype == DT.int64 and type(v.data) is int:
+      return v.data
+    return None
+
+  def split(v):
+    a, b = v.args
+    return (literal(a), b) if a.op == "literal" else (literal(b), a)
+
+  if not extents or value.op != "min" or value.type.dtype != DT.int64:
+    return None
+  width, remaining = split(value)
+  if width is None or width <= 0 or remaining.type.dtype != DT.int64:
+    return None
+  if remaining.op == "add":
+    size, product = split(remaining)
+    factor = -width
+  elif remaining.op == "sub":
+    size, product = literal(remaining.args[0]), remaining.args[1]
+    factor = width
+  else:
+    return None
+  if size is None or not width < size <= DT.int64.integer_max or product.op != "mul":
+    return None
+  stride, index = split(product)
+  if (stride != factor or product.type.dtype != DT.int64 or index.type.dtype != DT.int64
+      or index.op not in {"local", "frozen"} or index.args):
+    return None
+  last, tail = divmod(size, width)
+  if not tail or extents.get(index.data) != last + 1:
+    return None
+  return TileLength(index, last, width, tail)
 
 
 def clipped_extent_upper(view, axis):

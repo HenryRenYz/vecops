@@ -7,7 +7,7 @@ import os
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import matrix_test_target, make_compiler
+from dsl_test_utils import compute_body, make_compiler, matrix_test_target
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
@@ -166,7 +166,7 @@ def test_amx_packed_capture_across_team_preserves_read_version(guarded, tmp_path
 @pytest.mark.parametrize("side", ["A", "B"])
 def test_amx_public_packing_uses_native_panel_schedule(side):
   source = CPUBackend().lower(template("uint8", side, "amx").ir, (), target=matrix_test_target("AVX512")).source
-  assert "pack_offset" not in source.partition("void __kernel__")[2]
+  assert "pack_offset" not in compute_body(source)
   assert "packed output buffer too small" in source
 
 

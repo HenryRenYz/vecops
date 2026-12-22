@@ -120,8 +120,18 @@ class WorkspaceEmitter:
     return I.Expr(value.type, "where", (active, value, zero))
 
   def scratch_size(self, shape, guards):
-    # Keep checked capacity arithmetic in the taken branch.
-    check = I.Expr(I.ScalarType(DT.uint64), "checked_shape", shape)
+    # Match checked_shape's *ordered* signed products. A later zero
+    # cannot undo an earlier overflow. Keep any trap on its original path.
+    count = 1
+    for extent in shape:
+      n = I.constant(extent)
+      if (type(n) is not int or extent.type.dtype != DT.int64 or not 0 <= n < 1 << 63
+          or count * n >= 1 << 63):
+        check = I.Expr(I.ScalarType(DT.uint64), "checked_shape", shape)
+        break
+      count *= n
+    else:
+      check = I.literal(count, dtype=DT.uint64)
     return self.guarded_scratch_value(check, guards)
 
   def scratch_descriptor(self, parameters):
@@ -145,9 +155,11 @@ class WorkspaceEmitter:
           launches[id(request.owner)] = count, cap
         counts = tuple(self.scratch_size(extent.shape, extent.guards) for extent in request.capacities)
         launch, _ = launches.get(id(request.owner), (None, None))
-        if launch is not None:
+        if launch is not None and I.constant(launch) is None:
           active = I.binary("gt", launch, zero)
           counts = tuple(I.Expr(count.type, "where", (active, count, zero)) for count in counts)
+        elif I.constant(launch) == 0:
+          counts = (zero,)
         sizes[index] = counts
       geometry = GeometryEmission(self, (
         *(size for counts in sizes.values() for size in counts),

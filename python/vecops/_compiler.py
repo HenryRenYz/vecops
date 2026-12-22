@@ -13,19 +13,21 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from contextlib import contextmanager
 from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import _C
 
-_BUILD_API_VERSION = 17
+_BUILD_API_VERSION = 20
 
 
 def require_native_build_api() -> None:
   """Reject an editable Python/native extension version mismatch clearly."""
   actual = getattr(_C, "build_api_version", 0)
   required_symbols = (
+    "PchPolicy",
     "KernelBuildBatchRequest",
     "BuildBatchResult",
     "prepare_batch",
@@ -43,6 +45,8 @@ def require_native_build_api() -> None:
     "_artifact_read_only",
   )
   missing = [name for name in required_symbols if not hasattr(_C, name)]
+  if not hasattr(getattr(_C, "Compiler", None), "target_features"):
+    missing.append("Compiler.target_features")
   if not hasattr(getattr(_C, "KernelDef", None), "runtime_parallelism"):
     missing.append("KernelDef.runtime_parallelism")
   if not hasattr(getattr(_C, "ToolchainSpec", None), "installed_configuration_cache"):
@@ -117,16 +121,72 @@ def _tool(explicit: str | os.PathLike[str] | None, environment: str, candidates:
   raise FileNotFoundError(f"cannot find any of {', '.join(candidates)}; pass {environment.lower()}= explicitly")
 
 
+_observation = ContextVar("vecops_sdk_observation", default=None)
+
+
+@contextmanager
+def sdk_observation():
+  """Share one verified SDK selection only within a single lookup or validation."""
+  values = {}
+  token = _observation.set(values)
+  try:
+    yield values
+  finally:
+    values.clear()
+    _observation.reset(token)
+
+
+def observed_input(key, read):
+  """Deduplicate immutable inventories in a single synchronous lookup.
+
+  BuildSession owns its own leaf observations and validation checkpoints.
+  Do not serve those reads from a caller's outer observation.
+  """
+  from ._build_session import current_build_session
+
+  observed = _observation.get()
+  if observed is None or current_build_session() is not None:
+    return read()
+  if key not in observed:
+    observed[key] = read()
+  return observed[key]
+
+
 def _sdk() -> tuple[Path, _C.SdkLayout]:
-  """Locate the wheel SDK first, then the source tree used by editable installs."""
+  """Use a paired editable SDK only while checkout and installation still match."""
   package = Path(__file__).resolve().parent
   installed = package / "_sdk"
   if (installed / "lib" / "cmake" / "Vecops" / "VecopsConfig.cmake").is_file():
     return installed, _C.SdkLayout.package
   source = package.parents[1]
   if (source / "CMakeLists.txt").is_file() and (source / "include" / "vecops" / "Kernel.h").is_file():
+    from ._build_session import current_build_session, snapshot_value
+    from ._sdk_receipt import verified_contents
+
+    extension = Path(_C.__file__).absolute()
+    candidate = extension.parent / "_sdk"
+    observed = _observation.get()
+    if current_build_session() is None and observed is not None and candidate in observed:
+      contents = observed[candidate]
+    else:
+      contents = snapshot_value("editable-sdk", (source, extension),
+                                lambda: verified_contents(source, candidate, extension), leaf=True)
+      if observed is not None:
+        observed[candidate] = contents
+    if contents is not None:
+      return candidate, _C.SdkLayout.package
     return source, _C.SdkLayout.source_tree
   raise RuntimeError("the vecops compiler SDK is missing from this installation")
+
+
+def sdk_identity_inputs():
+  """Return the bytes already attested by editable selection, if any."""
+  observed = _observation.get()
+  if observed is None:
+    with sdk_observation():
+      return sdk_identity_inputs()
+  root, layout = _sdk()
+  return root, layout, observed.get(root)
 
 
 _CACHE_MODES = {
@@ -191,20 +251,34 @@ def _normalize_include_flags(flags, base: Path):
   return tuple(normalized)
 
 
-def _normalize_include_environment(environment, process_environment, base: Path, ambient_base: Path):
+def _include_environment(environment, base, ambient_base):
+  """Freeze ordered include roots and distinguish implicit empty entries."""
   from shlex import join, split
+  from ._build_session import snapshot_value
 
-  result = dict(environment)
-  for variable in (*_INCLUDE_PATH_ENV, "CXXFLAGS"):
-    value = result.get(variable, process_environment.get(variable, ""))
-    path_base = base if variable in environment else ambient_base
-    if variable == "CXXFLAGS":
-      result[variable] = join(_normalize_include_flags(split(value), path_base))
-    else:
-      result[variable] = (
-        os.pathsep.join(_absolute_include_path(entry, path_base) for entry in value.split(os.pathsep)) if value else ""
-      )
-  return result
+  inputs = tuple((name, environment.get(name, os.environ.get(name, "")),
+                  base if name in environment else ambient_base)
+                 for name in (*_INCLUDE_PATH_ENV, "CXXFLAGS"))
+
+  def observe():
+    paths, explicit, implicit = {}, set(), set()
+    for name, value, root in inputs:
+      if name == "CXXFLAGS":
+        paths[name] = join(_normalize_include_flags(split(value), root))
+        continue
+      entries = []
+      for entry in value.split(os.pathsep) if value else ():
+        path = _absolute_include_path(entry, root)
+        entries.append(path)
+        (explicit if entry else implicit).add(Path(path))
+      paths[name] = os.pathsep.join(entries)
+    return tuple(paths.items()), frozenset(explicit), frozenset(implicit)
+
+  # Re-resolve links at publication. Never retain a mutable compiler or an
+  # environment dictionary owned by a caller in the session snapshot.
+  items, explicit, implicit = snapshot_value("include-paths", (inputs, os.environ.get("HOME")),
+                                              observe, leaf=True, late_observation=True)
+  return {**environment, **dict(items)}, set(explicit), implicit
 
 
 def _include_flag_paths(flags, base: Path):
@@ -216,6 +290,24 @@ def _include_flag_paths(flags, base: Path):
     elif flag.startswith("-I") and len(flag) > 2:
       paths.append(Path(flag[2:]))
   return tuple(paths)
+
+
+def _portable_definition_flags(flags):
+  """Recognize flags whose meaning does not depend on the definition directory."""
+  from re import fullmatch
+
+  args = iter(flags)
+  for flag in args:
+    if flag in _INCLUDE_PATH_FLAGS or flag == '-L':
+      if not Path(next(args, '')).is_absolute():
+        return False
+    elif flag.startswith(('-I/', '-L/')):
+      continue
+    elif not fullmatch(r'-(?:O[0-9sgz]|std=[a-zA-Z+0-9]+|D\w+(?:=[0-9]+)?|'
+                       r'f(?:no-)?(?:openmp|exceptions|rtti|PIC|fast-math|omit-frame-pointer)|'
+                       r'Wl,-z,defs|pthread|g[0-9]?)', flag):
+      return False
+  return True
 
 
 class Compiler:
@@ -230,6 +322,9 @@ class Compiler:
     cc, cxx, cmake: Explicit native tools; otherwise environment then PATH wins.
     generator: CMake generator. Defaults to ``CMAKE_GENERATOR``, then Ninja
       when available, otherwise CMake's platform default.
+    pch: Shared DSL header policy. "auto" reuses prepared headers, "always"
+      also builds them on demand, "never" disables them. Defaults to
+      VECOPS_PCH or "auto". Unsupported configurations use textual headers.
     jobs: Maximum CMake parallel jobs, or a conservative host-derived default.
     verbose: Compatibility alias for output="verbose".
     output: "quiet", concise "progress" (default), or full "verbose" logs.
@@ -254,6 +349,7 @@ class Compiler:
     cxx: str | os.PathLike[str] | None = None,
     cmake: str | os.PathLike[str] | None = None,
     generator: str | None = None,
+    pch: str | None = None,
     jobs: int | None = None,
     verbose: bool = False,
     output: str = "progress",
@@ -271,6 +367,9 @@ class Compiler:
       self.cache_mode = _CACHE_MODES[cache_mode]
     except KeyError as error:
       raise ValueError(f"unknown cache mode {cache_mode!r}") from error
+    self.pch = os.environ.get("VECOPS_PCH", "auto") if pch is None else pch
+    if self.pch not in ("auto", "always", "never"):
+      raise ValueError(f"unknown PCH policy {self.pch!r}, expected auto, always or never")
     self.cache_dir = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir() / "artifacts"
     self.definition_cwd = Path.cwd().resolve()
     self._ambient_toolchain_base = self.definition_cwd
@@ -295,8 +394,27 @@ class Compiler:
     self.output = "verbose" if verbose else output
     self.build_events = []
     supplied_environment = dict(environment or {})
-    self.environment = _normalize_include_environment(
-      supplied_environment, os.environ, self.definition_cwd, self._ambient_toolchain_base)
+    include_dirs, library_dirs = tuple(include_dirs), tuple(library_dirs)
+    cflags, ldflags, libraries = tuple(cflags), tuple(ldflags), tuple(libraries)
+    inherited = {**os.environ, **supplied_environment}
+    self.definition_relocatable = (
+      all(Path(path).expanduser().is_absolute() for path in (*include_dirs, *library_dirs))
+      and all('/' not in name or Path(name).is_absolute() for name in map(str, libraries))
+      and all(tool is None or '/' not in str(tool) or Path(tool).is_absolute()
+              for tool in (cc, cxx, cmake))
+      and not inherited.get('CMAKE_TOOLCHAIN_FILE')
+      and _portable_definition_flags((*cflags, *ldflags))
+      and all(_portable_definition_flags(split(inherited.get(name, '')))
+              for name in ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS'))
+      and all(not inherited.get(name) or all(Path(item).is_absolute() for item in inherited[name].split(os.pathsep))
+              for name in ('PATH', 'LIBRARY_PATH', 'LD_LIBRARY_PATH', 'COMPILER_PATH', 'PKG_CONFIG_PATH'))
+      and all(not inherited.get(name) or
+              (name not in supplied_environment and bool(toolchain_base)) or
+              all(Path(item).is_absolute() for item in inherited[name].split(os.pathsep))
+              for name in _INCLUDE_PATH_ENV)
+    )
+    self.environment, explicit_include_roots, implicit_include_roots = _include_environment(
+      supplied_environment, self.definition_cwd, self._ambient_toolchain_base)
     # Retain the legacy namespace as a user-visible population label. Artifact
     # compatibility is now governed by full content/build identities, not bumps.
     self.cache_namespace = cache_namespace or f"python-sdk-v13;target={self.target}"
@@ -309,21 +427,9 @@ class Compiler:
     self.include_dirs = tuple(path.resolve() for path in self.include_dirs)
     self.cflags = _normalize_include_flags(tuple(cflags), self.definition_cwd)
     self._translation_unit_cflags = ()
-    explicit_include_roots = set(self.include_dirs)
+    explicit_include_roots.update(self.include_dirs)
     explicit_include_roots.update(_include_flag_paths(self.cflags, self.definition_cwd))
     explicit_include_roots.update(_include_flag_paths(split(self.environment["CXXFLAGS"]), self.definition_cwd))
-    implicit_include_roots = set()
-    effective_environment = {**os.environ, **supplied_environment}
-    for variable in _INCLUDE_PATH_ENV:
-      value = effective_environment.get(variable, "")
-      if not value:
-        continue
-      base = self.definition_cwd if variable in supplied_environment else self._ambient_toolchain_base
-      for entry in value.split(os.pathsep):
-        if entry:
-          explicit_include_roots.add(Path(_absolute_include_path(entry, base)))
-        else:
-          implicit_include_roots.add(base)
     self._source_include_inventory_excludes = tuple(sorted(implicit_include_roots - explicit_include_roots))
     self.library_dirs = tuple(Path(path).expanduser().resolve() for path in library_dirs)
     self.libraries = tuple(libraries)
@@ -368,6 +474,7 @@ class Compiler:
     result.cache_mode = mode
     result._vector_state = state
     result._native_compiler = None
+    result._prepared_generation = None
     result._is_snapshot = True
     from ._compiler_compat import scalable_sink_flags
 
@@ -414,7 +521,23 @@ class Compiler:
     return target, options, definitions
 
   def _effective_environment(self):
-    return _toolchain_environment(self.environment, self.definition_cwd, self._ambient_toolchain_base)
+    env = _toolchain_environment(self.environment, self.definition_cwd, self._ambient_toolchain_base)
+    if ("PATH" in env and not env.get("CMAKE_TOOLCHAIN_FILE") and "PATH" not in self.environment
+        and not any((self.cc, self.cxx, self.cmake, env.get("CC"), env.get("CXX"), env.get("CMAKE")))):
+      # Remove only proven empty absolute directories. Use the identical
+      # normalized value in discovery, the toolchain key and subprocesses.
+      def searchable(entry):
+        if not os.path.isabs(entry):
+          return True
+        try:
+          with os.scandir(entry) as contents:
+            return next(contents, None) is not None
+        except OSError:
+          return True
+      entries = [entry for entry in env["PATH"].split(os.pathsep) if searchable(entry)]
+      if entries:
+        env["PATH"] = os.pathsep.join(entries)
+    return env
 
   def _cmake_generator(self, environment=None):
     environment = self._effective_environment() if environment is None else environment
@@ -432,6 +555,10 @@ class Compiler:
 
   def _native_config(self) -> _C.KernelCompilerConfig:
     """Resolve and return the native build policy shared by all task kinds."""
+    with sdk_observation() if _observation.get() is None else nullcontext():
+      return self._resolve_native_config()
+
+  def _resolve_native_config(self):
     from ._identity import compiler_identity
 
     sdk_path, sdk_layout = _sdk()
@@ -439,6 +566,7 @@ class Compiler:
     sdk.path = sdk_path
     sdk.layout = sdk_layout
     toolchain = _C.ToolchainSpec()
+    toolchain.pch = _C.PchPolicy.__members__[self.pch]
     environment = self._effective_environment()
     toolchain.c_compiler, toolchain.cxx_compiler, toolchain.cmake_program = self._build_tools(environment)
     toolchain.generator = self._cmake_generator(environment)
@@ -454,6 +582,14 @@ class Compiler:
     # Compiler. Read the returned value instead of per-instance state.
     project_policy = self._configuration_policy()
     toolchain.configuration_identity = compiler_identity(project_policy)
+    self._prepared_generation = None
+    if installed is None and sdk_layout == _C.SdkLayout.package:
+      from ._prepared_toolchain import prepared_rules
+
+      shared = prepared_rules(toolchain.configuration_identity, environment)
+      if shared is not None:
+        self._prepared_generation = shared
+        toolchain.installed_configuration_cache = shared[0] / "toolchain"
     from ._build_session import build_parallelism, current_build_session
     session = current_build_session()
     # A compiler's setting is a maximum. A build session can grant a smaller
@@ -464,6 +600,8 @@ class Compiler:
     scheduling = session.compiler_environment(self.environment) if session else compiler_launcher_environment(self.environment)
     toolchain.environment = {"VECOPS_CACHE_DIR": str(default_cache_dir().absolute()),
                              **self.environment, **scheduling}
+    if "PATH" in environment:
+      toolchain.environment = {**toolchain.environment, "PATH": environment["PATH"]}
     toolchain.output_mode = self.output
     import weakref
 
@@ -491,11 +629,19 @@ class Compiler:
       config.sdk = prepared_sdk(self, config.sdk, toolchain)
     return config
 
-  def prepare(self, *, common_headers=False):
-    """Configure this toolchain once for later kernel builds."""
+  def prepare(self, *, common_headers=False, shared=False):
+    """Configure build rules. With common_headers, prime eligible DSL
+    prefixes unless pch="never". Native module cache hits never need a PCH.
+    shared=True publishes an SDK generation for other JIT cache directories
+    with identical toolchain inputs and returns the generation directory.
+    """
     from ._build_session import build_frontier
 
     with build_frontier("kernel-toolchain", validate=False):
+      if shared:
+        from ._prepared_toolchain import prepare
+
+        return prepare(self.snapshot(), common_headers)
       self.snapshot().build_backend.prepare(common_headers)
 
   def _observe_build(self, event):

@@ -195,7 +195,8 @@ def profile_phase(kind, name):
   Profiled samples are diagnostic and must not be used as unprofiled timing.
   Real capture retains its existing rejection of active C profilers.
   """
-  configured = os.environ.get("VECOPS_PREPARE_PROFILE")
+  session = current_build_session()
+  configured = session.profile_directory if session else None
   if not configured:
     yield
     return
@@ -264,20 +265,22 @@ class BuildSession:
 
   @staticmethod
   def runtime_fingerprint(torch):
-    """Describe the installation generation or the active build dependencies."""
+    """Describe the installation generation or the active execution ABI."""
     from ._compiler import Compiler
     from ._identity import compiler_identity, digest, file_identity, implementation_identity
-    from ._installation import runtime_cache_identity
-    from ._installed_torch import torch_installation
+    from ._installation import runtime_cache_identity, runtime_target
+    from ._installed_torch import torch_runtime_identity
 
     def attest():
       if (installed := runtime_cache_identity()) is not None:
         return RuntimeFingerprint(installed, installed)
-      dependencies = ('vecops-build-runtime-v1', implementation_identity(), compiler_identity(Compiler().snapshot()),
-                      digest(torch_installation(torch)[-1]), file_identity(torch._C.__file__))
+      # This fingerprint keys execution recipes. Torch extension builders
+      # attest their own header search trees at lookup and publication.
+      dependencies = ('vecops-build-runtime-v2', implementation_identity(), compiler_identity(Compiler().snapshot()),
+                      digest(torch_runtime_identity(torch)), file_identity(torch._C.__file__))
       return RuntimeFingerprint(dependencies, None)
 
-    return snapshot_value('runtime-fingerprint', str(torch._C.__file__), attest)
+    return snapshot_value('runtime-fingerprint', (str(torch._C.__file__), runtime_target()), attest)
 
   @staticmethod
   def function_code_fingerprint(function):
@@ -286,7 +289,10 @@ class BuildSession:
 
     return _code_digest(function.__code__)
 
-  def __init__(self, *, parallelism=None, report_path=None, reuse_sdk=True, concurrent=True):
+  def __init__(self, *, parallelism=None, report_path=None, reuse_sdk=True, concurrent=True,
+               profile_directory=None, graph_directory=None):
+    self.profile_directory = Path(profile_directory).expanduser().resolve() if profile_directory else None
+    self.graph_directory = Path(graph_directory).expanduser().resolve() if graph_directory else None
     self.parallelism = build_parallelism(parallelism)
     self.report_path = Path(report_path).expanduser().resolve() if report_path else None
     self.reuse_sdk = reuse_sdk
@@ -295,6 +301,7 @@ class BuildSession:
     self._thread_state = threading.local()
     self._executor = None
     self._lowering_pool = None
+    self._launch_cpus = None
     self._futures = []
     self._budget_root = None
     self.validation_events = []
@@ -304,6 +311,7 @@ class BuildSession:
     self._values = {}
     self._kernel_bindings = {}
     self._leaves = {}
+    self._generation = None
     self._dependencies = {}
     self._sealed = False
     self._late_observations = set()
@@ -336,9 +344,21 @@ class BuildSession:
     """Recheck once after a native subprocess, before provider publication."""
     if self._publication_check_required or self._native_validation_required:
       self._unseal()
+      self._generation = None
       self.checkpoint(getattr(self._thread_state, "dependencies", None))
       self._publication_check_required = False
       self._native_validation_required = False
+
+  def pin_execution_generation(self):
+    """Fix a sealed worker's imported code and resident providers.
+
+    This is an explicit process-lifetime immutable-source contract. A build
+    still validates its complete dependency closure before publication. New
+    inputs are checked at seal, even when first observed in a lookup.
+    """
+    with self._snapshot_lock:
+      self.seal()
+      self._generation = frozenset(self._leaves)
 
   def _unseal(self):
     with self._snapshot_lock:
@@ -369,7 +389,13 @@ class BuildSession:
         return
       for future in self._futures:
         future.result()
-      self.checkpoint(self._late_observations if self._sealed else None)
+      pending = self._late_observations if self._sealed else None
+      if self._generation is not None:
+        pending = self._leaves.keys() - self._generation
+      if pending is None or pending:
+        self.checkpoint(pending)
+      if self._generation is not None:
+        self._generation = frozenset(self._leaves)
       self._late_observations.clear()
       self._sealed = True
 
@@ -461,6 +487,8 @@ class BuildSession:
 
   def submit(self, kind, function, *args, **kwargs):
     context = copy_context()
+    from ._precompile import _collector
+    context.run(_collector.set, None)
     def run():
       with build_frontier(kind, validate=False):
         return function(*args, **kwargs)
@@ -510,7 +538,8 @@ class BuildSession:
         cpus = self.hash_cpus()
         count = min(self.parallelism, 8, len(cpus) if cpus else self.parallelism)
         budget = (self._budget_root, self.parallelism) if self._budget_root is not None else None
-        self._lowering_pool = LoweringPool(count, sorted(cpus) if cpus else None, budget)
+        self._lowering_pool = LoweringPool(count, sorted(cpus) if cpus else None, budget,
+                                           grant=self._launch_cpus)
       return self._lowering_pool
 
   def __enter__(self):
@@ -519,7 +548,9 @@ class BuildSession:
     if not _process_session_guard.acquire(blocking=False):
       raise RuntimeError("only one independent BuildSession may be active per process")
     try:
+      self._launch_cpus = frozenset(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
       self._started = time.perf_counter()
+      self._generation = None
       self._sealed = False
       self._late_observations.clear()
       if self.concurrent:

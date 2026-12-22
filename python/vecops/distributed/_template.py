@@ -13,7 +13,7 @@ import json
 import weakref
 
 _plans = {}
-COLLECTIVE_TEMPLATE_VERSION = 3
+COLLECTIVE_TEMPLATE_VERSION = 4
 
 
 @lru_cache(maxsize=16)
@@ -32,7 +32,7 @@ def _template_context(tuning_context):
   return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
 
 
-def group_contract(group=None):
+def group_contract(group=None, *, physical=False):
   """Logical membership/platform attestation without a process group address."""
   import torch.distributed as dist
   if not dist.is_initialized():
@@ -40,15 +40,23 @@ def group_contract(group=None):
   group = group or dist.distributed_c10d._get_default_group()
   name = str(dist.get_backend(group)).lower()
   context = None
+  relocatable = False
   if name == 'vecops':
     from . import backend
+    from ._control import topology_digest_for_backend
+
     native = backend(group)
-    revision, context, raw = native._template_context_snapshot()
-    if context is None:
-      context = _template_context(raw)
-      native._remember_template_context(revision, context)
+    context = None if physical else topology_digest_for_backend(native)
+    if context is not None:
+      relocatable = True
+    else:
+      revision, context, raw = native._template_context_snapshot()
+      if context is None:
+        context = _template_context(raw)
+        native._remember_template_context(revision, context)
   return dict(ranks=dist.get_process_group_ranks(group), backend=name,
-              default=group is dist.distributed_c10d._get_default_group(), context=context)
+              default=group is dist.distributed_c10d._get_default_group(), context=context,
+              relocatable=relocatable)
 
 
 def remember(operation, handle, group, **recipe):
@@ -100,7 +108,11 @@ def describe(operation, handle):
   if entry is None or entry[0]() is None:
     raise ValueError('collective plan has no relocatable logical recipe')
   group = entry[0]()
-  return dict(version=COLLECTIVE_TEMPLATE_VERSION, operation=operation, **group_contract(group), **entry[1])
+  recipe = entry[1]
+  # Explicit route modes are numbered against this backend's live cuts.
+  routed = recipe.get('options', {}).get('copy_levels') is not None
+  return dict(version=COLLECTIVE_TEMPLATE_VERSION, operation=operation,
+              **group_contract(group, physical=routed), **recipe)
 
 
 def _group_selector(recipe):
@@ -112,12 +124,13 @@ def _group_selector(recipe):
   context = recipe.get('context')
   if not isinstance(context, str):
     raise ValueError('collective template platform/runtime contract changed')
-  return tuple(ranks), recipe.get('default') is True, context
+  routed = recipe.get('options', {}).get('copy_levels') is not None
+  return tuple(ranks), recipe.get('default') is True, context, routed
 
 
 def _group_for(selector):
   import torch.distributed as dist
-  ranks, default, context = selector
+  ranks, default, context, routed = selector
   matches = [group for group, membership in dist.distributed_c10d._world.pg_group_ranks.items()
              if tuple(rank for rank, _ in sorted(membership.items(), key=lambda x:x[1])) == ranks
              and str(dist.get_backend(group)).lower() == 'vecops']
@@ -133,7 +146,7 @@ def _group_for(selector):
     if len(matches) != 1:
       raise ValueError('collective template requires an unambiguous existing group')
     selected = matches[0]
-  if group_contract(selected)['context'] != context:
+  if group_contract(selected, physical=routed)['context'] != context:
     raise ValueError('collective template platform/runtime contract changed')
   return selected
 
@@ -247,7 +260,7 @@ def record_deferred_consumer(source, output, operator_name, specs, group, owners
   from ..graph import current_capture, AccessKind
   capture = current_capture()
   tape = getattr(capture, '_torch_replay_tape', None) if capture is not None else None
-  if (_precompile._active_collector is None
+  if (_precompile.current_collector() is None
       or not getattr(tape, '_region_projection', False)):
     return False
   import torch

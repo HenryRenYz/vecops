@@ -11,6 +11,7 @@ namespace vecops::platform {
  * These values govern layout and stride, independent of SIMD access alignment.
  */
 struct Isolation {
+  bool operator==(const Isolation&) const = default;
   /** Detected data/unified cache line, with the platform cache fallback. */
   std::size_t line_bytes;
   /** Padding quantum when accessors and backing are known to be NUMA-local. */

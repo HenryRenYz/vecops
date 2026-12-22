@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/memory/PreparationMetrics.h"
 #include "details/RuntimeInternal.h"
 #include "details/HostByteTransfer.h"
 #include "vecops/memory/Placement.h"
@@ -43,6 +44,7 @@ struct Prepared final : PreparedAddresses {
   std::map<std::string, std::unique_ptr<VirtualReservation>> regions;
   // A region set can be bound only once until all old mappings are removed.
   mutable std::mutex mutex;
+  bool flexible_private = false;
   bool bound = false;
   Result<VirtualAddress> slot(const std::string& id) const override {
     return protect([&] {
@@ -344,21 +346,33 @@ class Runtime final : public MemoryRuntime {
         r.backings.push_back(b);
     return r;
   }
-  static void compatible(const AddressLayout& requested, const AddressLayout& prepared) {
+  static void compatible(const MemoryRecipe& recipe, const Prepared& reservation) {
+    const auto& requested = recipe.addresses;
+    const auto& prepared = reservation.layout;
+    if (reservation.flexible_private) {
+      require(!recipe.layout_id && recipe.sharing_contracts.empty() &&
+              requested.slots.size() == prepared.slots.size() &&
+              requested.regions.size() == prepared.regions.size(), "private layout boundary changed");
+      for (const auto& backing : recipe.backings)
+        require(backing.mode == BackingMode::private_movable && backing.owner == recipe.participant &&
+                  backing.export_to.empty(), "flexible addresses require local private storage");
+    }
     for (const auto& r : requested.regions) {
       const auto& p = find(prepared.regions, r.id);
-      require(r.address_space == p.address_space && r.page_bytes == p.page_bytes && r.bytes <= p.bytes &&
+      require(r.address_space == p.address_space && r.page_bytes == p.page_bytes && r.bytes <= p.bytes && (!reservation.flexible_private || r.bytes == p.bytes) &&
                 std::max(r.page_bytes, r.base_alignment_bytes) <= std::max(p.page_bytes, p.base_alignment_bytes),
               "prepared region contract mismatch");
     }
     for (const auto& s : requested.slots) {
       const auto& p = find(prepared.slots, s.id);
       require(s.region == p.region && s.offset_bytes == p.offset_bytes && s.size_bytes == p.size_bytes &&
-                s.sharing_contract == p.sharing_contract && s.placement.key == p.placement.key &&
+                s.sharing_contract == p.sharing_contract &&
                 s.placement.address_space == p.placement.address_space &&
                 s.placement.page_bytes == p.placement.page_bytes,
               "prepared slot contract mismatch");
-      require(s.placement.segments.size() == p.placement.segments.size(), "prepared placement mismatch");
+      if (reservation.flexible_private) continue;
+      require(s.placement.key == p.placement.key && s.placement.segments.size() == p.placement.segments.size(),
+              "prepared placement mismatch");
       for (std::size_t i = 0; i < s.placement.segments.size(); ++i) {
         const auto& a = s.placement.segments[i];
         const auto& b = p.placement.segments[i];
@@ -504,7 +518,7 @@ public:
   }
   Result<void> validate_recipe(const ResourceView& v, const MemoryRecipe& r) const override {
     return protect([&] {
-      take(c_->model.validate_recipe(authorized(v), r));
+      take(c_->model.validate_recipe(*c_->authorize_shared(v), r));
       require(r.participant == participant(), "recipe participant mismatch");
     });
   }
@@ -512,8 +526,10 @@ public:
                                 std::span<MemoryArena* const> list = {}) const override {
     return protect([&] {
       std::lock_guard lock(c_->admission);
-      const auto canonical_view = authorized(v);
-      take(validate_recipe(canonical_view, r));
+      const auto owner = c_->authorize_shared(v);
+      const auto& canonical_view = *owner;
+      take(c_->model.validate_recipe(canonical_view, r));
+      require(r.participant == participant(), "recipe participant mismatch");
       auto selected = caches(list);
       auto b = snapshot(v, list);
       PlanEstimate e{};
@@ -659,6 +675,7 @@ public:
   Result<ResolvedPlacement> resolve_placement(const ResourceView& v, const PlacementPlan& p, U bytes, BackingMode mode,
                                               std::span<const AccessMode> access) const override {
     return protect([&] {
+      PreparationTimer timer(PreparationMetrics::current().placement);
       const auto a = c_->authorize_shared(v);
       require(mode == BackingMode::private_memory || mode == BackingMode::shareable_remappable || mode == BackingMode::private_movable, "invalid backing mode");
       if (mode == BackingMode::private_movable) require(LinuxPageStore::private_movable_supported(), "private_movable unsupported by this Linux kernel");
@@ -815,16 +832,25 @@ public:
   Result<std::unique_ptr<PlanLease>> reserve(const ResourceView& input, const MemoryRecipe& r, std::optional<U> epoch,
                                              std::span<MemoryArena* const> list = {}) override {
     return protect([&]() -> std::unique_ptr<PlanLease> {
-      auto v = authorized(input);
-      take(validate_recipe(v, r));
+      auto& metrics = PreparationMetrics::current();
+      PreparationTimer timer(metrics.authorization);
+      const auto owner = c_->authorize_shared(input);
+      const auto& v = *owner;
+      timer.next(metrics.validation);
+      take(c_->model.validate_recipe(v, r));
+      require(r.participant == participant(), "recipe participant mismatch");
+      timer.next(metrics.admission_wait);
       std::lock_guard lock(c_->admission);
+      timer.next(metrics.cache_claim);
       if (epoch)
         require(c_->snapshot(v).epoch == *epoch, "stale budget snapshot");
       const auto shared_epoch = epoch && c_->authority ? std::optional<U>(c_->snapshot_shared_epoch) : std::nullopt;
       auto selected = caches(list);
       auto lease = std::make_unique<Lease>();
       lease->issuer = c_;
+      timer.next(metrics.encoding);
       lease->canonical = take(recipe_to_toml(r));
+      timer.next(metrics.cache_claim);
       std::vector<BackingRequest> fresh;
       std::map<std::string, U> need;
       for (const auto& req : r.backings)
@@ -843,6 +869,7 @@ public:
             need[p.capacity_group] = add(need[p.capacity_group], req.bytes);
           }
         }
+      timer.next(metrics.capacity);
       lease->quota = c_->reserve_pools(fresh);
       if (!need.empty())
         lease->grant = c_->reserve_capacity(need, Core::ExactPlan{shared_epoch});
@@ -985,12 +1012,13 @@ public:
     });
   }
   Result<std::shared_ptr<PreparedAddresses>> prepare_addresses(const ResourceView& input,
-                                                               const AddressLayout& layout) override {
+                                                               const AddressLayout& layout, bool flexible_private) override {
     return protect([&]() -> std::shared_ptr<PreparedAddresses> {
       auto v = authorized(input);
       auto p = std::make_shared<Prepared>();
       p->issuer = c_;
       p->layout = layout;
+      p->flexible_private = flexible_private;
       std::set<std::string> slots;
       for (const auto& r : layout.regions) {
         require(!r.id.empty() && !p->regions.contains(r.id), "duplicate/empty region");
@@ -1102,7 +1130,7 @@ public:
       auto b = std::dynamic_pointer_cast<Backings>(backing);
       require(p && p->issuer == c_ && b && b->issuer == c_ && b->canonical == take(recipe_to_toml(r)),
               "foreign/mismatched addresses or backing");
-      compatible(r.addresses, p->layout);
+      compatible(r, *p);
       if (r.layout_id) {
         auto* a = dynamic_cast<const Agreement*>(raw);
         require(a && a->issuer == c_ && a->layout.id == *r.layout_id && a->layout.generation == r.layout_generation &&

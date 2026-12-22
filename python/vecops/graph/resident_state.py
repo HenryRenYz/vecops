@@ -101,6 +101,7 @@ class ResidentState:
     self.copied_bytes = copied_bytes
     self.placements = tuple(placements)
     self.closed = False
+    self._parked = None
 
   @classmethod
   def prepare(cls, module, graph, runtime, *, source_pool, allowed_pools=(),
@@ -352,12 +353,50 @@ class ResidentState:
     return {old.untyped_storage()._cdata: tensor.untyped_storage()
             for tensor, old in self.originals}
 
-  def close(self):
-    if self.closed:
-      return
+  def park(self, *, reclaim=True):
+    """Restore checkpoint owners before another session observes the model."""
+    if self.closed or self._parked is not None:
+      raise RuntimeError('resident state is not active')
+    self._parked = [tensor.data for tensor, _ in self.originals]
     with torch.no_grad():
       for tensor, original in reversed(self.originals):
         tensor.data = original
+
+    if reclaim:
+      self.reclaim()
+
+  def reclaim(self):
+    if self.closed or self._parked is None:
+      raise RuntimeError('only parked replicas can be reclaimed')
+    if self.prepared is not None and self.prepared.binding is not None:
+      self.prepared._park_replica()
+      return True
+    return False
+
+  def reserve(self):
+    if self.closed or self._parked is None:
+      raise RuntimeError('resident state is not parked')
+    if self.prepared is not None and self.prepared.binding is None:
+      self.prepared.admit()
+
+  def resume(self):
+    if self.closed or self._parked is None:
+      raise RuntimeError('resident state is not parked')
+    if self.prepared is not None and self.prepared.binding is None:
+      self.prepared.materialize(external=self.prepared.external)
+    with torch.no_grad():
+      for (tensor, _), replica in zip(self.originals, self._parked, strict=True):
+        tensor.data = replica
+    self._parked = None
+
+  def close(self):
+    if self.closed:
+      return
+    if self._parked is None:
+      with torch.no_grad():
+        for tensor, original in reversed(self.originals):
+          tensor.data = original
+    self._parked = None
     self.originals.clear()
     if self.prepared is not None:
       self.prepared.close()

@@ -25,7 +25,7 @@ def _compiler_policy_key(compiler: Compiler, *, placement=True):
   """Return mutable compiler policy, excluding thread-scoped vector state."""
   return (
     compiler.target,
-    *((str(compiler.cache_dir), str(compiler.build_dir), compiler.cache_mode) if placement else ()),
+    *((str(compiler.cache_dir), str(compiler.build_dir), compiler.cache_mode, compiler.pch) if placement else ()),
     compiler.cache_namespace,
     tuple(map(str, compiler.include_dirs)),
     compiler.cflags,

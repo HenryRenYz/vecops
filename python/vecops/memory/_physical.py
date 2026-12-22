@@ -23,6 +23,10 @@ def describe_bound_slots(runtime, view, binding, invocation):
   """Resolve slot receipts for exactly the live owner's binding generation."""
   from vecops.memory import native
 
+  from vecops.planner._residency import ScratchBinding
+  if isinstance(binding, ScratchBinding):
+    return {k:v for part in binding.parts
+            for k,v in describe_bound_slots(runtime, view, part, invocation).items()}
   generation = binding.generation
   stamp = native.InvocationStamp()
   stamp.id, stamp.binding_generation = invocation, generation

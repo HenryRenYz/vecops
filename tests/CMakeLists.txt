@@ -1,4 +1,8 @@
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/VecopsTestTargets.cmake")
+add_executable(GeometrySmoke runtime/GeometrySmoke.cpp)
+target_link_libraries(GeometrySmoke PRIVATE vecops)
+target_compile_features(GeometrySmoke PRIVATE cxx_std_20)
+add_test(NAME GeometrySmoke COMMAND GeometrySmoke)
 
 # This is an explicitly-invoked correctness/performance CLI rather than a
 # GoogleTest binary, so it is intentionally not registered with CTest.
@@ -95,6 +99,10 @@ if(TARGET vecops::memory)
     add_executable(LinuxSdmaSmoke memory/LinuxSdmaSmoke.cpp)
     target_link_libraries(LinuxSdmaSmoke PRIVATE vecops::memory)
     target_compile_features(LinuxSdmaSmoke PRIVATE cxx_std_20)
+    add_executable(PreparationSmoke memory/PreparationSmoke.cpp)
+    target_link_libraries(PreparationSmoke PRIVATE vecops::memory)
+    target_compile_features(PreparationSmoke PRIVATE cxx_std_20)
+    add_test(NAME PreparationSmoke COMMAND PreparationSmoke)
     add_executable(LinuxRuntimeSmoke memory/LinuxRuntimeSmoke.cpp)
     target_link_libraries(LinuxRuntimeSmoke PRIVATE vecops::memory)
     target_compile_features(LinuxRuntimeSmoke PRIVATE cxx_std_20)

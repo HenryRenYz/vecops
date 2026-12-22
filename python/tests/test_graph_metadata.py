@@ -162,7 +162,7 @@ def test_metadata_template_restores_current_state_without_capture_or_execution()
     with metadata_mode() as mode:cold.capture_torch_metadata(owner,mode.from_tensor(x))
     bind_metadata(cold,(x,))
     payload=export_capture(cold,owner,(x,))
-    assert payload['graph']['template_rows']==1
+    assert payload['graph']['template_rows']==2
     payload=json.loads(json.dumps(payload))
     other=Owner(7.);current=torch.full_like(x,4.)
     before=current.clone();rng=torch.random.get_rng_state().clone()
@@ -288,20 +288,15 @@ def test_compact_instruction_symbols_are_resolved_once_per_table(monkeypatch):
   assert calls == ['cpu', 'cpu']
 
 
-def test_pointwise_recipe_contract_ignores_tensor_table_order(monkeypatch):
+def test_program_digest_ignores_tensor_table_order():
   from dataclasses import replace
-  from vecops import _identity
-  from vecops.graph import _pointwise_recipe
-  from vecops.language._compiler import environment
-  monkeypatch.setattr(_identity,'implementation_identity',lambda:'test-sdk')
-  monkeypatch.setattr(environment,'registry_fingerprint',lambda:('test-registry',))
+  from vecops.graph.template_cache import program_digest
   capture=GraphCapture('pointwise-table-order')
   capture.capture_torch(lambda x:(x+1)*2,torch.ones(3))
   graph=capture._torch_execution_graph
   permuted=replace(graph,tensors=dict(reversed(tuple(graph.tensors.items()))))
   tape=capture._torch_replay_tape
-  assert _pointwise_recipe.contract(tape,graph,1,'',False,False)==(
-      _pointwise_recipe.contract(tape,permuted,1,'',False,False))
+  assert program_digest(tape, graph) == program_digest(tape, permuted)
 
 
 def test_pointwise_selection_reuses_factory_without_reusing_tensor_refs(monkeypatch):
@@ -381,24 +376,14 @@ def test_logical_donation_reapplies_views_and_traffic_to_fresh_spans():
   assert _restore_graph_requirements(cached[0], facts[1:]) is None
   assert _restore_graph_requirements(cached[0], facts, owned_outputs=True) == (
       requirements_from_graph(cold[0], owned_outputs=True))
-  assert requirements_from_graph(cached[0],_traffic_rows=rows)==reqs
-  assert requirements_from_graph(cached[0],_traffic_rows=rows+rows[:1])==reqs
-  tensor=next(iter(cached[0].tensors.values()))
-  tensor.metadata=replace(tensor.metadata,logical_bytes=None)
-  stale=[[key,reads+1,writes] for key,reads,writes in rows]
-  assert requirements_from_graph(cached[0],_traffic_rows=stale)==requirements_from_graph(cached[0])
+  invalid = [list(row) for row in facts]
+  invalid[0][1] = -1
+  assert _restore_graph_requirements(cached[0], invalid) is None
 
 
-@pytest.mark.parametrize('use_native', [False, True])
-def test_compact_operands_keep_literals_and_share_immutable_references(monkeypatch, use_native):
+def test_compact_operands_keep_literals_and_share_immutable_references():
   from vecops.graph._replay import _Ref
-  from vecops.graph import _template
   from vecops.graph._template import _instruction_rows,encode,pack_instruction_rows
-  if use_native:
-    if _template._native_instruction_rows is None:
-      pytest.skip('compiled instruction decoder is unavailable')
-  else:
-    monkeypatch.setattr(_template, '_native_instruction_rows', None)
   ref=_Ref('t0')
   args=(ref,ref,'t0',{'strides':[1,2]},torch.device('cpu'),torch.float32)
   original=['e0','aten::example','default','schema',encode(args),encode(ref),'highest']
@@ -472,7 +457,11 @@ def test_metadata_projection_detaches_events_and_renumbers_the_timeline():
   assert projected.id == original.id and projected.index == 1 < original.index
   assert projected.uses == original.uses and projected.outputs == original.outputs
   projected.attributes["detail"]["entries"].append("edit")
-  projected.uses[0].argument = "edit"
+  from dataclasses import FrozenInstanceError, replace
+  assert projected.uses[0] is original.uses[0]
+  with pytest.raises(FrozenInstanceError):
+    projected.uses[0].argument = "edit"
+  projected.uses[0] = replace(projected.uses[0], argument="edit")
   projected.outputs.clear()
   assert original.attributes["detail"] == {"entries": ["original"]}
   assert original.uses[0].argument != "edit"
@@ -601,3 +590,93 @@ def test_repeated_layer_relocates_selected_scan_rows_only_when_read(writes_row):
         assert result.storage_offset() == second.storage_offset() + 3
       projection.finish(result)
   parent.finish()
+
+
+def test_structural_donation_recomputes_traffic_and_rejects_changed_alias_view():
+  from dataclasses import replace
+  from vecops.graph._dataflow import ownership_key
+  from vecops.graph._donation import plan_reuse, restore_reuse
+  from vecops.planner.compiler import requirements_from_graph
+
+  def capture(length):
+    graph = GraphCapture('shared-ownership')
+    graph.capture_torch(lambda x: ((x + x) + x) * x, torch.ones(length, 4))
+    tape = graph._torch_replay_tape
+    ir = graph._torch_execution_graph
+    protected = {x.id for x in tape.input_refs}
+    ops = {i: (None, *op.arguments[:2], op.result, 1)
+           for i, op in enumerate(tape.instructions)}
+    key = ownership_key(ir, tape.instructions, ops, {}, protected, {}, {}, (), None)
+    return key, ir, tape, ops, protected
+
+  first, ir, tape, ops, protected = capture(8)
+  decisions = []
+  initial = plan_reuse(ir, tape.instructions, ops, {}, protected,
+                       dict(tape.tensor_spans), decisions=decisions)
+  assert decisions
+  total = sum(r.read_bytes for r in requirements_from_graph(initial[0]))
+  for length in (16, 24):
+    second, ir, tape, ops, protected = capture(length)
+    assert first == second
+    previous = restore_reuse(decisions, ir, tape.instructions, dict(ops), protected, tape.tensor_spans, {}, ())
+    fresh = plan_reuse(ir, tape.instructions, dict(ops), {}, protected, dict(tape.tensor_spans))
+    assert previous[0].to_dict() == fresh[0].to_dict()
+    assert previous[1:] == fresh[1:]
+    assert sum(r.read_bytes for r in requirements_from_graph(previous[0])) == total * (length // 8)
+    output = ir.tensors[decisions[0][2]]
+    output.metadata = replace(output.metadata, strides=(1, length))
+    with pytest.raises(ValueError, match='view changed'):
+      restore_reuse(decisions, ir, tape.instructions, dict(ops), protected, tape.tensor_spans, {}, ())
+    output.escapes = True
+    assert first != ownership_key(ir, tape.instructions, ops, {}, protected, {}, {}, (), None)
+
+
+def test_slot_index_distinguishes_bypass_from_miss(tmp_path):
+  from types import SimpleNamespace
+  from vecops.graph._dataflow import slots
+  from vecops.graph.template_cache import TemplateStore
+  tape = SimpleNamespace(instructions=[SimpleNamespace(arguments=['a', 'state'], result=['b'])],
+                         tensors={'a': None, 'b': None, 'state': None}, output_leaves=['b'])
+  store = TemplateStore(tmp_path)
+  for source, expected in ((None, None), (store, False), (store, True), (None, None)):
+    order, hit = slots(tape, ['a'], (), iter, source)
+    assert order == ['state'] and hit is expected
+
+
+@pytest.mark.parametrize('fail', [False, True])
+def test_replay_owns_new_memory_before_materialization(fail):
+  from contextlib import ExitStack
+  from types import SimpleNamespace
+  from vecops.graph._resources import bind_replay_memory
+
+  events = []
+
+  class Request:
+    def prepare(self, native, view):
+      events.append('prepare')
+      return self
+
+    def close(self):
+      events.append('close')
+
+    def materialize(self):
+      events.append('materialize')
+      if fail:
+        raise RuntimeError('materialization failed')
+
+  plan = SimpleNamespace(_agree_mixed_producers=lambda standalone: events.append(standalone))
+  request = Request()
+
+  def attempt():
+    with ExitStack() as rollback:
+      result = bind_replay_memory(plan, None, rollback, runtime=object(), view=object(),
+                                  memory_program=request, memory_call=None)
+      assert result[2] is request and result[4] is True
+      assert 'close' not in events
+
+  if fail:
+    with pytest.raises(RuntimeError, match='materialization failed'):
+      attempt()
+  else:
+    attempt()
+  assert events == [False, 'prepare', 'materialize', 'close']

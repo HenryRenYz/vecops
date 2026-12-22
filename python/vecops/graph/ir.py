@@ -66,7 +66,7 @@ class TensorMetadata:
   requires_grad: bool = False
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class TensorUse:
   """One ordered access to a tensor, including the storage version change."""
 
@@ -212,6 +212,12 @@ _EMPTY_FROZEN_MAPPING = MappingProxyType({})
 def _freeze(value):
   kind = type(value)
   if value is None or kind in (str, int, float, bool):
+    return value
+  # Canonical uses are recursively immutable. Keep the interned node
+  # through graph freezing, but still sanitize malformed adapter values.
+  if (kind is TensorUse and type(value.tensor_id) is str and type(value.access) is AccessKind
+      and (value.argument is None or type(value.argument) is str)
+      and type(value.version_before) is int and type(value.version_after) is int):
     return value
   if kind is dict:
     if not value:

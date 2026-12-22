@@ -4,7 +4,8 @@
 
 import math
 
-from ..... import _dtype as DT, fp
+from ..... import _dtype as DT
+from ..... import fp
 from .... import ir as I
 from ....operations.pointwise import FUSED_SIGNS, PointwiseOptions, interval_of
 from ..capabilities import CPP_TYPES
@@ -86,7 +87,6 @@ def vector_mask(emitter, tag, mask, active, full):
 
 
 def fused_vector(emitter, operation, data, tag, arguments, active, full):
-  emitter.uses_fused_vector = True
   signs = ", ".join(str(flag).lower() for flag in FUSED_SIGNS[operation])
   operands = [tag + "{}", f"vecops::vec::{operation}", *arguments[:3], str(active)]
   if isinstance(data, PointwiseOptions) and data.masked:

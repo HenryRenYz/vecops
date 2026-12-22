@@ -65,9 +65,13 @@ def _create(dist_options, pg_options=None):
     from vecops._torch_pool import address
     pool_address = int(address().value)
     compute_cpus = []
+    # Torch teams are not a long-lived routing proof. Observe this team only
+    # for the graph recipe's restricted same-NUMA contract.
+    topology_cpus = extension._native_team_affinity(pool_address, pool_threads)
   else:
     pool_address = int(_C.native_thread_pool_address(pool_threads))
     compute_cpus = extension._native_team_affinity(pool_address, pool_threads)
+    topology_cpus = compute_cpus
   policy = platform.communication
   from .tuning import context, load_profile, runtime_signature, _local_performance_placement
   from .compiler import rank_facts, CommunicationCompiler
@@ -76,6 +80,7 @@ def _create(dist_options, pg_options=None):
   from ._host_facts import observe_host, read_observation
   from ._mpi_session import _boot_id, collect_group_members, is_host_local_group
   from ._transfer_topology import local_transfer_facts, transfer_model_inputs
+  from vecops.memory.topology import rank_topology
   comm_cpu = communication_cpu(options.comm_cpu)
   host = _boot_id()
   local_group = is_host_local_group(dist_options)
@@ -94,6 +99,8 @@ def _create(dist_options, pg_options=None):
            'packing_vectors': list(_C.current_thread_vector_lengths()),
            'communication_cpu':comm_cpu,
            'payload_pool':payload_pool,'payload_page':payload_page,
+           'topology':rank_topology(runtime, threads, worker_cpus=topology_cpus,
+                                    communication_cpu=comm_cpu),
            'accessible_payload_pools':list(runtime.view().accessible_pools),
            'capacity_authority':runtime.native.capacity_authority(),
            'calibration':bool(policy.get('calibration')),
@@ -174,7 +181,8 @@ def _create(dist_options, pg_options=None):
           policy.get('relay_threshold_bytes', 1 << 20),
       small_copy=small_copy, payload_fallback_pools=payload_fallbacks)
   from . import _control
-  _control.install(backend, dist_options, members, timeout)
+  _control.install(backend, dist_options, members, timeout,
+                   policy=platform.fingerprint, binary=extension.build_id)
   backend.payload_page=payload_page
   if host_count == 1:
     from ._routing import install, for_backend
@@ -474,6 +482,10 @@ class Group:
     self.process_group = process_group or dist.distributed_c10d._get_default_group()
 
   def all_gather(self, tensor, dim=0, *, hints=None):
+    from .._shape_trace import tracing
+    if tracing((tensor,)):
+      from ._symbolic import transfer
+      return transfer(tensor, self.process_group, dim)
     import torch
     import torch.distributed as dist
     if tensor.ndim == 0:
@@ -503,6 +515,10 @@ class Group:
 
   def reshard(self, tensor, source_axis=0, target_axis=1, *, hints=None):
     """Gather the current sharded axis and evenly shard target_axis."""
+    from .._shape_trace import tracing
+    if tracing((tensor,)):
+      from ._symbolic import transfer
+      return transfer(tensor, self.process_group, source_axis, target_axis)
     import torch
     import torch.distributed as dist
     world = dist.get_world_size(self.process_group)

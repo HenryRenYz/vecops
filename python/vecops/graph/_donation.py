@@ -8,6 +8,11 @@ follow the union of every donated logical version. Eager schemas stay intact.
 from dataclasses import replace
 
 
+def _signature(tensor):
+  m = tensor.metadata
+  return m.shape, m.strides, m.dtype, m.device, m.storage_offset
+
+
 def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
                native_contracts=None, native_outputs=None, factories=(), *, decisions=None):
   # Only storage membership, tensor.storage_id and storage lifetime/capacity
@@ -32,10 +37,6 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
       if use.access.value != 'allocate':
         storage = execution.tensors[use.tensor_id].storage_id
         first_storage_use[storage] = min(first_storage_use.get(storage,event.index),event.index)
-
-  def signature(tensor):
-    m = tensor.metadata
-    return m.shape, m.strides, m.dtype, m.device, m.storage_offset
 
   def references(value):
     if hasattr(value, 'id'):
@@ -73,13 +74,13 @@ def plan_reuse(execution, instructions, pointwise, mutable, protected, spans,
           or any(execution.tensors[x].escapes for x in storage.tensors)
           or any(x in protected for x in storage.tensors + result_storage.tensors)
           or max((last_data_use.get(identity, -1) for identity in storage.tensors), default=-1) != index
-          or signature(tensor) != signature(result)):
+          or _signature(tensor) != _signature(result)):
         continue
       # Native contracts exclude all other argument positions, including
       # positions that refer to the exact same tensor. Same-index pointwise
       # kernels support an identical second input view, but no broadcasts.
       if any(not same_index or
-             signature(execution.tensors[ref.id]) != signature(tensor)
+             _signature(execution.tensors[ref.id]) != _signature(tensor)
              for ref in operands if execution.tensors[ref.id].storage_id == storage.id):
         continue
       # An out-style buffer may exist earlier, but must still be uninitialized.
@@ -153,6 +154,12 @@ def restore_reuse(decisions, execution, instructions, pointwise, protected, span
     if (storage.id == removed.id or storage.external or storage.persistent or
         removed.external or removed.persistent or output_id in replacements):
       raise ValueError('cached donation storage ownership changed')
+    if _signature(tensor) != _signature(result):
+      raise ValueError('cached donation view changed')
+    if same_index and any(execution.tensors[ref.id].storage_id == storage.id and
+                          _signature(execution.tensors[ref.id]) != _signature(tensor)
+                          for ref in (a, b)):
+      raise ValueError('cached pointwise donation would broadcast an aliased operand')
     delta = spans[source_id][0] - spans[output_id][0]
     for identity in removed.tensors:
       execution.tensors[identity] = replace(execution.tensors[identity],storage_id=storage.id)

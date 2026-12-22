@@ -610,6 +610,17 @@ public:
                   std::vector<int64_t>(getSize(),in.front().numel()),{},0,
                   {static_cast<int>(opts.rootRank)});
   }
+  c10::intrusive_ptr<c10d::Work> allgather_into_tensor_coalesced(
+      std::vector<at::Tensor>& outputs, std::vector<at::Tensor>& inputs,
+      const c10d::AllgatherOptions& options) override {
+    TORCH_CHECK(!inputs.empty() && outputs.size() == inputs.size(), "invalid coalesced AllGather");
+    // The communicator owns an ordered queue. Waiting on its tail also
+    // completes the preceding transfers and propagates their first failure.
+    c10::intrusive_ptr<c10d::Work> tail;
+    for (std::size_t i = 0; i < inputs.size(); ++i)
+      tail = _allgather_base(outputs[i], inputs[i], options);
+    return tail;
+  }
   c10::intrusive_ptr<c10d::Work> _allgather_base(at::Tensor& out,at::Tensor& in,const c10d::AllgatherOptions&)override{return submit("all_gather_into_tensor",{out},{in});}
   c10::intrusive_ptr<c10d::Work> alltoall(std::vector<at::Tensor>& out,std::vector<at::Tensor>& in,const c10d::AllToAllOptions&)override{return submit("all_to_all",out,in);}
   c10::intrusive_ptr<c10d::Work> alltoall_base(at::Tensor& out,at::Tensor& in,std::vector<int64_t>& os,std::vector<int64_t>& is,const c10d::AllToAllOptions&)override{return submit("all_to_all_single",{out},{in},os,is);}

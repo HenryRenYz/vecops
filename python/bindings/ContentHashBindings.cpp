@@ -12,6 +12,12 @@ PYBIND11_MODULE(_content_hash_native, module) {
                                 const std::vector<int>& cpu_list) {
         return vecops::compiler::internal::hash_file_contents(paths, cpu_list);
     }, py::call_guard<py::gil_scoped_release>());
+    module.def("hash_inventories", [](const std::vector<std::string>& roots, const std::string& omit,
+                                      const std::vector<int>& cpu_list) {
+        return vecops::compiler::internal::hash_inventories(roots, omit, cpu_list);
+    }, py::call_guard<py::gil_scoped_release>());
+    module.def("regular_files", &vecops::compiler::internal::regular_files,
+               py::call_guard<py::gil_scoped_release>());
     module.def("hash_file_blocks", [](const std::string& path, const std::vector<int>& cpu_list) {
         return vecops::compiler::internal::hash_file_blocks(path, cpu_list);
     }, py::call_guard<py::gil_scoped_release>());

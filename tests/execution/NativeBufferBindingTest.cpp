@@ -32,7 +32,7 @@ struct Deferred {
     call={sizeof(call),2,values.data(),nullptr,0,&context};
     abi.struct_size=sizeof(abi);
     auto build=[](auto& b,auto x,auto y) {
-      auto scratch=b.template tensor<float>("scratch",make_shape(meta::cint<4>));
+      auto scratch=b.template tensor<float>("scratch",make_shape(meta::cint<4>), {.alignment = 64});
       b.template grid<1>("define",0,4,1,kernel_bind(x,overwrite(scratch)),
         [](auto,auto work,auto x,auto scratch) {scratch(work.begin())=x(work.begin())*2;});
       b.template grid<1>("read",0,4,1,kernel_bind(read(scratch),y),
@@ -102,16 +102,16 @@ TEST(NativeBufferBinding, SuspensionRejectsActiveResidentUse) {
 }
 TEST(NativeBufferBinding, LiveBindingsCannotOverlapButConsumedBuffersCanReuseStorage) {
   KernelBuilder live(1);
-  auto a=live.tensor<int>("a",make_shape(meta::cint<4>));
-  auto b=live.tensor<int>("b",make_shape(meta::cint<4>));
+  auto a=live.tensor<int>("a",make_shape(meta::cint<4>), {.alignment = 64});
+  auto b=live.tensor<int>("b",make_shape(meta::cint<4>), {.alignment = 64});
   live.single("overlap",kernel_bind(a,b),[](auto,auto) {});
   auto plan=live.finish();auto owner=std::make_shared<Owner>();
   auto address=owner->storage.data();
   auto bindings=std::vector<KernelBufferBinding>{{"slot0/a",address,64,64,owner},{"slot1/b",address,64,64,owner}};
   EXPECT_THROW((KernelInstance{plan,nullptr,bindings}),std::invalid_argument);
   KernelBuilder serial(1);
-  a=serial.tensor<int>("a",make_shape(meta::cint<4>));
-  b=serial.tensor<int>("b",make_shape(meta::cint<4>));
+  a=serial.tensor<int>("a",make_shape(meta::cint<4>), {.alignment = 64});
+  b=serial.tensor<int>("b",make_shape(meta::cint<4>), {.alignment = 64});
   const auto stage=serial.single("a",kernel_bind(overwrite(a)),[](auto a) {for(int i=0;i<4;++i)a(i)=1;});
   serial.consume(a,stage);
   serial.single("b",kernel_bind(overwrite(b)),[](auto b) {for(int i=0;i<4;++i)b(i)=2;});
@@ -121,8 +121,8 @@ TEST(NativeBufferBinding, LiveBindingsCannotOverlapButConsumedBuffersCanReuseSto
 }
 TEST(NativeBufferBinding, RepeatedDebugLabelsDescribeDistinctStableSlots) {
   KernelBuilder builder(1);
-  auto large=builder.tensor<int>("normalized",make_shape(meta::cint<4>));
-  auto small=builder.tensor<int>("normalized",make_shape(meta::cint<2>));
+  auto large=builder.tensor<int>("normalized",make_shape(meta::cint<4>), {.alignment = 64});
+  auto small=builder.tensor<int>("normalized",make_shape(meta::cint<2>), {.alignment = 64});
   int result=0;
   auto output=builder.input(make_tensor(&result,make_shape(meta::cint<1>)));
   builder.single("define",kernel_bind(overwrite(large),overwrite(small)),[](auto a,auto b) {

@@ -2,13 +2,78 @@
 # SPDX-License-Identifier: MIT
 """Emit planned grids, private buffers and dependency-aware resident teams."""
 
+import re
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
+from functools import cached_property
 
+from ..... import _dtype as DT
+from .....types import TensorType
 from .... import ir as I
+from ....analysis.facts import ValueFacts, grid_coordinate
+from ....ir.traversal import structure_index
+from ....operations.builtin import builtin_integer_arithmetic
+from ..capabilities import CPP_TYPES
 from ..grid import constant_program_count
+
+# Small bodies benefit from inlining, especially when a single short grid
+# is fully unrolled. These thresholds are scheduling choices, never proofs.
+_MIN_OUTLINE_LINES = 800
+_MIN_RANGE_PROGRAMS = 8
+
+
+class _CoordinateFacts(ValueFacts):
+  """Restrict emission-time proofs to the checked coordinate algebra."""
+
+  def infer(self, value):
+    if value.op not in {"literal", "local", "frozen", "add", "sub", "mul", "min", "max"}:
+      return None
+    return super().infer(value)
 
 
 class GridEmitter:
+  source_grid = False
+
+  @cached_property
+  def scalar_writes(self):
+    return Counter(structure_index(self.ir.body).writes)
+
+  @contextmanager
+  def grid_coordinates(self, statement):
+    # Scope the emission-only projection to actual grid bodies. An inner
+    # loop, assignment, collective or nested grid can shadow a coordinate.
+    old = getattr(self, "coordinate_extents", None)
+    self.coordinate_extents = {
+      name: extent.data for name, extent in zip(statement.targets, statement.extents, strict=True)
+      if extent.op == "literal" and type(extent.data) is int and extent.data > 1 and self.scalar_writes[name] == 1
+    }
+    previous = getattr(self, "coordinate_facts", None)
+    self.coordinate_facts = None
+    if (self.source_grid and self.environment.codegen_target.architecture == "x86"
+        and (constant_program_count(statement) or 0) >= _MIN_RANGE_PROGRAMS
+        and self.standard_grid_arithmetic):
+      # A coordinate and any single-definition affine temporaries are stable
+      # throughout their lexical scope. Infer only from earlier definitions.
+      facts = _CoordinateFacts({("local", name): grid_coordinate(size) for name, size in self.coordinate_extents.items()})
+      for step in statement.body.statements:
+        if (type(step) is I.Assign and step.declare and self.scalar_writes[step.target] == 1
+            and type(step.value.type) is I.ScalarType and step.value.type.dtype == DT.int64):
+          bound = facts.infer(step.value)
+          if bound is not None:
+            facts.bindings["local", step.target] = bound
+            facts.bindings["frozen", step.target] = bound
+      self.coordinate_facts = facts
+    try:
+      yield
+    finally:
+      self.coordinate_extents = old
+      self.coordinate_facts = previous
+
+  @cached_property
+  def standard_grid_arithmetic(self):
+    return builtin_integer_arithmetic(self.environment.operations)
+
   def grid_serial_only(self, statement):
     return I.constant(statement.workers) == 1 or constant_program_count(statement) in (0, 1)
 
@@ -109,9 +174,57 @@ class GridEmitter:
     self.emit_program_body(statement, worker)
     self.worker_buffers(insertion)
     self.buffer_declarations = old
+    self.outline_grid_program(statement, worker, parameters, insertion)
     self.close()
     self.lines[-1] += ";"
     return name
+
+  def outline_grid_program(self, statement, worker, parameters, insertion):
+    """Separate a large closed tile program from launch and alias checks.
+
+    Use the existing lexical boundary, before adding serial and parallel
+    callers. Only forward immutable snapshots and the worker slot table.
+    A second grid, scalar argument or unknown capture keeps the lambda.
+    """
+    plan = self.prepared.resident_grid
+    if (not self.source_grid or self.environment.codegen_target.architecture != "x86"
+        or len(plan.statements) != 1 or plan.statements[0] is not statement
+        or self.vector_ir.manager.options.get("debug_timeline") or self.invariant_alias_predicates
+        or self.buffer_declarations or len(self.lines) - insertion < _MIN_OUTLINE_LINES):
+      return
+    if any(not isinstance(t, TensorType) or t.optional or t.dtype is None for t in self.ir.parameters.values()):
+      return
+    # The emitter owns all identifiers. Require a closed set of references
+    # crossing this boundary, including those introduced by future emitters.
+    code = self.lines[insertion:]
+    tokens = set(re.findall(r"\b\w+\b", "\n".join(code)))
+    if tokens.intersection(self.ir.parameters):
+      return
+    outer = set(re.findall(r"\bdsl_\w+", "\n".join(self.lines[:insertion - 1])))
+    captures = {}
+    for name, pointer in self.parameter_pointers.items():
+      tensor = self.ir.parameters[name]
+      qualifier = "const " if tensor.access == "input" else ""
+      captures[pointer] = qualifier + CPP_TYPES[tensor.dtype] + "* const"
+    captures.update((local, "const std::int64_t") for local in self.parameter_metadata.values())
+    captures.update((flag, "const bool") for _, flag in self.grid_root_aliases.values())
+    if (tokens & outer) - captures.keys():
+      return
+    args = [worker, *statement.targets]
+    fields = [parameters]
+    for local, kind in captures.items():
+      if local in tokens:
+        fields.append(f"{kind} {local}")
+        args.append(local)
+    if "dsl_scratch_slots" in tokens:
+      fields.append("const vecops::execution::BoundBufferSlot* dsl_scratch_slots")
+      args.append("dsl_scratch_slots.data()")
+    entry = "__vecops_dsl_grid_program__"
+    self.grid_program_unit = [
+      f"void {entry}({', '.join(fields)}) {{", *code, "}",
+    ]
+    del self.lines[insertion:]
+    self.line(f"{entry}({', '.join(args)});")
 
   def grid_version_checks(self, plan):
     if not plan.alias_version_budget:
@@ -140,7 +253,7 @@ class GridEmitter:
         self.serial_loop_header(name, "0", limit, "1")
     self.trace_grid_program()
     if body is None:
-      with self.worker_workspace_scope(statement, "0"):
+      with self.grid_coordinates(statement), self.worker_workspace_scope(statement, "0"):
         self.serial_block(statement.body)
     else:
       self.line(f"{body}(0, {', '.join(statement.targets)});")
@@ -210,7 +323,7 @@ class GridEmitter:
   def emit_program_body(self, statement, worker):
     self.parallel_depth += 1
     try:
-      with self.worker_workspace_scope(statement, worker):
+      with self.grid_coordinates(statement), self.worker_workspace_scope(statement, worker):
         self.block(statement.body)
     finally:
       self.parallel_depth -= 1

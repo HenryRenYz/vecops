@@ -4,6 +4,7 @@
 
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,7 +12,6 @@ import vecops.language as T
 from dsl_test_utils import cpp_compile_command, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
-from vecops.language._compiler.backends.cpu.cpp.support import _ROOT_SPAN_SUPPORT
 from vecops.language._compiler.backends.cpu.loop_versioning import collect_loop_versions
 from vecops.language._compiler.backends.cpu.verification import verify_prepared
 
@@ -151,22 +151,8 @@ def test_root_span_predicate_never_speculates_an_exception(tmp_path):
   source.write_text(
     """// SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
-#include <algorithm>
 #include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <limits>
-#define VECOPS_ALWAYS_INLINE inline __attribute__((always_inline))
-namespace vecops_dsl {
-struct Span { std::uintptr_t first, last; };
-template<class T> T min_value(T a, T b) { return std::min(a,b); }
-template<class T> T max_value(T a, T b) { return std::max(a,b); }
-bool overlap(Span a, Span b) { return a.first < b.last && b.first < a.last && a.first != a.last && b.first != b.last; }
-}
-"""
-    + _ROOT_SPAN_SUPPORT
-    + """
+#include "vecops/execution/KernelSupport.h"
 int main() {
   using namespace vecops_dsl;
   auto ptr = [](std::uintptr_t p) { return reinterpret_cast<const void*>(p); };
@@ -190,10 +176,10 @@ int main() {
 }
 """
   )
+  include = Path(__file__).resolve().parents[2] / "include"
   executable = tmp_path / "root_guard"
-  subprocess.run(
-    cpp_compile_command(source, executable, flags=("-std=c++20", "-O2")), check=True, capture_output=True, text=True
-  )
+  flags = ("-std=c++20", "-O2", "-march=native", f"-I{include}", f"-I{include / 'vecops'}")
+  subprocess.run(cpp_compile_command(source, executable, flags=flags), check=True, capture_output=True, text=True)
   subprocess.run([str(executable)], check=True, capture_output=True, text=True)
 
 

@@ -161,6 +161,7 @@ def prepare(vectors, *, memory_manager=None):
 
   visit(vectors.kernel.body)
   visit(tuple(vectors.kernel.bindings.values()))
+  visit = None
   # Registration changes after this point cannot change a source emission.
   prepared = PreparedKernel(
     vectors,

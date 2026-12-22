@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /** Major version accepted by this runtime; a mismatch is never compatible. */
-#define VECOPS_KERNEL_ABI_VERSION_MAJOR 3u
+#define VECOPS_KERNEL_ABI_VERSION_MAJOR 4u
 /** Minor version implemented by this runtime; newer compatible minors may be accepted. */
 #define VECOPS_KERNEL_ABI_VERSION_MINOR 0u
 /** Exported v1 descriptor-query symbol name. */
@@ -171,6 +171,15 @@ typedef int32_t (*VecopsRunFn)(const VecopsCall*, VecopsError*);
 /** The artifact can use the optional execution-context workspace replay slot. */
 #define VECOPS_KERNEL_WORKSPACE_REPLAY_V1 UINT64_C(1)
 
+/** Address-free geometry of the host execution domain. Copied on load.
+ * Vector lengths and live memory budgets remain per-execution observations.
+ */
+typedef struct VecopsPlatformGeometry {
+  int64_t cache_line, l1d_bytes, l2_bytes, l3_bytes, llc_bytes;
+  uint32_t llc_level, fallback, l3_present;
+  uint64_t line_bytes, intra_numa, inter_numa;
+} VecopsPlatformGeometry;
+
 /**
  * @brief Immutable v1 artifact descriptor returned from the query symbol.
  *
@@ -205,6 +214,8 @@ typedef struct VecopsKernelDescriptorV1 {
   /** Exact relations between sizes and strides, validated before invocation. */
   uint32_t num_dimension_relations;
   const VecopsDimensionRelation* dimension_relations;
+  /** Required before workspace, plan or execution entry. Returns zero on success. */
+  int32_t (*bind_platform)(const VecopsPlatformGeometry*);
 } VecopsKernelDescriptorV1;
 
 /** @brief Function type of `vecops_kernel_query_v1`. */

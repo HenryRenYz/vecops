@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/memory/PreparationMetrics.h"
 #include "vecops/memory/details/SharedCapacityAuthority.h"
 #include "details/LinuxCgroupBudget.h"
 #include "../../third_party/tomlplusplus/toml.hpp"
@@ -788,11 +789,18 @@ std::map<std::string, std::shared_ptr<SharedCapacityBatch>> SharedCapacityState:
     const std::function<Result<std::map<std::string, U>>()>& sampler,
     std::span<SharedCapacityBatch* const> releasable, SharedPhysicalShortfall* shortfall) {
   check_process();
-  const GrowthAdmission admission(*this);
+  auto& metrics = PreparationMetrics::current();
+  const auto admission = [&] {
+    PreparationTimer timer(metrics.shared_wait);
+    return GrowthAdmission(*this);
+  }();
   auto snapshot = growth_snapshot(epoch);
   snapshot.cgroup_remaining_bytes = cgroup.remaining(snapshot.ordinary_pending_by_pid);
   const auto cgroup_remaining = snapshot.cgroup_remaining_bytes;
-  const auto samples = take(sampler());
+  const auto samples = [&] {
+    PreparationTimer timer(metrics.sampling);
+    return take(sampler());
+  }();
   const auto bytes = take(place(snapshot, samples));
   if (bytes.empty()) return {};
   std::map<std::string, std::shared_ptr<SharedCapacityBatch>> batches;

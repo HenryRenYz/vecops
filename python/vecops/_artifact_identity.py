@@ -97,3 +97,45 @@ def preparation_proofs():
 
   session = current_build_session()
   return {} if session is None else session.artifact_proofs
+
+
+def verify_batch(root, entries, proofs, shared):
+  """Validate the entire requested subset before loading any new executable."""
+  from concurrent.futures import ThreadPoolExecutor
+  from contextvars import copy_context
+  from ._identity import reader_budget
+
+  pending, resolved = {}, {}
+  for relative, checksum in entries:
+    if relative not in resolved:
+      path = (root / relative).resolve()
+      if not path.is_relative_to(root):
+        raise ValueError('native manifest contains an artifact outside its cache')
+      resolved[relative] = path
+    path = resolved[relative]
+    if path in proofs:
+      if proofs[path].checksum != checksum:
+        raise ValueError(f'native manifest artifact identity changed: {relative}')
+      record_observation('load-reuse')
+    elif pending.setdefault(path, (relative, checksum))[1] != checksum:
+      raise ValueError(f'inconsistent native manifest digests: {relative}')
+
+  def check(path):
+    relative, checksum = pending[path]
+    return verify(path, checksum, shared=shared.get((relative, checksum)))
+
+  width, cpus = reader_budget()
+  count = min(width, len(cpus or ()), len(pending))
+  if count <= 1:
+    checked = {path: check(path) for path in pending}
+  else:
+    # Only independent descriptor reads run concurrently. The caller owns all
+    # proof publication, dlopen, schema validation and registration.
+    def initialize():
+      if hasattr(os, 'sched_setaffinity'):
+        os.sched_setaffinity(0, cpus)
+    with ThreadPoolExecutor(count, initializer=initialize, thread_name_prefix='vecops-verify') as pool:
+      tasks = {path: pool.submit(copy_context().run, check, path) for path in pending}
+      checked = {path: task.result() for path, task in tasks.items()}
+  proofs.update(checked)
+  return resolved

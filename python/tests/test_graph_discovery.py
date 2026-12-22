@@ -6,7 +6,7 @@ import pytest
 import torch
 import vecops
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
-from vecops.graph import GraphCapture, discover_pointwise_requests
+from vecops.graph import GraphCapture
 
 
 def region(x):
@@ -35,7 +35,7 @@ def test_fake_region_collects_without_executing_or_binding_storage(borrow, has_o
         result = capture.capture_torch_metadata(apply, *inputs)
         discover_recorded_requests(capture, borrow_outputs=borrow)
       else:
-        result = discover_pointwise_requests(apply, *inputs, borrow_outputs=borrow)
+        result = vecops.region(apply, borrow_outputs=borrow)(*inputs)
     assert isinstance(result, FakeTensor)
     assert result.shape == x.shape
     assert collector.graph_kernels
@@ -53,7 +53,7 @@ def test_bulk_precompile_includes_pointwise_before_real_graph_binding(monkeypatc
   monkeypatch.setenv("VECOPS_THREAD_POOL", "native")
   x = torch.arange(192, dtype=torch.float32).reshape(3, 64) / 193
   with vecops.BuildSession(parallelism=4) as build, torch.inference_mode():
-    result = vecops.precompile(lambda x: discover_pointwise_requests(region, x, borrow_outputs=True), x, parallelism=4, capture_graph=memory_graph)
+    result = vecops.precompile(vecops.region(region, borrow_outputs=True), x, parallelism=4, capture_graph=memory_graph)
     assert result.collected >= 4
     if memory_graph:
       result.graph.validate()
@@ -109,6 +109,8 @@ def test_recorded_artifact_selection_reaches_lowering(monkeypatch, borrow_at_low
 
 @pytest.mark.parametrize("legacy_full_graph", [False, True])
 def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, legacy_full_graph):
+  from weakref import ref
+
   from vecops.graph.discovery_cache import DiscoveryCache
   from vecops.graph.metadata_regions import MetadataRegions
   from vecops.graph.template_cache import TemplateStore
@@ -124,7 +126,7 @@ def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, le
     writer.save(collector, graph)
   assert store.writes == 2, writer.reason
   full_key = store.load("discovery")["full_graph_key"]
-  assert store.load(full_key)["graph"]["template_rows"] == 1
+  assert store.load(full_key)["graph"]["template_rows"] == 2
   assert full_key == "discovery-full-rows-" + store.loaded_entry[1]
   if legacy_full_graph:
     payload = store.load("discovery")
@@ -152,8 +154,12 @@ def test_discovery_cache_restores_full_graph_on_demand(tmp_path, monkeypatch, le
   assert reader.hit, reader.reason
   assert reader.planning_graph_loader().content_digest() == graph.state_access_summary().content_digest()
   assert reads == ["discovery"]
-  restored = reader.graph_loader()
+  load_full = reader.graph_loader
+  ownership = ref(reader)
+  del reader
+  assert ownership() is None
+  restored = load_full()
   assert reads == ["discovery", full_key]
   assert restored.to_dict() == graph.to_dict()
   restored.events[0].attributes["local-edit"] = True
-  assert reader.graph_loader().to_dict() == graph.to_dict()
+  assert load_full().to_dict() == graph.to_dict()

@@ -310,7 +310,7 @@ def test_queue_checks_each_live_source_once_before_build(tmp_path, monkeypatch):
 
   from vecops import _prepare_queue
 
-  compiler = SimpleNamespace(cc='gcc', cxx='g++', cmake='cmake', generator='Ninja',
+  compiler = SimpleNamespace(cc='gcc', cxx='g++', cmake='cmake', generator='Ninja', pch='auto',
       _kernel_target_options=lambda: (), environment={}, include_dirs=(),
       library_dirs=(), libraries=(), ldflags=())
   monkeypatch.setattr(_prepare_queue, 'declaration_for', lambda _: SimpleNamespace(compiler=compiler))

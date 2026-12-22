@@ -272,7 +272,12 @@ pool = probe.alternate_team(_torch_pool.address(), detached)
 _torch_pool.address = lambda: ctypes.c_void_p(pool)
 calls = probe.progress_calls()
 progress = ctypes.cast(probe.sample_progress, ctypes.c_void_p).value
-_progress.replay_progress = lambda: (probe, (calls, progress))
+class ProbeOwner:
+    dedicated = False
+    def replay_hooks(self, spin):
+        assert not spin
+        return (calls, progress, 0, 0)
+_progress.replay_owner = ProbeOwner
 with torch.inference_mode():
     source = torch.randn(4, 257)
     graph = GraphCapture('external-team-progress')

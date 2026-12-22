@@ -112,7 +112,7 @@ def context(policy, members, threads, binary):
           'members':[{k:v for k,v in member.items() if k not in {
               'threads','runtime','calibration','shared_page_profile','shared_page_error',
               'shared_page_audit','shared_page_measure','shared_page_measure_kinds','shared_page_filter',
-              'performance_placement','host_observation','packing_vectors'}} for member in members],
+              'performance_placement','host_observation','packing_vectors','topology'}} for member in members],
           'threads':[member.get('threads',threads) for member in members],
           'binary':binary,
           'runtime':[member['runtime'] if 'runtime' in member else runtime_signature() for member in members]}
@@ -219,7 +219,26 @@ def bind_profile_context(backend, live, runtime, *, facts=None):
   performance=_performance_context(live,facts)
   # Mode positions refer to these exact generated cuts, not just their count.
   performance['generated_topology']=asdict(planner.compiler.topology)
-  planner._performance_context=json.dumps(performance,sort_keys=True)
+  # JSON roundtrip canonicalizes integer map keys before sorting.
+  normalized = json.loads(json.dumps(performance, allow_nan=False))
+  planner._performance_context = json.dumps(normalized, sort_keys=True, separators=(',', ':'))
+  # This immutable prefix is bound to the planner lifetime and replaced together
+  # with the context. Copying the hash state preserves the canonical case bytes.
+  planner._shared_case_prefix = (hashlib.sha256(b'{"context":' + planner._performance_context.encode())
+                                 if _complete_performance_context(performance) else None)
+
+
+def _shared_case(planner, rows, barrier):
+  if not hasattr(planner, '_performance_context'):
+    raise ValueError('communication performance context is unavailable')
+  prefix = planner._shared_case_prefix
+  if prefix is None:
+    return None
+  state = prefix.copy()
+  state.update(b',"last_reader_barrier":true,"rows":' if barrier else b',"last_reader_barrier":false,"rows":')
+  state.update(json.dumps(rows,sort_keys=True,separators=(',',':'),allow_nan=False).encode())
+  state.update(b'}')
+  return state.hexdigest()
 
 
 def profile_context(backend):

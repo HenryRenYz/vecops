@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from . import language as T
+from ._shape_trace import ShapeScalar
 from ._arm_vector_state import get_vector_state
 from .language._compiler.backends.cpu.cost import resolve_target
 
@@ -60,12 +61,13 @@ class PackedBLayout:
         if not isinstance(self.format, PackedBFormat):
             raise TypeError("packed matrix B requires a PackedBFormat")
         n, k = self.n, self.k
-        if type(n) is not int or type(k) is not int or n < 0 or k < 0:
+        if (any(type(x) is not int and not isinstance(x, ShapeScalar) for x in (n, k))
+                or n < 0 or k < 0):
             raise ValueError("packed matrix B extents N and K must be nonnegative integers")
         padded_n, padded_k = _padded(n, self.format.panel), _padded(k, self.format.k_tile)
         elements = padded_n * padded_k
         total_bytes = elements * self.format.dtype.itemsize
-        if max(padded_n, padded_k, total_bytes) > _MAX_BYTES:
+        if padded_n > _MAX_BYTES or padded_k > _MAX_BYTES or total_bytes > _MAX_BYTES:
             raise OverflowError("packed matrix B exceeds signed 64-bit extent or storage")
         object.__setattr__(self, "elements", elements)
         object.__setattr__(self, "bytes", total_bytes)
@@ -154,14 +156,13 @@ def native_b_format(dtype, *, packing=None, required=True):
 
 
 def _padded(extent, tile):
-    chunks, tail = divmod(extent, tile)
-    return (chunks + bool(tail)) * tile
+    return ((extent + tile - 1) // tile) * tile
 
 
 def packed_b_layout(n, k, format):
     """Calculate exact panel capacity before allocating a packed backing.
 
-    Format is returned by native_b_format. N and K are concrete, nonnegative
+    Format is returned by native_b_format. N and K are nonnegative
     logical extents. The allocation and byte offsets use signed 64-bit sizes.
     """
     return PackedBLayout(n, k, format)

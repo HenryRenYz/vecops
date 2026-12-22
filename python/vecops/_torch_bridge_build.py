@@ -17,11 +17,15 @@ from ._build_session import build_frontier, compiler_launcher_command, current_b
 from ._cache_lock import file_lock
 from ._compiler import default_cache_dir
 from ._identity import digest, file_identity, tree_identity
-from ._installed_torch import installed_extension, torch_installation
-from ._watch import content_hash
+from ._installed_torch import installed_cpu_libraries, installed_extension, torch_installation
 from ._torch_openmp import (
-  _is_openmp_runtime_basename, _openmp_compile_flags, _verify_gomp_runtime, torch_cxx, torch_openmp_library,
+  _is_openmp_runtime_basename,
+  _openmp_compile_flags,
+  _verify_gomp_runtime,
+  torch_cxx,
+  torch_openmp_library,
 )
+from ._watch import content_hash
 
 _SOURCE = Path(__file__).with_name('_torch_bridge.cpp')
 _REPLAY = _SOURCE.parent / 'graph/_replay.cpp'
@@ -41,7 +45,8 @@ def _bridge_include_root() -> Path:
 
 
 def _bridge_sources(include):
-  return (file_identity(_SOURCE), file_identity(_REPLAY),
+  return (file_identity(_SOURCE), file_identity(_REPLAY), file_identity(include / 'vecops/graph/Relocation.h'),
+          file_identity(include / 'vecops/graph/Shape.h'),
           *(file_identity(include / 'vecops/runtime' / file)
             for file in ('OperatorBridgeAbi.h', 'KernelPlanAbi.h', 'CallAbi.h')))
 
@@ -56,15 +61,15 @@ def _python_headers():
 
 def runtime_artifact(torch, *, build):
   """Return the shared library, replay namespace, and bridge runtime table."""
-  if installed := installed_extension(_LIBRARY_NAME, torch):
+  if (installed := installed_extension(_LIBRARY_NAME, torch)):
     library, info = installed
+    if info.get("replay_abi") != 3:
+      raise ImportError("reinstall the VecOps Torch runtime with replay ABI v3")
     if info.get("tensor_metadata_abi") != 1:
       raise ImportError("reinstall the VecOps Torch runtime with tensor metadata ABI v1")
     table = None
     if info['direct_gomp']:
-      from torch.utils.cpp_extension import library_paths
-
-      table = _verify_gomp_runtime(torch_openmp_library(tuple(map(Path, library_paths('cpu')))))
+      table = _verify_gomp_runtime(torch_openmp_library(installed_cpu_libraries(torch)))
     return library, info['executor_namespace'], table, False
   include = _bridge_include_root()
   headers, libraries, parallel, torch_identity = torch_installation(torch)
@@ -83,10 +88,10 @@ def runtime_artifact(torch, *, build):
     return _verify_gomp_runtime(openmp)
 
   compiler, executable = torch_cxx(environment, kind)
-  runtime_key = digest(('torch-runtime-v2', sources, torch_identity, python_identity,
+  runtime_key = digest(('torch-runtime-v3', sources, torch_identity, python_identity,
                         platform.system(), platform.machine(),
                         kind, openmp_identity, compile_flags, link_flags, tool_environment))
-  root = default_cache_dir() / 'torch-runtime-v2' / runtime_key
+  root = default_cache_dir() / 'torch-runtime-v3' / runtime_key
 
   def artifact(directory):
     output = directory / _LIBRARY_NAME
@@ -193,8 +198,10 @@ def runtime_artifact(torch, *, build):
       if openmp is not None and file_identity(openmp) != openmp_identity:
         raise RuntimeError('Torch OpenMP runtime changed during compilation')
       receipt = staging / 'build.json'
-      receipt.write_text(json.dumps(dict(runtime_key=runtime_key, direct_gomp=direct_gomp,
-                                         output=content_hash(output), compiler=compiler, namespace=namespace)))
+      receipt.write_text(json.dumps({
+        "runtime_key": runtime_key, "direct_gomp": direct_gomp, "output": content_hash(output),
+        "compiler": compiler, "namespace": namespace,
+      }))
       os.replace(output, directory / output.name)
       os.replace(receipt, directory / receipt.name)
   return directory / output.name, namespace, runtime_table, True

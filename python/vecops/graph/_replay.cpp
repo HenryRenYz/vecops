@@ -33,7 +33,13 @@
 #include <vector>
 #include <functional>
 #include "vecops/runtime/KernelPlanAbi.h"
+#include "vecops/graph/Relocation.h"
+#include "vecops/graph/Shape.h"
 
+// Torch identifies custom classes by their C++ RTTI in addition to the
+// registered name. A packaged runtime and a source build can coexist in
+// one process, so qualify both Executor and CaptureLease by artifact.
+namespace VECOPS_GRAPH_REPLAY_NAMESPACE {
 namespace {
 std::mutex replay_mutex;
 class CaptureLease : public torch::CustomClassHolder {
@@ -93,7 +99,11 @@ void check_tensor_keys(const at::Tensor& t, size_t index) {
   }
 }
 
+using vecops::graph::AxisGuard;
+
 struct Guard {
+  std::vector<AxisGuard> dynamic;
+  vecops::graph::AxisOrder order;
   std::vector<int64_t> sizes, strides;
   int64_t offset;
   c10::ScalarType dtype;
@@ -103,11 +113,24 @@ struct Guard {
       : sizes(t.sizes().vec()), strides(t.strides().vec()),
         offset(t.storage_offset()), dtype(t.scalar_type()),
         requires_grad(t.requires_grad()), storage_bytes(t.storage().nbytes()) {}
-  void check(const at::Tensor& t, size_t index) const {
+  void check(const at::Tensor& t, size_t index, const std::vector<at::Tensor>& inputs) const {
     check_tensor_keys(t, index);
     TORCH_CHECK(t.defined() && t.device().is_cpu() && t.layout() == c10::kStrided &&
                     !t.is_quantized() && !t.is_nested() && !t.is_conj() && !t.is_neg(),
                 "graph input ", index, " must be a plain dense-strided CPU tensor");
+    if (!dynamic.empty()) {
+      TORCH_CHECK(t.sizes().size() == sizes.size() && vecops::graph::dense_layout(t.sizes(), t.strides(), order) && t.storage_offset() == 0 &&
+                  t.storage().nbytes() == t.nbytes() && t.scalar_type() == dtype &&
+                  t.requires_grad() == requires_grad, "dynamic layout guard failed at input ", index);
+      for (size_t d = 0; d < sizes.size(); ++d)
+        TORCH_CHECK(sizes[d] < 0 || t.size(d) == sizes[d], "static axis guard failed at input ", index);
+      for (const auto& bound : dynamic) {
+        const auto size = t.size(bound.axis);
+        TORCH_CHECK(bound.accepts(size, inputs[bound.source].size(bound.source_axis)),
+                    "dynamic axis guard failed at input ", index, " axis ", bound.axis);
+      }
+      return;
+    }
     TORCH_CHECK(t.sizes().equals(sizes) && t.strides().equals(strides) &&
                     t.storage_offset() == offset && t.scalar_type() == dtype &&
                     t.requires_grad() == requires_grad && t.storage().nbytes() == storage_bytes,
@@ -145,7 +168,8 @@ std::vector<int64_t> aliases(const std::vector<at::Tensor>& tensors) {
 // connected byte-interval components and relative offsets in O(n log n), not
 // just StorageImpl equality. Component IDs follow input order, so moving an
 // independent allocation to another address remains legal.
-std::vector<std::vector<uint64_t>> byte_aliases(const std::vector<at::Tensor>& tensors) {
+std::vector<std::vector<uint64_t>> byte_aliases(const std::vector<at::Tensor>& tensors,
+                                                const std::vector<Guard>& guards) {
   struct Span { uintptr_t begin, end; size_t index; };
   std::unordered_map<const c10::StorageImpl*, size_t> unique;
   std::vector<size_t> tensor_storage;
@@ -184,10 +208,14 @@ std::vector<std::vector<uint64_t>> byte_aliases(const std::vector<at::Tensor>& t
   }
   std::unordered_map<size_t, size_t> canonical;
   std::vector<std::vector<uint64_t>> result;
+  std::vector<size_t> counts(spans.size());
+  for (auto index : tensor_storage) ++counts[component[index]];
   for (auto index : tensor_storage) {
     auto [it, inserted] = canonical.emplace(component[index], canonical.size());
+    const bool dynamic = !guards[result.size()].dynamic.empty();
+    TORCH_CHECK(!dynamic || counts[component[index]] == 1, "dynamic input may not alias other storage");
     result.push_back({it->second, spans[index].begin - origin[index],
-                      spans[index].end - spans[index].begin});
+                      dynamic ? 0 : spans[index].end - spans[index].begin});
   }
   return result;
 }
@@ -879,7 +907,8 @@ class Executor : public torch::CustomClassHolder {
   Executor(std::string ir, std::vector<at::Tensor> examples,
            int64_t progress_context, int64_t progress_poll,
            int64_t progress_enter, int64_t progress_leave, std::vector<int64_t> fixed_action_inputs,
-           bool elides_empty)
+           bool elides_empty, std::vector<std::vector<int64_t>> axes,
+           std::vector<std::vector<int64_t>> plan_rows, std::vector<std::vector<int64_t>> handle_rows)
       : fixed_action_inputs_(std::move(fixed_action_inputs)),
         elides_empty_(elides_empty),
         progress_context_(reinterpret_cast<void*>(progress_context)),
@@ -898,10 +927,23 @@ class Executor : public torch::CustomClassHolder {
       TORCH_CHECK(t.defined() && t.device().is_cpu() && t.layout() == c10::kStrided,
                   "only CPU strided examples are supported");
       guards_.emplace_back(t);
-      guards_.back().check(t, guards_.size() - 1);
     }
+    // Each bound refers to its first occurrence, including self references.
+    for (const auto& row : axes) {
+      TORCH_CHECK(row.size() == 7, "invalid replay dimension record");
+      const auto i = row[0], d = row[1], source = row[5];
+      TORCH_CHECK(i >= 0 && size_t(i) < guards_.size() && d >= 0 && d < examples[i].dim() &&
+                  source >= 0 && size_t(source) < guards_.size() &&
+                  row[6] >= 0 && row[6] < examples[source].dim() && (AxisGuard{d, row[2], row[3], row[4], source, row[6]}.valid()) &&
+                  guards_[i].sizes[d] >= 0, "invalid or duplicate replay axis");
+      if (guards_[i].dynamic.empty())
+        guards_[i].order = vecops::graph::dense_order(examples[i].sizes(), examples[i].strides());
+      guards_[i].sizes[d] = -1;
+      guards_[i].dynamic.push_back({d, row[2], row[3], row[4], source, row[6]});
+    }
+    for (size_t i = 0; i < examples.size(); ++i) guards_[i].check(examples[i], i, examples);
     aliases_ = aliases(examples);
-    byte_aliases_ = byte_aliases(examples);
+    byte_aliases_ = byte_aliases(examples, guards_);
     TORCH_CHECK(std::all_of(fixed_action_inputs_.begin(),fixed_action_inputs_.end(),[&](int64_t i) {
       return i>=0 && static_cast<size_t>(i)<examples.size();
     }),"invalid resident action fixed-input index");
@@ -918,7 +960,17 @@ class Executor : public torch::CustomClassHolder {
     std::unordered_map<std::string, std::shared_ptr<PlanBinding>> bound_plans;
     std::unordered_map<torch::jit::Node*, std::shared_ptr<PlanBinding>> recorded_nodes;
     const auto effect_id=c10::Symbol::attr("vecops_effect_id");
-    const auto effect_after=c10::Symbol::attr("vecops_effect_after");
+    vecops::graph::Relocations plans_by_site, handles_by_site;
+    for (const auto& row : plan_rows) {
+      TORCH_CHECK(row.size() >= 2 && row[1], "invalid replay plan binding");
+      plans_by_site.add(row[0], {row[1], {row.begin() + 2, row.end()}});
+    }
+    for (const auto& row : handle_rows) {
+      TORCH_CHECK(row.size() == 2, "invalid replay handle binding");
+      handles_by_site.add(row[0], {row[1], {}});
+    }
+    const auto plan_symbol = c10::Symbol::attr("vecops_plan_slot");
+    const auto handle_symbol = c10::Symbol::attr("vecops_handle_slot");
     const auto action_token=c10::Symbol::attr("vecops_action_token");
     const auto action_name=c10::Symbol::attr("vecops_action_name");
     const auto action_phase=c10::Symbol::attr("vecops_action_phase");
@@ -940,6 +992,11 @@ class Executor : public torch::CustomClassHolder {
       auto [block, trips, index] = regions[region];
       std::vector<torch::jit::Node*> nodes(block->nodes().begin(), block->nodes().end());
       for (auto* node : nodes) {
+      if (node->hasAttribute(handle_symbol)) {
+        TORCH_CHECK(node->kind() == torch::jit::prim::Constant && node->i(c10::attr::value) == 0,
+                    "invalid replay handle operand");
+        node->i_(c10::attr::value, handles_by_site.take(node->i(handle_symbol)).value);
+      }
       if (node->kind() == torch::jit::prim::Loop) {
         TORCH_CHECK(node->inputs().size() >= 2 && node->blocks().size() == 1, "invalid replay scan");
         const auto count = torch::jit::toIValue(node->input(0));
@@ -963,6 +1020,14 @@ class Executor : public torch::CustomClassHolder {
                       name == "prim::NumToTensor" || name == "prim::unchecked_cast",
                   "unsupported interpreter primitive: ", name);
       if (name.rfind("prim::", 0) == 0) continue;
+      // Shape arithmetic has a TorchScript primitive schema and no dispatcher kernel.
+      if (!axes.empty() && name == "aten::Int" && node->schema().overload_name() == "bool") continue;
+      if (!axes.empty() &&
+          (name == "aten::mul" || name == "aten::add" || name == "aten::sub" ||
+           name == "aten::floordiv" || name == "aten::remainder" ||
+           name == "aten::eq" || name == "aten::ne" || name == "aten::ge" ||
+           name == "aten::gt" || name == "aten::le" || name == "aten::lt") &&
+          node->schema().overload_name() == "int") continue;
       if (index && name == "aten::sub" && node->inputs().size() == 2
           && node->input(1) == index && node->input(0)->type()->kind() == c10::TypeKind::IntType
           && torch::jit::toIValue(node->input(0))) {
@@ -1000,14 +1065,23 @@ class Executor : public torch::CustomClassHolder {
                     "graph uses multiple Torch FP32 matmul policies: ", matmul_precision_, " and ", precision);
         matmul_precision_ = precision;
       }
-      const auto plan_symbol = c10::Symbol::attr("vecops_plan_address");
-      const auto plan_address = node->hasAttribute(plan_symbol) ? node->i(plan_symbol) : 0;
+      auto binding = node->hasAttribute(plan_symbol) ? plans_by_site.take(node->i(plan_symbol))
+                                                    : vecops::graph::Relocations::Binding{};
+      const auto plan_address = binding.value;
+      // A DSL dispatcher call rebinds the actual tensor descriptors on every
+      // invocation. Frozen plans and captured actions contain concrete sizes.
+      const bool runtime_shape = name.rfind("aten::", 0) == 0 ||
+          name == "_c10d_functional::all_gather_into_tensor" ||
+          name == "_c10d_functional::all_to_all_single" || name == "_c10d_functional::wait_tensor" ||
+          (name.rfind("vecops_language::", 0) == 0 && node->outputs().empty() && original.is_mutable());
+      TORCH_CHECK(axes.empty() || (!plan_address && !captured_action && runtime_shape),
+                  "symbolic axes require a shape-aware dispatcher operation");
       EffectDependency effect;
       if (node->hasAttribute(effect_id)) {
         effect.ordinal=node->i(effect_id);
         TORCH_CHECK(plan_address && effect.ordinal>=0, "invalid compiled graph effect ID");
-        if (node->hasAttribute(effect_after))
-          effect.after=plan_indices(node->s(effect_after));
+        TORCH_CHECK(effect.ordinal == node->i(plan_symbol), "mismatched graph effect site");
+        effect.after = std::move(binding.predecessors);
       }
       if (node->hasAttribute(action_name)) {
         TORCH_CHECK(effect.ordinal>=0 && node->hasAttribute(action_phase), "graph actions need a compiled effect");
@@ -1224,6 +1298,8 @@ class Executor : public torch::CustomClassHolder {
     }
     flush_island();
     }
+    plans_by_site.finish();
+    handles_by_site.finish();
     for (const auto& [id,predecessors]:compiled_effects)
       for (const auto predecessor:predecessors)
         TORCH_CHECK(predecessor<id && compiled_effects.contains(predecessor),
@@ -1341,14 +1417,14 @@ class Executor : public torch::CustomClassHolder {
                   "graph replay rejects an active Python/functional dispatch context: ", forbidden);
     }
     TORCH_CHECK(tensors.size() == guards_.size(), "graph replay input count mismatch");
-    for (size_t i = 0; i < tensors.size(); ++i) guards_[i].check(tensors[i], i);
+    for (size_t i = 0; i < tensors.size(); ++i) guards_[i].check(tensors[i], i, tensors);
     // Most replays revisit the same graph-owned arena bindings. StorageImpl
     // equality alone is insufficient because a storage can be resized or
     // rebound. The physical interval must still match the checked signature.
     if (!std::equal(tensors.begin(), tensors.end(), checked_storages_.begin(),
                    [](const auto& t, const auto& s) { return storage_identity(t) == s; })) {
       TORCH_CHECK(aliases(tensors) == aliases_, "graph input storage-alias guard failed");
-      TORCH_CHECK(byte_aliases(tensors) == byte_aliases_, "graph input byte-overlap alias guard failed");
+      TORCH_CHECK(byte_aliases(tensors, guards_) == byte_aliases_, "graph input byte-overlap alias guard failed");
       for (size_t i=0;i<private_inputs_.size();++i)
         TORCH_CHECK(!private_inputs_[i] || private_cpu_storage(tensors[i]),
                     "graph action input lost its private CPU storage contract");
@@ -1425,9 +1501,11 @@ class Executor : public torch::CustomClassHolder {
   ProgressBoundary progress_enter_, progress_leave_;
 };
 } // namespace
+} // namespace VECOPS_GRAPH_REPLAY_NAMESPACE
 
 #define VECOPS_DEFINE_GRAPH_LIBRARY(NS) TORCH_LIBRARY(NS, m)
 VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
+  using namespace VECOPS_GRAPH_REPLAY_NAMESPACE;
   m.def("static_view(Tensor(a) input, int[] sizes, int[] strides, int relative_offset) -> Tensor(a)",
         [](const at::Tensor& input, at::IntArrayRef sizes, at::IntArrayRef strides, int64_t relative_offset) {
     return input.as_strided(sizes, strides, input.storage_offset() + relative_offset);
@@ -1472,7 +1550,8 @@ VECOPS_DEFINE_GRAPH_LIBRARY(VECOPS_GRAPH_REPLAY_NAMESPACE) {
   m.def("private_cpu_storage(Tensor tensor) -> bool",private_cpu_storage);
   m.class_<Executor>("Executor")
       .def(torch::init<std::string,std::vector<at::Tensor>,int64_t,int64_t,int64_t,int64_t,
-                       std::vector<int64_t>,bool>())
+                       std::vector<int64_t>,bool,std::vector<std::vector<int64_t>>,
+                       std::vector<std::vector<int64_t>>,std::vector<std::vector<int64_t>>>())
       .def("run", &Executor::run)
       .def("run_profiled", &Executor::run_profiled)
       .def("native_islands", &Executor::native_islands)

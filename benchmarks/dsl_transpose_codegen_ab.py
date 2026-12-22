@@ -38,7 +38,10 @@ def row_hint_source(source, hint):
     raise ValueError(f"unsupported row-unroll hint {hint!r}")
   if hint == "unchanged":
     return source, 0
-  before, separator, body = source.partition("void __kernel__(")
+  before, separator, body = source.partition(" { // vecops-compute-v1\n")
+  if not separator:
+    before, separator, body = source.partition("void __kernel__(")
+  body, end, suffix = body.partition("\n} // vecops-end-compute")
   if not separator:
     raise ValueError("missing generated DSL entry point")
   count = {"two": 2, "four": 4}.get(hint)
@@ -65,7 +68,7 @@ def row_hint_source(source, hint):
   body, count = re.subn(pattern, replace, body)
   if not count:
     raise ValueError("the generated entry has no ordinary row traversal")
-  return before + separator + body, count
+  return before + separator + body + end + suffix, count
 
 
 def source_template(path, case):

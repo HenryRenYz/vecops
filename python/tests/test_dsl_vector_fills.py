@@ -5,7 +5,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays
+from dsl_test_utils import assert_no_vec_mask_arrays, compute_body
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.frontend.parser import lower
 
@@ -35,7 +35,7 @@ def test_vector_fill_retains_geometry_and_has_no_dummy_memory_load(power):
   assert not any(isinstance(node, I.Expr) and node.op == "load" for node in nodes(artifact.lowered.kernel.body))
   assert_no_vec_mask_arrays(artifact.source)
   if power <= 2:
-    kernel = artifact.source.split("void __kernel__(", 1)[1]
+    kernel = compute_body(artifact.source)
     assert "load_convert(" not in kernel
     assert all(plan.pieces for plan in artifact.backend_ir.states.values())
 

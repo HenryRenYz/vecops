@@ -65,6 +65,8 @@ class ValueEffects:
     None denotes opaque ownership, not an empty dependency list: flattening a
     statement to its values would erase its write/control effects.
     """
+    if type(value) is I.ScalarType:
+      return ()
     if isinstance(value, I.Expr):
       return (value,)
     if not isinstance(value, (I.Node, tuple, list, dict)):
@@ -93,6 +95,8 @@ class ValueEffects:
 
   def owned_expressions(self, expression):
     """Direct value dependencies, or None for opaque/cyclic metadata ownership."""
+    if type(expression.type) is I.ScalarType and type(expression.data) in (type(None), str, int, float, bool):
+      return ()
     if expression not in self._owned:
       kind = self._metadata_edges(expression.type)
       data = self._metadata_edges(expression.data)
@@ -126,22 +130,7 @@ class ValueEffects:
   def overflow_safe(self, expression):
     if expression.op not in {"add", "sub", "mul", "neg"} or not expression.type.dtype.is_signed_integer:
       return True
-    if expression.op == "neg":
-      value = self.facts.infer(expression.args[0])
-      limits = type_range(expression.type.dtype)
-      return value is not None and limits.lower <= -value.upper <= -value.lower <= limits.upper
-    a, b = (self.facts.infer(value) for value in expression.args)
-    if a is None or b is None:
-      return False
-    if expression.op == "add":
-      lower, upper = a.lower + b.lower, a.upper + b.upper
-    elif expression.op == "sub":
-      lower, upper = a.lower - b.upper, a.upper - b.lower
-    else:
-      products = (a.lower * b.lower, a.lower * b.upper, a.upper * b.lower, a.upper * b.upper)
-      lower, upper = min(products), max(products)
-    limits = type_range(expression.type.dtype)
-    return limits.lower <= lower <= upper <= limits.upper
+    return self.facts.arithmetic_fits(expression)
 
   def total_division(self, expression):
     if expression.op not in {"floordiv", "ceildiv", "mod"} or len(expression.args) != 2:

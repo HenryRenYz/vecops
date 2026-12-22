@@ -26,7 +26,7 @@ def _metadata(shape=(8, 8)):
   )
 
 
-def test_compact_graph_native_and_python_materialization(monkeypatch):
+def test_compact_graph_native_materialization(monkeypatch):
   from vecops.graph import _template_ir
 
   native = pytest.importorskip('vecops._graph_template_native')
@@ -50,9 +50,7 @@ def test_compact_graph_native_and_python_materialization(monkeypatch):
     scope.setattr(_template_ir, '_native_rows', materialize)
     restored = _template_ir.load_graph(packet)
   assert calls == [2]
-  with monkeypatch.context() as scope:
-    scope.setattr(_template_ir, '_native_rows', None)
-    assert _template_ir.load_graph(packet) == restored == original
+  assert restored == original
   assert restored.tensors['source'].metadata is not restored.tensors['view'].metadata
 
   for bad_index in (-1, True, 10 ** 30):

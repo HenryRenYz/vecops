@@ -30,7 +30,10 @@ def _template(kind, implementation):
 
 def _assert_packed_auto_route(source, architecture):
   assert "dsl_recipe_dot_" in source
-  assert "pack_offset<" in source
+  # The helper definition in the old preamble matched even without a
+  # single packing operation. Check the emitted calls instead.
+  assert "vecops_dsl::packed_storage_valid<" in source
+  assert "vecops_dsl::pack_size<" in source
   assert "packed input buffer too small" in source
   assert "ops::Matmul" not in source
   assert "ordinary-SVE PackedDot MMLA" not in source

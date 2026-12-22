@@ -67,7 +67,7 @@ def _fresh_collective_process(rank, world, directory, hot, borrowed):
   from vecops import _C, distributed as transport, memory
   from vecops._prepare_cache import export_requests, restore_requests
   from vecops._schema_bridge import compile_pending_torch_bridges
-  from vecops.graph import GraphCapture, _pointwise_plan, discover_pointwise_requests
+  from vecops.graph import GraphCapture, _pointwise_plan
   from vecops.graph._replay import TorchReplay
   from vecops.graph.prepared import PreparedSession
   from vecops.graph.template_cache import TemplateStore
@@ -112,7 +112,7 @@ def _fresh_collective_process(rank, world, directory, hot, borrowed):
         else:
           collector.discover_graph_artifacts = True
           with torch.inference_mode(), metadata_mode() as mode:
-            discover_pointwise_requests(owner.collective, mode.from_tensor(value), borrow_outputs=True)
+            vecops.region(owner.collective, borrow_outputs=True)(mode.from_tensor(value))
           packet.write_text(json.dumps(export_requests(collector)))
       vecops.compile_batch(collector.requests, parallelism=2, execution_parallelism=2)
       compile_pending_torch_bridges()

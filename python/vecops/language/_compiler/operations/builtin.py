@@ -175,6 +175,16 @@ def _fold_extrema(arguments):
   return not (math.isnan(a) or math.isnan(b) or a == b == 0 and math.copysign(1, a) != math.copysign(1, b))
 
 
+def builtin_integer_arithmetic(catalog):
+  """Range proofs require the built-in pure folds, including extrema guards."""
+  return all(
+    (definition := catalog.get(name)).fold is _BINARY_FOLDS[name]
+    and definition.effects == "none"
+    and definition.fold_guard is (_fold_extrema if name in {"min", "max"} else None)
+    for name in ("min", "max", "add", "sub", "mul")
+  )
+
+
 for name in ("add", "sub", "mul", "div", "min", "max", "bit_and", "bit_or", "bit_xor", "shl", "shr"):
   domain = "floating" if name == "div" else "integer" if name in {"bit_and", "bit_or", "bit_xor", "shl", "shr"} else "numeric"
   pointwise(

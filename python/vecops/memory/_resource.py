@@ -345,6 +345,8 @@ def default_runtime():
         os.environ.get('VECOPS_MEMORY_HARDWARE') or None,
         os.environ.get('VECOPS_MEMORY_POLICY') or None,
         os.environ.get('VECOPS_MEMORY_CALIBRATION') or None)
+      # default_workspace_runtime owns the same immutable Linux grants as open/discover.
+      runtime._fixed_scope_runtime = runtime.native
       _default_by_pid[pid] = runtime
     return _default_by_pid[pid]
 

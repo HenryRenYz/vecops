@@ -328,6 +328,12 @@ def binary(op, left, right):
       result = literal(fold(left.data, right.data))
       return Expr(ScalarType(result.type.dtype), "literal", data=result.data)
   comparison = operation_snapshot().has(op, Trait.COMPARISON)
+  if (type(left.type) is ScalarType and type(right.type) is ScalarType
+      and left.type.dtype == right.type.dtype == DT.int64):
+    # Scalar geometry never needs broadcast, predicate conversion or
+    # floating promotion. Literal folds and catalog comparisons still apply.
+    dtype = DT.bool_ if comparison else DT.float64 if op == "div" else DT.int64
+    return Expr(ScalarType(dtype), op, (left, right))
   if op in {"eq", "ne", "lt", "le", "gt", "ge"} and (left.type.is_predicate or right.type.is_predicate):
     if op in {"eq", "ne"}:
       for decision, other in ((left, right), (right, left)):

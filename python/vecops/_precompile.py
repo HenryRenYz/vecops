@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
-import threading
+from contextvars import ContextVar
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable
@@ -96,6 +96,10 @@ class CompileRequestCollector:
     self.graph_kernels = {}
     self.graph_dependencies = set()
     self.torch_call_observer = None
+    self.factory_calls = 0
+    self.factory_seconds = 0.0
+    self.bindings = None
+    self.tensor_descriptors = {}
 
   @property
   def requests(self) -> tuple[CompileRequest, ...]:
@@ -108,33 +112,35 @@ class CompileRequestCollector:
     return len(self._requests)
 
 
-_active_collector: CompileRequestCollector | None = None
-_collection_lock = threading.Lock()
+_collector = ContextVar("vecops_compile_requests", default=None)
+
+
+def current_collector() -> CompileRequestCollector | None:
+  return _collector.get()
 
 
 def is_precompiling() -> bool:
-  """Return whether this process is tracing model compile requests."""
-  return _active_collector is not None
+  """Return whether this execution context is tracing compile requests."""
+  return current_collector() is not None
 
 
 def is_discovering_graph_artifacts() -> bool:
-  """Return whether the current fake trace can include graph lowering jobs."""
-  return _active_collector is not None and _active_collector.discover_graph_artifacts
+  collector = current_collector()
+  return collector is not None and collector.discover_graph_artifacts
 
 
 @contextlib.contextmanager
 def collect_compile_requests():
-  """Collect vecops calls without executing them in the current context."""
-  global _active_collector
-  if not _collection_lock.acquire(blocking=False):
+  """Own request collection for a single trace, independently of other threads."""
+  if current_collector() is not None:
     raise RuntimeError("vecops compile-request collection is already active")
   collector = CompileRequestCollector()
-  _active_collector = collector
+  token = _collector.set(collector)
   try:
     yield collector
   finally:
-    _active_collector = None
-    _collection_lock.release()
+    _collector.reset(token)
+
 
 
 def _element_strides(argument: Any) -> tuple[int, ...]:
@@ -154,7 +160,7 @@ def _element_strides(argument: Any) -> tuple[int, ...]:
   return tuple(int(value) for value in strides)
 
 
-def _tensor_request(argument: Any, parameter: _C.TensorDef):
+def _tensor_request(argument: Any, parameter: _C.TensorDef, descriptors=None):
   if argument is None:
     return None, ("none",)
   if isinstance(argument, TensorMeta):
@@ -176,14 +182,6 @@ def _tensor_request(argument: Any, parameter: _C.TensorDef):
     # by KernelDef. Fake/meta tensors describe storage, not a different target.
     device_type = parameter.device_type
     device_index = 0 if parameter.device_index < 0 else parameter.device_index
-  metadata = TensorMeta(
-      shape,
-      dtype=dtype,
-      strides=strides,
-      access=parameter.access,
-      device_type=device_type,
-      device_index=device_index,
-  )
   descriptor = (
       "tensor",
       str(dtype),
@@ -193,7 +191,20 @@ def _tensor_request(argument: Any, parameter: _C.TensorDef):
       device_type,
       device_index,
   )
-  return metadata._native(), descriptor
+  if descriptors is not None and descriptor in descriptors:
+    return descriptors[descriptor], descriptor
+  metadata = TensorMeta(
+      shape,
+      dtype=dtype,
+      strides=strides,
+      access=parameter.access,
+      device_type=device_type,
+      device_index=device_index,
+  )
+  native = metadata._native()
+  if descriptors is not None:
+    descriptors[descriptor] = native
+  return native, descriptor
 
 
 _SIGNED_DTYPES = {_C.DType.int8, _C.DType.int16, _C.DType.int32, _C.DType.int64}
@@ -227,7 +238,7 @@ def maybe_collect_call(
     record_graph: bool = True,
 ) -> bool:
   """Record one call when collection is active; return whether it was caught."""
-  collector = _active_collector
+  collector = current_collector()
   if collector is None:
     return False
 
@@ -250,7 +261,7 @@ def maybe_collect_call(
   signature = []
   for argument, parameter in zip(arguments, parameters):
     if isinstance(parameter, _C.TensorDef):
-      native_argument, descriptor = _tensor_request(argument, parameter)
+      native_argument, descriptor = _tensor_request(argument, parameter, collector.tensor_descriptors)
       native_arguments.append(native_argument)
       signature.append(descriptor)
     else:
@@ -716,15 +727,22 @@ def precompile(
       captured_graph = _discovery_cache.load(collector)
       cache_hit = _discovery_cache.hit
       if prepare_exchange is not None:
-        if hasattr(_discovery_cache, 'native_manifest'):
-          local = (cache_hit, _discovery_cache.native_manifest is not None)
-          statuses = prepare_exchange('compile.discovery-manifest', local)
-          cache_hit = local[0] and all(tuple(status) == local for status in statuses)
-        else:
-          cache_hit = all(prepare_exchange('compile.discovery-hit', cache_hit))
+        cache_hit = all(prepare_exchange('compile.discovery-hit', cache_hit))
       if not cache_hit:
         _discovery_cache.discard(collector)
         captured_graph = None
+      elif hasattr(_discovery_cache, 'accept'):
+        error = None
+        try:
+          _discovery_cache.accept()
+        except (ValueError, RuntimeError) as caught:
+          error = caught
+        if prepare_exchange is not None:
+          errors = prepare_exchange('compile.discovery-accept', str(error) if error else None)
+          if failure := next((message for message in errors if message is not None), None):
+            raise RuntimeError(f'distributed discovery registration failed: {failure}') from error
+        elif error is not None:
+          raise error
     if not cache_hit:
       with torch.inference_mode():
         # Request collection is a Python-side eager trace. Ignoring nested
@@ -750,14 +768,38 @@ def precompile(
               workspace_allocations = None
           else:
             from .graph._metadata import metadata_mode
-            mode = metadata_mode()
-            # Install application recorders only after cache hit agreement.
-            # A mixed hit can replace the application recorder before tracing.
-            with (_discovery_scope() if _discovery_scope is not None else contextlib.nullcontext()), mode:
-              fake_args = _fake_tree(args, mode, torch)
-              fake_kwargs = _fake_tree(kwargs, mode, torch)
-              run_model(fake_args, fake_kwargs, fake_mode=mode)
-            workspace_allocations = None
+            def discover():
+              mode = metadata_mode()
+              with (_discovery_scope() if _discovery_scope is not None else contextlib.nullcontext()), mode:
+                fake_args = _fake_tree(args, mode, torch)
+                fake_kwargs = _fake_tree(kwargs, mode, torch)
+                run_model(fake_args, fake_kwargs, fake_mode=mode)
+
+            observer = getattr(_torch_call_observer, '__self__', None)
+            family = getattr(observer, 'family', None)
+            # Family eligibility is rank-local (layout, hooks, guards). Vote
+            # before any worker takes a path with additional collectives.
+            if prepare_exchange is not None and observer is not None and hasattr(observer, 'family'):
+              if not all(prepare_exchange('compile.metadata-eligible', family is not None)):
+                observer.family = family = None
+            if family is None:
+              discover()
+            else:
+              from .graph._metadata_program import discover_cohort
+
+              def reset(invocation):
+                nonlocal graph_capture
+                observer.reset_observation()
+                observer.family = invocation
+                graph_capture = GraphCapture(graph_capture.name, attributes=dict(graph_capture.attributes))
+                collector._requests.clear()
+                collector.graph_kernels.clear()
+                collector.graph_dependencies.clear()
+                collector.tensor_descriptors.clear()
+
+              report = discover_cohort(family, discover, reset, prepare_exchange)
+              if session is not None:
+                session.events.append(report)
   if graph_capture is not None and not cache_hit:
     if workspace_allocations:
       graph_capture.attributes["workspace_allocations"] = workspace_allocations
@@ -768,20 +810,21 @@ def precompile(
   if session := current_build_session():
     session.events.append({'kind': 'graph-discovery', 'start_seconds': discovery_started-session._started,
                            'seconds': time.perf_counter()-discovery_started, 'kernels': len(collector.graph_kernels),
-                           'requests': len(collector),
+                           'requests': len(collector), 'factory_calls': collector.factory_calls,
+                           'factory_seconds': collector.factory_seconds,
+                           'binding_batches': collector.bindings.restores if collector.bindings else 0,
+                           'binding_hits': collector.bindings.hits if collector.bindings else 0,
                            'discovery_cache': None if _discovery_cache is None else _discovery_cache.stats()})
 
   manifest = getattr(_discovery_cache, 'native_manifest', None) if cache_hit else None
   if manifest is not None:
-    from ._schema_bridge import _load_pending_torch_bridges, publish_manifest_registrations
+    from ._schema_bridge import bind_manifest_registrations
 
     registrations, count = manifest
     error = None
     try:
       with build_frontier('native-manifest-bind', validate=False, requests=count):
-        publish_manifest_registrations(registrations)
-        if _load_pending_torch_bridges():
-          raise ImportError('native manifest requires the installed Torch bridge')
+        bind_manifest_registrations(registrations)
     except Exception as caught:
       error = caught
     if prepare_exchange is not None:

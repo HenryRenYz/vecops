@@ -28,6 +28,8 @@ def named_tensor_state(module):
   else:
     yield from (('parameter', name, value) for name, value in module.named_parameters(remove_duplicate=False))
     yield from (('buffer', name, value) for name, value in module.named_buffers(remove_duplicate=False))
+    if not hasattr(module, 'named_modules'):
+      return
     modules = ((f'{name}.' if name else '', child)
                for name, child in module.named_modules(remove_duplicate=False))
   for prefix, child in modules:
@@ -126,3 +128,80 @@ def memory_resource_contract(runtime=None):
   if fingerprint is None:
     return runtime.contract()
   return ('vecops-resource-contract-v1', fingerprint())
+
+
+def tensor_contract(tensor):
+  """Guard the address-independent part of a strided tensor binding."""
+  if tensor.layout != torch.strided:
+    raise UnsupportedState('graph inputs must be strided')
+  return (type(tensor), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype,
+          tensor.device, tensor.storage_offset(), tensor.untyped_storage().nbytes(),
+          tensor.requires_grad, tensor.is_conj(), tensor.is_neg())
+
+
+def input_contract(args, *, state=()):
+  """Value guard for constants, layout and physical alias guard for tensors.
+
+  No input storage, data pointer or example tensor escapes this observation.
+  """
+  from torch.utils._pytree import tree_flatten
+  leaves, spec = tree_flatten(args)
+  bindings = []
+  storages = {}
+  for value in leaves:
+    if isinstance(value, torch.Tensor):
+      group = storages.setdefault(value.untyped_storage()._cdata, len(storages))
+      bindings.append((tensor_contract(value), group))
+    elif value is None or type(value) in (int, float, bool, str, bytes, torch.device, torch.dtype):
+      bindings.append((type(value), repr(value)))
+    else:
+      raise UnsupportedState(f'unsupported graph input {type(value).__qualname__}')
+  return spec, tuple(bindings), StateAliasObservation(state).contract((args,))
+
+
+def tensor_bindings(inventory):
+  """Guard *live* state after relocation. Inference tensors must be immutable."""
+  for kind, name, tensor in inventory:
+    storage = tensor.untyped_storage()
+    yield (kind, name, id(tensor), storage._cdata, storage.data_ptr(),
+           None if tensor.is_inference() else tensor._version, tensor_contract(tensor))
+
+
+class LiveTensorGuard:
+  """One immutable model inventory with an interval index for input checks."""
+
+  def __init__(self, inventory):
+    self.bindings = tuple(tensor_bindings(inventory))
+    self.ranges = {}
+    for _, _, tensor in inventory:
+      storage = tensor.untyped_storage()
+      start = storage.data_ptr()
+      if start and storage.nbytes():
+        self.ranges.setdefault(tensor.device, []).append((start, start + storage.nbytes()))
+    for device, spans in self.ranges.items():
+      merged = []
+      for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+          merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+          merged.append((start, end))
+      self.ranges[device] = merged
+
+  def matches(self, inventory):
+    from itertools import zip_longest
+    return all(old == new for old, new in zip_longest(self.bindings, tensor_bindings(inventory)))
+
+  def overlaps(self, example):
+    from bisect import bisect_left
+    from torch.utils._pytree import tree_leaves
+    for value in tree_leaves(example):
+      if not isinstance(value, torch.Tensor):
+        continue
+      storage = value.untyped_storage()
+      start = storage.data_ptr()
+      if start and storage.nbytes():
+        spans = self.ranges.get(value.device, ())
+        i = bisect_left(spans, (start + storage.nbytes(),))
+        if i and spans[i - 1][1] > start:
+          return True
+    return False

@@ -52,7 +52,10 @@ def packing_template(dtype):
 def test_sme_packing_fringe_is_library_control_with_small_bit_primitives(dtype):
   source = CPUBackend().lower(packing_template(dtype).ir, (), target="SME").source
   assert "dsl_pack_" in source
-  assert "pack_offset" in source
+  assert '#include "vecops/execution/KernelPacking.h"' in source
+  assert "vecops_dsl::pack_size<" in source
+  header = Path(__file__).resolve().parents[2] / "include/vecops/execution/KernelPacking.h"
+  assert "pack_offset(" in header.read_text()
   assert "packed output buffer too small" in source
   assert "vecops::vec::sme::" in source.partition("void __kernel__")[2]
   assert len(source) < 250_000, "instruction schedule source grew beyond its bounded variants"
@@ -85,7 +88,7 @@ def test_sme_fringe_uses_storage_width_without_runtime_alignment_dispatch(dtype)
   assert not any(isinstance(node, I.If) for node in graph)
   loads = [node for node in graph if isinstance(node, I.ArchitectureCall) and node.operation == "sme.load_hor"]
   assert len(loads) == 2
-  assert all(node.operands == ("uint8" if dtype == "uint8" else "uint16",) for node in loads)
+  assert all(node.operands == (T.uint8 if dtype == "uint8" else T.uint16,) for node in loads)
 
 
 @pytest.mark.parametrize("operation", ["load", "store"])
@@ -108,7 +111,10 @@ def test_sme_bit_memory_rejects_numeric_word_dtype(operation):
 def test_sme_raw_packing_recipe_matches_independent_bits_and_address_model(dtype, svl):
   from dsl_sme_packing_model import PackingModel
   from vecops.language._compiler import ir as I
-  from vecops.language._compiler.analysis.affine import bind_instruction_metadata, simplify_loop_metadata
+  from vecops.language._compiler.backends.cpu.instruction_metadata import (
+    bind_instruction_metadata,
+    simplify_loop_metadata,
+  )
   from vecops.language._compiler.frontend.helpers import expand_helper
   from vecops.language._compiler.operations import snapshot
   from vecops.language._library.sme_packing import pack_raw
@@ -122,7 +128,7 @@ def test_sme_raw_packing_recipe_matches_independent_bits_and_address_model(dtype
   quantum = word_size // size
 
   def output_view(spatial, reduction):
-    width = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=f"uint{word_size * 8}")
+    width = I.Expr(I.ScalarType(T.int64), "streaming_lanes", data=T.DType(f"uint{word_size * 8}"))
     panel = I.binary("mul", I.literal(2), width)
     rows = I.binary(
       "add", I.binary("floordiv", spatial, panel), I.binary("ne", I.binary("mod", spatial, panel), I.literal(0))
@@ -135,7 +141,7 @@ def test_sme_raw_packing_recipe_matches_independent_bits_and_address_model(dtype
     elements = I.binary("mul", panel, I.literal(quantum))
     return I.View(
       "sme_packing_output",
-      dtype,
+      T.DType(dtype),
       (rows, groups, elements),
       (I.binary("mul", groups, elements), elements, I.literal(1)),
       I.literal(0),

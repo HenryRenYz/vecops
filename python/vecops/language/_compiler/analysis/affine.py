@@ -6,12 +6,15 @@ Preserve cancellation before taking intervals (i + width - i is width).
 Unknown nonlinear expressions remain unproved, never optimistic bounds.
 """
 
+import operator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import fields, replace
+from dataclasses import replace
 from functools import wraps
 
 from ... import _dtype as DT
 from .. import ir as I
+from .effects import ValueEffects
 from .facts import type_range
 
 # One proof query owns its identity/bounds caches. Strong references
@@ -22,7 +25,282 @@ from .facts import type_range
 _metadata_query = ContextVar("vecops_affine_metadata_query", default=None)
 
 
-def _query_cached(kind):
+class _ScalarNumbers:
+  """Hash-cons pure scalar syntax, preserving the exact type and ordered edges.
+
+  These are identities for analysis, never a license to merge execution.
+  Unknown operations, data owners and effects remain separate occurrences.
+  Only region-local clients with the same lexical inputs may reuse results.
+  """
+  __slots__ = ("catalog", "clamps", "forms", "inputs", "keys", "rendered", "standard_arithmetic")
+
+  def __init__(self, catalog):
+    self.catalog = catalog
+    # A plugin can replace a builtin while keeping its name. Direct Python
+    # arithmetic is valid only for the standard unguarded integer folds.
+    self.standard_arithmetic = all(
+      (definition := catalog.definitions.get(name)) is not None
+      and definition.fold is fold and definition.fold_guard is None and definition.effects == "none"
+      for name, fold in (("add", operator.add), ("sub", operator.sub), ("mul", operator.mul))
+    )
+    self.inputs = {}
+    self.keys = {}
+    self.clamps = set()
+    self.forms = {}
+    self.rendered = {}
+
+  def number(self, value, depth=0):
+    # Numbered keys are negative. Identity fallbacks are positive and
+    # held alive by the query cache, including all endpoint owners.
+    if type(value) is not I.Expr:
+      return id(value)
+    if (entry := self.inputs.get(value)) is not None:
+      return entry
+    if (depth >= 96 or len(self.inputs) >= 65536 or type(value.args) is not tuple
+        or type(value.type) is not I.ScalarType or value.type.dtype not in (DT.int64, DT.bool_)):
+      return id(value)
+    # Break cycles and remember opaque subgraphs even when many parents
+    # refer to them. Retain the subject until the region exits.
+    self.inputs[value] = id(value)
+    children = ()
+    if value.op in {"raw", "symbol", "local", "frozen", "literal"}:
+      valid = type(value.data) in (int, bool) if value.op == "literal" else type(value.data) is str
+      if (value.args or not valid or self.catalog.get(value).effects != "none"
+          or value.op == "raw" and not ValueEffects._known_raw(value)):
+        return id(value)
+      key = value.op, value.type, type(value.data), value.data
+    elif (value.op in {"add", "sub", "mul", "min", "max", "mod", "floordiv", "ceildiv", "where",
+                        "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not"}
+          and value.data is None and self.catalog.get(value).effects == "none"):
+      children = tuple(self.number(a, depth + 1) for a in value.args)
+      if any(child >= 0 for child in children):
+        return id(value)
+      key = value.op, value.type, children
+    else:
+      return id(value)
+    number = self.keys.setdefault(key, -1 - len(self.keys))
+    if value.op in {"min", "max"} or any(n in self.clamps for n in children):
+      self.clamps.add(number)
+    self.inputs[value] = number
+    return number
+
+  def linear(self, value):
+    """An ordered sparse sum over symbol numbers, with no lexical facts.
+
+    Keep the first surviving representative of each symbol. Never traverse
+    two paths to the same subexpression twice. Check each prefix before
+    cancellation, retaining the ordinary checked path on overflow.
+    """
+    number = self.number(value)
+    if number >= 0 or not self.standard_arithmetic:
+      return None
+    if number not in self.forms:
+      self.forms[number] = self._linear(value, number)
+    return self.forms[number]
+
+  def _linear(self, value, number):
+    if value.type.dtype != DT.int64:
+      return None
+    if value.op == "literal":
+      if value.type.weak and type(value.data) is int and -(1 << 63) <= value.data < 1 << 63:
+        return value.data, {}
+      return None
+    if value.op in {"local", "raw", "symbol", "frozen"} and type(value.data) is str and not value.type.weak:
+      return 0, {number: (value, 1)}
+    if value.op not in {"add", "sub", "mul"} or len(value.args) != 2:
+      return None
+    left, right = map(self.linear, value.args)
+    if left is None or right is None or not (left[1] or right[1]):
+      # Leave literal folding, including strong provenance, to the catalog.
+      return None
+    if value.op == "mul":
+      if left[1] and right[1]:
+        return None
+      if left[1]:
+        left, right = right, left
+      scale = left[0]
+      offset = scale * right[0]
+      terms = {k: (x, scale * c) for k, (x, c) in right[1].items() if scale}
+    else:
+      scale = 1 if value.op == "add" else -1
+      offset = left[0] + scale * right[0]
+      terms = left[1].copy()
+      for key, (expr, coefficient) in right[1].items():
+        first, old = terms.get(key, (expr, 0))
+        total = old + scale * coefficient
+        if total:
+          terms[key] = first, total
+        else:
+          del terms[key]
+    if (len(terms) > 64 or not -(1 << 63) <= offset < 1 << 63
+        or any(not -(1 << 63) <= factor < 1 << 63 for _, factor in terms.values())):
+      return None
+    return offset, terms
+
+  def project(self, value, bounds, upper):
+    """Evaluate a bounded linear objective without building an Expr per edge.
+
+    Only independent literal coordinates enter this path. A residual symbol,
+    dependent bound or typed endpoint goes through the ordered projector.
+    """
+    form = self.linear(value)
+    if form is None or not form[1]:
+      return None
+    result, terms = form
+    for term, factor in terms.values():
+      name = metadata_reference(term)
+      pair = bounds.get(name) if name is not None else None
+      if pair is None:
+        return None
+      endpoint = pair[upper != (factor < 0)]
+      if (type(endpoint) is not I.Expr or type(endpoint.type) is not I.ScalarType
+          or not endpoint.type.weak or endpoint.type.dtype != DT.int64):
+        return None
+      n = I.constant(endpoint)
+      if type(n) is not int or not -(1 << 63) <= n < 1 << 63:
+        return None
+      product = factor * n
+      result += product
+      if not -(1 << 63) <= product < 1 << 63 or not -(1 << 63) <= result < 1 << 63:
+        return None
+    return I.literal(result)
+
+  def normalize(self, value):
+    number = self.number(value)
+    if number in self.rendered:
+      return self.rendered[number]
+    form = self.linear(value)
+    if form is None:
+      return None
+    offset, terms = form
+    result = I.literal(offset) if offset or not terms else None
+    for term, factor in terms.values():
+      part = term if factor == 1 else I.binary("mul", I.literal(factor), term)
+      result = part if result is None else I.binary("add", result, part)
+    self.rendered[number] = result
+    return result
+
+
+class _ScalarDAG:
+  """Region-local numbering of frozen scalar expressions and their free names.
+
+  Children have smaller indices than their parents. Different roots reuse
+  shared subgraphs, independent of the particular loop bounds being queried.
+  Only ordinary argument edges are indexed. A definition, opaque owner,
+  cycle or budget overflow uses the full reachability traversal instead.
+  """
+
+  __slots__ = ("domains", "ids", "inputs", "references", "terms")
+
+  def __init__(self):
+    self.ids = {}
+    self.inputs = []
+    self.references = []
+    self.domains = {}
+    self.terms = _IntegerTermKeys()
+
+  def index(self, value, depth=0):
+    identity = id(value)
+    if identity in self.ids:
+      return self.ids[identity]
+    if (depth >= 96 or len(self.inputs) >= 65536 or type(value) is not I.Expr
+        or type(value.args) is not tuple or not isinstance(value.type, I.ScalarType)
+        or isinstance(value.data, (I.Node, tuple, list))):
+      return None
+    if value.op in {"local", "frozen"} and not isinstance(value.data, str):
+      return None
+    name = value.data if value.op == "frozen" else metadata_reference(value)
+    names = frozenset() if name is None else frozenset((name,))
+    for child in value.args:
+      number = self.index(child, depth + 1)
+      if number is None:
+        return None
+      other = self.references[number]
+      if other:
+        names = names | other if names else other
+        if len(names) > 64:
+          return None
+    number = len(self.inputs)
+    self.inputs.append(value)
+    self.references.append(names)
+    self.ids[identity] = number
+    return number
+
+  def _dependencies(self, bounds, domain):
+    # In scope order both endpoints may mention only earlier coordinates.
+    # A single forward pass computes transitive dependencies for every root.
+    masks = {}
+    for i, (name, lo, hi) in enumerate(domain):
+      if lo >= 0 or hi >= 0:
+        return None
+      mask = 1 << i
+      for endpoint in bounds[name]:
+        index = self.index(endpoint)
+        if index is None:
+          return None
+        for ref in self.references[index]:
+          if ref in bounds:
+            if ref not in masks:
+              return None
+            mask |= masks[ref]
+      masks[name] = mask
+    return masks
+
+  def project_bounds(self, value, bounds, domain, *, clamps):
+    """Return a strict numeric subproblem, never an execution domain."""
+    if domain not in self.domains:
+      if len(self.domains) >= 4096:
+        return None
+      self.domains[domain] = self._dependencies(bounds, domain)
+    masks = self.domains[domain]
+    if masks is None or (index := self.index(value)) is None:
+      return None
+    keep = 0
+    for name in self.references[index]:
+      keep |= masks.get(name, 0)
+    # Ordered clamp folding distinguishes an empty environment from an
+    # unrelated nonempty one. Preserve that distinction for invariant arms.
+    if keep == (1 << len(domain)) - 1 or (not keep and clamps):
+      return None
+    return {name: pair for i, (name, pair) in enumerate(bounds.items()) if keep & (1 << i)}
+
+
+@contextmanager
+def metadata_queries(*, region=True, reuse=False, context=None):
+  """Share pure DAG queries in one analysis of frozen input expressions.
+
+  Every key retains its own ordered bounds and direction. In particular this
+  never memoizes lexical facts or the success of a memory obligation.
+  """
+  from ..operations import current
+
+  outer = _metadata_query.get()
+  if reuse and outer is not None and outer.get("region") and outer["catalog"] is current():
+    yield
+    return
+  catalog = current()
+  # Share only syntax and pure, fully numbered obligations across passes.
+  # Identity fallbacks and dependency graphs belong to one analysis.
+  regions = getattr(context, "regions", None)
+  pool = regions.get(metadata_queries) if regions is not None else None
+  if pool is None or pool["numbers"].catalog is not catalog or len(pool["numbers"].inputs) >= 60000:
+    pool = {"numbers": _ScalarNumbers(catalog), "interval": {}, "ordered": {}, "order": {},
+            "canonical": {}, "reduced": {}, "comparisons": {}}
+    if regions is not None:
+      regions[metadata_queries] = pool
+  token = _metadata_query.set({
+    "catalog": catalog, "region": region, "dag": _ScalarDAG(), "numbers": pool["numbers"],
+    "pool": pool if regions is not None else None, "changes": {},
+    "interval": {}, "ordered": {}, "order": {}, "canonical": {},
+    "reduced": pool["reduced"], "comparisons": pool["comparisons"],
+  })
+  try:
+    yield
+  finally:
+    _metadata_query.reset(token)
+
+
+def _query_cached(kind, *, clamps_only=False, project=False):
   def decorate(function):
     @wraps(function)
     def query(value, bounds, **options):
@@ -35,14 +313,36 @@ def _query_cached(kind):
         state = {"catalog": catalog, "interval": {}, "ordered": {}, "order": {}, "canonical": {}}
         token = _metadata_query.set(state)
       try:
+        numbers = state.get("numbers")
+        key_for = numbers.number if numbers is not None else id
+        subject = key_for(value)
+        if clamps_only and numbers is not None and subject < 0 and subject not in numbers.clamps:
+          return value
         endpoints = tuple((name, pair[0], pair[1]) for name, pair in bounds.items())
-        key = (id(value), tuple((name, id(lo), id(hi)) for name, lo, hi in endpoints), tuple(sorted(options.items())))
-        cache = state[kind]
+        key = (subject, tuple((name, key_for(lo), key_for(hi)) for name, lo, hi in endpoints),
+               tuple(sorted(options.items())))
+        pool = state.get("pool")
+        pure = pool is not None and subject < 0 and all(lo < 0 and hi < 0 for _, lo, hi in key[1])
+        cache = pool[kind] if pure else state[kind]
         if key in cache:
           return cache[key][2]
         if kind == "interval" and len(cache) >= 65536:
+          # The shared table is a space bound, not a budget for subsequent
+          # independent obligations in the same region.
+          if state.get("region"):
+            with metadata_queries(region=False):
+              return query(value, bounds, **options)
           return None
-        result = function(value, bounds, **options)
+        # Probe the full ordered key first. Only pure numeric queries may
+        # delegate a miss, with their original direction and proof options.
+        # Domain emptiness, reachability and access checks stay with callers.
+        reduced = None
+        if project and numbers is not None and subject < 0 and 1 < len(bounds) <= 64:
+          reduced = state["dag"].project_bounds(value, bounds, key[1], clamps=subject in numbers.clamps)
+        if reduced is not None:
+          result = query(value, reduced, **options)
+        else:
+          result = function(value, bounds, **options)
         if len(cache) < 65536:
           cache[key] = value, endpoints, result
         return result
@@ -130,14 +430,26 @@ def _expand_definitions(value, definitions, seen, memo):
 
 
 def affine(value, variables, definitions, seen=frozenset()):
+  """Decompose a shared DAG once per definition path and variable set."""
+  return _affine_cached(value, variables, definitions, seen, {})
+
+
+def _affine_cached(value, variables, definitions, seen, memo):
+  key = value, seen
+  if key not in memo:
+    memo[key] = _affine(value, variables, definitions, seen, memo)
+  return memo[key]
+
+
+def _affine(value, variables, definitions, seen, memo):
   """Return integer variable coefficients and an invariant remainder."""
   if value.op in {"local", "frozen"} and value.data in definitions and value.data not in seen:
-    return affine(definitions[value.data], variables, definitions, seen | {value.data})
+    return _affine_cached(definitions[value.data], variables, definitions, seen | {value.data}, memo)
   reference = metadata_reference(value)
   if reference is not None and reference in variables:
     return {reference: 1}, I.literal(0)
   if value.op in {"add", "sub"}:
-    left, right = (affine(a, variables, definitions, seen) for a in value.args)
+    left, right = (_affine_cached(a, variables, definitions, seen, memo) for a in value.args)
     if left is None or right is None:
       return None
     sign = 1 if value.op == "add" else -1
@@ -149,7 +461,7 @@ def affine(value, variables, definitions, seen=frozenset()):
     for constant, operand in (value.args, value.args[::-1]):
       factor = I.constant(constant)
       if type(factor) is int:
-        result = affine(operand, variables, definitions, seen)
+        result = _affine_cached(operand, variables, definitions, seen, memo)
         if result is not None:
           return {k: v * factor for k, v in result[0].items()}, I.binary("mul", result[1], constant)
   if affine_contains(value, variables, definitions, seen):
@@ -166,6 +478,16 @@ def affine_contains(value, variables, definitions, seen=frozenset()):
   ``seen`` still excludes those definition edges; internal cycles are bounded
   by expression identity. Data-owned shape/provenance nodes remain edges too.
   """
+  if not variables:
+    return False
+  if not definitions:
+    if not value.args and value.op == "literal" and not isinstance(value.data, (I.Node, tuple, list)):
+      return False
+    state = _metadata_query.get()
+    if state is not None and (dag := state.get("dag")) is not None:
+      number = dag.index(value)
+      if number is not None:
+        return not dag.references[number].isdisjoint(variables)
   from ..ir.traversal import nodes
 
   visited, data_seen, pending = set(), set(), [value]
@@ -220,6 +542,16 @@ def _affine_contains_nonleaf(value, variables, definitions, seen, memo):
 def interval(value, bounds, *, _ordered=True):
   """Inclusive bounds in loop-invariant metadata, or None if unproved."""
   from ..operations import current
+
+  outer = _metadata_query.get()
+  if outer is not None and outer.get("region") and outer["catalog"] is current():
+    # The region key includes direction and ordered bounds; a full table
+    # already falls back to a fresh per-query budget in _query_cached.
+    lo = interval_endpoint(value, bounds, upper=False, _ordered=_ordered)
+    if lo is None:
+      return None
+    hi = interval_endpoint(value, bounds, upper=True, _ordered=_ordered)
+    return None if hi is None else (lo, hi)
 
   catalog = current()
   state = {"catalog": catalog, "interval": {}, "ordered": {}, "order": {}, "canonical": {}}
@@ -290,15 +622,26 @@ def _replace_coordinate(value, name, endpoint, memo):
     if metadata_reference(value) == name or value.op == "frozen" and value.data == name:
       result = endpoint
     else:
+      state = _metadata_query.get()
+      if state is not None and (dag := state.get("dag")) is not None:
+        index = dag.index(value)
+        if index is not None and name not in dag.references[index]:
+          memo[value] = value
+          return value
       args = tuple(_replace_coordinate(arg, name, endpoint, memo) for arg in value.args)
       result = value if all(a is b for a, b in zip(args, value.args)) else replace(value, args=args)
     memo[value] = result
   return memo[value]
 
 
-@_query_cached("interval")
+@_query_cached("interval", project=True)
 def interval_endpoint(value, bounds, *, upper, _ordered=True):
   """Prove one endpoint, eliminating nested induction variables in scope order."""
+  numbers = _metadata_query.get().get("numbers")
+  if numbers is not None and bounds and value.op in {"add", "sub", "mul"}:
+    projected = numbers.project(value, bounds, upper)
+    if projected is not None:
+      return projected
   # Simplify the input ordering once. During projection, keep a clamp as one
   # term so substituting a nested bound cannot duplicate both of its arms at
   # every level. Canonicalization still cancels matching affine terms.
@@ -328,7 +671,10 @@ def interval_endpoint(value, bounds, *, upper, _ordered=True):
       endpoint = bounds[name][upper != (coefficient < 0)]
       result = I.binary("add", rest, I.binary("mul", I.literal(coefficient), endpoint))
     else:
-      changes = _unit_changes(value, name, {})
+      # Local sensitivity depends on syntax and the coordinate only.
+      # Share unchanged subgraphs across endpoint and ordering queries.
+      tables = _metadata_query.get().get("changes")
+      changes = _unit_changes(value, name, tables.setdefault(name, {}) if tables is not None else {})
       if changes is None or changes[0] < 0 < changes[1]:
         # An unresolved inner coordinate can reintroduce an outer name
         # through its bounds. Preserve the scope when decomposing below.
@@ -386,26 +732,39 @@ _DIRECTION_REVERSED = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
 def compare_zero(value, op, *, distribute=True):
   """Compare a normalized signed bound with zero, retaining lattice facts."""
   value = canonical_integer(value, distribute=distribute)
+  state = _metadata_query.get()
+  if state is not None and (numbers := state.get("numbers")) is not None:
+    from ..operations import current
 
-  def compare(operand, relation):
-    if relation in _DIRECTION_REVERSED:
-      if operand.op in {"min", "max"}:
-        both = (operand.op == "min") == (relation in {"ge", "gt"})
-        return logical_join("and" if both else "or", *(compare(arm, relation) for arm in operand.args))
-      if operand.op == "mul":
-        for factor, term in (operand.args, operand.args[::-1]):
-          coefficient = I.constant(factor)
-          if type(coefficient) is int and coefficient:
-            direction = _DIRECTION_REVERSED[relation] if coefficient < 0 else relation
-            proof = compare(term, direction)
-            # Keep potential checked multiplication in a residual predicate.
-            # A proved sign does not need to evaluate the product.
-            if type(I.constant(proof)) is bool:
-              return proof
-            break
-    return I.binary(relation, operand, I.literal(0))
+    if numbers.catalog is current() and (subject := numbers.number(value)) < 0:
+      comparisons = state["comparisons"]
+      key = subject, op
+      if key in comparisons:
+        return comparisons[key]
+      result = _compare_normalized(value, op)
+      if len(comparisons) < 65536:
+        comparisons[key] = result
+      return result
+  return _compare_normalized(value, op)
 
-  return compare(value, op)
+
+def _compare_normalized(operand, relation):
+  if relation in _DIRECTION_REVERSED:
+    if operand.op in {"min", "max"}:
+      both = (operand.op == "min") == (relation in {"ge", "gt"})
+      return logical_join("and" if both else "or", *(_compare_normalized(arm, relation) for arm in operand.args))
+    if operand.op == "mul":
+      for factor, term in (operand.args, operand.args[::-1]):
+        coefficient = I.constant(factor)
+        if type(coefficient) is int and coefficient:
+          direction = _DIRECTION_REVERSED[relation] if coefficient < 0 else relation
+          proof = _compare_normalized(term, direction)
+          # Keep potential checked multiplication in a residual predicate.
+          # A proved sign does not need to evaluate the product.
+          if type(I.constant(proof)) is bool:
+            return proof
+          break
+  return I.binary(relation, operand, I.literal(0))
 
 
 def _one_sided_limits(value, upper, budget):
@@ -481,7 +840,7 @@ def _prove_correlated_sign(value, op, bounds):
   return prove(value, bounds)
 
 
-@_query_cached("order")
+@_query_cached("order", project=True)
 def prove_order(value, bounds, *, op, correlated=True):
   """Prove one direction without invoking ordered simplification recursively."""
   upper = op in {"lt", "le"}
@@ -491,7 +850,7 @@ def prove_order(value, bounds, *, op, correlated=True):
   return correlated and bool(bounds) and _prove_correlated_sign(value, op, bounds)
 
 
-@_query_cached("ordered")
+@_query_cached("ordered", project=True, clamps_only=True)
 def simplify_ordered(value, bounds):
   """Remove metadata clamps already implied by an induction domain.
 
@@ -524,8 +883,8 @@ class _IntegerTermKeys:
   Unlike lexical CSE keys, named affine symbols deliberately compare by their
   namespace and spelling. Effectful/opaque terms retain identity. Interning
   child numbers avoids recursively hashing a shared DAG as an expanded tree.
-  Inputs remain strongly owned, and neither keys nor the catalog escape the
-  traversal's memo; these keys carry no facts between proof environments.
+  Inputs remain strongly owned within one catalog and analysis region.
+  These keys carry no facts between proof environments.
   """
 
   def __init__(self):
@@ -574,6 +933,8 @@ def canonical_integer(value, *, distribute=True, _memo=None):
   Proofs can keep clamps as terms to cancel repeated operands before
   distributing an additive expression into separate lattice arms.
   """
+  if not value.args and value.op in {"literal", "local", "symbol", "raw", "frozen"}:
+    return value
   shared = None
   identity = id(value)
   shared_key = identity, distribute
@@ -583,6 +944,10 @@ def canonical_integer(value, *, distribute=True, _memo=None):
     state = _metadata_query.get()
     if state is not None and state["catalog"] is current():
       shared = state["canonical"]
+      if (numbers := state.get("numbers")) is not None:
+        shared_key = numbers.number(value), distribute
+        if shared_key[0] < 0 and state.get("pool") is not None:
+          shared = state["pool"]["canonical"]
       if shared_key in shared:
         return shared[shared_key][1]
   # Each traversal has its own recursive memo. Canonicalization is not
@@ -605,6 +970,13 @@ def canonical_integer(value, *, distribute=True, _memo=None):
 def _canonical_integer(value, memo, distribute):
   if not isinstance(value.type, I.ScalarType) or not (value.type.dtype.is_signed_integer or value.type.dtype == DT.bool_):
     return value
+  if value.op in {"add", "sub", "mul"}:
+    state = _metadata_query.get()
+    if state is not None and (numbers := state.get("numbers")) is not None:
+      from ..operations import current
+
+      if numbers.catalog is current() and (result := numbers.normalize(value)) is not None:
+        return result
   arguments = tuple(canonical_integer(a, distribute=distribute, _memo=memo) for a in value.args)
   if any(a is not b for a, b in zip(arguments, value.args)):
     value = replace(value, args=arguments)
@@ -642,10 +1014,39 @@ def _canonical_integer(value, memo, distribute):
         )
   if value.op not in {"add", "sub", "mul"}:
     return value
+  # Memoize a pure reduction *after* visiting children. Traversal-local
+  # result aliases are not fixed points and must never enter this table.
+  # Distribution synthesizes further memo-sensitive queries. Keep it local.
+  state = _metadata_query.get()
+  if state is not None and (numbers := state.get("numbers")) is not None:
+    from ..operations import current
+
+    if numbers.catalog is current() and numbers.standard_arithmetic:
+      number = numbers.number(value)
+      if number < 0 and (not distribute or number not in numbers.clamps):
+        key = number, distribute
+        reduced = state["reduced"]
+        if key in reduced:
+          return reduced[key]
+        result = _reduce_sum(value, memo, distribute)
+        if len(reduced) < 65536:
+          reduced[key] = result
+        return result
+  return _reduce_sum(value, memo, distribute)
+
+
+def _reduce_sum(value, memo, distribute):
   constants, terms = 0, {}
 
   if _integer_term_keys not in memo:
-    memo[_integer_term_keys] = _IntegerTermKeys()
+    state = _metadata_query.get()
+    dag = state.get("dag") if state is not None else None
+    if dag is not None:
+      from ..operations import current
+
+      if dag.terms.catalog is not current() or len(dag.terms.inputs) >= 65536:
+        dag = None
+    memo[_integer_term_keys] = dag.terms if dag is not None else _IntegerTermKeys()
   key = memo[_integer_term_keys].key
 
   def collect(expression, factor):
@@ -665,6 +1066,7 @@ def _canonical_integer(value, memo, distribute):
       terms[identity] = previous, coefficient + factor
 
   collect(value, 1)
+  collect = None
   bits = value.type.dtype.bits
   minimum, maximum = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
   if not minimum <= constants <= maximum or any(not minimum <= factor <= maximum for _, factor in terms.values()):
@@ -809,222 +1211,3 @@ def branch_bounds(condition, bounds, *, taken=True):
       upper = canonical_integer(simplify_ordered(I.binary("min", upper, candidate), result))
     result[name] = lower, upper
   return result
-
-
-def simplify_loop_metadata(block, bounds=None, *, streaming_bytes=None, _constants=None, _equalities=()):
-  """Simplify integer addresses in a validated immutable structured region.
-
-  This is an induction-domain optimization, not an operator-name pattern.
-  It retains SSA references, execution order and payload types. An explicitly
-  captured SVL may specialize native lengths; unknown/cross-target geometry
-  retains native queries. Only literal SSA definitions are propagated, never
-  expanded runtime queries. Branch ranges and exact integer equality facts
-  stay lexical. A full clipped extent proved equal to a native width need not
-  reconstruct a tail mask at each instruction in that branch.
-  Scopes have separate DAG memoization because an expression can be shared
-  between loops with different induction domains.
-  """
-  bounds = {} if bounds is None else bounds
-  if streaming_bytes is not None and (
-    type(streaming_bytes) is not int or not 16 <= streaming_bytes <= 256 or streaming_bytes & (streaming_bytes - 1)
-  ):
-    raise ValueError("captured streaming length must be a power of two between 16 and 256 bytes")
-  constants = {} if _constants is None else dict(_constants)
-  equalities = tuple(_equalities)
-  memo = {}
-
-  def nested(body, ranges, *, shadow=None, exact=None, facts=()):
-    inherited = {name: value for name, value in constants.items() if name != shadow}
-    if exact is not None:
-      inherited[shadow] = exact
-    known = tuple(pair for pair in equalities if shadow is None or not affine_contains(pair[0], {shadow}, {}))
-    return simplify_loop_metadata(
-      body, ranges, streaming_bytes=streaming_bytes, _constants=inherited, _equalities=(*known, *facts)
-    )
-
-  def edge_equalities(condition, taken=True):
-    from ..ir.traversal import walk_unique
-    from ..operations import current
-
-    if condition.op == "not":
-      return edge_equalities(condition.args[0], not taken)
-    if condition.op == ("and" if taken else "or"):
-      return tuple(pair for arg in condition.args for pair in edge_equalities(arg, taken))
-    if condition.op != ("eq" if taken else "ne"):
-      return ()
-    for expression, literal in (condition.args, condition.args[::-1]):
-      if (
-        type(I.constant(literal)) is int
-        and isinstance(expression.type, I.ScalarType)
-        and expression.type.dtype.is_signed_integer
-        and isinstance(literal.type, I.ScalarType)
-        and literal.type.dtype.is_signed_integer
-        and all(
-          isinstance(value.type, I.ScalarType)
-          and value.type.dtype in {DT.bool_, DT.int32, DT.int64}
-          and current().get(value).effects == "none"
-          for value in walk_unique(expression)
-        )
-      ):
-        return ((expression, I.literal(I.constant(literal), expression.type.dtype)),)
-    return ()
-
-  def visit(value):
-    if isinstance(value, I.Expr):
-      from ..operations import Trait, current
-
-      # A read/captured state is a timed value, not loop-local metadata to
-      # clone separately in each branch. Keep identity and root geometry.
-      if current().has(value, Trait.MEMORY_READ | Trait.STATE_REFERENCE) or value.op == "packed_load":
-        return value
-    if isinstance(value, I.For):
-      start, stop, step = (visit(v) for v in (value.start, value.stop, value.step))
-      increment = I.constant(step)
-      # Validated nonconstant steps are positive native extents. Conservative
-      # endpoints are sufficient here; preflight retains exact trip intervals.
-      endpoints = (
-        (I.binary("add", stop, I.literal(1)), start)
-        if increment is not None and increment < 0
-        else (start, I.binary("sub", stop, I.literal(1)))
-      )
-      first, limit = I.constant(start), I.constant(stop)
-      if type(first) is int and type(limit) is int and type(increment) is int and increment > 0 and first < limit:
-        endpoints = (start, I.literal(first + ((limit - first - 1) // increment) * increment))
-      exact = (
-        start if type(first) is int and type(limit) is int and type(increment) is int
-        and (0 < limit - first <= increment or increment <= limit - first < 0)
-        else None
-      )
-      return replace(
-        value,
-        start=start,
-        stop=stop,
-        step=step,
-        body=nested(value.body, {**bounds, value.target: endpoints}, shadow=value.target, exact=exact),
-      )
-    if isinstance(value, I.If):
-      condition = visit(value.condition)
-      return replace(
-        value,
-        condition=condition,
-        body=nested(value.body, branch_bounds(condition, bounds), facts=edge_equalities(condition)),
-        otherwise=nested(
-          value.otherwise, branch_bounds(condition, bounds, taken=False), facts=edge_equalities(condition, False)
-        ),
-      )
-    if isinstance(value, I.Assign):
-      changed = replace(value, value=visit(value.value))
-      constants.pop(value.target, None)
-      if value.declare and type(I.constant(changed.value)) is int:
-        constants[value.target] = changed.value
-      return changed
-    if isinstance(value, I.Block):
-      return I.Block([visit(s) for s in value.statements])
-    if isinstance(value, tuple):
-      return tuple(visit(v) for v in value)
-    if isinstance(value, I.Node):
-      if id(value) not in memo:
-        changes = {field.name: visit(getattr(value, field.name)) for field in fields(value)}
-        changed = value if all(v is getattr(value, k) for k, v in changes.items()) else replace(value, **changes)
-        if isinstance(changed, I.Expr):
-          if changed.op in {"local", "frozen"} and changed.data in constants:
-            changed = constants[changed.data]
-          elif changed.op == "streaming_lanes" and streaming_bytes is not None:
-
-            changed = I.literal(streaming_bytes // changed.data.itemsize)
-        if isinstance(changed, I.Expr):
-          changed = canonical_integer(simplify_ordered(changed, bounds))
-          if isinstance(changed.type, I.ScalarType) and changed.type.dtype.is_signed_integer:
-            changed = next((literal for expression, literal in equalities if I.same_expr(changed, expression)), changed)
-        memo[id(value)] = changed
-      return memo[id(value)]
-    return value
-
-  return visit(block)
-
-
-def bind_instruction_metadata(block, *, prefix="instruction_metadata"):
-  """Share pure metadata in lexical SSA instead of printing expression trees.
-
-  Only use after validating an immutable, no-throw instruction program.
-  Definitions never escape a branch/loop scope and loop-dependent addresses
-  are evaluated inside that loop. View provenance/payload values are retained;
-  only the integer metadata consumed by terminal printing is rewritten.
-  """
-  counter = 0
-  identities, table, dependencies = {}, {}, {}
-
-  def identity(value):
-    if id(value) not in identities:
-      operands = tuple(identity(v) for v in value.args)
-      key = (value.type, value.op, operands, repr(value.data))
-      index = table.setdefault(key, len(table))
-      dependencies[index] = (frozenset((value.data,)) if value.op in {"local", "frozen"} else frozenset()).union(
-        *(dependencies[v] for v in operands)
-      )
-      identities[id(value)] = index
-    return identities[id(value)]
-
-  def scope(block, inherited):
-    known, output = dict(inherited), []
-
-    def scalar(value, *, bind=True):
-      nonlocal counter
-      key = identity(value)
-      if key in known:
-        return known[key]
-      changed = replace(value, args=tuple(scalar(v) for v in value.args))
-      if bind and value.args:
-        counter += 1
-        name = f"{prefix}_{counter}"
-        output.append(I.Assign(name, changed))
-        changed = I.Expr(value.type, "local", data=name)
-      known[key] = changed
-      return changed
-
-    def metadata(value):
-      if isinstance(value, I.Expr):
-        return scalar(value)
-      if isinstance(value, I.View):
-        return replace(
-          value,
-          offset=scalar(value.offset),
-          shape=tuple(map(scalar, value.shape)),
-          strides=tuple(map(scalar, value.strides)),
-        )
-      if isinstance(value, (I.SMEVector, I.SMEMask)):
-        return replace(value, extent=scalar(value.extent))
-      if isinstance(value, tuple):
-        return tuple(map(metadata, value))
-      return value
-
-    for statement in block.statements:
-      if isinstance(statement, I.For):
-        start, stop, step = map(scalar, (statement.start, statement.stop, statement.step))
-        available = {key: value for key, value in known.items() if statement.target not in dependencies[key]}
-        changed = replace(statement, start=start, stop=stop, step=step, body=scope(statement.body, available))
-      elif isinstance(statement, I.If):
-        condition = scalar(statement.condition)
-        changed = replace(
-          statement, condition=condition, body=scope(statement.body, known), otherwise=scope(statement.otherwise, known)
-        )
-      elif isinstance(statement, I.Assign):
-        changed = replace(statement, value=scalar(statement.value, bind=False))
-        # A literal is already an SSA value. Replacing it with a local name
-        # hides native-width facts from primitive lowering (e.g. a full mask)
-        # without sharing any work. Preserve its original type/weakness.
-        known[identity(statement.value)] = (
-          changed.value
-          if changed.value.op == "literal"
-          else I.Expr(statement.value.type, "local", data=statement.target)
-        )
-      elif isinstance(statement, (I.ArchitectureCall, I.Prefetch)):
-        changed = replace(
-          statement, **{field.name: metadata(getattr(statement, field.name)) for field in fields(statement)}
-        )
-      else:
-        raise TypeError("metadata binding requires a validated architecture instruction program")
-      output.append(changed)
-    return I.Block(output)
-
-  return scope(block, {})

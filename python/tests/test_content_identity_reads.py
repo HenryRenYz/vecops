@@ -5,8 +5,8 @@
 import hashlib
 import mmap
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 import vecops._watch as watch
@@ -33,19 +33,18 @@ def create(root):
 @pytest.mark.parametrize("flush", [False, True], ids=["dirty-page", "flushed-page"])
 def test_shared_mapping_changes_without_close_events(tmp_path, flush):
   file = create(tmp_path / "root")
-  with file.open("r+b") as stream:
-    with mmap.mmap(stream.fileno(), 0) as mapping:
-      check(file.parent, file)
-      mapping[:] = b"CCCC"
-      if flush:
-        mapping.flush()
-      check(file.parent, file)
-      mapping[:] = b"DDDD"
-      # With the page still dirty, this store can leave mtime and ctime
-      # unchanged even though readers immediately see the new bytes.
-      if flush:
-        mapping.flush()
-      check(file.parent, file)
+  with file.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    check(file.parent, file)
+    mapping[:] = b"CCCC"
+    if flush:
+      mapping.flush()
+    check(file.parent, file)
+    mapping[:] = b"DDDD"
+    # With the page still dirty, this store can leave mtime and ctime
+    # unchanged even though readers immediately see the new bytes.
+    if flush:
+      mapping.flush()
+    check(file.parent, file)
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink"])
@@ -301,8 +300,229 @@ def test_build_session_rejects_mutated_batch_before_publication(tmp_path, monkey
   other = file.parent / "other.h"
   other.write_bytes(b"other")
   monkeypatch.setattr(watch, "_BULK_FILE_COUNT", 2)
-  with pytest.raises(RuntimeError, match="build inputs changed during preparation"):
-    with BuildSession(parallelism=2, concurrent=False):
-      original = tree_identity(file.parent)
-      file.write_bytes(b"CHNG")
-      assert tree_identity(file.parent) is original
+  with (
+    pytest.raises(RuntimeError, match="build inputs changed during preparation"),
+    BuildSession(parallelism=2, concurrent=False),
+  ):
+    original = tree_identity(file.parent)
+    file.write_bytes(b"CHNG")
+    assert tree_identity(file.parent) is original
+
+
+def test_inventory_native_matches_portable_and_rechecks_content(tmp_path, monkeypatch):
+  native = pytest.importorskip("vecops._content_hash_native")
+  cpus = sorted(os.sched_getaffinity(0))[:2]
+  if len(cpus) < 2:
+    pytest.skip("requires two CPUs")
+  root = tmp_path / "tree"
+  file = create(root)
+  (root / "source.py").symlink_to(file)
+  (root / ".py").write_bytes(b"no suffix")
+  (root / "parent").symlink_to(tmp_path, target_is_directory=True)
+  (root / "__pycache__").mkdir()
+  (root / "__pycache__" / "ignored.py").write_bytes(b"ignored")
+
+  def check_inventory():
+    for suffixes in (None, {".py"}):
+      assert watch.tree_hash(root, suffixes, cpus=cpus, parallelism=2) == watch.tree_hash(root, suffixes)
+
+  check_inventory()
+  with file.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    mapping[:] = b"BBBB"
+    check_inventory()
+    assert watch.tree_hash(root, {".py"}, cpus=cpus, parallelism=2) == (
+      (str(root / "source.py"), digest(file)),
+    )
+  (root / "new.h").write_bytes(b"new")
+  check_inventory()
+
+  def fail(*args):
+    raise RuntimeError("no reader")
+
+  monkeypatch.setattr(native, "regular_files", fail)
+  check_inventory()
+
+
+def test_large_driver_identity_independent_of_reader_count_and_fresh(tmp_path, monkeypatch):
+  from vecops import BuildSession, _identity
+
+  path = tmp_path / "cc1plus"
+  with path.open("wb") as stream:
+    stream.truncate(16 << 20)
+  before = _identity.binary_identities([path, path])
+  assert before[0] == before[1]
+  assert before[0][1].startswith("sha256-blocks-v1:")
+  monkeypatch.setattr(_identity, "reader_budget", lambda: (1, set()))
+  assert before == _identity.binary_identities([path, path])
+  with path.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    with pytest.raises(RuntimeError, match="build inputs changed"), BuildSession(reuse_sdk=False) as session:
+      assert _identity.binary_identities([path])[0] == before[0]
+      mapping[-1] = 99
+      session.checkpoint()
+    assert _identity.binary_identities([path])[0] != before[0]
+
+
+def test_system_inventory_matches_portable_and_expires_between_lookups(tmp_path, monkeypatch):
+  from vecops import _identity
+  from vecops._compiler import sdk_observation
+
+  native = pytest.importorskip("vecops._content_hash_native")
+  cpus = sorted(os.sched_getaffinity(0))[:2]
+  if len(cpus) < 2:
+    pytest.skip("two inventory workers required")
+  monkeypatch.setattr(_identity, "reader_budget", lambda: (2, cpus))
+  nested = tmp_path / "child"
+  header = create(nested)
+  (tmp_path / "引用").symlink_to(header)
+  (nested / "loop").symlink_to(tmp_path)
+  roots = tmp_path, nested, tmp_path
+  original = native.hash_inventories
+  calls = []
+
+  def observe(paths, *args):
+    calls.append(paths)
+    return original(paths, *args)
+
+  monkeypatch.setattr(native, "hash_inventories", observe)
+  with sdk_observation():
+    first = _identity._system_components(roots)
+    assert first == _identity._system_components(roots)
+  assert calls == [[os.fsencode(tmp_path), os.fsencode(nested)]]
+  assert first == _identity._system_components(roots)
+  timestamp = header.stat().st_mtime_ns
+  header.write_bytes(b"BBBB")
+  os.utime(header, ns=(timestamp, timestamp))
+  with sdk_observation():
+    second = _identity._system_components(roots)
+  assert all(a != b for a, b in zip(first, second))
+  (tmp_path / "shadow.h").write_bytes(b"")
+  with sdk_observation():
+    third = _identity._system_components(roots)
+  assert second[1] == third[1] and second[0] != third[0]
+  (tmp_path / "broken").symlink_to(tmp_path / "missing")
+  with sdk_observation():
+    fallback = _identity._system_components(roots)
+  assert fallback == _identity._system_components(roots)
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="requires CPU affinity")
+def test_overlap_keeps_order_affinity_and_live_content(tmp_path, monkeypatch):
+  from vecops import _identity
+  from vecops._compiler import sdk_observation
+
+  cpus = os.sched_getaffinity(0)
+  if len(cpus) < 6:
+    pytest.skip("requires at least six CPUs")
+  monkeypatch.setattr(_identity, "reader_budget", lambda: (8, cpus))
+  root = tmp_path / "include"
+  root.mkdir()
+  header, driver = root / "header.h", tmp_path / "driver"
+  header.write_bytes(b"one")
+  driver.write_bytes(b"abc")
+
+  def discover():
+    return (("include", root),), (driver,), ()
+
+  def observe(jobs):
+    with sdk_observation():
+      return _identity._driver_dependencies(discover, jobs, configuration=lambda: None)
+
+  initial = observe(1)
+  assert observe(8) == initial
+  header.write_bytes(b"two")
+  changed = observe(8)
+  assert changed[0] != initial[0] and changed[1:] == initial[1:]
+  driver.write_bytes(b"def")
+  assert observe(8)[2] != changed[2]
+  assert os.sched_getaffinity(0) == cpus
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="requires CPU affinity")
+def test_driver_observation_joins_only_complete_inventories(tmp_path, monkeypatch):
+  from vecops import _identity
+  from vecops._compiler import sdk_observation
+
+  if len(os.sched_getaffinity(0)) < 6:
+    pytest.skip("requires six readers")
+  monkeypatch.delenv("VECOPS_BUILD_CPU_LIST", raising=False)
+  first, second = tmp_path / "a", tmp_path / "b"
+  first.mkdir()
+  second.mkdir()
+  (first / "a.h").write_text("1")
+  (second / "b.h").write_text("2")
+  roots = first, second, first
+  spellings = ("a", "b", "./a")
+
+  def discover():
+    return tuple(zip(spellings, roots, strict=True)), (), ()
+
+  def failed_probe():
+    raise RuntimeError("incomplete driver probe")
+
+  expected = tuple(zip(spellings, _identity._system_components(roots), strict=True))
+  width, cpus = _identity.reader_budget()
+
+  def fail():
+    assert _identity.reader_budget()[0] < width
+    raise RuntimeError("incomplete SDK")
+
+  with sdk_observation() as observation:
+    _identity._system_components((first,))
+    initial = observation.copy()
+    with pytest.raises(RuntimeError, match="incomplete driver probe"):
+      _identity._driver_dependencies(failed_probe, width, configuration=lambda: "ready")
+    assert observation == initial
+    with pytest.raises(RuntimeError, match="incomplete SDK"):
+      _identity._driver_dependencies(discover, width, configuration=fail)
+    assert _identity.reader_budget() == (width, cpus)
+    assert ("system", second) not in observation
+    result = _identity._driver_dependencies(discover, width, configuration=lambda: "ready")
+    assert result == (expected, [], [], "ready")
+    assert observation["system", second] == expected[1][1]
+    assert _identity.reader_budget() == (width, cpus)
+
+
+@pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="requires CPU affinity")
+def test_parallel_implementation_walk_is_fresh_and_transactional(tmp_path, monkeypatch):
+  from vecops import _compiler, _identity
+
+  cpus = sorted(os.sched_getaffinity(0))[:8]
+  if len(cpus) < 6:
+    pytest.skip("requires six readers")
+  monkeypatch.setenv("VECOPS_BUILD_CPU_LIST", ",".join(map(str, cpus)))
+  source = tmp_path / "kernel.py"
+  source.write_bytes(b"one")
+  timestamp = source.stat().st_mtime_ns
+  key = "python", tmp_path
+  worker = []
+  read = _identity.tree_identity
+
+  def inspect(*args):
+    worker.append(set(_identity.reader_budget()[1]))
+    return read(*args)
+
+  def sdk():
+    return set(_identity.reader_budget()[1])
+
+  monkeypatch.setattr(_identity, "tree_identity", inspect)
+  monkeypatch.setattr(_compiler, "sdk_identity_inputs", sdk)
+  with _compiler.sdk_observation() as values:
+    owned, initial = _identity._implementation_inputs(tmp_path)
+    assert initial == values[key]
+    assert owned.isdisjoint(worker[0]) and owned | worker[0] == set(cpus)
+    assert _identity._implementation_inputs(tmp_path)[1] == initial
+    assert len(worker) == 1
+
+  source.write_bytes(b"two")
+  os.utime(source, ns=(timestamp, timestamp))
+  with _compiler.sdk_observation():
+    assert _identity._implementation_inputs(tmp_path)[1] != initial
+
+  def fail(*args):
+    raise RuntimeError("incomplete source inventory")
+
+  monkeypatch.setattr(_identity, "tree_identity", fail)
+  with _compiler.sdk_observation() as values:
+    with pytest.raises(RuntimeError, match="incomplete source inventory"):
+      _identity._implementation_inputs(tmp_path)
+    assert key not in values and "reader-grant" not in values

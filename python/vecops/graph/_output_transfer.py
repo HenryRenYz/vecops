@@ -18,7 +18,7 @@ def collect_byte_copy_dependency():
   import torch
   from vecops import _precompile
 
-  collector = _precompile._active_collector
+  collector = _precompile.current_collector()
   if (collector is None or not collector.discover_graph_artifacts or
       'byte-copy-lane' in collector.graph_dependencies or torch.get_num_threads() != byte_copy_parallelism()):
     return

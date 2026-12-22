@@ -355,6 +355,18 @@ before the legacy pool was created; the adaptive direct-call facade instead
 requires that override to lie inside the caller's affinity. `VECOPS_THREAD_POOL_SPIN_COUNT` controls the bounded spin
 before parking and defaults to 256. This mode is opt-in because a workload
 with substantial interleaved ATen work can still prefer Torch's shared team.
+Kernel ABI 4 requires a module geometry binding before configuration.
+Set process affinity and isolation policy before the first hardware query.
+The host supplies its cache geometry and control-block isolation through the
+descriptor. A module rejects conflicting geometry on a later load. Changes to
+team membership still require a fresh placement decision.
+
+Torch replay ABI 3 consumes logical plan and collective handle slots. The
+binding step supplies the matching live leases and predecessor IDs. Each slot
+must be consumed exactly once. Executor recipe v4 contains no live addresses
+or placement-specific wait lists. Rebuild older runtimes and their artifacts
+before using cache-only execution.
+
 Native and Torch resident teams use the same monotonic barrier implementation.
 Preparation keys the plan by the actual team placement and membership. A
 single known NUMA uses the intra-NUMA isolation size. Multiple or unknown
@@ -809,3 +821,31 @@ as that local quantum. Worker regions with an unproven page home and
 shared synchronization controls use the cross-NUMA quantity. This covers both
 the aligned slot start and the padding owned up to the next slot. Same-writer
 epochs may share a hardware line.
+
+## Guarded shapes and stopped graph generations
+
+`vecops/graph/Shape.h` defines the native extent guard and dense permutation
+check. The alignment is in elements. It constrains logical sizes independently
+of storage address alignment and page size. The executor derives the
+permutation once from the binding, including tie order, and checks each
+invocation with checked stride multiplication. A DSL dispatcher rebinds
+tensor descriptors at the actual sizes. A concrete plan address or captured
+asynchronous action cannot be submitted with symbolic operands.
+
+A worker can park a synchronous session only after callers stop. Reclaimable
+private scratch retains its virtual addresses. Exported roots and mappings
+that cannot be separated stay together. At a variant change the ranks agree
+on selection and parking, reserve missing scratch and replica capacity, then
+vote before mapping or copying. A refused reservation can release parked
+scratch, reconstructible replicas and finally the least recently used stopped
+session. Each retry consumes a release candidate. A successful reservation
+remains pending until the cohort can resume. A failed resume closes the
+selected instance and requires readmission. Normal active hits skip all
+parking, reservation and mapping votes.
+
+Manifest verification deduplicates resolved paths and validates the complete
+selected file set before loading new objects. Reader threads use the session
+CPU budget. The owner publishes the verified batch, loads executable objects
+and registers bridges. Mutable build inputs remain subject to checkpoint
+verification. A reusable runtime resource fingerprint requires a fixed native
+scope. Mutable providers must expose their live resource contract.

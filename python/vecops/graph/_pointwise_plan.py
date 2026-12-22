@@ -30,7 +30,7 @@ def tape_policy(parallelism, vector_token, borrow_outputs):
   return (EFFECTS_VERSION, parallelism, vector_token, borrow_outputs)
 
 
-def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
+def select_tape(tape, execution, parallelism, vector_token, borrow_outputs, *, escaping=None):
   from ._replay import _Ref
 
   def metadata(ref):
@@ -39,8 +39,10 @@ def select_tape(tape, execution, parallelism, vector_token, borrow_outputs):
   def storage(ref):
     return execution.tensors[ref.id].storage_id
 
-  escaping = ({tensor.storage_id for tensor in execution.tensors.values() if tensor.escapes}
-              if not borrow_outputs else set())
+  if borrow_outputs:
+    escaping = set()
+  elif escaping is None:
+    escaping = {tensor.storage_id for tensor in execution.tensors.values() if tensor.escapes}
   kernels, pointwise, aliases = {}, {}, {}
   for ordinal, instruction in enumerate(tape.instructions):
     output = instruction.result

@@ -14,10 +14,32 @@ from contextlib import suppress
 from ._worker import encode
 
 
+def _worker_environment():
+  environment = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, sys.path)),
+                     OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+  # Deserializing a request may import Torch. OpenMP must not narrow the
+  # process to one place before the lowering worker validates its slot.
+  for name in ("OMP_PLACES", "KMP_AFFINITY", "GOMP_CPU_AFFINITY"):
+    environment.pop(name, None)
+  environment["OMP_PROC_BIND"] = "false"
+  return environment
+
+
+def _initialize_thread(grant):
+  # ThreadPoolExecutor starts threads lazily on whichever thread submits
+  # work. Restore only CPUs observed on entry to the build session.
+  if grant and grant != os.sched_getaffinity(0):
+    os.sched_setaffinity(0, grant)
+
+
 class LoweringPool:
-  def __init__(self, workers, cpus=None, budget=None):
+  def __init__(self, workers, cpus=None, budget=None, *, grant=None):
     self.workers = workers
-    self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vecops-lower")
+    if grant is None and hasattr(os, "sched_getaffinity"):
+      grant = os.sched_getaffinity(0)
+    grant = set(cpus).intersection(grant) if cpus and grant else None
+    self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vecops-lower",
+                                        initializer=_initialize_thread, initargs=(grant,))
     self._processes = []
     self._lock = threading.Lock()
     self._slots = threading.local()
@@ -35,9 +57,9 @@ class LoweringPool:
     process = getattr(self._slots, "process", None)
     if process is None:
       with self._lock:
-        entry = "from vecops.language._compiler._worker import main; main()"
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(str(path) for path in sys.path),
-                       "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+        entry = ("import os; grant = os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else None; "
+                 "from vecops.language._compiler._worker import main; main(grant)")
+        environment = _worker_environment()
         process = subprocess.Popen([sys.executable, "-c", entry], env=environment,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self._processes.append(process)

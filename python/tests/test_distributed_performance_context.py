@@ -208,6 +208,12 @@ def test_lifetime_registry_survives_wrapper_reconstruction_and_write(tmp_path,mo
   monkeypatch.setattr(tuning,'_local_performance_facts',lambda *args:facts[0])
   tuning.bind_profile_context(native,live,None)
   assert tuning.profile_context(other_wrapper)==tuning.profile_context(native)
+  import hashlib
+  for barrier in (True,False):
+    for rows in ([{'unicode':'测试','nested':[None,True,4]}],[{'B':5,'A':2}]):
+      expected = json.dumps(dict(context=tuning.profile_context(native),rows=rows,last_reader_barrier=barrier),
+                            sort_keys=True,separators=(',',':'),allow_nan=False)
+      assert tuning._shared_case(planner,rows,barrier) == hashlib.sha256(expected.encode()).hexdigest()
   detached=tuning.profile_context(other_wrapper);detached['members'].clear()
   assert tuning.profile_context(native)['members']==tuning._performance_context(live,facts)['members']
   monkeypatch.setattr(vd,'backend',lambda group=None:other_wrapper)

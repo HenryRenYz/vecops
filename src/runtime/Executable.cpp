@@ -10,6 +10,7 @@
 
 #include "DimensionArithmetic.h"
 #include "vecops/runtime/Executable.h"
+#include "vecops/platform/Geometry.h"
 #include "vecops/execution/WorkspaceArena.h"
 #include <atomic>
 #include <algorithm>
@@ -370,6 +371,13 @@ Result<std::shared_ptr<LoadedModule>> LoadedModule::load(const std::filesystem::
     return descriptor_status;
   }
   auto module = std::shared_ptr<LoadedModule>(new LoadedModule(library_path, handle, descriptor));
+  try {
+    const auto host = platform::geometry();
+    if (!descriptor->bind_platform || descriptor->bind_platform(&host) != VECOPS_STATUS_OK)
+      return make_status(StatusCode::AbiMismatch, "kernel rejected host cache or isolation geometry");
+  } catch (const std::exception& error) {
+    return make_status(StatusCode::LoadError, error.what());
+  }
   dlerror();
   auto plan_query = reinterpret_cast<VecopsKernelPlanQueryFnV1>(dlsym(handle, VECOPS_KERNEL_PLAN_QUERY_SYMBOL_V1));
   if (dlerror() == nullptr && plan_query != nullptr) {

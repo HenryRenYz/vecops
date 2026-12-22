@@ -122,7 +122,7 @@ def fuse_reduction_elementwise(ir, context):
     if len(first) != len(second):
       return None
     if geometry is None:
-      geometry = ScopedGeometry(ir)
+      geometry = ScopedGeometry(ir, context=context)
     scope = geometry.at(block, index)
     effects = ValueEffects(catalog, scope.value_facts(geometry.bindings))
     if all(scope.total(extent, effects) for extent in (*first, *second)) and scope.same_extents(first, second):

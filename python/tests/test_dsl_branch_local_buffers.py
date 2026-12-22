@@ -7,7 +7,7 @@ import re
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler
+from dsl_test_utils import compute_body, make_compiler
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.storage import branch_buffer_scopes
@@ -77,7 +77,7 @@ def test_worker_private_declaration_policy_is_unchanged(worker):
 @pytest.mark.parametrize("enabled", (False, True))
 def test_explicit_buffer_declaration_is_branch_local_but_outside_serial_loop(enabled):
   artifact = CPUBackend().lower(template().ir, (), target="AVX512", options={"cpu_branch_local_buffers": enabled})
-  execute = artifact.source[artifact.source.index("void __kernel__") :]
+  execute = compute_body(artifact.source)
   declarations = list(re.finditer(r"^( +)auto (\w+) = vecops_dsl::scratch<float>", execute, re.MULTILINE))
   explicit = next(item for item in declarations if "scratch" in item.group(2))
   assert len(explicit.group(1)) == (4 if enabled else 2)

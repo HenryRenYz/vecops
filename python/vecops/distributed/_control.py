@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Small host records for cold decisions, independent of tensor allocation and queues."""
 from datetime import timedelta
+from hashlib import sha256
 import json
 import threading
 
@@ -77,11 +78,29 @@ class GroupControl:
 _controls = {}
 
 
-def install(backend, options, members, timeout_ms):
+def install(backend, options, members, timeout_ms, *, policy, binary):
+  import torch.distributed as dist
   from ._mpi_session import metadata_exchange
+  from vecops.memory.topology import canonical_topology
   hosts = [m['host'] for m in members]
   group = GroupControl(options.store, options.group_rank, hosts, timeout_ms,
                        metadata_exchange(options, hosts, timeout_ms))
+  parent = None
+  if options.global_ranks_in_group and dist.is_initialized() and str(dist.get_backend()).lower() == 'vecops':
+    from . import backend as torch_backend
+
+    entry = _controls.get(torch_backend()._routing_id)
+    if entry is not None and entry[0].alive and entry[1].topology_digest is not None:
+      parent = entry[1]
+  topology = canonical_topology(members, anchors=parent.topology_anchors if parent is not None else ())
+  group.topology_digest = None
+  group.topology_anchors = ()
+  if topology is not None:
+    group.topology_anchors = tuple((m['host'], m['topology']['location']) for m in members)
+    contract = (topology, parent.topology_digest if parent is not None else None, policy, binary,
+                tuple(m['payload_page'] for m in members),
+                tuple(m['packing_vectors'] for m in members))
+    group.topology_digest = sha256(json.dumps(contract, separators=(',', ':')).encode()).hexdigest()
   for identity, (lifetime, _) in list(_controls.items()):
     if not lifetime.alive:
       del _controls[identity]
@@ -90,3 +109,8 @@ def install(backend, options, members, timeout_ms):
 
 def for_backend(backend):
   return _controls[backend._routing_id][1]
+
+
+def topology_digest_for_backend(backend):
+  entry = _controls.get(getattr(backend, '_routing_id', None))
+  return entry[1].topology_digest if entry is not None and entry[0].alive else None

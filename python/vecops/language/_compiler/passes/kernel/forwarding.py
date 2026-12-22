@@ -7,7 +7,7 @@ from dataclasses import fields
 from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects
-from ...ir.traversal import children
+from ...ir.traversal import children, structure_index
 from ...operations import Trait
 from ..manager import PassResult, register_pass
 
@@ -27,7 +27,7 @@ def forward_private_stores(ir, context):
   enabled = context.options.get("private_store_forwarding", True)
   if type(enabled) is not bool:
     raise TypeError("private_store_forwarding must be bool")
-  if not enabled:
+  if not enabled or not structure_index(ir.body, context).private_store_pairs:
     return PassResult(ir, changed=False)
   catalog = context.environment.operations
   effects = ValueEffects(catalog)
@@ -80,6 +80,7 @@ def forward_private_stores(ir, context):
   collect(ir.body)
   for name in ("bindings", "materializations", "vector_regions"):
     collect(getattr(ir, name), ir, name)
+  collect = None
   if opaque:
     return PassResult(ir, changed=False)
   for value in subjects.values():
@@ -252,4 +253,5 @@ def forward_private_stores(ir, context):
     body.statements = output
 
   visit(ir.body)
+  visit = pointwise = None  # noqa: F811 -- release recursive closures and their IR
   return PassResult(ir, changed=changed)

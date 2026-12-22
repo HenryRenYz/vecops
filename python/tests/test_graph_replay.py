@@ -40,7 +40,7 @@ graph(%input : Tensor):
   %product : Tensor = aten::mul_(%sum, %two)
   %output : (Tensor) = prim::TupleConstruct(%product)
   return (%output)
-""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value, 0, 0, [], False)
+""", [tensor], ctypes.addressof(payload), ctypes.cast(poll, ctypes.c_void_p).value, 0, 0, [], False, [], [], [])
   output, = executor.run([tensor])
   assert observed == [(2.0,) * 4, (4.0,) * 4]
   assert torch.equal(output, torch.full_like(tensor, 4))
@@ -700,9 +700,11 @@ def test_compile_error_releases_arena_even_while_traceback_is_retained_and_can_r
     # The retry adopts an explicitly relative offset, which is representable
     # after resource-program slab placement; the failed absolute form remains
     # unsupported even with automatic planning.
-    for instruction in capture._torch_replay_tape.instructions:
+    from dataclasses import replace
+    tape = capture._torch_replay_tape
+    for index, instruction in enumerate(tape.instructions):
       if instruction.function._schema.name=='aten::as_strided':
-        instruction.arguments=(*instruction.arguments[:-1],None)
+        tape.instructions[index] = replace(instruction, arguments=(*instruction.arguments[:-1], None))
     replay=capture.compile_torch(runtime=runtime)
     assert torch.equal(replay(value),expected)
   finally:
@@ -722,36 +724,15 @@ def test_executor_recipe_relocates_only_the_recorded_operands():
 
   from vecops.graph import _executor_recipe
 
-  text = """graph(%input : Tensor):
-  %1 : int = prim::Constant[value=42]()
-  %2 : int = prim::Constant[value=42]()
-   = vecops_comm::run[vecops_plan_address=810](%1, %input)
-   = vecops_language::example[other_vecops_plan_address=821, vecops_plan_address=820](%2, %input)
-  return ()
-"""
-  def plans(first, second):
-    return {ordinal:(SimpleNamespace(abi_address=address), [1], [0], [])
-            for ordinal,address in ((7,first),(9,second))}
-
-  source = plans(810,820)
-  packet = _executor_recipe.export(text,'guard',source,[7,9],{'1':7},{7:42},0)
-  assert packet['ir'].count('vecops_plan_address=0') == 2
-  assert '%1 : int = prim::Constant[value=0]' in packet['ir']
-  assert '%2 : int = prim::Constant[value=42]' in packet['ir']
-  target = plans(910,920)
-  restored, _ = _executor_recipe.restore(packet,'guard',target,{7:71},12)
-  assert restored == text.replace('address=810','address=910').replace(
-      'address=820','address=920').replace('%1 : int = prim::Constant[value=42]',
-      '%1 : int = prim::Constant[value=71]')
-  assert _executor_recipe.restore(packet,'other-guard',target,{7:71},12) is None
+  text = 'vecops_plan_slot=9'
+  source = {9:(SimpleNamespace(abi_address=810),[1],[0],[])}
+  target = {9:(SimpleNamespace(abi_address=821),[1],[0],[])}
+  packet = _executor_recipe.export(text, 'guard', source, [9], {7:42}, 0)
+  assert _executor_recipe.export(text, 'guard', source, [9,9], {}, 0) is None
+  assert _executor_recipe.restore(packet,'guard',target,{7:71},12) == (text, 0)
   assert _executor_recipe.restore(packet,'guard',target,{8:71},12) is None
-  for invalid in (
-      packet['ir'].replace('vecops_plan_address=0', 'vecops_plan_address=1', 1),
-      packet['ir'].replace('vecops_plan_address=0', 'other_vecops_plan_address=0', 1),
-      packet['ir'].replace('%2 : int', '%1 : int'),
-      packet['ir'].replace('%1 : int', '%missing : int'),
-  ):
-    assert _executor_recipe.restore(dict(packet, ir=invalid), 'guard', target, {7:71}, 12) is None
+  assert _executor_recipe.restore(dict(packet, ir='vecops_plan_slot=8'), 'guard', target, {7:71}, 12) is None
+  assert _executor_recipe.restore(dict(packet, version=3), 'guard', target, {7:71}, 12) is None
   target[9][1].append(2)
   assert _executor_recipe.restore(packet,'guard',target,{7:71},12) is None
 
@@ -770,43 +751,34 @@ def test_executor_recipe_relocates_split_publication_plans():
         instruction('vecops_comm::wait_publication', 'ticket', [], [], plan),
     ]
 
-  text = """graph(%outputs : Tensor[], %inputs : Tensor[]):
-  %plan_start : int = prim::Constant[value=42]()
-  %plan_wait : int = prim::Constant[value=42]()
-  %other : int = prim::Constant[value=42]()
-  %ticket : Tensor = vecops_comm::start_publication(%outputs, %inputs, %plan_start)
-  vecops_comm::wait_publication(%ticket, %outputs, %inputs, %plan_wait)
-  return (%other)
-"""
   handles = recipe.collective_operands(publication(42))
   assert handles == {0: 42, 1: 42}
   assert not recipe.collective_operands(publication(42), {0, 1})
   assert recipe.collective_operands(publication('not a plan')) is None
   assert recipe.collective_operands([instruction('vecops_comm::exchange', 42)]) is None
-  packet = recipe.export(text, 'guard', {}, [], {'plan_start': 0, 'plan_wait': 1}, handles, 0)
-  assert '%other : int = prim::Constant[value=42]' in packet['ir']
-  assert packet['ir'].count('prim::Constant[value=0]') == 2
-  rebound, _ = recipe.restore(packet, 'guard', {}, recipe.collective_operands(publication(99)), 2)
-  assert rebound == text.replace('value=42', 'value=99', 2)
-  graph = torch._C.parse_ir(rebound)
-  start, = graph.findAllNodes('vecops_comm::start_publication')
-  wait, = graph.findAllNodes('vecops_comm::wait_publication')
-  assert wait.inputsAt(0) == start.output()
-  assert start.inputsAt(2).toIValue() == wait.inputsAt(3).toIValue() == 99
-
-  # A validated synchronous pair emits one run at the original wait ordinal.
-  folded = """graph(%outputs : Tensor[], %inputs : Tensor[]):
-  %plan : int = prim::Constant[value=42]()
-  vecops_comm::run(%plan, %outputs, %inputs)
-  return ()
-"""
-  names = {'plan': 1}
-  assert recipe.export(folded, 'folded', {}, [], names, handles, 0) is None
   live = recipe.collective_operands(publication(42), folded_starts={0})
   assert live == {1: 42}
   assert recipe.collective_operands(publication(42), folded_starts={1}) is None
-  packet = recipe.export(folded, 'folded', {}, [], names, live, 0)
-  assert packet is not None
-  rebound, _ = recipe.restore(packet, 'folded', {}, {1: 99}, 2)
-  assert rebound == folded.replace('value=42', 'value=99')
-  assert recipe.restore(packet, 'asynchronous', {}, {0: 99, 1: 99}, 2) is None
+  packet = recipe.export('folded', 'guard', {}, [], live, 0)
+  assert recipe.restore(packet, 'guard', {}, {1:99}, 2) == ('folded', 0)
+  assert recipe.restore(packet, 'guard', {}, {0:99, 1:99}, 2) is None
+
+
+def test_executor_binds_logical_handle_without_changing_equal_literals():
+  from vecops.graph._replay import _load_executor
+  ir = """graph(%input : Tensor):
+  %one : int = prim::Constant[value=1]()
+  %slot : int = prim::Constant[value=0, vecops_handle_slot=7]()
+  %out : Tensor = aten::add(%input, %slot, %one)
+  %output : (Tensor) = prim::TupleConstruct(%out)
+  return (%output)
+"""
+  x = torch.ones(3)
+  def bind(rows):
+    return _load_executor()(ir, [x], 0, 0, 0, 0, [], False, [], [], rows)
+  for n in (2, 11):
+    output, = bind([[7,n]]).run([x])
+    assert torch.equal(output, x+n)
+  for invalid in ([], [[7,2],[7,3]], [[7,1],[8,2]]):
+    with pytest.raises((RuntimeError,ValueError), match='operand'):
+      bind(invalid)

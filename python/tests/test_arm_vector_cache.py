@@ -186,7 +186,7 @@ def test_private_stdlib_flags_attest_actual_header_and_runtime_search(monkeypatc
   identity_module.compiler_identity(compiler)
   assert [command[-1] for command in commands] == [
     "-", "-print-file-name=libstdc++.so", "-print-file-name=libgcc_s.so", "-print-file-name=libc.so",
-    "-print-prog-name=ld", "-print-prog-name=as",
+    "-print-prog-name=ld", "-print-prog-name=as", "-print-prog-name=cc1plus", "-print-prog-name=collect2",
   ]
   for command in commands:
     assert command[1:4] == [

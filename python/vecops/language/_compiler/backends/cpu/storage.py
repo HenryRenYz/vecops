@@ -62,6 +62,7 @@ def branch_buffer_scopes(block):
       visit(getattr(value, field.name), path, looping)
 
   visit(block)
+  visit = None
   result = {}
   for name in allocations:
     paths = iter(references.get(name, ()))
@@ -332,6 +333,7 @@ def referenced_storage(block, catalog):
           visit(child.statements)
 
   visit(block.statements)
+  reads = visit = None  # noqa: F811 -- release recursive closures and their IR
   return frozenset(result)
 
 
@@ -396,7 +398,7 @@ def plan_storage(prepared, context):
   intervals = []
   catalog = context.environment.operations
   referenced = referenced_storage(kernel.body, catalog)
-  geometry = ScratchGeometry(kernel, catalog)
+  geometry = ScratchGeometry(kernel, catalog, context=context)
   capacities = {
     id(node): geometry.allocation(node)
     for node in nodes(kernel.body, skip=(I.Expr, I.View))

@@ -387,6 +387,12 @@ def test_copy_kernel_cache_tracks_fresh_execution_width(runtime,monkeypatch,prov
   previous_budget = _C.cpu_thread_limit(provider_workers)
   try:
     torch_threads(provider_workers)
+    # Prime a fixed-width provider under the same requested width first.
+    # Both registrations must coexist, including when their widths differ.
+    from vecops._byte_transfer import prepare_byte_rows
+    monkeypatch.setenv('VECOPS_THREAD_POOL', 'native')
+    monkeypatch.setenv('VECOPS_NUM_THREADS', '2')
+    prepare_byte_rows()
     # The ordinary native bridge factory is first-call-fixed. Select the public
     # adaptive provider explicitly, and certify its actual capacity independently
     # of the requested width. A one-lane provider must clamp the request.

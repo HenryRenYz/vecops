@@ -76,6 +76,7 @@ class GraphCapture:
     self._storage_live_objects: dict[str, int] = {}
     self._storage_versions: dict[str, int] = {}
     self._cache_epoch = object()
+    self._effect_slots = None
     self._transfer_cache_bindings: set[Any] = set()
     self._cache_lifetime_ends: dict[str, int] = {}
     self._external_scope_cache_entries: dict[Any, Any] = {}
@@ -160,7 +161,7 @@ class GraphCapture:
     return bind_metadata(self, args, kwargs)
 
   def prepare_torch(self,*,native_operators=None,borrow_readonly_state=False,
-                    native_pointwise=False,borrow_outputs=False,native_donation=False,_preparation=None):
+                    native_pointwise=False,borrow_outputs=False,native_donation=False,_preparation=None,_executables=None):
     """Optimize graph storage/communication effects before assigning addresses.
 
     The returned plan exposes final memory_requirements, framework_requirements
@@ -169,7 +170,7 @@ class GraphCapture:
     from ._replay import prepare_torch
     return prepare_torch(self,native_operators=native_operators,
         borrow_readonly_state=borrow_readonly_state,native_pointwise=native_pointwise,
-        borrow_outputs=borrow_outputs,native_donation=native_donation,_preparation=_preparation)
+        borrow_outputs=borrow_outputs,native_donation=native_donation,_preparation=_preparation,_executables=_executables)
 
   def memory_requirements(self,*,allowed_pools=(),consumers=(),owned_outputs=False):
     """Describe a default optimized plan; use prepare_torch for explicit policy."""
@@ -508,6 +509,10 @@ class GraphCapture:
       (self.tensor_id(value), _normalize_access(access), argument)
       for value, access, argument in inputs
     ]
+    return self.instantiate_operator(name, normalized_inputs, [self.tensor_id(v) for v in outputs], attributes)
+
+  def instantiate_operator(self, name, normalized_inputs, output_ids, attributes):
+    """Apply typed effects at the current storage versions."""
     written_storages = {
       self.tensors[tensor_id].storage_id
       for tensor_id, access, _argument in normalized_inputs
@@ -521,8 +526,9 @@ class GraphCapture:
     }
     for storage_id in written_storages:
       self._storage_versions[storage_id] += 1
+    use = self._effect_slots.use if self._effect_slots is not None else TensorUse
     uses = [
-      TensorUse(
+      use(
         tensor_id,
         access,
         argument,
@@ -531,7 +537,6 @@ class GraphCapture:
       )
       for tensor_id, access, argument in normalized_inputs
     ]
-    output_ids = [self.tensor_id(value) for value in outputs]
     event = self._append_event(
       "operator",
       name,
@@ -552,7 +557,7 @@ class GraphCapture:
       if tensor_id not in input_ids:
         access = AccessKind.alias if tensor.alias_of is not None else AccessKind.allocate
         version = self._storage_versions[tensor.storage_id]
-        event.uses.append(TensorUse(tensor_id, access, "return", version, version))
+        event.uses.append(use(tensor_id, access, "return", version, version))
     return event
 
   @contextlib.contextmanager
@@ -563,6 +568,12 @@ class GraphCapture:
     *,
     attributes: dict[str, Any] | None = None,
   ):
+    from .._shape_trace import current_metadata_trace
+    trace = current_metadata_trace.get()
+    if trace is not None:
+      from ._metadata_program import _begin, _end
+      inputs = tuple(inputs)
+      trace.emit(_begin, (_region, name, inputs, attributes), count=0)
     input_ids = [self.tensor_id(value) for value in inputs if self._object_entry(value) is not None]
     enter = self._append_event(
       "region_enter",
@@ -575,6 +586,8 @@ class GraphCapture:
     try:
       yield state
     finally:
+      if trace is not None:
+        trace.emit(_end, (state['outputs'],), count=0)
       self._scope.pop()
       output_ids = [
         self.tensor_id(value)
@@ -651,42 +664,27 @@ class GraphCapture:
     self._finished = True
     graph_end = self.events[-1].index if self.events else 0
     event_indexes = {event.id: event.index for event in self.events}
-    accesses: dict[str, list[int]] = {tensor_id: [] for tensor_id in self.tensors}
-    for event in self.events:
-      for use in event.uses:
-        accesses[use.tensor_id].append(event.index)
-      for output in event.outputs:
-        accesses[output].append(event.index)
-
+    from .._graph_template_native import lifetimes
+    storage_ids = {key: i for i, key in enumerate(self.storages)}
+    value_ids = {key: i for i, key in enumerate(self.tensors)}
+    allocations = [event_indexes.get(row.allocation_event, 0) for row in self.storages.values()]
+    values = [(storage_ids[row.storage_id], event_indexes.get(row.producer_event, 0),
+               self._cache_lifetime_ends.get(key, 0), row.persistent, row.escapes)
+              for key, row in self.tensors.items()]
+    reads = [(event.index, value_ids[use.tensor_id]) for event in self.events for use in event.uses]
+    writes = [(event.index, value_ids[key]) for event in self.events for key in event.outputs]
+    scans = []
     for loop in self.loops:
-      if not loop.attributes.get('scan_body'):
-        continue
-      begin = event_indexes[loop.begin_event]
-      end = event_indexes[loop.end_event]
-      invariant = {ident for column in loop.attributes['scan_rows'] for ident in column}
-      for event in self.events[begin:end - 1]:
-        for use in event.uses:
-          storage = self.storages[self.tensors[use.tensor_id].storage_id]
-          if event_indexes.get(storage.allocation_event, 0) < begin:
-            invariant.add(use.tensor_id)
-      for ident in invariant:
-        accesses[ident].append(end)
-
-    for tensor_id, tensor in self.tensors.items():
-      start = event_indexes.get(tensor.producer_event, 0)
-      seen = accesses[tensor_id]
-      end = max(seen, default=start)
-      if tensor.persistent or tensor.escapes:
-        end = graph_end
-      tensor.lifetime_start = start
-      tensor.lifetime_end = end
-    for tensor_id, retained_until in self._cache_lifetime_ends.items():
-      tensor = self.tensors[tensor_id]
-      tensor.lifetime_end = max(tensor.lifetime_end, retained_until)
-    for storage in self.storages.values():
-      storage.lifetime_start = min(self.tensors[item].lifetime_start for item in storage.tensors)
-      storage.lifetime_end = max(self.tensors[item].lifetime_end for item in storage.tensors)
-      storage.persistent |= any(self.tensors[item].persistent for item in storage.tensors)
+      if loop.attributes.get('scan_body'):
+        end = event_indexes[loop.end_event]
+        scans.append((event_indexes[loop.begin_event], end))
+        writes.extend((end, value_ids[key]) for column in loop.attributes['scan_rows'] for key in column)
+    tensor_spans, storage_spans = lifetimes(graph_end, allocations, values, reads, writes, scans)
+    for tensor, (start, end, _) in zip(self.tensors.values(), tensor_spans, strict=True):
+      tensor.lifetime_start, tensor.lifetime_end = start, end
+    for storage, (start, end, persistent) in zip(self.storages.values(), storage_spans, strict=True):
+      storage.lifetime_start, storage.lifetime_end = start, end
+      storage.persistent |= bool(persistent)
 
     graph = ExecutionGraph(
       name=self.name,
@@ -785,9 +783,16 @@ def declare_loop(
   return capture.declare_loop(name, trip_count, attributes=attributes)
 
 
+def _region(name, inputs, attributes):
+  return current_capture().region(name, inputs, attributes=attributes)
+
+
 def enter_scope(name: str, *, kind: str = "scope") -> None:
   capture = current_capture()
   if capture is not None:
+    from .._shape_trace import current_metadata_trace
+    if (trace := current_metadata_trace.get()) is not None:
+      trace.emit(enter_scope, (name,), dict(kind=kind), count=0)
     capture.enter_scope(str(name), kind=kind)
     return
 
@@ -795,6 +800,9 @@ def enter_scope(name: str, *, kind: str = "scope") -> None:
 def leave_scope(*, kind: str = "scope") -> None:
   capture = current_capture()
   if capture is not None:
+    from .._shape_trace import current_metadata_trace
+    if (trace := current_metadata_trace.get()) is not None:
+      trace.emit(leave_scope, (), dict(kind=kind), count=0)
     capture.leave_scope(kind=kind)
     return
 

@@ -52,6 +52,7 @@ const VecopsKernelDescriptorV1 descriptor{
   0,
   0,
   nullptr,
+  [](const VecopsPlatformGeometry*) -> int32_t { return VECOPS_STATUS_OK; },
 };
 
 } // namespace

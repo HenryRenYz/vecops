@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Project lexical integer constraints onto values available at a boundary."""
 
+from dataclasses import replace
+
 from ... import _dtype as DT
 from .. import ir as I
 from ..ir.traversal import nodes
 from .affine import (
+  _metadata_query,
   affine_contains,
   canonical_integer,
   compare_zero,
@@ -27,6 +30,83 @@ def local_references(value):
 _negate = {"lt": "ge", "le": "gt", "gt": "le", "ge": "lt", "eq": "ne", "ne": "eq"}
 
 
+class _Relations:
+  """Run-local scalar proofs, independent of statement and storage identity.
+
+  Only closed scalar syntax participates. Local names are slots, including
+  free locals. Both the inputs and a residual guard must use the same slots.
+  Never store activity, a checked memory access, or executable fallback IR.
+  """
+
+  def __init__(self):
+    self.terms = {}
+    self.results = {}
+
+  def key(self, condition, domain, negate):
+    slots = {name: i for i, name in enumerate(domain)}
+    memo = {}
+
+    def index(value):
+      if value not in memo:
+        data = value.data
+        if value.op in {"local", "frozen"}:
+          data = slots.setdefault(data, len(slots))
+        term = value.op, value.type, type(data), data, tuple(map(index, value.args))
+        memo[value] = self.terms.setdefault(term, len(self.terms))
+      return memo[value]
+
+    endpoints = tuple((index(lo), index(hi)) for lo, hi in domain.values())
+    key = endpoints, index(condition), negate
+    index = None
+    return key, tuple(slots)
+
+  @staticmethod
+  def instantiate(result, old, new):
+    if result is None or result.op == "literal" or old == new:
+      return result
+    names = dict(zip(old, new, strict=True))
+    memo = {}
+
+    def bind(value):
+      if value not in memo:
+        if value.op in {"local", "frozen"}:
+          node = replace(value, data=names[value.data])
+        else:
+          args = tuple(map(bind, value.args))
+          node = value if args == value.args else replace(value, args=args)
+        memo[value] = node
+      return memo[value]
+
+    expression = bind(result)
+    bind = None
+    return expression
+
+  def query(self, scope, condition, state, negate):
+    numbers = state["numbers"]
+    bounds = scope.bounds
+    if (len(bounds) > 64 or len(self.terms) >= 65536 or len(self.results) >= 32768
+        or not all(type(name) is str for name in bounds)):
+      return scope._derive_sufficient(condition, negate=negate)
+    domain = tuple((name, numbers.number(lo), numbers.number(hi)) for name, (lo, hi) in bounds.items())
+    if any(lo >= 0 or hi >= 0 for _, lo, hi in domain):
+      return scope._derive_sufficient(condition, negate=negate)
+
+    # Emptiness was checked in the full lexical domain. Project only
+    # numeric queries, retaining dependencies of both endpoints. Derive
+    # in exactly the domain used to key the certificate.
+    if len(bounds) > 1:
+      reduced = state["dag"].project_bounds(condition, bounds, domain, clamps=False)
+      if reduced is not None:
+        bounds = reduced
+    key, names = self.key(condition, bounds, negate)
+    entry = self.results.get(key)
+    if entry is not None:
+      return self.instantiate(*entry, names)
+    owner = scope if bounds is scope.bounds else IterationConstraints(bounds)
+    result = owner._derive_sufficient(condition, negate=negate)
+    if result is None or (numbers.number(result) < 0 and local_references(result).issubset(names)):
+      self.results[key] = result, names
+    return result
 
 
 class IterationConstraints:
@@ -40,11 +120,20 @@ class IterationConstraints:
   """
 
   def __init__(self, bounds):
-    self.bounds = dict(bounds)
+    self.bounds = {name: (lo, hi) for name, (lo, hi) in bounds.items()}
     self.endpoints = {}
     self.extent_endpoints = {}
     self.sufficient_conditions = {}
+    self.differences = {}
     self._empty = None
+    self._static = None
+
+  @property
+  def static_box(self):
+    """Whether projection can use literal endpoints on every axis."""
+    if self._static is None:
+      self._static = all(type(I.constant(v)) is int for pair in self.bounds.values() for v in pair)
+    return self._static
 
   def endpoint(self, value, *, upper):
     key = value, upper
@@ -113,9 +202,24 @@ class IterationConstraints:
     return self._sufficient(condition)
 
   def _sufficient(self, condition, *, negate=False):
+    from ..operations import current
+
+    state = _metadata_query.get()
     key = condition, negate
+    pool = None
+    if state is not None and (numbers := state.get("numbers")) is not None and numbers.catalog is current():
+      number = numbers.number(condition)
+      if number < 0:
+        key = numbers, number, negate
+        pool = state.get("pool") if numbers.standard_arithmetic else None
     if key not in self.sufficient_conditions:
-      self.sufficient_conditions[key] = self._derive_sufficient(condition, negate=negate)
+      if pool is None:
+        result = self._derive_sufficient(condition, negate=negate)
+      else:
+        if _Relations not in pool:
+          pool[_Relations] = _Relations()
+        result = pool[_Relations].query(self, condition, state, negate)
+      self.sufficient_conditions[key] = result
     return self.sufficient_conditions[key]
 
   def _derive_sufficient(self, condition, *, negate):
@@ -139,7 +243,10 @@ class IterationConstraints:
         if type(I.constant(proof)) is bool:
           return proof
         return I.binary(op, *condition.args)
-      difference = I.binary("sub", *condition.args)
+      # The predicate and its negation project the same difference.
+      if condition.args not in self.differences:
+        self.differences[condition.args] = I.binary("sub", *condition.args)
+      difference = self.differences[condition.args]
       if op in {"lt", "le", "gt", "ge"} and prove_order(difference, self.bounds, op=op):
         return I.literal(True)
       if op in {"lt", "le", "ne", "eq"}:

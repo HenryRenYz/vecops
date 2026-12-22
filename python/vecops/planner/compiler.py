@@ -10,6 +10,7 @@ fixed number of memory tiers is part of this compiler.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from bisect import bisect_left
 from copy import copy
 from dataclasses import dataclass, field, fields, replace
@@ -26,6 +27,7 @@ import threading
 import time
 from typing import Any, Mapping, Sequence
 
+from ._layout_trial import CohortLayouts, LayoutTrial
 from vecops.memory._placement import placement_key, select_pools
 
 
@@ -278,6 +280,14 @@ def _physical_free_rejection(message):
     return _physical_free_receipt(message) is not None
 
 
+def reservation_shortfall(error):
+    """Return a point-in-time group deficit, never permission to allocate."""
+    receipt = _physical_free_receipt(str(error))
+    if receipt is not None:
+        group, requested, available = receipt
+        return group, requested - available
+
+
 class _ReservePhysicalCapacityError(RuntimeError):
     """An unaccepted native reserve rejection with primitive last-snapshot evidence."""
     def __init__(self, message, evidence):
@@ -297,6 +307,23 @@ def _reserve_physical_evidence(message, snapshot):
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None  # Unsupported provider shape: preserve its original error.
     return fingerprint, identity, requested, available, allowances
+
+
+_ADMISSION_ERRORS = frozenset({
+    'capacity_exhausted: pool capacity exhausted',
+    'capacity_exhausted: hard capacity limit exceeded',
+    'capacity_exhausted: physical free capacity exceeded',
+    'capacity_exhausted: shared domain capacity limit exceeded',
+    'shared_capacity.exhausted: shared group hard capacity exhausted',
+    'shared_capacity.exhausted: overlapping shared capacity constraint exhausted',
+    'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted',
+})
+
+
+def admission_failure(error):
+    return isinstance(error,_PlanningCapacityError) or (
+        isinstance(error,RuntimeError) and (str(error) in _ADMISSION_ERRORS
+            or _physical_free_rejection(str(error))))
 
 
 def reserve_recipe_latest(runtime, view, recipe, caches=(), *, planning_snapshot=None):
@@ -757,7 +784,63 @@ def _replace_requirement(requirement, /, **changes):
     return replace(requirement, **changes)
 
 
-_layout_requirement_row = attrgetter(*(item.name for item in fields(BufferRequirement)))
+_layout_names = tuple(item.name for item in fields(BufferRequirement))
+_layout_fields = attrgetter(*_layout_names)
+_backing_index = _layout_names.index('backing')
+
+
+def _packing_priority(request, *, time_weighted):
+    """Rank normalized live ranges. Placement authority stays in _packing_candidates."""
+    independent = request.independent_mapping and not request.retained
+    traffic = request.read_bytes + request.write_bytes
+    order = (request.boundary != 'external', not independent, -traffic, -request.bytes, request.id)
+    if not time_weighted:
+        return order
+    # A long-lived allocation can exclude many disjoint uses from a fast
+    # tier. Price its footprint over the union of live intervals, not over
+    # the gap between first and last use. The clock is the linked program's
+    # event order, independent of wall time and platform page size.
+    duration = sum(end - begin for begin, end in request.lifetimes)
+    density = traffic / (request.bytes * duration)
+    return not independent, not request.preferred_pools, -density, *order
+
+
+def _layout_requirement_row(req):
+    row = _layout_fields(req)
+    if req.backing is None:
+        return row
+    return (*row[:_backing_index], req.backing.name, *row[_backing_index + 1:])
+
+
+def _check_backings(recipe, requirements, bindings):
+    """Check every segment touched by an explicit request, including striped slots."""
+    from bisect import bisect_right
+    from collections import defaultdict
+
+    slots = {slot.id: slot for slot in recipe.addresses.slots}
+    modes = {root.id: root.mode for root in recipe.backings}
+    segments = defaultdict(list)
+    for mapping in recipe.mappings:
+        start = mapping.virtual_offset_bytes
+        segments[mapping.region].append((start, start + mapping.size_bytes, modes[mapping.backing]))
+    for spans in segments.values():
+        spans.sort(key=lambda span: span[0])
+    for req in requirements:
+        binding = bindings[req.id]
+        slot = slots[binding.slot]
+        start = slot.offset_bytes + binding.view_offset_bytes
+        end = start + req.bytes
+        spans = segments[slot.region]
+        index = bisect_right(spans, start, key=lambda span: span[0]) - 1
+        while start < end:
+            if index < 0 or index >= len(spans):
+                return False
+            low, high, mode = spans[index]
+            if not low <= start < high or mode != req.backing:
+                return False
+            start = high
+            index += 1
+    return True
 _layout_binding_row = attrgetter('buffer', 'slot', 'view_offset_bytes')
 _LAYOUT_JSON_SCALARS = frozenset({str, int, bool, float, type(None)})
 
@@ -854,8 +937,8 @@ class CompiledMemoryProgram:
     def dumps(self):
         return self._memory_toml
 
-    def prepare(self, runtime, view, *, caches=()):
-        return PreparedProgram(self, getattr(runtime, 'native', runtime), view, tuple(caches))
+    def prepare(self, runtime, view, *, caches=(), reclaim_scratch=False):
+        return PreparedProgram(self, getattr(runtime, 'native', runtime), view, tuple(caches), reclaim_scratch)
 
 
 class _LayoutBudgetTrace:
@@ -901,7 +984,7 @@ class GraphMemoryCompiler:
     """
     _MAX_COST_REPACK_BUFFERS = 64
     _MAX_LOCAL_REPACK_TRIALS = 4
-    _LAYOUT_CACHE_VERSION = 4
+    _LAYOUT_CACHE_VERSION = 7
     _LAYOUT_CACHE_VARIANTS = 3
     _LOCAL_REPACK_PER_SLAB = 8
     _MAX_CACHED_CANDIDATE_RANKINGS = 4096
@@ -914,6 +997,10 @@ class GraphMemoryCompiler:
             return None
         cache = copy(templates)
         cache.root = cache.root / 'memory-layouts'
+        if hasattr(templates, 'layout_contract'):
+            cache.identity = sha256(json.dumps(
+                [templates.identity, templates.layout_contract],
+                sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
         # Variants tolerate small changes in the search history. Native
         # estimation and admission still use exact current physical limits.
         cache.headroom_slack_bytes = 1 << 20
@@ -921,7 +1008,7 @@ class GraphMemoryCompiler:
         return cache
 
     def __init__(self, queries, view, budgets, *, native_module=None, participant=None, caches=(),
-                 preferred_alignment_bytes=None, shared_read_cost=None):
+                 preferred_alignment_bytes=None, shared_read_cost=None, release_idle=None, previous=None):
         if preferred_alignment_bytes is not None:
             _integer(preferred_alignment_bytes, 'preferred alignment', positive=True)
             if preferred_alignment_bytes & (preferred_alignment_bytes - 1):
@@ -930,10 +1017,14 @@ class GraphMemoryCompiler:
         if shared_read_cost is not None and not callable(shared_read_cost):
             raise TypeError('shared_read_cost must be callable')
         self.shared_read_cost = shared_read_cost
+        self.release_idle = release_idle
+        self._previous = previous
         self.queries = getattr(queries, 'native', queries)
         self.view, self.budgets = view, budgets
         self._packing_tier_limit = None
         self._model_scope_active = False
+        self._page_preferences = {}
+        self.layout_events = []
         self.native = native_module or importlib.import_module('vecops.memory').native
         self._native_intervals = getattr(self.native, '_PackingIntervals', None)
         self._native_ranges = (getattr(self.native, '_PackingRanges', None)
@@ -960,6 +1051,7 @@ class GraphMemoryCompiler:
         if (not self._reuse_query_facts or context_key != self._score_context_key
                 or pool_members != self._pool_members):
             self._placement_cache={}
+            self._contiguous = {}
             self._capability_cache={}
             self._access_cache={}
             self._score_cache={}
@@ -987,6 +1079,10 @@ class GraphMemoryCompiler:
         policy=getattr(self,'_cold_physical_headroom',None)
         if policy is not None:
             policy.apply(self.budgets,self._budget_groups)
+        # Credit from evictable arena blocks is not evidence of contiguous
+        # physical pages. Keep the actual ledger/constraint balances separate.
+        for pool, supply in self._page_preferences.items():
+            self._budget_pools[pool] = min(self._budget_pools[pool], supply)
         self._round_layout_budget(self._budget_groups, getattr(self, '_layout_budget_quantum', 0))
         self.query_counts=Counter()
 
@@ -1021,9 +1117,19 @@ class GraphMemoryCompiler:
                 raise ValueError('backend cannot prepare this placement without physical backing')
             if mode == self.native.BackingMode.shareable_remappable and not (capability.shareable and capability.remappable):
                 raise ValueError('backend cannot provide shareable/remappable backing for this placement')
-            self.query_counts['placement_queries']+=1
-            resolved=self.queries.resolve_placement(self.view, plan, size, mode,
-                [self.native.AccessMode.read, self.native.AccessMode.write])
+            access = [self.native.AccessMode.read, self.native.AccessMode.write]
+            if self._native_queries and id(plan) in self._single_pool_patterns:
+                geometry_key = pattern, mode
+                geometry = self._contiguous.get(geometry_key)
+                if geometry is None:
+                    self.query_counts['placement_queries'] += 1
+                    geometry = self.queries.prepare_contiguous(self.view, plan, mode, access)
+                    self._contiguous[geometry_key] = geometry
+                self.query_counts['placement_expansions'] += 1
+                resolved = geometry.resolve(size)
+            else:
+                self.query_counts['placement_queries'] += 1
+                resolved = self.queries.resolve_placement(self.view, plan, size, mode, access)
         else:
             # Fully offline ResourceModel has the smaller pure-model contract.
             self.query_counts['placement_queries']+=1
@@ -1245,8 +1351,14 @@ class GraphMemoryCompiler:
         # remaining capacity and a caller-supplied cost function.
         return self._rank_candidates(requirement, allowed, demands)
 
-    def _packing_candidates(self, requirement, demands, slabs=()):
+    def _packing_candidates(self, requirement, demands, slabs=(), repair=None):
         singles = self._candidates(requirement, demands)
+        # A verified winning single-pool hint needs no tier buckets,
+        # stripe inventory, or secondary plans unless actually refused.
+        replayed = None
+        if repair is not None and singles and repair.preferred(self, requirement, singles[0]):
+            replayed = singles[0]
+            yield replayed
         tiers = getattr(self.view, 'allocation_tiers', {})
         by_tier = defaultdict(list)
         for candidate in singles:
@@ -1281,7 +1393,10 @@ class GraphMemoryCompiler:
         for tier, candidates in sorted(by_tier.items()):
             if self._packing_tier_limit is not None and tier > self._packing_tier_limit:
                 break
-            yield from candidates
+            if replayed is not None and candidates[0] is replayed:
+                yield from itertools.islice(candidates, 1, None)
+            else:
+                yield from candidates
             if not can_split:
                 continue
             eligible.extend(candidates)
@@ -1381,7 +1496,8 @@ class GraphMemoryCompiler:
                 tuple(sorted(requirement.export_to)) if requirement.export_to else (),
                 requirement.independent_mapping and requirement.retained)
 
-    def _append(self,slabs,requirement,plan,resolved,unknown,backing,*,prefer_page_alignment=False):
+    def _append(self,slabs,requirement,plan,resolved,unknown,backing,*,prefer_page_alignment=False,
+                start_at=None):
         """Trial immutable packing; optional page alignment never changes minima."""
         key=self._key(requirement,resolved,backing)
         previous=slabs.get(key)
@@ -1413,7 +1529,7 @@ class GraphMemoryCompiler:
             # while ranges are added. A detached/repacked slab starts afresh.
             frontiers = slab['gap_frontiers']
             frontier_key = (requirement.lifetimes, alignment, reserved)
-            offset = frontiers.get(frontier_key, 0)
+            offset = frontiers.get(frontier_key, 0) if start_at is None else _align(start_at, alignment)
             live_bounds = slab['live_bounds']
             if live_bounds is None:
                 ranges = slab['permanent']
@@ -1452,7 +1568,7 @@ class GraphMemoryCompiler:
         if page_preference and _align(offset+reserved,q)>=1<<64:
             raise _PlanningCapacityError('page-aligned slab exceeds the uint64 address extent')
         _integer(offset+reserved,'slab extent',positive=True)
-        if not requirement.retained and offset and self._MAX_SLAB_GAP_FRONTIERS:
+        if start_at is None and not requirement.retained and offset and self._MAX_SLAB_GAP_FRONTIERS:
             if frontier_key not in frontiers and len(frontiers) == self._MAX_SLAB_GAP_FRONTIERS:
                 del frontiers[next(iter(frontiers))]
             frontiers[frontier_key] = offset
@@ -1616,7 +1732,7 @@ class GraphMemoryCompiler:
             self.query_counts['packing_retries']+=1
 
     def _pack(self, allocated, *, prefer_page_alignment, slabs=None,
-              borrowed_keys=None, spill_candidates=None):
+              borrowed_keys=None, spill_candidates=None, conflicts=None, repair=None):
         choices = []
         slabs = {} if slabs is None else dict(slabs)
         demands = self._demands(slabs)
@@ -1624,7 +1740,7 @@ class GraphMemoryCompiler:
         spilled = False
         transient_shared = False
         for requirement in allocated:
-            candidates = self._packing_candidates(requirement, demands, slabs.values())
+            candidates = self._packing_candidates(requirement, demands, slabs.values(), repair)
             for index, (plan, resolved, unknown, backing) in enumerate(candidates):
                 if index == 0 and spill_candidates is not None:
                     preferred = (resolved, unknown, backing)
@@ -1647,6 +1763,9 @@ class GraphMemoryCompiler:
                     # Keep this cost-ordered placement before trying another pool.
                     candidate,key=self._append(slabs,requirement,plan,resolved,unknown,backing)
                     fits=self._accept_slab(demands, slabs.get(key), candidate, current_fits)
+                if not fits and conflicts is not None:
+                    pools = frozenset(s.pool for s in candidate['placement'].segments)
+                    conflicts.setdefault((key, pools), []).append(requirement)
                 if fits:
                     current_fits = True
                     if borrowed_keys is not None and key in borrowed_keys:
@@ -1841,19 +1960,36 @@ class GraphMemoryCompiler:
     def _compile_placement(self,requirements,*,prefer_page_alignment):
         self._reset_queries()
         requirements, sharing = self._normalize_requirements(requirements)
-        allocated = sorted((r for r in requirements if r.allocated),
-                           key=lambda r: (r.boundary != 'external',
-                                          not (r.independent_mapping and not r.retained),
-                                          -(r.read_bytes + r.write_bytes), -r.bytes, r.id))
+        allocated = [r for r in requirements if r.allocated]
         large_graph = len(allocated) > self._MAX_COST_REPACK_BUFFERS
-        spills = [] if large_graph and self._MAX_LOCAL_REPACK_TRIALS and len(self.pool_order) > 1 else None
+        tiered = large_graph and len(self.pool_order) > 1
+        allocated.sort(key=lambda r: _packing_priority(r, time_weighted=tiered))
+        ordered = None
+        if self._previous is not None and prefer_page_alignment:
+            from ._incremental import repair, PriorityRepair
+            if tiered:
+                prior = self._previous
+                if (prior._native is self.native and self.shared_read_cost is None
+                        and prior.resource_signature == self._resource_signature()):
+                    ordered = PriorityRepair(self, prior, allocated)
+            else:
+                repaired = repair(self, self._previous, requirements, allocated, sharing,
+                                  prefer_page_alignment=prefer_page_alignment)
+                if repaired is not None:
+                    return repaired
+                self.query_counts['expanded_repairs'] += 1
+        spills = [] if tiered and self._MAX_LOCAL_REPACK_TRIALS else None
         constraint_width = lambda request: (0 if request.placement is not None
             else len(request.allowed_pools or self.pool_order))
         promoted = []
         for attempt in range(5):
             try:
+                if ordered is not None:
+                    ordered.replayed.clear()
+                    self.query_counts['repair_rounds'] += 1
                 slabs, choices, spilled = self._pack(
-                    allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills)
+                    allocated, prefer_page_alignment=prefer_page_alignment, spill_candidates=spills,
+                    repair=ordered)
                 break
             except _PlacementExhausted as failure:
                 if attempt == 4 or all(self._fixed_placement(request) for request in allocated):
@@ -1869,9 +2005,10 @@ class GraphMemoryCompiler:
                 if all(a is b for a, b in zip(allocated, order)):
                     if attempt or allocated[0] is failure.requirement:
                         raise
-                    promoted.append(failure.requirement.id)
+                    missed = failure.requirement.id
+                    promoted.append(missed)
                     order = sorted(allocated, key=lambda request:
-                        (constraint_width(request), request.id != failure.requirement.id))
+                        (constraint_width(request), request.id != missed))
                     if all(a is b for a, b in zip(allocated, order)):
                         raise
                 allocated = order
@@ -1879,12 +2016,13 @@ class GraphMemoryCompiler:
             if spills is not None:
                 spills.clear()
         if large_graph:
+            result = None
             if spills:
                 result = self._repack_spills(requirements, slabs, choices, sharing, spills,
                                              prefer_page_alignment=prefer_page_alignment)
-                if result is not None:
-                    return result
-            return self._build_program(requirements, slabs, choices, sharing)
+            if result is None:
+                result = self._build_program(requirements, slabs, choices, sharing)
+            return ordered.finish(self.query_counts, result, allocated) if ordered is not None else result
         program = self._build_program(requirements, slabs, choices, sharing)
         if not spilled or any(r.shared_stripe_bytes is not None for r in allocated):
             return program
@@ -1913,6 +2051,7 @@ class GraphMemoryCompiler:
         initializations = []
         # Separate modes/export rights are distinct roots, even in the same pool.
         roots, root_offsets = {}, Counter()
+        prior = self._previous.bindings if self._previous is not None else {}
         for index, slab in enumerate(slabs.values()):
             slot_id = f'slab-{index}'
             resolved = slab['placement']
@@ -1960,8 +2099,19 @@ class GraphMemoryCompiler:
                 root_offsets[key] += segment.size_bytes
                 backing.bytes = root_offsets[key]
             for requirement, offset, _reserved in slab['placed']:
-                bindings[requirement.id] = BufferBinding(requirement.id, slot_id, None, offset, requirement.bytes,
-                    requirement.alignment, requirement.independent_mapping, resolved.key)
+                # Only immutable, address-free rows are shareable. The new
+                # placement and the ledger have already established the slot.
+                row = prior.get(requirement.id)
+                if not (type(row) is BufferBinding and row.buffer == requirement.id
+                        and row.slot == slot_id and row.external is None
+                        and type(row.view_offset_bytes) is int and row.view_offset_bytes == offset
+                        and type(row.size_bytes) is int and row.size_bytes == requirement.bytes
+                        and type(row.alignment) is int and row.alignment == requirement.alignment
+                        and row.independent_mapping is requirement.independent_mapping
+                        and row.placement_key == resolved.key):
+                    row = BufferBinding(requirement.id, slot_id, None, offset, requirement.bytes,
+                                        requirement.alignment, requirement.independent_mapping, resolved.key)
+                bindings[requirement.id] = row
                 if requirement.may_redirect:
                     initializations.append(InitializationCopy(requirement.id, requirement.id, requirement.bytes))
         for requirement in requirements:
@@ -2030,8 +2180,15 @@ class GraphMemoryCompiler:
             else:
                 return False
             slack = headroom_slack_bytes if kind in ('group', 'pool') else 0
-            if available < minimum or (rejected is not None and available >= rejected + slack):
+            if available < minimum:
                 return False
+            if rejected is not None and available >= rejected + slack:
+                pressure = payload.get('pressure', {})
+                if not isinstance(pressure, dict):
+                    return False
+                high = pressure.get(key) if kind == 'group' else None
+                if type(high) is not int or high < 0 or available > high + slack:
+                    return False
         return True
 
     def _restore_layout(self, payload, requirements, *, request_encoding=None):
@@ -2114,20 +2271,41 @@ class GraphMemoryCompiler:
             bindings[req.id] = bind
         if pending:
             return None
+        explicit = [req for req in normalized if req.allocated and req.backing is not None]
+        if explicit and not _check_backings(recipe, explicit, bindings):
+            return None
         return MappingProxyType(bindings)
 
-    def _compile_with_layout_cache(self, requirements, cache, stage, *, request_encoding=None):
-        if (cache is None or not cache.identity or not self._native_queries
-                or type(self) is not GraphMemoryCompiler
-                or self.shared_read_cost is not None or stage > 1
-                or any(type(req) is not BufferRequirement or req.placement is not None
-                       or req.sharing_contract is not None or req.backing is not None
-                       or req.shared_stripe_bytes is not None or req.export_to or req.may_redirect
-                       for req in requirements)):
+    def _layout_bypass(self, requirements, cache):
+        if cache is None or not cache.identity:
+            return dict(reason='no_identity' if cache is None else 'disabled')
+        if not self._native_queries or type(self) is not GraphMemoryCompiler or self.shared_read_cost is not None:
+            return dict(reason='custom_policy')
+        for req in requirements:
+            if type(req) is not BufferRequirement:
+                return dict(reason='custom_requirement')
+            if req.backing is not None and type(req.backing) is not self.native.BackingMode:
+                return dict(reason='backing', requirement=req.id)
+            for name in ('placement', 'sharing_contract', 'shared_stripe_bytes'):
+                if getattr(req, name) is not None:
+                    return dict(reason=name, requirement=req.id)
+            if req.export_to or req.may_redirect:
+                return dict(reason='export_to' if req.export_to else 'may_redirect', requirement=req.id)
+        return None
+
+    def _compile_with_layout_cache(self, requirements, trial, stage, *, request_encoding=None):
+        # Unlike per-solve query counters this history survives capacity retries.
+        event = dict(stage=stage, outcome='bypass')
+        self.layout_events.append(event)
+        trial.begin(event)
+        cache = trial.store
+        bypass = self._layout_bypass(requirements, cache)
+        if bypass:
+            event.update(bypass)
             return self.compile(requirements)
         quantum = getattr(cache, 'budget_quantum_bytes', 0)
         _integer(quantum, 'cached layout budget quantum')
-        identity = (self._LAYOUT_CACHE_VERSION, cache.identity, stage, self.participant,
+        identity = (self._LAYOUT_CACHE_VERSION, cache.identity, self.participant,
                     self.preferred_alignment_bytes, self._resource_signature())
         try:
             receipt = request_encoding.get('requirements') if request_encoding is not None else None
@@ -2138,7 +2316,6 @@ class GraphMemoryCompiler:
                 encoded = _layout_json(rows)
                 if request_encoding is not None and _immutable_layout_rows(rows):
                     request_encoding['requirements'] = requirements, encoded
-            # Keep the same array encoding and cache key as earlier releases.
             # Only the storage-independent request vector can be reused. The
             # stage, resource view and all budget/admission checks stay live.
             digest = sha256(_layout_json(identity)[:-1])
@@ -2146,7 +2323,11 @@ class GraphMemoryCompiler:
             digest.update(encoded)
             digest.update(b',' + _layout_json(quantum) + b']' if quantum else b']')
             key = digest.hexdigest()
+            event.update(key=key, requests=sha256(encoded).hexdigest(),
+                         resources=sha256(_layout_json(identity[-1])).hexdigest(),
+                         contract=sha256(_layout_json(identity[1])).hexdigest())
         except (TypeError, ValueError):
+            event['reason'] = 'encoding'
             return self.compile(requirements)
         # The same immutable call vector may hit both planning stages. Its
         # validated lifetimes and consumers do not depend on budget changes.
@@ -2157,9 +2338,13 @@ class GraphMemoryCompiler:
         payload = cache.load(key)
         variants = []
         if isinstance(payload, dict):
-            entries = payload.get('variants', [payload])
+            entries = payload.get('variants')
             if isinstance(entries, list):
-                variants = [item for item in entries[:self._LAYOUT_CACHE_VARIANTS] if isinstance(item, dict)]
+                variants = [item for item in entries[:self._LAYOUT_CACHE_VARIANTS]
+                            if isinstance(item, dict) and isinstance(item.get('recipe'), str)
+                            and (key, item['recipe']) not in trial.rejected]
+        event.update(outcome='miss', reason='budget' if variants else
+                     ('rejected' if trial.rejected else 'absent'), variants=len(variants))
         if variants:
             self._reset_queries()
         slack = getattr(cache, 'headroom_slack_bytes', 0)
@@ -2174,8 +2359,11 @@ class GraphMemoryCompiler:
                     continue
                 groups = rounded if entry_quantum else self._budget_groups
                 if self._layout_budget_matches(entry, 0, groups=groups):
+                    event['reason'] = 'validation'
                     program = self._restore_layout(entry, requirements, request_encoding=request_encoding)
                     if program is not None:
+                        trial.selected = key, entry['recipe']
+                        event.update(outcome='hit', reason='exact')
                         self.query_counts['layout_cache_hits'] += 1
                         return program
                 elif slack and self._layout_budget_matches(entry, slack, groups=groups):
@@ -2191,6 +2379,8 @@ class GraphMemoryCompiler:
                 continue
             if program is not None:
                 self.query_counts['layout_cache_hits'] += 1
+                trial.selected = key, entry['recipe']
+                event.update(outcome='hit', reason='headroom')
                 self.query_counts['layout_cache_headroom_hits'] += 1
                 return program
         trace = _LayoutBudgetTrace()
@@ -2221,13 +2411,20 @@ class GraphMemoryCompiler:
                 bindings=[_layout_binding_row(binding) for binding in program.bindings.values()])
             # Keep compatible variants for fluctuating capacity, with a
             # bounded restore and storage cost. The newest one is tried first.
-            retained = [old for old in variants if old != entry]
-            cache.save(key, dict(variants=[entry, *retained[:self._LAYOUT_CACHE_VARIANTS-1]]))
+            policy = getattr(self, '_cold_physical_headroom', None)
+            if policy is not None:
+                # Preserve only the range of a physical rejection. The exception
+                # applies to preference (upper) bounds, never to required bytes,
+                # pool quotas, current estimates, or actual reservations.
+                entry['pressure'] = {name: policy.unadjusted_groups[name][0]
+                                     for name in set(policy.empty_reserve_samples) | policy.losses.keys()
+                                     if name in policy.unadjusted_groups}
+            trial.stage(key, entry, variants, self._LAYOUT_CACHE_VARIANTS)
         return program
 
     def compile_model(self, programs: Mapping[str, Sequence[BufferRequirement]], calls: Sequence[ProgramCall],
                       *, serialized: bool, scoped_requirements: Sequence[BufferRequirement] = (),
-                      resource_rewrites=None, _layout_cache=None, _layout_stage=0):
+                      resource_rewrites=None):
         """Link explicit call bindings before packing, including retained outputs.
 
         Serialized is an execution contract, not a guess from list order. A
@@ -2242,9 +2439,12 @@ class GraphMemoryCompiler:
         may use them only with a real activation/stop contract; local native
         retention alone does not prove that two prepared states may alias.
         """
+        if not self._model_scope_active:
+            self.layout_events.clear()
         linked = self._link_model(programs, calls, serialized=serialized,
                                   scoped_requirements=scoped_requirements, resource_rewrites=resource_rewrites)
-        return self._compile_linked_model(linked, _layout_cache, _layout_stage)
+        requirements, bindings, sequence = linked
+        return replace(self.compile(requirements), call_bindings=bindings, call_sequence=sequence)
 
     @staticmethod
     def _link_model(programs, calls, *, serialized, scoped_requirements=(), resource_rewrites=None):
@@ -2348,8 +2548,70 @@ class GraphMemoryCompiler:
 
     def _compile_linked_model(self, linked, layout_cache, stage, *, request_encoding=None):
         requirements, bindings, sequence = linked
-        program = self._compile_with_layout_cache(requirements, layout_cache, stage,
-                                                  request_encoding=request_encoding)
+        def propose():
+            return self._compile_with_layout_cache(requirements, layout_cache, stage,
+                                                   request_encoding=request_encoding)
+
+        def solve():
+            # Never buy page size by widening the resource scope or retiring a
+            # live program. Retry with the complete grant before doing either.
+            from vecops.memory._page_supply import preferences, respect_affinity
+            if (not self._native_queries or not any(
+                    r.allocated and r.bytes >= 1 << 20 and r.boundary == 'internal'
+                    and not r.export_to and not r.independent_mapping
+                    and r.backing in (None, self.native.BackingMode.private_movable)
+                    for r in requirements)):
+                return propose()
+            limits = preferences(self.queries, self.view, {p: self._pool_groups[p] for p in self.pool_order})
+            limits = respect_affinity(limits, requirements, self._budget_pools)
+            if not limits:
+                return propose()
+            self._page_preferences = limits
+            saved = self._budget_pools
+            try:
+                self._budget_pools = saved | limits
+                plan = propose()
+                self.layout_events[-1]['page_preferences'] = limits
+                return plan
+            except _PlanningCapacityError:
+                self.layout_events[-1]['page_preference_fallback'] = True
+            finally:
+                self._page_preferences = {}
+                self._budget_pools = saved
+            return propose()
+
+        release = self.release_idle
+        if release is None:
+            program = solve()
+        else:
+            from ._residency import working_set
+            # A feasible spill can hide the very pressure caused by a parked
+            # grant. Forecast it before choosing a tier, then recheck the
+            # actual proposal, including new roots and multi-pool layouts.
+            retired = False
+            if self._previous is not None and self._previous.resource_signature == self._resource_signature():
+                forecast = working_set(self._previous, requirements)
+                if forecast and release(forecast):
+                    retired = True
+                    self.budgets = self.queries.snapshot(self.view, list(self.caches))
+                    self._reset_queries()
+            try:
+                program = solve()
+            except (MemoryError, RuntimeError) as error:
+                if not (isinstance(error, MemoryError) or admission_failure(error)):
+                    raise
+                if not release(None):
+                    raise
+                program = None
+            if retired and self.layout_events:
+                self.layout_events[-1]['retired_before_solve'] = True
+            if program is None or release(working_set(program)):
+                if self.layout_events:
+                    self.layout_events[-1]['replan'] = 'release-idle'
+                self.budgets = self.queries.snapshot(self.view, list(self.caches))
+                self._reset_queries()
+                program = solve()
+                self.query_counts['idle_replans'] += 1
         return replace(program, call_bindings=bindings, call_sequence=sequence)
 
     def _placement_reference(self, linked):
@@ -2387,6 +2649,7 @@ class GraphMemoryCompiler:
         programs = {name: tuple(requirements) for name, requirements in programs.items()}
         calls = tuple(calls)
         scope_index = 0
+        self.layout_events.clear()
         self._model_scope_active = True
         try:
             while True:
@@ -2422,6 +2685,16 @@ class GraphMemoryCompiler:
             if self.view is not view:
                 self.view, self.budgets, self.pool_order = view, budget, pool_order
                 self._reset_queries()
+
+    def _propose_linked(self, linked, previous, trial, attempt, encoding):
+        """Retain offsets after resource growth only with a fresh native estimate."""
+        if (previous is not None and previous.resource_signature == self._resource_signature()
+                and self.queries.estimate(self.view, previous.memory, list(self.caches)).feasible):
+            self.layout_events.append(dict(stage=attempt, outcome='hit', reason='growth'))
+            trial.event = self.layout_events[-1]
+            self.query_counts = Counter(layout_growth_reuses=1)
+            return replace(previous, budget_epoch=self.budgets.epoch), True
+        return self._compile_linked_model(linked, trial, attempt, request_encoding=encoding), False
 
     def _prepare_model_in_scope(self, programs, calls, *, serialized, admission_attempts=16,
                       configure_resources=None, probe_resources=None,
@@ -2462,6 +2735,7 @@ class GraphMemoryCompiler:
 
         An optional layout_cache has load(key), save(key, payload), and an
         identity attesting the model and immutable runtime cost contract.
+        Only a materialized program publishes its accepted proposal.
         Cached offsets normally require the observed packing decisions to
         still hold. A cache can opt into an extra `headroom_slack_bytes` band
         above a group or pool rejection bound. Exact variants take priority.
@@ -2508,19 +2782,7 @@ class GraphMemoryCompiler:
         resources = ()
         resources_initialized = resource_requirements is None
         rewrites = {}
-        capacity_errors = {
-            'capacity_exhausted: pool capacity exhausted',
-            'capacity_exhausted: hard capacity limit exceeded',
-            'capacity_exhausted: physical free capacity exceeded',
-            'capacity_exhausted: shared domain capacity limit exceeded',
-            'shared_capacity.exhausted: shared group hard capacity exhausted',
-            'shared_capacity.exhausted: overlapping shared capacity constraint exhausted',
-            'shared_capacity.physical_free: physical free sample minus pending reservations is exhausted',
-        }
-        def retryable(error):
-            return isinstance(error,_PlanningCapacityError) or (
-                isinstance(error,RuntimeError) and (str(error) in capacity_errors
-                    or _physical_free_rejection(str(error))))
+        retryable = admission_failure
         def available(snapshot):
             return (tuple(sorted((pool.pool, pool.allocatable_bytes) for pool in snapshot.pools)),
                     tuple(sorted((constraint.id, constraint.remaining_bytes) for constraint in snapshot.constraints)))
@@ -2533,16 +2795,22 @@ class GraphMemoryCompiler:
         restored=False
         linked_model = None
         growth_candidate = None
+        trial = LayoutTrial(layout_cache)
         request_encoding = {} if layout_cache is not None else None
         reuse_query_facts = self._reuse_query_facts
         self._reuse_query_facts = False
         can_reuse_queries = (type(self) is GraphMemoryCompiler and self._native_queries
                              and self.shared_read_cost is None)
         alternative_pending = configure_capacity_alternative is not None
+        partial_retry = False
 
         def propose(attempt):
             nonlocal linked_model, growth_candidate, resources, resources_initialized, restored, rewrites
             restored = False
+            started = time.thread_time_ns()
+            prior = len(self.layout_events)
+            metrics = self.native.preparation_metrics_ns if self._native_queries else None
+            counters = metrics() if metrics else {}
             try:
                 if linked_model is None and resource_rewrites is not None:
                     rewrites = dict(resource_rewrites())
@@ -2555,25 +2823,30 @@ class GraphMemoryCompiler:
                     if linked_model is None:
                         linked_model = self._link_model(programs, calls, serialized=serialized, **options)
                     previous, growth_candidate = growth_candidate, None
-                    if (previous is not None and previous.resource_signature == self._resource_signature()
-                            and self.queries.estimate(self.view, previous.memory, list(self.caches)).feasible):
-                        program = replace(previous, budget_epoch=self.budgets.epoch)
-                        self.query_counts = Counter(layout_growth_reuses=1)
-                        restored = True
-                    else:
-                        program = self._compile_linked_model(linked_model, layout_cache, attempt,
-                                                             request_encoding=request_encoding)
+                    program, restored = self._propose_linked(
+                        linked_model, previous, trial, attempt, request_encoding)
                 else:
-                    args = options if layout_cache is None else dict(
-                        options, _layout_cache=layout_cache, _layout_stage=attempt)
-                    program = self.compile_model(programs, calls, serialized=serialized, **args)
+                    program = self.compile_model(programs, calls, serialized=serialized, **options)
                 restored = restored or (layout_cache is not None and bool(self.query_counts['layout_cache_hits']))
-                proposed = program.prepare(self.queries,self.view,caches=self.caches)
+                options_prepare = dict(caches=self.caches)
+                if getattr(self, 'reclaim_scratch', False):
+                    options_prepare['reclaim_scratch'] = True
+                proposed = program.prepare(self.queries, self.view, **options_prepare)
                 proposed.allocation_round = allocation_round
                 return proposed, None
             except Exception as failure:
                 return None, failure
             finally:
+                if len(self.layout_events) > prior:
+                    if metrics:
+                        self.layout_events[-1]['planning_native_ns'] = {
+                            name: value - counters[name] for name, value in metrics().items()}
+                    for key in ('preserved_ranges', 'updated_in_place', 'repacked_ranges', 'expanded_repairs',
+                                'repair_rounds', 'released_ranges', 'deferred_ranges', 'reused_bindings'):
+                        if count := self.query_counts.get(key):
+                            self.layout_events[-1][key] = count
+                    self.layout_events[-1].update(participant=self.participant, allocation_round=allocation_round,
+                        planning_cpu_ns=time.thread_time_ns() - started, retry=bool(attempt))
                 self._reuse_query_facts = can_reuse_queries
 
         try:
@@ -2704,12 +2977,25 @@ class GraphMemoryCompiler:
                         continue
                     if not held:
                         try:
+                            counters = self.native.preparation_metrics_ns() if self._native_queries else {}
+                            start = time.perf_counter_ns()
                             prepared.admit(planning_snapshot=self.budgets)
                             held=True
                         except Exception as failure:
                             error=failure
+                        finally:
+                            if trial.event is not None:
+                                trial.event['reserve_ns'] = time.perf_counter_ns() - start
+                                if counters:
+                                    trial.event['reserve_native_ns'] = {name: value - counters[name]
+                                        for name, value in self.native.preparation_metrics_ns().items()}
                     if agree(error is None):
+                        prepared._layout_publication = trial.accept()
                         return prepared
+                trial.reject(error)
+                if isinstance(error, _ReservePhysicalCapacityError) and trial.event is not None:
+                    _, group, requested, effective_free, _ = error.evidence
+                    trial.event.update(group=group, requested_bytes=requested, available_bytes=effective_free)
                 # Accepted grants remain visible to unsuccessful peers. Releasing
                 # every winner here would let all ranks choose the same scarce
                 # pool again even when a jointly feasible spill placement exists.
@@ -2718,14 +3004,36 @@ class GraphMemoryCompiler:
                 if not agree(error is None or retryable(error)):
                     raise error if error is not None else RuntimeError('peer model preparation failed')
                 rejected_candidate = not agree(not (restored and error is not None))
+                rejected_candidate |= partial_retry
                 if rejected_candidate:
-                    # A cached layout is only a candidate. Drop every grant
-                    # from this attempt before competing for a new placement.
-                    if prepared is not None:
+                    # Retain only a proved independent grant, for one round.
+                    # Every rank participates even if it owns no allocations.
+                    keep = separate = False
+                    if not attempt and isinstance(layout_cache, CohortLayouts):
+                        coupled = bool(layout_cache.transport or resources or rewrites or self.view.borrow_pools)
+                        separate = bool(held and coupled and prepared._parts and prepared.addresses.private
+                                        and not self.view.borrow_pools)
+                        keep = layout_cache.independent_grant(self, error is not None,
+                            coupled=coupled, separate=separate)
+                        if keep and separate:
+                            # Withhold every transport root. The next round
+                            # reruns the protocol and fills only missing grants.
+                            retained = prepared._retain_private_grants()
+                            if trial.event is not None:
+                                trial.event['private_grant_bytes'] = retained
+                    partial_retry = not agree(not (keep and held))
+                    if prepared is not None and not keep:
+                        if held and trial.event is not None:
+                            trial.event['withdrawn_bytes'] = sum(prepared.program.peak_bytes_by_capacity_group.values())
                         prepared.close()
                         prepared = None
-                    held = False
-                    layout_cache = growth_candidate = None
+                    held = held and keep
+                    if held and trial.event is not None:
+                        trial.event['retained_grant'] = True
+                    if held and separate:
+                        held = False  # partial reservation, not ready for materialization
+                    # The affected component withdraws before taking a new snapshot.
+                    growth_candidate = None
                     agree(True)
                 current=self.queries.snapshot(self.view,list(self.caches))
                 headroom_changed=False
@@ -2771,14 +3079,19 @@ class PreparedProgram:
     """
     _invocations = itertools.count(1)
 
-    def __init__(self, program, runtime, view, caches=()):
+    def __init__(self, program, runtime, view, caches=(), reclaim_scratch=False):
         self.allocation_round = 0
         self.program, self.runtime, self.view, self.caches = program, runtime, view, caches
         self.recipe = program.memory
         self._placements={slot.id:slot.placement for slot in self.recipe.addresses.slots}
-        self.addresses = runtime.prepare_addresses(view, self.recipe.addresses)
+        from ._residency import AddressSpace, partition
+        self._parts = (partition(self.recipe, program._native)
+                       if reclaim_scratch and not program.initializations else ())
+        self.addresses = (AddressSpace(runtime, view, self._parts, program._native) if self._parts else
+                          runtime.prepare_addresses(view, self.recipe.addresses))
         self.backings = self.binding = None
         self._lease = None
+        self._layout_publication = None
         self.external = {}
         self._lock = threading.RLock()
         import weakref
@@ -2787,6 +3100,14 @@ class PreparedProgram:
         self._pins = weakref.WeakSet()
         self._derived_bindings=[]
         self._closed = False
+
+    @contextmanager
+    def defer_layout_publication(self):
+        """Extend the materialization transaction through external bindings."""
+        publication, self._layout_publication = self._layout_publication, None
+        yield
+        if publication is not None and self.binding is not None:
+            publication.publish()
 
     def _withdraw_admission(self):
         """Cancel only a pending grant while retaining the offset plan and VA.
@@ -2799,6 +3120,16 @@ class PreparedProgram:
                 raise RuntimeError('only an unmaterialized prepared program can withdraw admission')
             self._lease=None
 
+    def _retain_private_grants(self):
+        """Drop coupled credits before retry. No pages have been mapped."""
+        with self._lock:
+            if (self._closed or self.binding is not None or self._lease is None
+                    or not self._parts or not self.addresses.private):
+                raise RuntimeError('no separable pending grant')
+            self._lease = tuple(lease if i in self.addresses.private else None
+                                for i, lease in enumerate(self._lease))
+            return sum(b.bytes for i in self.addresses.private for b in self._parts[i].backings)
+
     def admit(self, *, planning_snapshot=None):
         """Hold pending physical capacity without allocating or mapping pages."""
         with self._lock:
@@ -2806,10 +3137,64 @@ class PreparedProgram:
                 raise RuntimeError('prepared program is closed')
             if self.binding is not None:
                 raise RuntimeError('prepared program is already materialized')
-            if self._lease is None:
-                self._lease = reserve_recipe_latest(self.runtime, self.view, self.recipe, self.caches,
-                                                    planning_snapshot=planning_snapshot)
+
+            def reserve(recipe):
+                return reserve_recipe_latest(self.runtime, self.view, recipe, self.caches,
+                                             planning_snapshot=planning_snapshot)
+
+            if self._parts:
+                grants = self._lease or (None,) * len(self._parts)
+                if any(g is None for g in grants):
+                    self._lease = tuple(reserve(r) if g is None else g
+                                        for r, g in zip(self._parts, grants, strict=True))
+            elif self._lease is None:
+                self._lease = reserve(self.recipe)
         return self
+
+    def _park_replica(self):
+        """A stopped read-only copy is reconstructible from its checkpoint."""
+        with self._lock:
+            if self._parts or not self.program.initializations or self._derived_bindings:
+                raise RuntimeError('expected a private initialization-only program')
+            self.runtime.unbind(self.binding, self.runtime.quiesce(self.binding, []))
+            self.backings = self.binding = None
+            for pin in self._pins:
+                pin.binding = None
+
+    def _park_scratch(self, *, selective=False, incoming=None, group=None):
+        with self._lock:
+            return bool(self._parts) and self.binding.park(self, selective, incoming, group)
+
+    def _reserve_scratch(self, *, repair=False):
+        with self._lock:
+            if self._parts:
+                self.binding.reserve(self, repair=repair)
+
+    def bound_capacity(self):
+        """Upper estimate of backing bytes released by closing a stopped program.
+
+        Count roots once, independent of how many slots map them. Exported
+        roots may stay pinned by peers. Only a subsequent grant proves fit.
+        """
+        with self._lock:
+            if self.binding is None:
+                return {}
+            groups = {pool.id: pool.capacity_group for pool in self.view.graph.pools}
+            parts = zip(self.binding.recipes, self.binding.parts, strict=True) if self._parts else (
+                (self.recipe, self.binding),)
+            amounts = {}
+            for recipe, binding in parts:
+                if binding is not None:
+                    for root in recipe.backings:
+                        group = groups[root.pool]
+                        amounts[group] = amounts.get(group, 0) + root.bytes
+            return amounts
+
+    def _resume_scratch(self):
+        with self._lock:
+            if self._parts:
+                self._reserve_scratch()
+                self.binding.resume(self)
 
     def _initialize_copies(self):
         """Validate the materialized copy batch before launching any byte grid."""
@@ -2871,8 +3256,14 @@ class PreparedProgram:
             self.admit()
             backing = None
             try:
-                backing = self.runtime.acquire_backing(self.view, self.recipe, self._lease)
-                binding = self.runtime.bind(self.view, self.recipe, self.addresses, backing)
+                if self._parts:
+                    from ._residency import ScratchBinding
+                    backing = binding = ScratchBinding(self.runtime, self.view, self._parts,
+                                                       self.addresses, self._lease)
+                else:
+                    from ._residency import materialize
+                    backing, binding = materialize(self.runtime, self.view, self.recipe,
+                                                   self.addresses, self._lease)
             except BaseException:
                 backing = None
                 raise
@@ -2895,6 +3286,9 @@ class PreparedProgram:
                     pin.binding = None
                 self.external = {}
                 raise
+            if self._layout_publication is not None:
+                self._layout_publication.publish()
+                self._layout_publication = None
         return self
 
     def tensor(self, buffer, shape, dtype, strides=None, *, byte_offset=0):
@@ -3068,12 +3462,17 @@ class PreparedProgram:
             self._views.clear()
             self._slot_views.clear()
             if self.binding is not None:
-                if not self._pins:
+                if self._parts:
+                    self.binding.pending.clear()
+                    if not self._pins:
+                        self.binding.close()
+                elif not self._pins:
                     proof = self.runtime.quiesce(self.binding, [])
                     self.runtime.unbind(self.binding, proof)
             self.binding = self.backings = self._lease = None
             self.addresses = None
             self.external = {}
+            self._layout_publication = None
             self._closed = True
 
 
@@ -3124,7 +3523,7 @@ def _restore_graph_requirements(graph, rows, *, owned_outputs=False):
     return tuple(result)
 
 
-def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outputs=False, _traffic_rows=None):
+def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outputs=False):
     """Normalize captured tensors to external/internal storage requirements.
 
     TensorKind is frontend provenance only. All tensor views of one storage
@@ -3135,54 +3534,37 @@ def requirements_from_graph(graph, *, allowed_pools=(), consumers=(), owned_outp
     graph.validate()
     outputs = set(graph.outputs)
     result = []
-    traffic = None
-    # A symbolic payload falls back to the current root capacity. Only
-    # concrete geometry can reuse accounting across physical rebinding.
-    if isinstance(_traffic_rows, list) and all(
-            isinstance(value.metadata.logical_bytes, int) for value in graph.tensors.values()):
-        try:
-            loaded = {}
-            for key, reads, writes in _traffic_rows:
-                if (key in loaded or type(reads) is not int or type(writes) is not int
-                        or reads < 0 or writes < 0):
-                    raise ValueError('invalid logical storage traffic')
-                loaded[key] = (reads,writes)
-            if loaded.keys() == {key for key, storage in graph.storages.items() if storage.bytes != 0}:
-                traffic = loaded
-        except (ValueError,TypeError):
-            pass
-    if traffic is None:
-        weights=_event_weights(graph)
-        traffic=defaultdict(lambda: [0,0])
-        # Visit each event once. Per-storage rescans make metadata preparation
-        # quadratic in large captured graphs; aliases still count only the maximum
-        # logical payload of each access mode within the event.
-        for event in graph.events:
-            touched=defaultdict(lambda: [0,0])
-            for use in event.uses:
-                mode=event.payload_access(use)
-                if mode not in {'read','write','read_write'}:
-                    continue
-                tensor=graph.tensors[use.tensor_id]
-                logical=tensor.metadata.logical_bytes
-                size=logical if isinstance(logical,int) else graph.storages[tensor.storage_id].bytes
-                amounts=touched[tensor.storage_id]
-                if mode in {'read','read_write'}:
-                    amounts[0]=max(amounts[0],size)
-                if mode in {'write','read_write'}:
-                    amounts[1]=max(amounts[1],size)
-            weight=weights[event.index]
-            numerator,denominator=weight.numerator,weight.denominator
-            # Round once per mode, storage and event with the exact sample weight.
-            # Ordinary integer counts need no Fraction multiplication or division.
-            for identity,(reads,writes) in touched.items():
-                totals=traffic[identity]
-                if denominator == 1:
-                    totals[0]+=reads*numerator
-                    totals[1]+=writes*numerator
-                else:
-                    totals[0]+=(reads*numerator+denominator-1)//denominator
-                    totals[1]+=(writes*numerator+denominator-1)//denominator
+    weights=_event_weights(graph)
+    traffic=defaultdict(lambda: [0,0])
+    # Visit each event once. Per-storage rescans make metadata preparation
+    # quadratic in large captured graphs; aliases still count only the maximum
+    # logical payload of each access mode within the event.
+    for event in graph.events:
+        touched=defaultdict(lambda: [0,0])
+        for use in event.uses:
+            mode=event.payload_access(use)
+            if mode not in {'read','write','read_write'}:
+                continue
+            tensor=graph.tensors[use.tensor_id]
+            logical=tensor.metadata.logical_bytes
+            size=logical if isinstance(logical,int) else graph.storages[tensor.storage_id].bytes
+            amounts=touched[tensor.storage_id]
+            if mode in {'read','read_write'}:
+                amounts[0]=max(amounts[0],size)
+            if mode in {'write','read_write'}:
+                amounts[1]=max(amounts[1],size)
+        weight=weights[event.index]
+        numerator,denominator=weight.numerator,weight.denominator
+        # Round once per mode, storage and event with the exact sample weight.
+        # Ordinary integer counts need no Fraction multiplication or division.
+        for identity,(reads,writes) in touched.items():
+            totals=traffic[identity]
+            if denominator == 1:
+                totals[0]+=reads*numerator
+                totals[1]+=writes*numerator
+            else:
+                totals[0]+=(reads*numerator+denominator-1)//denominator
+                totals[1]+=(writes*numerator+denominator-1)//denominator
     pools, agents = tuple(allowed_pools), tuple(consumers)
     for storage_id, storage in graph.storages.items():
         if storage.bytes == 0:

@@ -17,6 +17,8 @@ from vecops.language._library.sme_matmul import dot_into, prepare_a, prepare_b
 @pytest.mark.parametrize("dtype,acc_dtype,k", [("bfloat16", "float32", 19), ("int8", "int32", 65),
                                                ("float32", "float32", 17), ("bfloat16", "float32", 0)])
 def test_prepared_a_has_chunk_padded_private_shape(dtype, acc_dtype, k):
+  dtype, acc_dtype = T.DType(dtype), T.DType(acc_dtype)
+
   @T.template
   def kernel(A: T.Tensor((17, k), dtype=dtype)):
     prepare_a(T.load(A), acc_dtype, raw=A)
@@ -48,11 +50,11 @@ def test_prepared_a_is_created_before_n_loop_and_consumed_without_repair(both, t
              B: T.Tensor((19, 35), dtype=T.bfloat16),
              C: T.Tensor((17, 35), dtype=T.float32, access="output")):
     a = T.cast(T.load(A, dtype=T.float32) * 0.5, T.bfloat16) if transformed else T.load(A)
-    left = prepare_a(a, "float32", raw=None if transformed else A)
+    left = prepare_a(a, T.float32, raw=None if transformed else A)
     for ni in T.serial(0, 35, 17):
       right = B[:, ni:ni + 17]
       if both:
-        prepared_right = prepare_b(T.load(right), "float32", raw=right)
+        prepared_right = prepare_b(T.load(right), T.float32, raw=right)
         dot_into((a, T.load(right)), C[:, ni:ni + 17], prepared_a=left, prepared_b=prepared_right)
       else:
         dot_into((a, T.load(right)), C[:, ni:ni + 17], prepared_a=left, raw_b=right)
@@ -78,7 +80,7 @@ def test_prepared_a_is_created_before_n_loop_and_consumed_without_repair(both, t
 def test_prepared_a_rejects_incompatible_accumulator_layout():
   @T.template
   def kernel(A: T.Tensor((17, 19), dtype=T.int16)):
-    prepare_a(T.load(A), "int64")
+    prepare_a(T.load(A), T.int64)
 
   with pytest.raises(Exception, match="static_assert"):
     lower(kernel.ir)

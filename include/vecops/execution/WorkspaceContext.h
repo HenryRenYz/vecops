@@ -31,11 +31,13 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "vecops/execution/details/LexicalScope.h"
 #include "vecops/Assertion.h"
 #include "vecops/execution/Parallel.h"
 #include "vecops/execution/WorkspaceArena.h"
@@ -46,6 +48,23 @@
 
 namespace vecops::execution {
 
+namespace source_plan_details {
+class WorkspaceState;
+}
+
+/** Non-owning ordered metadata for one synchronous workspace invocation.
+ * The same observation sequence keys replay and describes the logical plan.
+ */
+struct WorkspaceAxes {
+  std::span<const AxisContract> values;
+
+  template <typename Sink>
+  void operator()(Sink& sink) const {
+    for (const auto& value : values)
+      sink.observe_axis(value);
+  }
+};
+
 struct TraceWorkspaceTag {};
 inline constexpr TraceWorkspaceTag trace_workspace{};
 struct DescribeWorkspaceTag {};
@@ -53,47 +72,8 @@ inline constexpr DescribeWorkspaceTag describe_workspace{};
 
 class WorkspaceContext {
 public:
-  class Scope {
-  public:
-    Scope() = default;
-    Scope(const Scope&) = delete;
-    Scope& operator=(const Scope&) = delete;
-
-    Scope(Scope&& other) noexcept
-      : owner_(std::exchange(other.owner_, nullptr))
-      , depth_(other.depth_) {
-    }
-
-    Scope& operator=(Scope&& other) noexcept {
-      if (this != &other) {
-        close();
-        owner_ = std::exchange(other.owner_, nullptr);
-        depth_ = other.depth_;
-      }
-      return *this;
-    }
-
-    ~Scope() {
-      close();
-    }
-
-    void close() {
-      if (owner_ != nullptr) {
-        owner_->close_scope(depth_);
-        owner_ = nullptr;
-      }
-    }
-
-  private:
-    friend class WorkspaceContext;
-    Scope(WorkspaceContext* owner, std::size_t depth)
-      : owner_(owner)
-      , depth_(depth) {
-    }
-
-    WorkspaceContext* owner_ = nullptr;
-    std::size_t depth_ = 0;
-  };
+  using Scope = details::LexicalScope<WorkspaceContext>;
+  friend Scope;
 
   /**
    * Typed persistent-binding authority passed only to `serial_use()`.
@@ -145,48 +125,24 @@ public:
   /** Dynamic mode. Requests use the supplied fast/slow arenas while they fit. */
   explicit WorkspaceContext(std::string recipe = "kernel", void* fast_base = nullptr, nint_t fast_capacity = 0,
                             void* slow_base = nullptr, nint_t slow_capacity = 0,
-                            const VecopsExecutionContext* execution_context = nullptr)
-    : mode_(Mode::Dynamic)
-    , recipe_(std::move(recipe))
-    , fast_(fast_base, fast_capacity)
-    , slow_(slow_base, slow_capacity) {
-    bind_execution_context(execution_context);
-    initialize_root();
-  }
+                            const VecopsExecutionContext* execution_context = nullptr);
 
   /** Trace mode: execute dynamically and retain a logical allocation plan. */
   WorkspaceContext(TraceWorkspaceTag, std::string recipe, DecisionFingerprint fingerprint = {},
                    void* fast_base = nullptr, nint_t fast_capacity = 0, void* slow_base = nullptr,
                    nint_t slow_capacity = 0, const VecopsExecutionContext* execution_context = nullptr,
-                   nint_t resolved_parallelism = 0)
-    : mode_(Mode::Trace)
-    , recipe_(std::move(recipe))
-    , fast_(fast_base, fast_capacity)
-    , slow_(slow_base, slow_capacity)
-    , trace_(std::make_unique<BufferTrace>(recipe_, fingerprint)) {
-    bind_execution_context(execution_context, resolved_parallelism);
-    initialize_root();
-  }
+                   nint_t resolved_parallelism = 0);
 
   /** Metadata-only mode. Requests return size and stride with a null base. */
   WorkspaceContext(DescribeWorkspaceTag, std::string recipe, DecisionFingerprint fingerprint = {},
-                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0)
-    : mode_(Mode::Describe)
-    , recipe_(std::move(recipe))
-    , trace_(std::make_unique<BufferTrace>(recipe_, fingerprint)) {
-    bind_execution_context(execution_context, resolved_parallelism);
-    initialize_root();
-  }
+                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0);
 
   /** Replay mode over an already placed and bound plan. */
   WorkspaceContext(std::string recipe, const BoundBufferPlan& replay,
-                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0)
-    : mode_(Mode::Replay)
-    , recipe_(std::move(recipe))
-    , replay_(&replay) {
-    bind_execution_context(execution_context, resolved_parallelism);
-    initialize_root();
-  }
+                   const VecopsExecutionContext* execution_context = nullptr, nint_t resolved_parallelism = 0);
+
+  /** Release owned blocks, trace and scope state in the shared runtime. */
+  ~WorkspaceContext();
 
   WorkspaceContext(const WorkspaceContext&) = delete;
   WorkspaceContext& operator=(const WorkspaceContext&) = delete;
@@ -462,7 +418,17 @@ public:
     VECOPS_ASSERT(frames_.size() == 1, "workspace replay can restart only at its root scope");
     VECOPS_ASSERT(finished_ || observed_axes_ == 0, "an incomplete workspace replay cannot be restarted");
     observed_axes_ = 0;
+    next_site_ = 0;
     finished_ = false;
+  }
+
+  /** Restart a prepared frame whose complete ordered axis list was
+   * frozen at binding. Preserve the same per-axis debug checks. */
+  void restart_replay_with_axes(const std::vector<AxisContract>& axes) {
+    restart_replay();
+    for (std::size_t i = 0; i < axes.size(); ++i)
+      VECOPS_ASSERT(replay_->accepts_axis(i, axes[i]), "prepared axis differs from the recorded Meta contract");
+    observed_axes_ = axes.size();
   }
 
   [[nodiscard]] bool is_tracing() const {
@@ -502,51 +468,14 @@ private:
     return ::vecops::tensor::make_tensor(static_cast<T*>(slot.replica()), std::move(worker_layout));
   }
 
-  BoundBufferSlot allocate_site(std::string_view local_name, BufferAllocationRequest request, bool persistent) {
-    VECOPS_ASSERT(!finished_, "cannot allocate from a finished workspace context");
-    validate_request(local_name, request);
-    const auto site = buffer_site_id(frames_.back().path_hash, local_name, request.domain);
-    if (trace_ != nullptr) {
-      const auto traced = trace_->request(local_name, request);
-      VECOPS_ASSERT(traced == site, "workspace trace and execution site IDs differ");
-    }
-    if (mode_ == Mode::Replay) {
-      const auto slot = replay_->find(site, request);
-      notify_allocation(local_name, request, 3); // pre-placed replay site
-      return slot;
-    }
+  BoundBufferSlot allocate_site(std::string_view local_name, BufferAllocationRequest request, bool persistent);
 
-    const auto geometry = buffer_plan_details::candidate(request);
-    const auto total = geometry.bytes, stride = geometry.stride;
-    const auto allocation_alignment = geometry.alignment;
-    if (mode_ == Mode::Describe || total == 0)
-      return {nullptr, request.bytes, stride, request.replicas};
+  /** Record a trace request and check its site against the execution path. */
+  void trace_request(std::string_view local_name, const BufferAllocationRequest& request, BufferSiteId site);
 
-    if (request.placement != BufferPlacementPolicy::SlowAllowed && fast_.can_allocate(total, allocation_alignment)) {
-      auto* data = static_cast<std::byte*>(fast_.allocate(total, allocation_alignment));
-      notify_allocation(local_name, request, 0);
-      return {data, request.bytes, stride, request.replicas};
-    }
-    VECOPS_ASSERT(request.placement != BufferPlacementPolicy::FastRequired,
-                  "required-fast workspace request does not fit in the fast arena");
-    if (slow_.can_allocate(total, allocation_alignment)) {
-      auto* data = static_cast<std::byte*>(slow_.allocate(total, allocation_alignment));
-      notify_allocation(local_name, request, 1);
-      return {data, request.bytes, stride, request.replicas};
-    }
-    const nint_t owned_alignment = std::max(allocation_alignment, static_cast<nint_t>(alignof(std::max_align_t)));
-    VECOPS_ASSERT(static_cast<std::uint64_t>(total) <=
-                    static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()),
-                  "workspace request exceeds the host address space");
-    auto provider=workspace_provider_ ? workspace_arena_provider_from_abi(*workspace_provider_) :
-      default_workspace_arena_provider();
-    auto allocation = provider->allocate(BufferTier::Slow, total, owned_alignment);
-    auto* data = allocation.data;
-    auto& owner = persistent ? persistent_owned_ : owned_;
-    owner.emplace_back(std::move(allocation));
-    notify_allocation(local_name, request, 2);
-    return {static_cast<std::byte*>(data), request.bytes, stride, request.replicas};
-  }
+  /** Place a non-replay request or describe its geometry without allocating. */
+  BoundBufferSlot allocate_dynamic_site(std::string_view local_name, const BufferAllocationRequest& request,
+                                        bool persistent);
 
   /** Report one dynamic allocation to the attached observer, if any. */
   void notify_allocation(std::string_view local_name, const BufferAllocationRequest& request,
@@ -589,11 +518,8 @@ private:
     std::optional<BufferTrace::Scope> trace_scope;
   };
 
-  void initialize_root() {
-    VECOPS_ASSERT(!recipe_.empty(), "workspace recipe name must not be empty");
-    VECOPS_ASSERT(mode_ != Mode::Replay || replay_ != nullptr, "workspace replay plan is null");
-    frames_.push_back(Frame{buffer_plan_details::hash(recipe_), fast_.mark(), slow_.mark(), 0, std::nullopt});
-  }
+  /** Establish the root frame once during construction. */
+  void initialize_root();
 
   static void validate_request(std::string_view local_name, const BufferAllocationRequest& request) {
     VECOPS_ASSERT(!local_name.empty(), "workspace allocation name must not be empty");
@@ -618,6 +544,21 @@ private:
       owned_.pop_back();
     frames_.pop_back();
   }
+
+  friend class WorkspaceReplayCache;
+  friend class source_plan_details::WorkspaceState;
+
+  // Only the owners of immutable bindings may build this table. Lane
+  // contexts borrow the root's storage and are torn down before the root.
+  struct RootSite {
+    std::string name;
+    BufferAllocationRequest request;
+    BoundBufferSlot slot;
+  };
+  void index_root_sites(const LogicalBufferPlan& logical);
+  std::vector<RootSite> root_sites_;
+  std::span<const RootSite> indexed_sites_;
+  std::size_t next_site_ = 0;
 
   Mode mode_;
   std::string recipe_;
@@ -713,6 +654,8 @@ public:
     VECOPS_ASSERT(arena_provider_ != nullptr, "workspace replay cache arena provider is null");
   }
 
+  ~WorkspaceReplayCache();
+
   WorkspaceReplayCache(const WorkspaceReplayCache&) = delete;
   WorkspaceReplayCache& operator=(const WorkspaceReplayCache&) = delete;
 
@@ -724,26 +667,35 @@ public:
     // replay plan when a framework changes its thread count between calls.
     const auto parallelism = WorkspaceContext::execution_parallelism(execution_context);
     fingerprint.decision = buffer_plan_details::mix(fingerprint.decision, static_cast<std::uint64_t>(parallelism));
-    AxisCollector observed;
-    setup(observed);
+    // Generated programs already supply a contiguous observation. Avoid
+    // rebuilding a collector and copying every axis on a replay hit.
+    constexpr bool supplied = std::is_same_v<std::remove_cvref_t<Setup>, WorkspaceAxes>;
+    std::conditional_t<supplied, std::span<const AxisContract>, AxisCollector> observed;
+    if constexpr (supplied)
+      observed = setup.values;
+    else
+      setup(observed);
     auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
-      return entry.fingerprint == fingerprint && same_axes(entry.axes, observed);
+      return entry.fingerprint == fingerprint && entry.replay.recipe_ == recipe && same_axes(entry.axes, observed);
     });
     if (found != entries_.end()) {
-      entries_.splice(entries_.begin(), entries_, found);
+      if (found != entries_.begin())
+        entries_.splice(entries_.begin(), entries_, found);
       execute_front(setup, invoke, execution_context, parallelism);
       return;
     }
 
-    if (entries_.size() == capacity_)
-      entries_.pop_back();
+    evict_if_full();
     if constexpr (!std::is_same_v<Describe, std::nullptr_t>) {
-      WorkspaceContext description{describe_workspace, std::string(recipe), fingerprint, execution_context, parallelism};
-      setup(description);
-      describe(description);
-      auto logical = description.finish_trace();
+      // Observation and description must agree before publishing the plan.
+      auto layout = [&](WorkspaceContext& workspace) {
+        setup(workspace);
+        describe(workspace);
+      };
+      auto logical = describe_plan(recipe, fingerprint, execution_context, parallelism, &layout,
+                                   [](void* p, WorkspaceContext& w) { (*static_cast<decltype(layout)*>(p))(w); });
       VECOPS_CHECK(same_axes(logical.axes, observed), "workspace description differs from the replay cache key");
-      entries_.emplace_front(recipe, std::move(logical), arena_provider_);
+      admit(recipe, logical);
       execute_front(setup, invoke, execution_context, parallelism);
       return;
     }
@@ -769,7 +721,7 @@ public:
     // has completed. Failure must not turn a successful, output-mutating call
     // into an error. A later call may trace again and retry.
     try {
-      entries_.emplace_front(recipe, std::move(logical), arena_provider_);
+      admit(recipe, logical);
     } catch (...) {
     }
   }
@@ -781,6 +733,11 @@ public:
   }
 
 private:
+  // Keep list allocation and physical plan binding out of each kernel instantiation.
+  void admit(std::string_view recipe, const LogicalBufferPlan& logical);
+  void discard_front();
+  void evict_if_full();
+
   template <typename Setup, typename Invoke>
   void execute_front(Setup& setup, Invoke& invoke, const VecopsExecutionContext* execution_context, nint_t parallelism) {
     auto& replay = entries_.front().replay;
@@ -791,7 +748,7 @@ private:
       invoke(replay);
       replay.finish_replay();
     } catch (...) {
-      entries_.pop_front();
+      discard_front();
       throw;
     }
     replay.bind_execution_context(nullptr);
@@ -802,7 +759,7 @@ private:
 
     void observe_axis(AxisContract contract) {
       if (size_ < InlineCapacity) {
-        inline_axes[size_] = contract;
+        inline_axes[size_].emplace(contract);
       } else {
         overflow.push_back(contract);
       }
@@ -814,13 +771,19 @@ private:
     }
 
     [[nodiscard]] const AxisContract& operator[](std::size_t index) const {
-      return index < InlineCapacity ? inline_axes[index] : overflow[index - InlineCapacity];
+      return index < InlineCapacity ? *inline_axes[index] : overflow[index - InlineCapacity];
     }
 
-    std::array<AxisContract, InlineCapacity> inline_axes{};
+    // Construct only the observed prefix. The remaining contracts would
+    // otherwise initialize all seven fields on every replay cache hit.
+    std::array<std::optional<AxisContract>, InlineCapacity> inline_axes;
     std::vector<AxisContract> overflow;
     std::size_t size_ = 0;
   };
+
+  static LogicalBufferPlan describe_plan(std::string_view recipe, DecisionFingerprint fingerprint,
+                                         const VecopsExecutionContext* execution_context, nint_t parallelism,
+                                         void* payload, void (*layout)(void*, WorkspaceContext&));
 
   struct Entry {
     Entry(std::string_view recipe, const LogicalBufferPlan& logical,
@@ -829,6 +792,7 @@ private:
       , axes(logical.axes)
       , binding(logical, *arena_provider)
       , replay(std::string(recipe), binding.bound()) {
+      replay.index_root_sites(logical);
     }
 
     DecisionFingerprint fingerprint;

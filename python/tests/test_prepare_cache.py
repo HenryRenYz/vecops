@@ -26,6 +26,11 @@ def test_schema_expression_roundtrip_is_address_free():
 @pytest.mark.parametrize('custom_namespace',[False,True])
 def test_request_restore_preserves_metadata_and_rejects_header_edit(tmp_path,monkeypatch,custom_namespace):
   monkeypatch.setattr(cache,'compiler_identity',lambda _:'fixture-build')
+  for variable in ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'CPATH', 'C_INCLUDE_PATH',
+                   'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'LD_LIBRARY_PATH', 'COMPILER_PATH',
+                   'PKG_CONFIG_PATH', 'CMAKE_TOOLCHAIN_FILE'):
+    monkeypatch.delenv(variable, raising=False)
+  monkeypatch.setenv('PATH', os.defpath)
   header=tmp_path/'dependency.h';header.write_text('before')
   source=tmp_path/'kernel.cpp';source.write_text('#include "dependency.h"\n')
   compiler=vecops.Compiler(target='Scalar',cache_mode='cache-only',cache_dir=tmp_path/'cache')
@@ -66,6 +71,26 @@ def test_request_restore_preserves_metadata_and_rejects_header_edit(tmp_path,mon
   constructors.clear()
   cache.restore_requests(CompileRequestCollector(),payload,cache_dir=compiler.cache_dir)
   assert len(constructors)==2
+  elsewhere = tmp_path / 'submission'
+  elsewhere.mkdir()
+  monkeypatch.chdir(elsewhere)
+  assert all(record['relocatable'] for record in payload['operators'])
+  if custom_namespace:
+    # A peer may reject its restore after this one has reconstructed all
+    # source requests. No registration may escape until the group accepts.
+    _schema_bridge._registrations.clear()
+    staged = {}
+    cache.restore_requests(CompileRequestCollector(), payload, cache_dir=compiler.cache_dir, staged=staged)
+    assert not _schema_bridge._registrations
+    _schema_bridge.publish_restored_registrations(staged)
+    assert set(_schema_bridge._registrations) == {('vecops_test_restore_namespace', 'copy')}
+  else:
+    cache.restore_requests(CompileRequestCollector(), payload, cache_dir=compiler.cache_dir)
+  payload['operators'][0]['relocatable'] = False
+  with pytest.raises(ValueError, match='compiler definition directory'):
+    cache.restore_requests(CompileRequestCollector(), payload, cache_dir=compiler.cache_dir)
+  payload['operators'][0]['relocatable'] = True
+  monkeypatch.chdir(payload['operators'][0]['compiler']['cwd'])
   header.write_text('changed same dependency')
   with pytest.raises(ValueError,match='source inputs changed'):
     cache.restore_requests(CompileRequestCollector(),payload,cache_dir=compiler.cache_dir)
@@ -115,7 +140,21 @@ def test_native_manifest_loads_artifacts_without_recreating_requests(tmp_path, m
   staged = cache.load_native_manifest(packet, manifest)
   assert loads == [library]
   assert not _schema_bridge._registrations
-  _schema_bridge.publish_manifest_registrations(staged)
+  monkeypatch.setattr(_schema_bridge, '_materialize', lambda rows, build: (0, ()))
+  _schema_bridge.bind_manifest_registrations(staged)
+  assert _schema_bridge._registrations == staged
+  assert cache.load_native_manifest(packet, manifest) == staged
+  key = next(iter(staged))
+  clone = json.loads(json.dumps(packet))
+  bridges = clone['operators'][0]['bridges']
+  bridges.append(dict(bridges[0], name='another'))
+  mixed = cache.load_native_manifest(clone, manifest)
+  assert mixed[key] is staged[key]
+  assert mixed[key[0], 'another'].operator is staged[key].operator
+  assert loads == [library]
+  bridges[0]['_implementation'] = 'conflicting'
+  with pytest.raises(cache.NativeManifestInUse):
+    cache.load_native_manifest(clone, manifest)
   assert _schema_bridge._registrations == staged
   library.write_bytes(b'changed artifact')
   with pytest.raises(ValueError, match='artifact changed'):
@@ -233,3 +272,100 @@ def test_pointwise_policy_uses_same_runtime_identity_before_and_after_manifest(m
     warm = _pointwise_recipe._policy(8, 'vector-state', False, False, ('registry',))
   assert cold == warm
   assert cold[5] == 'installed-runtime'
+
+
+def _make_binding_example():
+  @T.jit(out_idx=[1])
+  def factory(n):
+    def copy(x: T.Tensor((n,), (1,), T.float32),
+             y: T.Tensor((n,), (1,), T.float32, access='output')):
+      T.store(y[:], T.load(x[:]))
+    return T.template(copy)
+  return factory
+
+
+def test_discovery_reuses_only_verified_explicit_dsl_calls(tmp_path, monkeypatch):
+  import torch
+  from vecops import _precompile, _schema_bridge
+  from vecops.graph.template_cache import TemplateStore
+  from vecops.language._binding_recipe import DiscoveryBindings
+
+  monkeypatch.setattr(_schema_bridge, '_registrations', {})
+  store = TemplateStore(tmp_path / 'templates')
+  store.runtime_installation = ('test-generation',)
+  def collect(n):
+    with collect_compile_requests() as collector:
+      collector.bindings = DiscoveryBindings(store)
+      _make_binding_example()._explicit_binding((n,))(torch.empty(n), torch.empty(n))
+    assert len(collector) == 1
+    return collector
+  first = collect(32)
+  assert first.factory_calls == 1
+  _precompile._materialize_requests(first.requests, 1)
+  first.bindings.publish(cache.export_requests(first))
+  assert store.writes == 1
+  _schema_bridge._registrations.clear()
+  again = collect(32)
+  assert again.factory_calls == 0 and again.bindings.hits == 1
+  assert again.requests[0].key[1:] == first.requests[0].key[1:]
+  assert collect(64).factory_calls == 1
+  store.runtime_installation = ('other-generation',)
+  assert collect(32).factory_calls == 1
+
+
+def test_manifest_batch_verification_is_transactional(tmp_path, monkeypatch):
+  from vecops import _artifact_identity as artifacts, _identity
+  from vecops._watch import content_hash
+
+  files = [tmp_path / name for name in ('a.so', 'b.so')]
+  for path in files:
+    path.write_bytes(path.name.encode())
+  entries = [(p.name, content_hash(p)) for p in files]
+  proofs = {}
+  cpus = os.sched_getaffinity(0) if hasattr(os, 'sched_getaffinity') else {0, 1}
+  monkeypatch.setattr(_identity, 'reader_budget', lambda: (2, cpus))
+  with pytest.raises(ValueError, match='artifact changed'):
+    artifacts.verify_batch(tmp_path, [entries[0], ('b.so', entries[0][1])], proofs, {})
+  assert not proofs
+  with pytest.raises(ValueError, match='inconsistent'):
+    artifacts.verify_batch(tmp_path, [entries[0], ('a.so', entries[1][1])], proofs, {})
+  assert not proofs
+  with pytest.raises(ValueError, match='outside'):
+    artifacts.verify_batch(tmp_path, [('../x.so', entries[0][1])], proofs, {})
+  assert not proofs
+  result = artifacts.verify_batch(tmp_path, [*entries, *entries], proofs, {})
+  assert result == {p.name: p for p in files} and set(proofs) == set(files)
+
+
+def test_declaration_batch_and_region_fallback(tmp_path, monkeypatch):
+  import torch
+  from vecops import _precompile, _schema_bridge
+  from vecops.graph.template_cache import TemplateStore
+  from vecops.language._binding_recipe import DiscoveryBindings
+
+  monkeypatch.setattr(_schema_bridge, '_registrations', {})
+  store = TemplateStore(tmp_path / 'templates', identity='first')
+  store.runtime_installation = ('generation',)
+  def collect():
+    _schema_bridge._registrations.clear()
+    with collect_compile_requests() as collector:
+      collector.bindings = DiscoveryBindings(store)
+      for n in (16, 80):
+        _make_binding_example()._explicit_binding((n,))(torch.empty(n), torch.empty(n))
+    return collector
+  first = collect()
+  _precompile._materialize_requests(first.requests, 1)
+  first.bindings.publish(cache.export_requests(first))
+  assert store.writes == 2
+  assert len(store.load("declarations-" + first.bindings._trace)["rows"]) == 2
+  for test in ('first', 'changed', 'invalid'):
+    store.identity = test
+    if test == 'invalid':
+      store.save('declarations-' + DiscoveryBindings(store)._trace,
+                 dict(generation=first.bindings.generation, rows=[]))
+    again = collect()
+    assert again.bindings.restores == 1
+    assert again.factory_calls == 0 and again.bindings.hits == 2
+    assert [r.key[1:] for r in again.requests] == [r.key[1:] for r in first.requests]
+    again.bindings.publish(cache.export_requests(again))
+    assert store.load('declarations-' + again.bindings._trace)['rows']

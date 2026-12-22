@@ -10,12 +10,14 @@ independently check effects/traps. Floating values are deliberately unknown.
 
 import math
 from dataclasses import dataclass
+from functools import cache
 
 from ... import _dtype as DT
 from ...expr import Const, Dynamic, IntExpr
 from ...types import TensorType
 from .. import ir as I
 from ..ir.traversal import walk_unique
+from .view_footprints import clipped_span
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,7 @@ class IntegerFacts:
     return IntegerFacts(min(self.lower, other.lower), max(self.upper, other.upper), divisor, a % divisor if divisor else a)
 
 
+@cache
 def type_range(dtype):
   if dtype == DT.bool_:
     return IntegerFacts(0, 1)
@@ -219,9 +222,7 @@ class ValueFacts:
         else:
           first, second = (self.infer(operand) for operand in value.args[1:])
           if first is not None and second is not None:
-            divisor = math.gcd(first.divisor, second.divisor, first.residue - second.residue)
-            result = IntegerFacts(min(first.lower, second.lower), max(first.upper, second.upper),
-                                  divisor, first.residue)
+            result = first.hull(second)
       elif value.op == "neg" and value.args[0].type.dtype == DT.int64 and value.type.dtype == DT.int64:
         fact = self.infer(value.args[0])
         if fact is not None and limits.lower <= -fact.upper <= -fact.lower <= limits.upper:
@@ -229,9 +230,27 @@ class ValueFacts:
       elif len(value.args) == 2 and self.integer_semantics_modeled(value):
         a, b = (self.infer(argument) for argument in value.args)
         if a is not None and b is not None:
-          result = self._binary(value.op, a, b, limits)
+          result = self.binary(value.op, a, b, limits)
+          if result is not None and value.op == "sub" and value.args[0].op == value.args[1].op == "max":
+            result = self._window_length(value, limits) or result
     self.memo[id(value)] = result
     return result
+
+  def _window_length(self, value, limits):
+    """For nonnegative s, width and E, length = min(width, max(0, E-s)).
+
+    Keep the original evaluation and its overflow obligations. This is a
+    numerical projection, independent of the number of inactive tiles.
+    """
+    span = clipped_span(value)
+    if span is None or (width := span.window_width()) is None:
+      return None
+    start, size, limit = (self.infer(v) for v in (span.first, width, span.backing))
+    if any(f is None or f.lower < 0 for f in (start, size, limit)):
+      return None
+    remaining = self.binary("sub", limit, start, limits)
+    active = self.binary("max", IntegerFacts(0, 0), remaining, limits)
+    return self.binary("min", size, active, limits)
 
   def integer_semantics_modeled(self, value):
     """Whether integer facts can preserve this operation's C++ conversions.
@@ -303,7 +322,7 @@ class ValueFacts:
     return limits.lower <= lower <= upper <= limits.upper
 
   @staticmethod
-  def _binary(op, a, b, limits):
+  def binary(op, a, b, limits):
     lo, hi, divisor, residue = limits.lower, limits.upper, 1, 0
     if op in {"add", "sub"}:
       lo = a.lower + b.lower if op == "add" else a.lower - b.upper
@@ -319,8 +338,19 @@ class ValueFacts:
     elif op in {"min", "max"}:
       operation = min if op == "min" else max
       lo, hi = operation(a.lower, b.lower), operation(a.upper, b.upper)
-      divisor = math.gcd(math.gcd(a.divisor, b.divisor), a.residue - b.residue)
-      residue = a.residue
+      # Restrict each winning arm before joining. In min(B, E-i*B)
+      # only the last residue below B can survive alongside B. This
+      # handles partial grids and max(0, ...) without assuming coverage.
+      if not limits.lower <= lo <= hi <= limits.upper:
+        return None
+      if a.upper <= b.lower:
+        return a if op == "min" else b
+      if b.upper <= a.lower:
+        return b if op == "min" else a
+      left, right = a.restrict(lo, hi), b.restrict(lo, hi)
+      if left is None or right is None:
+        return left or right
+      return left.hull(right)
     elif op in {"floordiv", "ceildiv", "mod"}:
       if b.lower <= 0 <= b.upper:
         return None
@@ -337,7 +367,12 @@ class ValueFacts:
         endpoints = tuple(x // y if op == "floordiv" else -(-x // y)
                           for x in (a.lower, a.upper) for y in (b.lower, b.upper))
         lo, hi = min(endpoints), max(endpoints)
-        if b.constant is not None and a.divisor % abs(b.constant) == 0:
+        if (b.constant is not None and 0 < a.upper - a.lower == a.divisor
+            and (a.lower - a.residue) % a.divisor == 0):
+          # Two feasible lengths. Map both through rounding before
+          # joining, so padding cannot invent a third intermediate size.
+          divisor, residue = hi - lo, lo
+        elif b.constant is not None and a.divisor % abs(b.constant) == 0:
           divisor = a.divisor // abs(b.constant)
           residue = (a.residue // b.constant if op == "floordiv" else -(-a.residue // b.constant))
     elif op == "bit_and" and (a.constant is not None or b.constant is not None):
@@ -443,6 +478,20 @@ class ValueFacts:
       if narrowed is not None and narrowed != fact:
         answer.append((key, narrowed))
     return tuple(answer)
+
+
+def geometry_inputs(kernel, bindings=None):
+  """Reproject mutable ABI metadata before reusing lexical analyses."""
+  ranks = tuple((name, len(getattr(arg, "shape", ()))) for name, arg in kernel.parameters.items())
+  base = ValueFacts.from_kernel(kernel).bindings if bindings is None else dict(bindings)
+  return ranks, tuple(kernel.bindings.items()), base
+
+
+def grid_coordinate(upper):
+  """Range inside an active grid only. An empty axis binds no coordinate."""
+  if type(upper) is int and 0 < upper <= DT.int64.integer_max:
+    return IntegerFacts(0, upper - 1)
+  return None
 
 
 def induction_facts(loop, facts):

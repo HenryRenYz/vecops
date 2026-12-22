@@ -69,6 +69,9 @@ class _CeilDiv(Intrinsic):
       left = a if isinstance(a, SymbolicInt) else Const(operator.index(a))
       right = b if isinstance(b, SymbolicInt) else Const(operator.index(b))
       return IntExpr("ceildiv", left, right)
+    from .._shape_trace import ShapeScalar
+    if isinstance(a, ShapeScalar) or isinstance(b, ShapeScalar):
+      return -(-a // b)
     return -(-operator.index(a) // operator.index(b))
 
 

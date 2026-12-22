@@ -3,7 +3,7 @@ CPU operator extension using native SIMD &amp; matrix extension.
 
 ## Development status and branches
 
-Vecops is under active development (currently 0.1.0). APIs, kernel ABI,
+Vecops is under active development. APIs, kernel ABI,
 build options and performance characteristics may change before a stable
 release. Check the documentation for host and ISA requirements.
 

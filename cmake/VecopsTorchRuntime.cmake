@@ -3,6 +3,9 @@
 
 # Use the chosen interpreter's libtorch, including CPU libraries from a
 # CUDA-enabled distribution, without requiring the CUDA toolkit at build time.
+# Native Torch builds may emit diagnostics on stdout before or after import.
+# Keep the JSON payload on a separate channel.
+set(_config_file "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/vecops-torch.json")
 execute_process(
     COMMAND "${Python_EXECUTABLE}" -c [=[
 import json
@@ -20,7 +23,7 @@ if 'ATen parallel backend: OpenMP' in parallel:
     runtime = helpers['torch_openmp_library'](tuple(map(Path, library_paths('cpu'))))
     openmp_library = str(runtime)
     openmp = helpers['_openmp_runtime_kind'](runtime.name)
-print(json.dumps({
+Path(sys.argv[2]).write_text(json.dumps({
     'torch': str(torch.__version__),
     'git': torch.version.git_version,
     'cxx11_abi': int(torch.compiled_with_cxx11_abi()),
@@ -29,12 +32,12 @@ print(json.dumps({
     'openmp_library': openmp_library,
     'include': include_paths('cpu'),
     'lib': library_paths('cpu'),
-}))
+}), encoding="utf-8")
 ]=] "${VECOPS_SOURCE_DIR}/python/vecops/_torch_openmp.py"
-    OUTPUT_VARIABLE _vecops_torch_config
-    OUTPUT_STRIP_TRAILING_WHITESPACE
+    "${_config_file}"
     COMMAND_ERROR_IS_FATAL ANY
 )
+file(READ "${_config_file}" _vecops_torch_config)
 foreach(_key IN ITEMS include lib)
     string(JSON _count LENGTH "${_vecops_torch_config}" ${_key})
     math(EXPR _last "${_count} - 1")
@@ -76,6 +79,7 @@ function(_vecops_torch_module target output)
 endfunction()
 
 set(_replay_source "${VECOPS_SOURCE_DIR}/python/vecops/graph/_replay.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_replay_source}")
 file(SHA256 "${_replay_source}" _replay_digest)
 string(SUBSTRING "${_replay_digest}" 0 24 _replay_key)
 set(_namespace "vecops_graph_replay_installed_${_replay_key}")
@@ -141,6 +145,7 @@ string(JSON _vecops_torch_config SET "${_vecops_torch_config}" allocator ${_allo
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" direct_gomp ${_direct_gomp})
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" bridge_abi ${_bridge_abi})
 string(JSON _vecops_torch_config SET "${_vecops_torch_config}" tensor_metadata_abi 1)
+string(JSON _vecops_torch_config SET "${_vecops_torch_config}" replay_abi 3)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/vecops-torch-runtime.json" "${_vecops_torch_config}\n")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vecops-torch-runtime.json" DESTINATION "${_torch_runtime_dest}"
     RENAME runtime.json COMPONENT python)

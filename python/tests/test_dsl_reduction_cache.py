@@ -62,14 +62,16 @@ def test_full_multiword_reduction_cache_writes_do_not_construct_masks(dtype, ope
   )
   assert len(lowered.kernel.materializations) == 1
   cache = next(iter(lowered.kernel.materializations.values())).storage
+  # Follow the declaration selected by the emitter's scoped name allocator.
+  (enabled,) = re.findall(rf"const bool (\w*{re.escape(cache)}_enabled\w*) =", lowered.source)
   cache_stores = re.compile(rf"vecops::vec::store_convert\([^\n]*{cache}\.data\(\)[^\n]*;")
   stores = [store for block in full_vector_blocks(lowered.source) for store in cache_stores.findall(block)]
   assert stores
   assert all("vecops::vec::opt::unmasked" in store and "opt::first" not in store for store in stores)
   for block in full_vector_blocks(lowered.source):
     if cache_stores.search(block):
-      assert f"if ({cache}_enabled)" in block
-      assert not re.search(rf"if \({cache}_enabled &&", block)
+      assert f"if ({enabled})" in block
+      assert not re.search(rf"if \({enabled} &&", block)
       assert "vecops::vec::mwhilelt" not in block
   # Full groups do not remove the bounds predicate or reduction identity from
   # masked tails, including min/max on an elementwise-transformed input.
@@ -80,7 +82,7 @@ def test_full_multiword_reduction_cache_writes_do_not_construct_masks(dtype, ope
   # Match the current emitter spelling, rather than requiring a literal token.
   identity = "float{}" if dtype == "float32" else "double{}"
   if operation != "add":
-    identity = f"{'-' if operation == 'max' else ''}std::numeric_limits<{'float' if dtype == 'float32' else 'double'}>::infinity()"
+    identity = f"{'-' if operation == 'max' else ''}vecops_dsl::infinity<{'float' if dtype == 'float32' else 'double'}>"
   assert identity in lowered.source
   assert_no_vec_mask_arrays(lowered.source)
 

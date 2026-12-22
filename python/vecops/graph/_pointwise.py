@@ -8,8 +8,8 @@ this is scheduling composition, not algebraic expression fusion.
 """
 from functools import lru_cache
 
+from .._layout import disjoint_axes
 from ._torch_effects import constant_initializer, effects, schema_key
-
 
 _BINARY = {
     ('aten::' + name + suffix, overload): opcode
@@ -49,12 +49,7 @@ def contiguous_layout(shape, strides):
 def nonoverlapping_layout(shape, strides):
   if any(size == 0 for size in shape):
     return True
-  span = 1
-  for size, stride in sorted(((n, s) for n, s in zip(shape, strides) if n > 1), key=lambda x: x[1]):
-    if stride < span:
-      return False
-    span += (size - 1) * stride
-  return True
+  return disjoint_axes((s, s, n) for n, s in zip(shape, strides) if n > 1)
 
 
 def kernel(operation, a_shape, a_strides, a_dtype, b_shape, b_strides, b_dtype,

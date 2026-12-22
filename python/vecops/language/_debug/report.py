@@ -141,6 +141,9 @@ class DebugInfo:
   def export(self, directory, *, include_commands=False):
     import re
 
+    ensure = getattr(self.owner, "_ensure_compiler_details", None)
+    if ensure is not None and not self._session.stages:
+      ensure(ir=True)
     for key in (*self._session.sources, *self._session.stages):
       if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
         raise ValueError("debug source/stage names must be safe filename components")

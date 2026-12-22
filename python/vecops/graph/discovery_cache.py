@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and af3-torchneo contributors
 # SPDX-License-Identifier: CC-BY-NC-SA-4.0
-"""Reuse native compile requests and graph continuations as one cache entry."""
+"""Reuse graph continuations independently of optional native bindings."""
+
+from .template_cache import _digest
+
+
+_RESTORE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, ImportError)
 
 
 class DiscoveryCache:
@@ -16,6 +21,7 @@ class DiscoveryCache:
     self.read_status = None
     self.native_manifest = None
     self.native_manifest_reason = None
+    self._registrations = {}
     self.planning_summary = planning_summary
     self.defer_planning_graph = defer_planning_graph
     self.planning_graph = self.planning_graph_loader = self.graph_loader = None
@@ -24,37 +30,59 @@ class DiscoveryCache:
   def set_verification_group(self, rank, exchange):
     self._verification_group = (rank, exchange)
 
+  def _manifest_key(self, requests):
+    return f'{self.key}-manifest-{_digest(requests)}'
+
+  def _load_manifest(self, payload):
+    from vecops._prepare_cache import load_native_manifest, share_native_verification
+    from vecops._build_session import build_frontier
+
+    manifest = None
+    if isinstance(payload, dict) and 'requests' in payload and getattr(self.cache, 'runtime_installation', None):
+      try:
+        manifest = self.cache.load(self._manifest_key(payload['requests']))
+      except _RESTORE_ERRORS as error:
+        self.native_manifest_reason = str(error)
+    shared_proofs = None
+    if self._verification_group is not None:
+      _, exchange = self._verification_group
+      if not all(exchange('compile.discovery-native-present', manifest is not None)):
+        if manifest is not None:
+          self.native_manifest_reason = 'native manifest unavailable on another rank'
+        return
+      with build_frontier('native-manifest-verification-group', validate=False):
+        shared_proofs = share_native_verification(manifest, *self._verification_group)
+    if manifest is not None:
+      try:
+        with build_frontier('native-manifest-load', validate=False, requests=manifest['requests']):
+          self.native_manifest = (load_native_manifest(
+              payload['requests'], manifest, shared_proofs=shared_proofs), manifest['requests'])
+      except _RESTORE_ERRORS as error:
+        self.native_manifest_reason = str(error)
+    if self._verification_group is not None:
+      _, exchange = self._verification_group
+      ready = exchange('compile.discovery-native-ready', self.native_manifest is not None)
+      if not all(ready) and self.native_manifest is not None:
+        self.native_manifest = None
+        self.native_manifest_reason = 'native manifest unavailable on another rank'
+
   def load(self, collector):
     self.regions.resident_state_facts=None
     payload = self.cache.load(self.key) if self.key is not None else None
     self.read_status = self.cache.read_status if self.key is not None else None
-    manifest = payload.get('native_manifest') if isinstance(payload, dict) else None
-    shared_proofs = None
-    if self._verification_group is not None:
-      from vecops._prepare_cache import share_native_verification
-      from vecops._build_session import build_frontier
-
-      with build_frontier('native-manifest-verification-group', validate=False):
-        shared_proofs = share_native_verification(manifest, *self._verification_group)
+    self._load_manifest(payload)
     if payload is None:return None
     try:
-      from vecops._prepare_cache import NativeManifestInUse, load_native_manifest, restore_requests
+      from vecops._prepare_cache import restore_requests
       from vecops.graph import ExecutionGraph
-      if payload['discovery_version'] != 5:
+      if payload['discovery_version'] != 6:
         raise ValueError('unsupported discovery cache version')
-      if manifest is not None and getattr(self.cache, 'runtime_installation', None):
-        from vecops._build_session import build_frontier
-        try:
-          with build_frontier('native-manifest-load', validate=False, requests=manifest['requests']):
-            self.native_manifest = (load_native_manifest(
-                payload['requests'], manifest, shared_proofs=shared_proofs), manifest['requests'])
-        except NativeManifestInUse as error:
-          self.native_manifest_reason = str(error)
       if self.native_manifest is not None:
         self.regions.restore(payload['regions'], self.model, registrations=self.native_manifest[0])
       else:
-        restore_requests(collector,payload['requests'])
-        self.regions.restore(payload['regions'],self.model)
+        restore_requests(collector, payload['requests'], staged=self._registrations)
+        registrations = {key: record[1] for key, record in self._registrations.items()}
+        self.regions.restore(payload['regions'], self.model, registrations=registrations)
       if self.planning_summary:
         packet=payload['planning']
         resident = payload.get('resident_state')
@@ -75,14 +103,23 @@ class DiscoveryCache:
         else:
           self.planning_graph=load_summary()
         full_key=payload['full_graph_key']
-        if not full_key.startswith(self.key+'-full-rows-'):raise ValueError('full graph cache key mismatch')
+        prefix = self.key + '-full-rows-'
+        if not full_key.startswith(prefix):
+          raise ValueError('full graph cache key mismatch')
+        # The lazy result can outlive discovery and must not own the model
+        # through a callback that references this DiscoveryCache.
+        store = self.cache
+
         def load_full():
           from ._template_ir import load_graph
-          full=self.cache.load(full_key)
-          if full is None:raise ValueError('full discovery graph cache unavailable')
-          if full_key != self.key+'-full-rows-'+self.cache.loaded_entry[1]:
+
+          full = store.load(full_key)
+          if full is None:
+            raise ValueError('full discovery graph cache unavailable')
+          if full_key != prefix + store.loaded_entry[1]:
             raise ValueError('discovery graph generation mismatch')
           return load_graph(full['graph'])
+
         self.graph_loader=load_full
         graph=None
       else:
@@ -96,17 +133,34 @@ class DiscoveryCache:
           self.graph_loader=lambda:ExecutionGraph.from_dict(snapshot.to_dict())
       self.hit=True
       return graph
-    except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,ImportError) as error:
+    except _RESTORE_ERRORS as error:
       self.read_status='rejected'
       self.reason='discovery template rejected: '+str(error)
       self.discard(collector)
       return None
 
+  def accept(self):
+    from vecops._schema_bridge import publish_restored_registrations
+
+    publish_restored_registrations(self._registrations)
+    self._registrations.clear()
+
   def discard(self, collector):
     self.hit=False
     collector._requests.clear()
+    collector._restored_declarations = []
     collector.graph_dependencies.clear()
+    self._registrations.clear()
     self.regions.discard_restore()
+    if self.key is not None and getattr(self.cache, 'runtime_installation', None):
+      from ..language._binding_recipe import DiscoveryBindings
+      from .._compiler import default_cache_dir
+      from .template_cache import TemplateStore
+      # DSL declarations are reusable across unrelated graph specifications.
+      store = TemplateStore(default_cache_dir() / 'dsl-bindings', identity=self.key)
+      store.runtime_installation = self.cache.runtime_installation
+      store.read_only = self.cache.read_only
+      collector.bindings = DiscoveryBindings(store)
     self.native_manifest = None
     self.planning_graph=self.graph_loader=self.planning_graph_loader=None
 
@@ -114,12 +168,15 @@ class DiscoveryCache:
     if self.key is None:return
     try:
       from vecops._prepare_cache import export_native_manifest, export_requests
-      payload=dict(discovery_version=5,requests=export_requests(collector),
+      payload=dict(discovery_version=6,requests=export_requests(collector),
           regions=self.regions.export(self.model))
+      if collector.bindings is not None:
+        collector.bindings.publish(payload['requests'])
       if getattr(self.cache, 'runtime_installation', None):
         try:
-          payload['native_manifest'] = export_native_manifest(collector, payload['requests'])
-        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError, ImportError) as error:
+          if manifest := export_native_manifest(collector, payload['requests']):
+            self.cache.save(self._manifest_key(payload['requests']), manifest)
+        except _RESTORE_ERRORS as error:
           self.native_manifest_reason = str(error)
       if self.planning_summary:
         from ._template_ir import pack_graph
@@ -147,5 +204,6 @@ class DiscoveryCache:
 
   def stats(self):
     return dict(hit=self.hit,reason=self.reason,read_status=self.read_status,
+                key=self.key, placement_identity=getattr(self.cache, 'placement_identity', None),
                 native_manifest=self.native_manifest is not None, native_manifest_reason=self.native_manifest_reason,
                 writes=0 if self.cache is None else self.cache.writes)

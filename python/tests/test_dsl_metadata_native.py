@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import vecops.language as T
-from dsl_test_utils import cpp_compile_command
+from dsl_test_utils import compute_body, cpp_compile_command
 from vecops._arm_vector_state import VectorState
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.cpp.support import _PREAMBLE
@@ -83,7 +83,7 @@ def test_generated_nonfinite_literals_and_reduction_identities_are_constants():
     C[3] = nan
 
   source = CPUBackend().lower(kernel.ir, (1,), target="AVX512").source
-  body = source.split("void __kernel__", 1)[1]
+  body = compute_body(source)
   assert "std::numeric_limits" not in body
   assert "-vecops_dsl::infinity<float>" in body
   assert "vecops_dsl::infinity<float>" in body.replace("-vecops_dsl::infinity<float>", "")
@@ -106,7 +106,7 @@ def test_metadata_codegen_uses_actual_architecture_not_cost_profile(target, cost
     T.store(C, value // 32)
 
   source = CPUBackend().lower(kernel.ir, (), target=target, options={"cpu_cost_target": cost_target}).source
-  body = source.split("void __kernel__", 1)[1]
+  body = compute_body(source)
   assert ("floordiv_positive<32>" in body) == specialized
   assert "checked_shape(" not in body
 
@@ -120,7 +120,7 @@ def test_derived_divisors_keep_runtime_form_without_recipe_rewrite(svl):
     T.store(C, value // divisor)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME", options={"_vector_state": VectorState(None, svl)})
-  body = artifact.source.split("void __kernel__", 1)[1]
+  body = compute_body(artifact.source)
   assert "vecops_dsl::floordiv(" in body, "ordinary code must keep the measured literal-only placement"
 
 
@@ -133,5 +133,5 @@ def test_divisor_specialization_does_not_follow_mutated_width():
     T.store(C, value // width)
 
   artifact = CPUBackend().lower(kernel.ir, (), target="SME", options={"_vector_state": VectorState(16, 64)})
-  body = artifact.source.split("void __kernel__", 1)[1]
+  body = compute_body(artifact.source)
   assert "vecops_dsl::floordiv(" in body

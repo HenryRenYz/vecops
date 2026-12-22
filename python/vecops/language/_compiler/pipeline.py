@@ -65,7 +65,10 @@ def load_builtin_passes():
 def uses_builtin_passes():
   """Only the original built-in registry can be reconstructed by a worker."""
   load_builtin_passes()
-  current = registered_passes()
+  return _original_registry(registered_passes())
+
+
+def _original_registry(current):
   return len(current) == len(_builtin_registry) and all(
     known is actual for known, actual in zip(_builtin_registry, current)
   )
@@ -95,7 +98,8 @@ def kernel_pipeline(pipeline=None, *, options=None, _registry_snapshot=None):
   def manager(sequence=None, *, stage="kernel"):
     return PassManager(sequence, stage=stage, options=options, _registry_snapshot=registry)
 
-  if pipeline is None:
+  automatic = pipeline is None
+  if automatic:
     options = dict(options or {})
     rounds = options.get("cleanup_iterations", 4)
     if type(rounds) is not int or not 1 <= rounds <= 16:
@@ -150,6 +154,11 @@ def kernel_pipeline(pipeline=None, *, options=None, _registry_snapshot=None):
   selected = pipeline if isinstance(pipeline, PassManager) else manager(pipeline)
   if selected.stage != "kernel":
     raise ValueError("kernel optimization requires a kernel-stage PassManager")
+  if (automatic and _original_registry(registry)
+      and all(getattr(spec.callback, "__module__", "").startswith(__package__ + ".") for spec in registry)):
+    from .passes.kernel.incremental import CleanupWorklist
+
+    selected._cleanup_worklist = CleanupWorklist
   return selected
 
 

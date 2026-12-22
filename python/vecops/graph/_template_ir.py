@@ -7,12 +7,9 @@ from .ir import (
     TensorKind, TensorMetadata, TensorUse, TensorValue, _field_names, _plain,
 )
 
-try:
-  from .._graph_template_native import materialize_rows as _native_rows
-except ImportError:
-  _native_rows = None
+from .._graph_template_native import materialize_rows as _native_rows
 
-_FORMAT = 1
+_FORMAT = 2
 _ACCESS = tuple(AccessKind)
 _ACCESS_INDEX = {access.value: index for index, access in enumerate(_ACCESS)}
 _KINDS = tuple(TensorKind)
@@ -36,52 +33,22 @@ def pack_graph(graph):
     geometry = (tuple(shape), tuple(strides), *rest)
     tensors.append(row(tensor, metadata=metadata.setdefault(geometry, len(metadata)),
                        kind=_KIND_INDEX[tensor.kind]))
-  events = []
+  events, operations = [], {}
   for event in graph.events:
     scope = tuple(_plain(event.scope))
     uses = [row(use, access=_ACCESS_INDEX[use.access]) for use in event.uses]
-    events.append(row(event, uses=uses, scope=scopes.setdefault(scope, len(scopes))))
+    attributes = _plain(event.attributes)
+    if 'schema' in attributes and type(attributes['schema']) is str:
+      signature = attributes.pop('schema')
+    else:
+      signature = None
+    operation = (event.kind, event.name, signature)
+    events.append([event.id, event.index, operations.setdefault(operation, len(operations)),
+                   scopes.setdefault(scope, len(scopes)), uses, _plain(event.outputs), attributes])
   packet = {key: _plain(getattr(graph, key)) for key in _field_names(ExecutionGraph)
             if key not in ('tensors', 'events', 'storages')}
-  return dict(packet, template_rows=_FORMAT, metadata=list(metadata), scopes=list(scopes),
+  return dict(packet, template_rows=_FORMAT, operations=list(operations), metadata=list(metadata), scopes=list(scopes),
               tensors=tensors, events=events, storages=[row(storage) for storage in graph.storages.values()])
-
-
-def _table_entry(table, index):
-  if type(index) is not int or not 0 <= index < len(table):
-    raise ValueError('invalid replay template table index')
-  return table[index]
-
-
-def _by_id(records):
-  result = {}
-  for record in records:
-    if record.id in result:
-      raise ValueError(f'duplicate replay template identity: {record.id}')
-    result[record.id] = record
-  return result
-
-
-def _python_rows(packet, metadata, scopes):
-  def row_fields(row, cls):
-    if type(row) not in (tuple, list) or len(row) != len(_field_names(cls)):
-      raise ValueError(f'invalid packed replay {cls.__name__} row')
-    return row
-
-  def tensor(row):
-    identity, meta, storage, name, kind, *rest = row_fields(row, TensorValue)
-    return TensorValue(identity, TensorMetadata(*_table_entry(metadata, meta)), storage, name,
-                       _table_entry(_KINDS, kind), *rest)
-
-  def event(row):
-    identity, index, kind, name, scope, uses, outputs, attributes = row_fields(row, Event)
-    return Event(identity, index, kind, name, _table_entry(scopes, scope),
-                 [TensorUse(tensor_id, _table_entry(_ACCESS, access), *rest)
-                  for tensor_id, access, *rest in (row_fields(use, TensorUse) for use in uses)],
-                 outputs, attributes)
-
-  return ([event(row) for row in packet['events']], _by_id(map(tensor, packet['tensors'])),
-          _by_id(StorageValue(*row_fields(row, StorageValue)) for row in packet['storages']))
 
 
 def load_graph(packet):
@@ -96,10 +63,7 @@ def load_graph(packet):
 
   metadata = [geometry(row) for row in packet['metadata']]
   scopes = [tuple(scope) for scope in packet['scopes']]
-  if _native_rows is None:
-    events, tensors, storages = _python_rows(packet, metadata, scopes)
-  else:
-    events, tensors, storages = _native_rows(packet, metadata, scopes, _KINDS, _ACCESS, TensorMetadata,
+  events, tensors, storages = _native_rows(packet, metadata, scopes, _KINDS, _ACCESS, TensorMetadata,
                                             TensorValue, TensorUse, Event, StorageValue)
   loops = [Loop(**dict(row, scope=tuple(row['scope']),
                        samples=[LoopSample(**sample) for sample in row['samples']]))

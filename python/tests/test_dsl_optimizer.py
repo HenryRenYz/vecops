@@ -343,7 +343,7 @@ def test_owned_statement_metadata_is_an_effect_barrier_for_dce(payload):
     "control": I.Control("break"),
     "row-map": I.RowMap(I.literal(0), I.Block([store]), I.literal(7)),
     "unknown-node": UnknownMetadata(I.literal(7)),
-    "descriptor-subclass": ExtendedView("C", "int64", (), (), I.literal(0), body=I.Block([store])),
+    "descriptor-subclass": ExtendedView("C", T.int64, (), (), I.literal(0), body=I.Block([store])),
     "state-subclass": ExtendedState("carry", I.TileType(T.int64, (I.literal(4),)), body=I.Block([store])),
   }[payload]
   definition = OpDef("optimizer-owned-statement", "metadata", may_trap=False, speculatable=True)

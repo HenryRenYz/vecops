@@ -11,9 +11,12 @@
 #include <exception>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
 #include <sched.h>
@@ -154,25 +157,125 @@ void update_digest(EVP_MD_CTX* context, const void* data, std::size_t size) {
         throw std::runtime_error("cannot update SHA-256");
 }
 
-} // namespace
+// Directory entries can be ordered while other readers hash the contents.
+// Only the final inventory depends on lexical order, never the read queue.
+using Inventory = std::vector<std::size_t>;
 
-std::vector<std::string> hash_file_contents(std::span<const std::string> paths,
-                                           std::span<const int> cpu_list) {
+std::vector<std::string> read_files(std::span<const std::string> paths, std::span<const int> cpu_list,
+                                    std::span<Inventory> inventories) {
     std::vector<std::string> records(paths.size());
     if (paths.empty())
         return records;
-    // Indexed results retain input order independently of reader scheduling.
-    run_readers(cpu_list, paths.size(), [&](auto& next) {
+    const auto tasks = paths.size() + inventories.size();
+    run_readers(cpu_list, tasks, [&](auto& next) {
         auto context = make_context();
         ReadBuffer buffer;
         for (;;) {
             const auto index = next.fetch_add(1, std::memory_order_relaxed);
-            if (index >= paths.size())
+            if (index >= tasks)
                 break;
-            records[index] = hash_file(paths[index], context.get(), buffer);
+            if (index < inventories.size()) {
+                auto& order = inventories[index];
+                std::sort(order.begin(), order.end(), [&](auto i, auto j) { return paths[i] < paths[j]; });
+            } else {
+                const auto file = index - inventories.size();
+                records[file] = hash_file(paths[file], context.get(), buffer);
+            }
         }
     });
     return records;
+}
+
+} // namespace
+
+std::vector<std::string> hash_file_contents(std::span<const std::string> paths,
+                                           std::span<const int> cpu_list) {
+    return read_files(paths, cpu_list, {});
+}
+
+std::vector<std::string> regular_files(const std::string& root, const std::string& omit,
+                                       const std::string& extension) {
+    std::vector<std::string> pending{root}, paths;
+    const auto close = [](DIR* directory) { closedir(directory); };
+    while (!pending.empty()) {
+        auto parent = std::move(pending.back());
+        pending.pop_back();
+        std::unique_ptr<DIR, decltype(close)> directory(opendir(parent.c_str()), close);
+        if (!directory)
+            throw std::system_error(errno, std::generic_category(), "open inventory directory");
+        if (!parent.ends_with('/'))
+            parent += '/';
+        for (;;) {
+            errno = 0;
+            const auto* entry = readdir(directory.get());
+            if (!entry) {
+                if (errno)
+                    throw std::system_error(errno, std::generic_category(), "read inventory directory");
+                break;
+            }
+            const std::string_view name(entry->d_name);
+            if (name == "." || name == ".." || name == omit)
+                continue;
+            auto type = entry->d_type;
+            if (type == DT_UNKNOWN || type == DT_LNK) {
+                struct stat info {};
+                const auto status = [&](int flags) {
+                    if (fstatat(dirfd(directory.get()), entry->d_name, &info, flags) != 0)
+                        throw std::system_error(errno, std::generic_category(), "stat inventory entry");
+                };
+                if (type == DT_UNKNOWN) {
+                    status(AT_SYMLINK_NOFOLLOW);
+                    if (S_ISLNK(info.st_mode))
+                        type = DT_LNK;
+                }
+                if (type == DT_LNK)
+                    status(0);
+                if (S_ISREG(info.st_mode))
+                    type = DT_REG;
+                else if (type != DT_LNK && S_ISDIR(info.st_mode))
+                    type = DT_DIR;
+            }
+            if (type == DT_DIR)
+                pending.push_back(parent + entry->d_name);
+            else if (type == DT_REG && name.size() > extension.size() && name.ends_with(extension))
+                paths.push_back(parent + entry->d_name);
+        }
+    }
+    return paths;
+}
+
+std::vector<std::string> hash_inventories(std::span<const std::string> roots,
+                                          const std::string& omit, std::span<const int> cpu_list) {
+    std::vector<std::string> paths;
+    std::unordered_map<std::string, std::size_t> unique;
+    std::vector<Inventory> inventories;
+    for (const auto& root : roots) {
+        auto files = regular_files(root, omit, "");
+        unique.reserve(unique.size() + files.size());
+        auto& indices = inventories.emplace_back();
+        indices.reserve(files.size());
+        for (auto& file : files) {
+            auto [it, inserted] = unique.try_emplace(file, paths.size());
+            if (inserted)
+                paths.push_back(std::move(file));
+            indices.push_back(it->second);
+        }
+    }
+    const auto hashes = read_files(paths, cpu_list, inventories);
+    auto context = make_context();
+    std::vector<std::string> result;
+    for (const auto& indices : inventories) {
+        if (!EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr))
+            throw std::runtime_error("cannot initialize inventory SHA-256");
+        for (auto i : indices) {
+            if (hashes[i].size() != 64)
+                throw std::runtime_error("incomplete directory inventory");
+            update_digest(context.get(), paths[i].c_str(), paths[i].size() + 1);
+            update_digest(context.get(), hashes[i].c_str(), hashes[i].size() + 1);
+        }
+        result.push_back(hex_digest(finish_digest(context.get())));
+    }
+    return result;
 }
 
 std::string hash_file_blocks(const std::string& path, std::span<const int> cpu_list) {

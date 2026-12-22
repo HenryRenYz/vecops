@@ -8,6 +8,7 @@ import math
 
 from ..... import _dtype as DT
 from .... import ir as I
+from ....analysis.view_footprints import tile_length
 from ....operations import Trait
 from ....operations.pointwise import FUSED_SIGNS, PointwiseOptions
 from ..capabilities import CPP_TYPES
@@ -210,6 +211,20 @@ class ExpressionsEmitter:
       )
     if value.op == "intrinsic_result":
       return self.scalar_register_result(value)
+    if value.op == "min" and not getattr(self, "describing_scratch", False):
+      tile = tile_length(value, getattr(self, "coordinate_extents", None))
+      if tile is not None:
+        return (f"(({self.scalar(tile.coordinate)} == std::int64_t{{{tile.last}}})"
+                f" ? std::int64_t{{{tile.tail}}} : std::int64_t{{{tile.full}}})")
+    # Clamping a proven in-bounds offset to a literal allocation end
+    # otherwise makes a tile program depend on the outer buffer capacity.
+    if (value.op in {"min", "max"} and value.type.dtype == DT.int64
+        and not getattr(self, "describing_scratch", False)
+        and (facts := getattr(self, "coordinate_facts", None)) is not None):
+      selected = facts.ordered_operand(value)
+      if (selected is not None and value.args[1 - selected].op == "literal"
+          and value.args[selected].type.dtype == DT.int64):
+        return self.scalar(value.args[selected])
     arguments = [self.scalar(a) for a in value.args]
     if (
       getattr(self, "describing_scratch", False)

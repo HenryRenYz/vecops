@@ -11,14 +11,16 @@ from dsl_test_utils import amx_tile_available_for_test, assert_hardware_prefligh
 from vecops._arm_vector_state import get_vector_state
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.affine import (
-  bind_instruction_metadata,
   canonical_integer,
   interval,
   positive_extent,
-  simplify_loop_metadata,
 )
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.hardware import amx_initializes_tiles
+from vecops.language._compiler.backends.cpu.instruction_metadata import (
+  bind_instruction_metadata,
+  simplify_loop_metadata,
+)
 from vecops.language._compiler.frontend.parser import lower
 from vecops.language._debug.interpreter import Interpreter
 

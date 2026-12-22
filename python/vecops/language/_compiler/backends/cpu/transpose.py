@@ -9,15 +9,15 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import bind_instruction_metadata, simplify_loop_metadata
 from ...frontend.helpers import expand_helper
 from ...ir.traversal import walk
 from ...ir.vector import RegisterProgram
 from ...lowering.tile_to_vector import attach_stores, lower_region, store_roots, store_value
 from ...operations import Trait, snapshot
 from ...passes.manager import register_pass
-from .registers import register_transpose
+from .instruction_metadata import bind_instruction_metadata, simplify_loop_metadata
 from .partitions import walk_lexical_scopes
+from .registers import register_transpose
 
 MAX_STATIC_HALF_INPUT_ROWS = 16
 
@@ -106,6 +106,7 @@ def plan_memory(prepared, context):
         visit(child)
 
   visit(prepared.vectors.kernel.body)
+  visit = None
   stores = dict(prepared.stores)
   for identity, region in gathers.items():
     previous = prepared.vectors.plans.get(identity)

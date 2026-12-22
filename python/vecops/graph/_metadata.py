@@ -7,6 +7,7 @@ running the recorded program; input-dependent values are computed by replay.
 Unknown external tensors are rejected rather than filled with invented data.
 """
 from contextlib import nullcontext
+from weakref import ref
 from copy import deepcopy
 from dataclasses import replace
 
@@ -19,11 +20,62 @@ from ._replay import _Tape, _Ref
 
 def metadata_mode():
   """Disable CPU fallback and tensor constant folding during shape tracing."""
-  from torch._subclasses.fake_tensor import FakeTensorMode
+  from torch._subclasses.fake_tensor import FakeTensorMode, FakeTensorConverter
+  from .capture import current_capture
+  from .torch import bind_state_proxy, _storage_identity
+
+  class StateConverter(FakeTensorConverter):
+    """Observe both explicit conversion and implicit Torch dispatch conversions."""
+    def from_real_tensor(self, fake_mode, t, *args, **kwargs):
+      proxy = super().from_real_tensor(fake_mode, t, *args, **kwargs)
+      if proxy is not t and fake_mode.known_proxy(t) is not proxy:
+        fake_mode._state_proxies[id(t)] = ref(t), ref(proxy)
+        with torch._C.DisableTorchFunction():
+          key = _storage_identity(t)
+          if key is not None:
+            fake_mode._storage_proxies[key] = ref(t.untyped_storage()), ref(proxy.untyped_storage())
+          graph = current_capture()
+          if graph is not None and getattr(graph, '_state_mode', None) is fake_mode:
+            bind_state_proxy(graph, t, proxy)
+      return proxy
+
+  from ._effect_program import VIEWS, geometry
+
   class MetadataMode(FakeTensorMode):
+    def dispatch(self, func, types, args=(), kwargs=None):
+      if func in VIEWS and not kwargs:
+        result = geometry(func, args, {}, self)
+        if result is not None:
+          return result
+      return super().dispatch(func, types, args, kwargs or {})
+
+    def from_tensor(self, tensor, *args, **kwargs):
+      # Re-converting a view already belonging to this mode would allocate a
+      # second metadata storage and break input-to-state alias relations.
+      if getattr(tensor, 'fake_mode', None) is self and not args and not kwargs:
+        return tensor
+      return super().from_tensor(tensor, *args, **kwargs)
+
+    def known_proxy(self, tensor):
+      entry = self._state_proxies.get(id(tensor))
+      return entry[1]() if entry is not None and entry[0]() is tensor else None
+
+    def proxy_storage(self, tensor, key):
+      entry = self._storage_proxies.get(key)
+      if entry is not None and entry[0]() is tensor.untyped_storage() and (storage := entry[1]()) is not None:
+        return storage
+
+    def state_proxy(self, tensor):
+      proxy = self.known_proxy(tensor)
+      return self.from_tensor(tensor) if proxy is None else proxy
+
     def may_turn_const(self, tensor):
       return False
   mode = MetadataMode(allow_non_fake_inputs=True, allow_fallback_kernels=False)
+  mode.fake_tensor_converter = StateConverter()
+  mode._state_proxies = {}
+  mode._storage_proxies = {}
+  mode._native_functions = {}
   mode._vecops_metadata_no_numeric = True
   return mode
 
@@ -56,17 +108,6 @@ def capture_metadata(capture, function, args, kwargs, *, state_owner=None):
   owner = function if hasattr(function, 'named_parameters') else getattr(function, '__self__', None)
   owner = getattr(owner, 'owner', owner) if state_owner is None else state_owner
   capture._metadata_sources = {}
-  # Fake conversion caches are weak. Keep these metadata-only owners alive:
-  # otherwise StorageImpl addresses can be recycled during this loop, and a
-  # later source silently overwrites another parameter's alias identity.
-  capture._metadata_source_fakes = []
-  if owner is not None:
-    from ._template import sources
-    for real in sources(owner, ()).values():
-      if not is_fake(real):
-        fake = mode.from_tensor(real)
-        capture._metadata_source_fakes.append(fake)
-        capture._metadata_sources[fake.untyped_storage()._cdata] = real
   with capture:
     register_inputs(capture, (args, kwargs))
     if owner is not None:
@@ -152,9 +193,6 @@ def bind_metadata(capture, args, kwargs=None):
   tape.input_leaves = leaves
   tape.tensors = bindings
   tape.storage_bindings = {key:value.detach() for key,value in bindings.items()}
-  tape.session_owner = None
-  tape.session_scopes = None
-  tape.arena_leases = []
   if getattr(tape, '_collective_relocations', None):
     from vecops.distributed._template import rebind
     rebind(tape, execution)
@@ -205,13 +243,11 @@ class MetadataRegionProjection:
     self.args, self.kwargs = args, kwargs or {}
     self.start = len(parent.events)
     self.available = sources(owner, args)
-    # Convert state under the same mode as the full model, preserving aliases.
-    # These are metadata objects; no tensor constants or CPU fallback is used.
-    self.symbols = [(key, value, value if is_fake(value) else mode.from_tensor(value))
-                    for key, value in self.available.items()]
+    self.mode = mode
     self.tape = _Tape(parent, args, self.kwargs, metadata_only=True)
     self.tape.module_owner = owner
     self.tape._region_projection = True
+    self._native_functions = mode._native_functions
     self.finished = False
     parent._torch_replay_tape = self.tape
 
@@ -221,11 +257,15 @@ class MetadataRegionProjection:
       return
     from types import SimpleNamespace
     from .. import _schema_bridge
-    signature = _schema_bridge._torch_schema(
-        registration.name, registration.kernel_def,
-        spec_order=registration.spec_order)
-    schema = torch._C.parse_schema(f'{registration.library}::{signature}')
-    function = SimpleNamespace(_schema=schema, tags=(), _region_unresolved=True)
+    key = id(registration)
+    if key not in self._native_functions:
+      signature = _schema_bridge._torch_schema(
+          registration.name, registration.kernel_def, spec_order=registration.spec_order)
+      schema = torch._C.parse_schema(f'{registration.library}::{signature}')
+      self._native_functions[key] = registration, SimpleNamespace(
+          _schema=schema, tags=(), _region_unresolved=True)
+    _, function = self._native_functions[key]
+    schema = function._schema
     event = self.parent.events[-1]
     if event.kind != 'operator' or event.name != schema.name:
       raise ValueError('source observer is not attached to its semantic event')
@@ -254,7 +294,7 @@ class MetadataRegionProjection:
 
   def finish(self, result, *, event_ids=None):
     from .capture import GraphCapture
-    from .ir import Event, TensorKind, TensorUse
+    from .ir import Event, TensorKind
     if self.finished or self.parent._torch_replay_tape is not self.tape:
       raise ValueError('metadata region projection is not active')
     # Result encoding must happen while parent tensor objects are still live.
@@ -286,9 +326,7 @@ class MetadataRegionProjection:
     attribute_copies = {}
     events = [
         Event(event.id, index, event.kind, event.name, event.scope,
-              [TensorUse(use.tensor_id, use.access, use.argument,
-                         use.version_before, use.version_after)
-               for use in event.uses if use.tensor_id in selected],
+              [use for use in event.uses if use.tensor_id in selected],
               [key for key in event.outputs if key in selected],
               deepcopy(event.attributes, attribute_copies) if event.attributes else {})
         for index, event in enumerate(events, start=1)
@@ -549,27 +587,35 @@ class MetadataRegionProjection:
     from ._template import TemplateUnsupported
     inputs = {ref.id for ref in self.tape.input_refs if isinstance(ref, _Ref)}
     result = {}
-    by_object={}
-    by_storage={}
+    symbols = []
+    for key, value in self.available.items():
+      proxy = self.mode.known_proxy(value)
+      symbols.append((key, value, value if proxy is None else proxy))
+    by_object = {id(value): row for row in symbols for value in row[1:]}
+    by_storage = None
+    def storage_key(value):
+      return is_fake(value), value.untyped_storage()._cdata, value.dtype
+
     def span(tensor):
       begin=tensor.storage_offset()
       length=0 if not tensor.numel() else 1+sum((n-1)*stride for n,stride in zip(tensor.shape,tensor.stride()))
       return begin,begin+length
-    for row in self.symbols:
-      name,source,fake=row
-      for value in (source,fake):
-        by_object[id(value)]=row
-        key=(is_fake(value),value.untyped_storage()._cdata,value.dtype)
-        by_storage.setdefault(key,[]).append((row,value,span(value)))
     for identity, tensor in self.tape.tensors.items():
       if identity in inputs:
         continue
       match=by_object.get(id(tensor))
       if match is None:
         low,high=span(tensor)
-        key=(is_fake(tensor),tensor.untyped_storage()._cdata,tensor.dtype)
-        match=next((row for row,value,(start,end)in by_storage.get(key,())
-                    if start<=low and high<=end),None)
+        if by_storage is None:
+          by_storage = {}
+          for row in symbols:
+            for value in row[1:]:
+              by_storage.setdefault(storage_key(value), []).append((row, value))
+        for row, value in by_storage.get(storage_key(tensor), ()):
+          start, end = span(value)
+          if start <= low and high <= end:
+            match = row
+            break
       if match is None:
         raise TemplateUnsupported(f'regional state has no symbolic binding: {identity}')
       name,source,fake=match
@@ -604,7 +650,7 @@ def bind_projected_sources(capture, args=()):
 
 def resolve_projected_functions(capture):
   tape=capture._torch_replay_tape
-  for instruction in tape.instructions:
+  for index, instruction in enumerate(tape.instructions):
     function = instruction.function
     if getattr(function, '_region_unresolved', False):
       schema = function._schema
@@ -612,4 +658,4 @@ def resolve_projected_functions(capture):
       actual = getattr(getattr(getattr(torch.ops, namespace), name), schema.overload_name or 'default')
       if str(actual._schema) != str(schema):
         raise ValueError('source operator schema changed during discovery')
-      instruction.function = actual
+      tape.instructions[index] = replace(instruction, function=actual)

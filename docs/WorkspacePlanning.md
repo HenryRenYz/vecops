@@ -17,6 +17,27 @@ active resource-backed workspace provider. Those roots require Runtime capacity
 admission; there is no uncharged heap fallback. Trace mode performs the real
 call while recording its pointer-free plan. Replay mode
 executes the same request topology against a bound placement.
+Request validation, site lookup, tracing, replay cache admission and
+eviction live in `src/WorkspaceContext.cpp`. Reuse requires the same recipe,
+decision fingerprint, parallelism and complete ordered axis contracts.
+An exception during execution discards the selected entry.
+
+Generated source adapters pass the current ordered axes and synchronous
+callbacks to `launch_source_workspace` in `src/SourceWorkspaceState.cpp`.
+The library handles description, replay and fallback planning. The axis span
+and callbacks are borrowed only during that call. No stack pointers are
+retained. Handwritten collectors can still supply their observations through
+the setup callback. Prepared plans keep typed tensor rebinding, execution,
+vector length scopes and resident barriers in the kernel translation unit.
+
+At binding time the replay context resolves a prefix of direct root sites
+through the checked placement lookup. Traces over 128 allocations bypass
+this step to bound setup cost. Each lane owns its cursor and borrows the
+root's immutable table for that binding. Replay resets the cursor and checks
+scope, name, domain, byte count, alignment, replicas and placement before
+using a slot. A mismatch uses the regular checked lookup. Allocation observers
+see both paths. Suspension destroys lane contexts and the table before
+releasing the backing owner. Reactivation resolves slots against new bindings.
 
 ## Typed workspace tensors
 
@@ -194,6 +215,20 @@ addresses. Per-lane pipelines must use ordinary same-scope prepared sites, and
 therefore pay the sum described above.
 
 ## Replay and physical arenas
+
+The non-template `source_plan_details::WorkspaceState` in libvecops owns
+the ABI buffer views, lifetimes, thread pool retention, allocation bindings
+and per-lane storage. The state stays at a stable address for the lifetime
+of the prepared instance. External activation retains its owner and
+suspension drops the replay contexts before releasing storage. Joined
+phases allocate for the full pool so lanes beyond the task budget can
+participate in the barriers.
+
+`SourceWorkspacePlan.h` keeps the argument tuple, typed callbacks, launch
+policy, cursor count, vector length scopes and lane execution in the kernel
+translation unit. Its selection macros and lane functions must be visible
+before inclusion. Use headers and libvecops from the same SDK build.
+
 
 Generated adapters receive a call-scoped `WorkspaceArenaProvider`. The default
 provider routes allocations through `MemoryRuntime` and its capacity ledger;
@@ -541,3 +576,12 @@ metadata discovery and execution, retain output geometry for receive-only
 participants, and omit compute requirements only when that schedule proves
 there are no local fragments. This is a frontend contract; the resource model
 does not interpret sample counts, ranks' model roles or operator names.
+
+## Scope ownership
+
+`BufferTrace::Scope` and `WorkspaceContext::Scope` use the same move-only
+lexical token. The owner validates depth and releases its own frame. Close
+active frames in reverse nesting order and keep the owner alive until the
+last token closes. Move assignment closes the destination first. Closing a
+moved-from token or closing a token twice has no effect. Stack unwinding closes
+an active token even if a body exits through an exception.

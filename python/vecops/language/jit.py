@@ -12,11 +12,12 @@ from operator import is_
 import struct
 import sys
 import threading
+import time
 from types import CodeType, FunctionType
 from typing import Any, Callable
 from weakref import WeakSet
 
-from .. import _build_session
+from .. import _build_session, _precompile
 from ._dtype import DType
 from ._runtime.kernel import _eager_tensor_guard, torch_tensor_specializations
 from .compile import compile
@@ -348,7 +349,13 @@ def jit(
       local.active = {arguments} if active is None else active | {arguments}
       try:
         callable_identity(target, include_state=False, global_names=table.generation[2].names)
+        collector = _precompile.current_collector()
+        if collector is not None:
+          start = time.perf_counter()
         result = target(*bound.args, **bound.kwargs)
+        if collector is not None:
+          collector.factory_calls += 1
+          collector.factory_seconds += time.perf_counter() - start
         if isinstance(result, TemplateFunction):
           result = compile(
             result,
@@ -385,8 +392,18 @@ def jit(
           if info is None or info._validate_binding(vector_state):
             return function
           del table.explicit[key]
+      collector = _precompile.current_collector()
+      recipes = collector.bindings if collector is not None else None
+      receipt = None
+      if (recipes is not None and compiler is None and pipeline is None and selected_options is None
+          and debug is None and wrapped._binding_generation == "factory-binding-0"):
+        restored, receipt = recipes.lookup(table, key, selected_outputs, specializations)
+        if restored is not None:
+          return restored
       candidate = wrapped(*specializations)
       function = candidate.explicit_torch_function()
+      if receipt is not None:
+        recipes.remember(receipt, candidate, function)
       with lock:
         if table is binding_table():
           table.explicit[key] = (candidate, function)

@@ -3,6 +3,7 @@
 """Carry-only scans and scans over tensor slices or existing state rows."""
 from dataclasses import dataclass
 
+from .._shape_trace import ConcreteTarget, specialize, tracing
 from .capture import current_capture
 from ._value_cache import _lowering
 
@@ -35,24 +36,35 @@ def _capture_rows(capture, rows):
   tape = capture._torch_replay_tape
   prototype, spec = tree_flatten(rows[0])
   columns = [[] for _ in prototype]
+  layouts = []
   for index, row in enumerate(rows):
     leaves, row_spec = tree_flatten(row)
     if (row_spec != spec or not all(isinstance(tensor, torch.Tensor) for tensor in leaves)):
       raise ValueError(f"structured scan row {index} changed its Tensor pytree")
-    for column, tensor, first in zip(columns, leaves, prototype, strict=True):
-      if (tensor.shape, tensor.stride(), tensor.dtype, tensor.device) != (
-          first.shape, first.stride(), first.dtype, first.device):
+    for field, tensor in enumerate(leaves):
+      ident = capture._object_entry(tensor)
+      if ident is None:
+        ident = register_tensor(capture, tensor, kind=TensorKind.external, external=True)
+      # The table was populated from this invocation after state placement.
+      # Geometry mutations are not legal inside an executable capture.
+      meta = capture.tensors[ident].metadata
+      layout = meta.shape, meta.strides, meta.dtype, meta.device
+      if not index:
+        layouts.append(layout)
+      elif layout != layouts[field]:
         raise ValueError(f"structured scan row {index} changed its Tensor geometry")
-      if capture._object_entry(tensor) is None:
-        register_tensor(capture, tensor, kind=TensorKind.external, external=True)
-      column.append(tape.encode(tensor).id)
+      columns[field].append(tape.reference(tensor, ident).id)
   uses = tuple(dict.fromkeys(ident for column in columns for ident in column))
   capture._append_event("loop_bind", "scan rows",
                         uses=[TensorUse(ident, AccessKind.alias, "row") for ident in uses])
   return columns
 
 
-def _capture_body(capture, body, init, length, row, reverse, rows=None, packed=None):
+def _capture_body(body, operands):
+  return body(*operands)
+
+
+def _loop(capture, body, init, length, row, reverse, rows, packed, invocation, key):
   import torch
   from torch.utils._pytree import tree_flatten
 
@@ -69,11 +81,25 @@ def _capture_body(capture, body, init, length, row, reverse, rows=None, packed=N
                               attributes={"scan_body": True, "reverse": reverse, "scan_rows": columns})
   entering_storages = set(capture.storages)
   row_writes = ()
+
+  def apply(*operands):
+    if invocation is None:
+      return _capture_body(body, operands)
+    from inspect import unwrap
+    import types
+    source = unwrap(body)
+    if not isinstance(source, types.FunctionType):
+      return _capture_body(body, operands)
+    # A scan body can read operands outside its carry or row. They are
+    # invocation inputs, never constants from the first shape.
+    closed = tuple(cell.cell_contents for cell in source.__closure__ or ())
+    return invocation.run(key, (operands, closed, source.__code__), lambda: _capture_body(body, operands))
+
   try:
     with loop.iteration(index, role="body", inputs=init) as state:
       begin = len(capture.events)
       if row is None:
-        result = body(init)
+        result = apply(init)
       else:
         first_select = len(tape.instructions)
         selected = row(index)
@@ -81,7 +107,8 @@ def _capture_body(capture, body, init, length, row, reverse, rows=None, packed=N
           def formal(value):
             # A formal is a separate value even when its first row happens
             # to be the same Tensor as a read-only invariant.
-            return value.as_strided(value.shape, value.stride())
+            meta = capture.tensors[capture.tensor_id(value)].metadata
+            return value.as_strided(meta.shape, meta.strides)
           from torch.utils._pytree import tree_map
           selected = tree_map(formal, selected)
         selectors = tape.instructions[first_select:]
@@ -98,7 +125,7 @@ def _capture_body(capture, body, init, length, row, reverse, rows=None, packed=N
             raise ValueError(f"{name}: invalid structured scan tensor selection")
           loop.loop.attributes['scan_packed_selects'] = [op.result.id for op in selectors]
         begin = len(capture.events)
-        result = body(init, selected)
+        result = apply(init, selected)
       outputs, output_spec = tree_flatten(result)
       if output_spec != spec or not all(isinstance(value, torch.Tensor) for value in outputs):
         raise ValueError(f"{name}: scan changed its carry pytree")
@@ -177,7 +204,7 @@ def _row_writes(capture, events, entering_storages, columns, selects, index, nam
 
 
 def scan(body, init, xs=None, *, length=None, dim=0, reverse=False, indexed=False,
-         sample_limit=None):
+         sample_limit=None, invariants=(), region=None, replay=None):
   """Return the final carry with no accumulated output sequence.
 
   Body accepts `carry` or `(carry, x)`. With indexed=True, the index is
@@ -187,6 +214,29 @@ def scan(body, init, xs=None, *, length=None, dim=0, reverse=False, indexed=Fals
   Ordinary eager execution records observed iterations in an active semantic
   capture. sample_limit is a request-discovery hint.
   """
+  from .._shape_trace import current_metadata_trace
+  if (trace := current_metadata_trace.get()) is not None:
+    return trace.call(scan, (body, init, xs), dict(length=length, dim=dim, reverse=reverse,
+                      indexed=indexed, sample_limit=sample_limit, invariants=invariants, region=region))
+  if tracing((init, xs, length, invariants)):
+    # Proxies in a closure would survive trace teardown. Only explicit
+    # carry/row/invariant operands can be relocated.
+    import inspect
+    if (not inspect.isfunction(body) or tracing(tuple(inspect.getclosurevars(body).nonlocals.values()))
+        or region is not None or replay is not None or isinstance(xs, ScanRows)):
+      raise ConcreteTarget('scan')
+
+    def scan_call(start, rows, count, constants):
+      return scan(body, start, rows, length=count, dim=dim, reverse=reverse,
+                  indexed=indexed, sample_limit=sample_limit, invariants=constants)
+
+    return specialize('scan', scan_call, init, xs, length, invariants)
+  if invariants:
+    from functools import wraps
+    step = body
+    @wraps(step)
+    def body(*args):
+      return step(*args, *invariants)
   builder = _lowering.get()
   if builder is not None:
     return builder.scan(body, init, xs, length=length, dim=dim,
@@ -222,14 +272,29 @@ def scan(body, init, xs=None, *, length=None, dim=0, reverse=False, indexed=Fals
 
   if not length:
     return init
+  if region is not None:
+    from .prepared import current_session
+    session = current_session()
+    if session is not None:
+      if replay is not None and not (session.preparing or session.metadata_preparing):
+        return replay()
+      limit = session.preparation_iterations(region, length)
+      if limit < length:
+        sample_limit = limit if sample_limit is None else min(sample_limit, limit)
   capture = current_capture()
   if capture is not None and getattr(capture, '_torch_replay_tape', None) is not None:
     if not capture.recording_executable_metadata:
       raise ValueError("executable scan requires metadata capture of its body")
     if indexed:
       raise ValueError("executable scan indices must be supplied as a Tensor input axis")
-    return _capture_body(capture, body, init, length, row, reverse,
-                         xs.rows if isinstance(xs, ScanRows) else None, packed)
+    from .metadata_regions import current_regions
+    invocation = getattr(current_regions(), 'family', None)
+    rows = xs.rows if isinstance(xs, ScanRows) else None
+    key = None
+    if invocation is not None:
+      invocation.scan_index += 1
+      key = f'scan:{invocation.scan_index}:{body.__qualname__}'
+    return _loop(capture, body, init, length, row, reverse, rows, packed, invocation, key)
   observed = length if sample_limit is None else min(length, _length(sample_limit, None))
   indexes = range(length - 1, length - observed - 1, -1) if reverse else range(observed)
 

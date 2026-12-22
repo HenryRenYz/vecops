@@ -14,10 +14,10 @@ from .. import ir as I
 
 
 class ExpressionKeys:
-  def __init__(self):
+  def __init__(self, *, shape_numbers=None):
     self.types = {}
     self.metadata = {}
-    self.numbers = {}
+    self.numbers = {} if shape_numbers is None else shape_numbers
     self.opaque = {}
 
   def data(self, value):

@@ -735,7 +735,7 @@ TEST(LinuxPageStore, PrivateMovableMbindAndWholeRootMovePreserveAllPagePlacement
   if(!LinuxPageStore::private_movable_supported())GTEST_SKIP();
   auto topology=take(probe_linux_topology());ASSERT_FALSE(topology.allowed_memory_nodes.empty());
   LinuxPageStore os{{{"memory",{topology.allowed_memory_nodes.front()}}}};
-  const auto q=quantum();const auto bytes=(2ULL<<20)+q;
+  const auto q=quantum();const auto bytes=(41ULL<<20)+q;
   auto backing=take(os.allocate(request(bytes,BackingMode::private_movable)));
   auto first=take(os.reserve(bytes,q)),second=take(os.reserve(bytes,q));
   auto mapping=take(os.map(*first,backing,{0,0,bytes}));

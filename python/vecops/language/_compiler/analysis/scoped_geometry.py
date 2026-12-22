@@ -3,12 +3,13 @@
 """Lexical proofs for equivalent integer coordinates and extents."""
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import cached_property
 
+from ...._layout import disjoint_axes
 from ... import _dtype as DT
 from .. import ir as I
-from ..ir.traversal import children, nodes, walk_unique
+from ..ir.traversal import lexical_blocks, structure_index, walk_unique
 from .affine import (
   branch_bounds,
   canonical_integer,
@@ -18,47 +19,7 @@ from .affine import (
   simplify_ordered,
 )
 from .constraints import IterationConstraints
-from .facts import IntegerFacts, ValueFacts, induction_facts
-
-
-@dataclass(frozen=True)
-class ClippedSpan:
-  first: I.Expr
-  last: I.Expr
-  backing: I.Expr
-  step: int
-
-  @property
-  def requested(self):
-    return canonical_integer(I.binary("sub", self.last, self.first))
-
-
-def clipped_span(length):
-  """Recover requested and backed widths before projecting their common origin."""
-  step = 1
-  if length.op == "floordiv":
-    length, divisor = length.args
-    step = I.constant(divisor)
-    if type(step) is not int or step <= 0:
-      return None
-    if step != 1:
-      if length.op != "add" or I.constant(length.args[1]) != step - 1:
-        return None
-      length = length.args[0]
-  if length.op != "sub" or length.type.dtype != DT.int64:
-    return None
-  end, start = length.args
-  if end.op != "max" or start.op != "max":
-    return None
-  clipped_stop = next((b for a, b in (end.args, end.args[::-1]) if I.same_expr(a, start)), None)
-  clipped_start = next((b for a, b in (start.args, start.args[::-1]) if I.constant(a) == 0), None)
-  if clipped_stop is None or clipped_start is None or clipped_stop.op != "min" or clipped_start.op != "min":
-    return None
-  for extent, first in (clipped_start.args, clipped_start.args[::-1]):
-    for candidate, last in (clipped_stop.args, clipped_stop.args[::-1]):
-      if I.same_expr(extent, candidate):
-        return ClippedSpan(first, last, extent, step)
-  return None
+from .facts import IntegerFacts, ValueFacts, geometry_inputs, grid_coordinate, induction_facts
 
 
 def prove_writable_layout(shape, strides, facts, *, total):
@@ -82,14 +43,7 @@ def prove_writable_layout(shape, strides, facts, *, total):
     lo, hi = ((-step.upper, -step.lower) if step.upper < 0
               else (max(0, step.lower), max(-step.lower, step.upper)))
     axes.append((lo, hi, count.upper))
-  covered = 1
-  for lower, upper, extent in sorted(axes):
-    if lower < covered:
-      return False
-    covered += (extent - 1) * upper
-    if covered > limit:
-      return False
-  return True
+  return disjoint_axes(axes, limit=limit)
 
 
 class GeometryRelations:
@@ -205,7 +159,28 @@ class GeometryScope(GeometryRelations):
         )
       return memo[expression]
 
-    return visit(value)
+    result = visit(value)
+    visit = None
+    return result
+
+  def writable_layout(self, view, bindings, catalog):
+    """Discharge the full layout check before splitting a store into rows.
+
+    Prove evaluation of the original operands independently of the
+    normalized ranges. A safe row does not imply disjoint output rows.
+    """
+    from .effects import ValueEffects
+
+    facts = self.value_facts(bindings)
+    effects = ValueEffects(catalog, facts)
+    if not all(self.total(v, effects) for v in (*view.shape, *view.strides)):
+      return False
+    return prove_writable_layout(
+      tuple(map(self.normalized, view.shape)),
+      tuple(map(self.normalized, view.strides)),
+      facts,
+      total=lambda value: self.total(value, effects),
+    )
 
   def exact_extent(self, value, effects):
     """Return a literal size only for an admitted, discardable expression."""
@@ -220,34 +195,38 @@ class GeometryScope(GeometryRelations):
     return value
 
   def value_facts(self, base, *, keys=None):
-    bindings = dict(base)
+    # Definitions have already been expanded to immutable roots. Bind
+    # those roots (including congruences) before evaluating captures.
+    facts = ValueFacts(base)
+
+    def narrow(key, known):
+      existing = facts.bindings.get(key)
+      if existing is not None:
+        known = existing.restrict(known.lower, known.upper, known.divisor or 1, known.residue)
+      if known is not None and known != existing:
+        if key in facts.queried:
+          facts.memo.clear()
+          facts.owned.clear()
+          facts.queried.clear()
+        facts.bindings[key] = known
+
+    for key, known in self.integer_facts.items():
+      narrow(key, known)
     for name, (first, last) in self.bounds.items():
       coordinates = (("local", name), ("frozen", name)) if isinstance(name, str) else (name,)
-      if keys is not None and keys.isdisjoint(coordinates):
-        continue
-      facts = ValueFacts(bindings)
       low, high = facts.infer(first), facts.infer(last)
       if low is not None and high is not None and low.lower <= high.upper:
+        bound = IntegerFacts(low.lower, high.upper)
         for key in coordinates:
-          existing = bindings.get(key, IntegerFacts(low.lower, high.upper))
-          narrowed = existing.restrict(low.lower, high.upper)
-          if narrowed is not None:
-            bindings[key] = narrowed
+          narrow(key, bound)
     for name, expression in self.definitions.items():
       if keys is not None and ("local", name) not in keys and ("frozen", name) not in keys:
         continue
-      known = ValueFacts(bindings).infer(expression)
+      known = facts.infer(expression)
       if known is not None:
-        bindings["local", name] = bindings["frozen", name] = known
-    for key, known in self.integer_facts.items():
-      previous = bindings.get(key)
-      if previous is None:
-        bindings[key] = known
-      else:
-        narrowed = previous.restrict(known.lower, known.upper, known.divisor or 1, known.residue)
-        if narrowed is not None:
-          bindings[key] = narrowed
-    return ValueFacts(bindings)
+        narrow(("local", name), known)
+        narrow(("frozen", name), known)
+    return ValueFacts(facts.bindings)
 
   def prove_equal(self, first, second):
     return (
@@ -272,7 +251,9 @@ class GeometryScope(GeometryRelations):
           return value
       return None
 
-    return normalize_predicate(expand_definitions(condition, self.definitions))
+    result = normalize_predicate(expand_definitions(condition, self.definitions))
+    normalize_predicate = None
+    return result
 
   def refine(self, condition, base, *, taken=True):
     """Refine affine intervals and typed integer facts on the same edge."""
@@ -319,7 +300,30 @@ class ScopedGeometry:
   with the current value of a referenced local.
   """
 
-  def __init__(self, kernel, bindings=None):
+  @classmethod
+  def for_kernel(cls, kernel, context, bindings=None):
+    """Reuse immutable geometry only while the complete index is current.
+
+    The index itself witnesses ordered block and metadata lists. An
+    uncacheable structure gives a fresh index and thus always misses.
+    Mutable ABI annotations are projected again on every lookup.
+    """
+    from ..operations import current
+
+    cache = getattr(context, "regions", None)
+    if cache is None:
+      return cls(kernel, bindings)
+    key = geometry_inputs(kernel, bindings)
+    index = structure_index(kernel.body, context)
+    previous = cache.get(cls)
+    catalog = current()
+    if previous is not None and previous[0] is index and previous[1] is catalog and previous[2] == key:
+      return previous[3]
+    geometry = cls(kernel, key[2], context=context)
+    cache[cls] = index, catalog, key, geometry
+    return geometry
+
+  def __init__(self, kernel, bindings=None, *, context=None):
     self.bindings = bindings if bindings is not None else ValueFacts.from_kernel(kernel).bindings
     self.raw = frozenset(
       text for name, annotation in kernel.parameters.items()
@@ -327,34 +331,22 @@ class ScopedGeometry:
                            for kind in ("size", "stride") for axis in range(len(getattr(annotation, "shape", ())))))
     )
     self.symbols = frozenset(kernel.bindings)
-    assignments = Counter()
-    for node in nodes(kernel.body):
-      if isinstance(node, (I.Assign, I.For, I.TeamReduce)):
-        assignments.update((node.target,))
-      elif isinstance(node, I.Grid):
-        assignments.update(node.targets)
+    # Unique owned nodes, not execution counts. Preserve lexical positions
+    # separately, including repeated occurrences of one shared statement.
+    assignments = Counter(structure_index(kernel.body, context).writes)
     self.single_definition = {name for name, count in assignments.items() if count == 1}
     self.entry = id(kernel.body)
-    self.blocks, self.parents, self.positions, self.scopes, self.captures = {}, {}, {}, {}, {}
-    self._collect(kernel.body)
-
-  def _collect(self, block):
-    if id(block) in self.blocks:
-      return
-    self.blocks[id(block)] = tuple(block.statements)
-    for index, statement in enumerate(block.statements):
-      position = id(block), index
-      self.positions[id(statement)] = position if id(statement) not in self.positions else None
-      if type(statement) is I.Assign and statement.declare and statement.target in self.single_definition:
-        self.captures[statement.target] = statement
-      for child in children(statement):
-        position = id(block), index, statement
-        key = id(child)
-        if key not in self.parents:
-          self.parents[key] = position
-        elif self.parents[key] != position:
-          self.parents[key] = None
-        self._collect(child)
+    layout = lexical_blocks(kernel.body, context)
+    self.parents = layout.parents
+    self.blocks = {key: statements for key, (_, statements) in layout.blocks.items()}
+    self.positions, self.scopes, self.captures = {}, {}, {}
+    for key, statements in self.blocks.items():
+      for index, statement in enumerate(statements):
+        identity = id(statement)
+        unique = key not in layout.shared and identity not in self.positions
+        self.positions[identity] = (key, index) if unique else None
+        if type(statement) is I.Assign and statement.declare and statement.target in self.single_definition:
+          self.captures[statement.target] = statement
 
   def at(self, block, index):
     return self._at(id(block), index)
@@ -410,13 +402,20 @@ class ScopedGeometry:
           bound(loop.target, loop.start, I.binary("sub", loop.stop, I.literal(1)))
         elif type(step) is int and step < 0:
           bound(loop.target, I.binary("add", loop.stop, I.literal(1)), loop.start)
-        elif all(previous.immutable(v) for v in (loop.start, loop.stop, loop.step)):
+        if loop.target in self.single_definition and all(
+          previous.immutable(v) for v in (loop.start, loop.stop, loop.step)
+        ):
           fact = induction_facts(loop, previous.value_facts(self.bindings))
           if fact is not None:
-            bound(loop.target, I.literal(fact.lower), I.literal(fact.upper))
+            if loop.target not in bounds:
+              bound(loop.target, I.literal(fact.lower), I.literal(fact.upper))
+            integer_facts = {**integer_facts, ("local", loop.target): fact, ("frozen", loop.target): fact}
       elif type(statement) is I.Grid:
-        for name, extent in zip(statement.targets, statement.extents):
+        for name, extent in zip(statement.targets, statement.extents, strict=True):
           bound(name, I.literal(0), I.binary("sub", extent, I.literal(1)))
+          fact = grid_coordinate(I.constant(extent))
+          if name in self.single_definition and fact is not None and fact.constant is not None:
+            definitions[name] = I.literal(fact.constant)
       elif type(statement) is I.Team:
         capacity = team_capacity(statement)
         count, worker = f"{statement.name}.worker_count()", f"{statement.name}.worker_id()"

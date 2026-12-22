@@ -12,9 +12,10 @@ of a concurrently mutating filesystem.
 import errno
 import hashlib
 import os
-from pathlib import Path
 import stat
+from pathlib import Path
 
+_SCANDIR = os.scandir
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0)
 _BULK_FILE_COUNT = 256
 _BLOCK_BYTES = 8 << 20
@@ -112,17 +113,36 @@ def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False
   records = []
   large_files = []
   bulk_files = []
-  # Small files mostly wait on open/read, so use at most two readers. Keep
+  # Use a bounded reader group for independent SHA-256 streams. Keep
   # one CPU per reader on isolated Linux cores and within the build grant.
-  bulk_cpus = sorted(cpus)[:min(parallelism, 2)] if cpus is not None else []
-  can_batch = len(bulk_cpus) == 2
-  # Process large libraries one at a time on the same bounded CPU grant.
+  bulk_cpus = sorted(cpus)[:min(parallelism, 8)] if cpus is not None else []
+  can_batch = len(bulk_cpus) >= 2
+  # Enumerate every root, including overlapping ones. Deduplicate only
+  # the byte reads within this observation. Non-UTF8 paths and directory
+  # failures use the portable path for precise per-entry diagnostics.
   pending = [root]
+  if can_batch and os.scandir is _SCANDIR and not block_hash and (suffixes is None or suffixes == {".py"}):
+    try:
+      from ._content_hash_native import regular_files
+      files = regular_files(os.fsencode(root), "__pycache__", ".py" if suffixes else "")
+    except (ImportError, RuntimeError, OSError, UnicodeError):
+      pass
+    else:
+      pending.clear()
+      if file_digests:
+        for path in files:
+          if path in file_digests:
+            records.append((path, file_digests[path]))
+          else:
+            bulk_files.append(path)
+      else:
+        bulk_files = files
   while pending:
     directory = pending.pop()
     try:
       with os.scandir(directory) as entries:
-        children = sorted(entries, key=lambda entry: entry.name)
+        # The final record sort defines identity. Avoid sorting every directory twice.
+        children = list(entries)
     except FileNotFoundError:
       records.append((str(directory), "missing"))
       continue
@@ -166,7 +186,8 @@ def tree_hash(root, suffixes=None, *, parallelism=1, cpus=None, block_hash=False
         records.append((entry.path, f"unreadable:stat:{error.errno}"))
   if bulk_files:
     digests = None
-    if len(bulk_files) >= _BULK_FILE_COUNT:
+    if (len(bulk_files) >= _BULK_FILE_COUNT or
+        len(bulk_files) > 1 and any(path.endswith((".a", ".so", ".dylib")) for path in bulk_files)):
       try:
         from ._content_hash_native import hash_files
         digests = hash_files([os.fsencode(path) for path in bulk_files], bulk_cpus)

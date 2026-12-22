@@ -5,7 +5,7 @@
  * @brief Cache the SDK's configured toolchain rules and build batches with Ninja.
  */
 
-#include "vecops/compiler/Compiler.h"
+#include "GeneratedUnits.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -568,7 +568,7 @@ std::string rule_identity(const KernelBuildRequest& request, const ResolvedSdk& 
       add(std::to_string(fs::last_write_time(path).time_since_epoch().count()));
     }
   };
-  add("vecops-kernel-rules-v2");
+  add("vecops-kernel-rules-v3");
   add(project);
   const auto& toolchain = request.toolchain;
   file(toolchain.cmake_program);
@@ -606,10 +606,13 @@ std::string rule_identity(const KernelBuildRequest& request, const ResolvedSdk& 
       if (entry.is_regular_file() && entry.path().extension() == ".cmake")
         inputs.push_back(entry.path());
   } else if (toolchain.configuration_identity.empty()) {
-    for (const auto* directory : {"cmake", "src", "include"})
+    for (const auto* directory : {"cmake", "src", "include", "third_party"}) {
+      if (!fs::is_directory(sdk.path / directory))
+        continue;
       for (const auto& entry : fs::recursive_directory_iterator(sdk.path / directory))
         if (entry.is_regular_file())
           inputs.push_back(entry.path());
+    }
     inputs.push_back(sdk.path / "CMakeLists.txt");
   }
   std::sort(inputs.begin(), inputs.end());
@@ -687,6 +690,29 @@ std::string cache_key(std::string_view identity) {
   return std::to_string(hash);
 }
 
+// The recorded link line also consumes archives built inside the rule
+// project. Keep an exact reference for these private outputs. An installed
+// SDK is attested separately by the caller and has no project-local copies.
+bool source_archives(const ConfiguredRules& rules, bool publish) {
+  for (const auto& arg : rules.link) {
+    const fs::path path(arg);
+    if (path.extension() != ".a")
+      continue;
+    const auto archive = (rules.project / "build" / path).lexically_normal();
+    if (!archive.string().starts_with((rules.project / "build/vecops-sdk/").string()))
+      continue;
+    const auto reference = rules.project / (archive.filename().string() + ".recorded");
+    if (!fs::is_regular_file(archive) || !fs::file_size(archive))
+      return false;
+    if (publish)
+      fs::copy_file(archive, reference, fs::copy_options::overwrite_existing);
+    else if (!fs::is_regular_file(reference) || fs::file_size(archive) != fs::file_size(reference) ||
+             read_file(archive) != read_file(reference))
+      return false;
+  }
+  return true;
+}
+
 ConfiguredRules prepare_rules(const KernelBuildRequest& request, const ResolvedSdk& sdk, std::string_view identity,
                               std::optional<CommandResult>& configuration) {
   const auto& toolchain = request.toolchain;
@@ -700,7 +726,10 @@ ConfiguredRules prepare_rules(const KernelBuildRequest& request, const ResolvedS
     if (read_file(ready) != identity)
       throw std::runtime_error("toolchain configuration cache key collision: " + project.string());
     try {
-      return load_rules(project);
+      auto rules = load_rules(project);
+      if (!source_archives(rules, false))
+        return std::nullopt;
+      return rules;
     } catch (const std::runtime_error&) {
       return std::nullopt;
     }
@@ -769,6 +798,8 @@ exit 1
     throw std::runtime_error("recording configured toolchain commands failed: " + recorded.log_path.string());
 
   auto rules = load_rules(project);
+  if (!source_archives(rules, true))
+    throw std::runtime_error("configured SDK archive missing during rule publication");
   const auto ready = project / "ready";
   write_file(project / "ready.tmp", identity);
   fs::rename(project / "ready.tmp", ready);
@@ -812,7 +843,7 @@ std::string invocation(const ConfiguredRules& rules, const std::map<std::string,
   return command;
 }
 
-std::vector<std::string> pch_options(const KernelBuildRequest& task, const ConfiguredRules& rules) {
+std::vector<std::string> frontend_options(const KernelBuildRequest& task, const ConfiguredRules& rules) {
   std::vector<std::string> args;
   for (std::size_t i = 0; i < rules.compile.size(); ++i) {
     const auto& arg = rules.compile[i];
@@ -837,23 +868,80 @@ std::vector<std::string> pch_options(const KernelBuildRequest& task, const Confi
 
 constexpr const char* pch_content_validation = "-fpch-validate-input-files-content";
 
+// Eligibility is independent of when a prefix may be created. In particular,
+// Always cannot override missing evidence for a custom header search.
+bool supports_pch(const KernelBuildRequest& task, const ConfiguredRules& rules) {
+  if (task.toolchain.pch == PchPolicy::Never)
+    return false;
+  if (rules.compiler_id == "Clang" || rules.compiler_id == "AppleClang")
+    return true;
+  // GCC does not revalidate header contents on load. Require byte-attested
+  // inputs and decline additional, untracked search paths or plugins.
+  if (rules.compiler_id != "GNU" || task.toolchain.configuration_identity.empty() ||
+      task.toolchain.toolchain_file || !task.include_directories.empty() || !task.compile_options.empty() ||
+      !task.generated_compile_definitions.empty() || !task.cmake_cache_variables.empty())
+    return false;
+  const auto env = effective_environment(task.toolchain);
+  for (const auto* name : {"CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "CXXFLAGS", "CPPFLAGS",
+                           "CMAKE_TOOLCHAIN_FILE", "GCC_EXEC_PREFIX", "COMPILER_PATH"})
+    if (const auto it = env.find(name); it != env.end() && !it->second.empty())
+      return false;
+  return true;
+}
+
+// Use the actual configured driver and target flags. Never cache macro
+// output here: the caller owns the dependency attestation and publication.
+std::set<std::string> target_macros(const KernelBuildRequest& request, const ConfiguredRules& rules,
+                                    bool include_features) {
+  const auto directory = configuration_root(request.toolchain) / "target-query" / rules.project.filename();
+  fs::create_directories(directory);
+  const ConfigurationLock lock(directory / "lock");
+  const auto probe = directory / (include_features ? "features.cpp" : "streaming.cpp");
+  write_file(probe, include_features ? R"cpp(#include <vecops/platform/Features.h>
+#if defined(HAS_FIXED_SVE_BITS) && (!defined(HAS_FIXED_STREAMING_SVE_BITS) || FIXED_SVE_BITS != FIXED_STREAMING_SVE_BITS)
+#undef HAS_SME_FA64
+#endif
+)cpp" : "\n");
+  auto args = frontend_options(request, rules);
+  args.insert(args.end(), {"-E", "-dM", "-x", "c++", probe.string()});
+  const auto result = run_command(args, directory / (include_features ? "features.log" : "streaming.log"),
+                                  request.toolchain, include_features ? "kernels: probe target features"
+                                                                      : "kernels: probe streaming PCH");
+  if (result.exit_code != 0)
+    throw std::runtime_error("cannot query kernel target: " + result.log_path.string());
+  std::istringstream lines(result.output);
+  std::set<std::string> macros;
+  for (std::string line; std::getline(lines, line);)
+    if (line.starts_with("#define ")) {
+      const auto end = line.find_first_of(" (\t", 8);
+      macros.insert(line.substr(8, end - 8));
+    }
+  if (!macros.contains("__cplusplus"))
+    throw std::runtime_error("missing C++ preprocessor output: " + result.log_path.string());
+  return macros;
+}
+
 fs::path prepare_pch(const KernelBuildRequest& task, const ConfiguredRules& rules,
                      std::map<fs::path, std::string>& ready) {
-  if (task.precompiled_header.empty() || (rules.compiler_id != "Clang" && rules.compiler_id != "AppleClang"))
+  if (task.precompiled_header.empty() || !supports_pch(task, rules))
     return {};
 
-  auto args = pch_options(task, rules);
-  // A shared PCH can see identical system headers with different mtimes.
-  // Record content hashes so Clang can validate those inputs on load.
-  args.emplace_back(pch_content_validation);
+  const bool gcc = rules.compiler_id == "GNU";
+  auto args = frontend_options(task, rules);
+  if (!gcc)
+    args.emplace_back(pch_content_validation);
   std::string identity = std::to_string(task.precompiled_header.size()) + ':' + task.precompiled_header;
   for (const auto& arg : args)
     identity += std::to_string(arg.size()) + ':' + arg;
   const auto key = cache_key(identity);
   const auto packaged = rules.project / "pch-v1" / key;
-  if (rules.installed && fs::is_regular_file(packaged / "prefix.pch") &&
-      fs::is_regular_file(packaged / "inputs") && read_file(packaged / "inputs") == identity) {
-    const auto header = packaged / "prefix.pch";
+  const auto filename = gcc ? "prefix.h.gch" : "prefix.pch";
+  if (const auto header = packaged / filename;
+      rules.installed && fs::is_regular_file(header) &&
+      fs::is_regular_file(packaged / "inputs") && read_file(packaged / "inputs") == identity &&
+      fs::is_regular_file(packaged / "prefix.h") && read_file(packaged / "prefix.h") == task.precompiled_header) {
+    if (gcc)
+      return header;
     if (ready.contains(packaged))
       return header;
     // Ask the actual compiler to validate the AST and all its input files.
@@ -877,7 +965,9 @@ fs::path prepare_pch(const KernelBuildRequest& task, const ConfiguredRules& rule
   const auto path = rules.installed
     ? configuration_root(task.toolchain) / "pch-v1" / rules.project.filename() / key
     : packaged;
-  const auto output = path / "prefix.pch";
+  const auto output = path / filename;
+  if (task.toolchain.pch == PchPolicy::Auto && !fs::is_regular_file(output))
+    return {};
   if (const auto found = ready.find(path); found != ready.end()) {
     if (found->second != identity)
       throw std::runtime_error("precompiled header cache key collision: " + path.string());
@@ -905,7 +995,7 @@ fs::path prepare_pch(const KernelBuildRequest& task, const ConfiguredRules& rule
           << '\n';
     write_file(graph_path, graph.str());
     write_file(marker, identity);
-  } else if (read_file(marker) != identity) {
+  } else if (read_file(marker) != identity || read_file(header) != task.precompiled_header) {
     throw std::runtime_error("precompiled header cache key collision: " + path.string());
   }
   // Ninja stats the actual transitive include dependencies, including
@@ -918,8 +1008,83 @@ fs::path prepare_pch(const KernelBuildRequest& task, const ConfiguredRules& rule
   return output;
 }
 
+// A generated object is meaningful only with a complete compiler receipt.
+// In particular a depfile cannot prove the absence of new shadowing headers.
+bool cacheable_units(const KernelBuildRequest& task, const ConfiguredRules& rules,
+                     const std::map<std::string, std::string>& environment) {
+  if ((rules.compiler_id != "GNU" && rules.compiler_id != "Clang") ||
+      task.toolchain.configuration_identity.empty() || task.toolchain.toolchain_file ||
+      !task.include_directories.empty() || !task.cmake_cache_variables.empty() ||
+      !task.compile_options.empty() || !task.generated_compile_definitions.empty())
+    return false;
+  for (const auto* name : {"CPATH", "CPLUS_INCLUDE_PATH", "C_INCLUDE_PATH", "CXXFLAGS", "CPPFLAGS",
+                           "CMAKE_TOOLCHAIN_FILE", "GCC_EXEC_PREFIX", "COMPILER_PATH"})
+    if (auto it = environment.find(name); it != environment.end() && !it->second.empty())
+      return false;
+  for (const auto& flag : task.generated_compile_options)
+    if (flag != "-ffp-contract=off")
+      return false;
+  return true;
+}
+
+// The directory hash is an accelerator only. Compare the complete length-
+// framed identity and verify the object bytes before materializing a hit.
+// The build graph always links attempt-private copies, never mutable cache paths.
+bool restore_unit(const KernelBuildRequest& task, const ConfiguredRules& rules, const fs::path& pch,
+                  const fs::path& source, const fs::path& object, detail::GeneratedUnits& generated) {
+  std::string key = generated.standalone.contains(source)
+    ? "vecops-standalone-object-v1;" : "vecops-generated-object-v1;";
+  auto append = [&](std::string_view value) {
+    key += std::to_string(value.size()) + ':';
+    key.append(value);
+  };
+  append(task.toolchain.configuration_identity);
+  append(rules.compiler_id);
+  append(rules.project.string());
+  append(pch.string());
+  append(task.precompiled_header);
+  append(source.filename().string());
+  append(read_file(source));
+  if (!generated.standalone.contains(source))
+    append(read_file(*task.generated_include_directory / "vecops_spec.h"));
+  for (const auto& arg : frontend_options(task, rules))
+    append(arg);
+  const auto directory = configuration_root(task.toolchain) / "objects-v1" / cache_key(key);
+  const auto path = directory / "record";
+  const auto record = read_file(path);
+  if (record.starts_with(key)) {
+    const auto end = record.find('\n', key.size());
+    if (end != std::string::npos && end + 1 < record.size()) {
+      const auto bytes = std::string_view(record).substr(end + 1);
+      if (record.substr(key.size(), end - key.size()) == cache_key(bytes)) {
+        write_file(object, bytes);
+        return true;
+      }
+    }
+  }
+  generated.publish.emplace_back([directory, path, key = std::move(key), object] {
+    // The source compiler calls this only after successful link and fresh
+    // build-input validation. Readers only see complete immutable records.
+    try {
+      auto bytes = read_file(object);
+      if (bytes.empty())
+        return;
+      fs::create_directories(directory);
+      ConfigurationLock lock(directory / "lock");
+      const auto temporary = directory / "pending";
+      write_file(temporary, key + cache_key(bytes) + '\n' + bytes);
+      fs::rename(temporary, path);
+    } catch (const std::runtime_error&) {
+      // Optional acceleration. Never replace a valid module with a cache error.
+    }
+  });
+  return false;
+}
+
 void add_target(std::ostream& graph, const KernelBuildRequest& task, const ConfiguredRules& rules,
-                const std::map<std::string, std::string>& environment, const fs::path& pch) {
+                const std::map<std::string, std::string>& environment, const fs::path& pch,
+                detail::GeneratedUnits* generated) {
+  const bool reusable = generated && cacheable_units(task, rules, environment);
   std::vector<std::string> objects;
   fs::create_directories(task.build_directory);
   fs::create_directories(task.artifact_directory);
@@ -931,6 +1096,11 @@ void add_target(std::ostream& graph, const KernelBuildRequest& task, const Confi
   for (const auto& file : task.sources) {
     const auto source = fs::absolute(file);
     const auto object = (outputs / (std::to_string(objects.size()) + ".o")).string();
+    if (reusable && restore_unit(task, rules, pch, source, object, *generated)) {
+      graph << "# Restored " << ninja_escape(source.filename().string()) << '\n';
+      objects.push_back(object);
+      continue;
+    }
     std::vector<std::string> arguments;
     for (const auto& arg : rules.compile) {
       if (arg == rules.object)
@@ -940,7 +1110,7 @@ void add_target(std::ostream& graph, const KernelBuildRequest& task, const Confi
       else if (fs::path(arg).filename() == rule_source)
         arguments.push_back(source.string());
       else if (arg == "-D" + std::string(rule_target) + "_EXPORTS")
-        arguments.push_back("-D" + task.target_name + "_EXPORTS");
+        arguments.push_back(generated ? "-Dvecops_generated_EXPORTS" : "-D" + task.target_name + "_EXPORTS");
       else if (arg.starts_with("-I") && fs::path(arg.substr(2)).filename() == rule_includes) {
         if (task.generated_include_directory)
           arguments.push_back("-I" + fs::absolute(*task.generated_include_directory).string());
@@ -953,8 +1123,14 @@ void add_target(std::ostream& graph, const KernelBuildRequest& task, const Confi
         arguments.push_back(arg);
     }
     graph << "build " << ninja_escape(object, true) << ": compile " << ninja_path(source);
-    if (objects.empty() && !pch.empty()) {
-      arguments.insert(arguments.end(), {pch_content_validation, "-include-pch", pch.string()});
+    if (generated)
+      arguments.push_back("-ffile-prefix-map=" + source.parent_path().string() + "/=/vecops/units/");
+    if ((generated || objects.empty()) && !pch.empty()) {
+      if (rules.compiler_id == "GNU")
+        arguments.insert(arguments.end(), {"-include", (pch.parent_path() / "prefix.h").string(),
+                                            "-Werror=invalid-pch"});
+      else
+        arguments.insert(arguments.end(), {pch_content_validation, "-include-pch", pch.string()});
       graph << " | " << ninja_path(pch);
     }
     graph << "\n  action = " << ninja_escape(invocation(rules, environment, false, arguments))
@@ -1002,6 +1178,10 @@ BuildResult Compiler::compile(const KernelBuildRequest& request) const {
 }
 
 BuildBatchResult Compiler::compile_batch(const KernelBuildBatchRequest& request) const {
+  return detail::compile_tasks(request, nullptr);
+}
+
+BuildBatchResult detail::compile_tasks(const KernelBuildBatchRequest& request, GeneratedUnits* generated) {
   BuildBatchResult result;
   result.stage = BuildStage::Validate;
   result.tasks.resize(request.tasks.size());
@@ -1065,7 +1245,8 @@ BuildBatchResult Compiler::compile_batch(const KernelBuildBatchRequest& request)
       }
       result.stage = BuildStage::Generate;
       const auto pch = prepare_pch(task, found->second, headers);
-      add_target(graph, task, found->second, environment, pch);
+      add_target(graph, task, found->second, environment, pch,
+                 generated && generated->split[index] ? generated : nullptr);
     }
     write_file(request.build_directory / "build.ninja", graph.str());
 
@@ -1124,6 +1305,21 @@ KernelBuildRequest Compiler::kernel_build_request() const {
   return request;
 }
 
+std::vector<std::string> Compiler::target_features() const {
+  if (!kernel_config_)
+    throw std::invalid_argument("target_features requires Compiler(KernelCompilerConfig)");
+  const auto request = kernel_build_request();
+  const auto sdk = resolve_sdk(request.sdk);
+  const auto policy = generated_project(request, sdk, policy_path);
+  std::optional<CommandResult> configuration;
+  const auto rules = prepare_rules(request, sdk, rule_identity(request, sdk, policy), configuration);
+  std::vector<std::string> features;
+  for (const auto& name : target_macros(request, rules, true))
+    if (name.starts_with("HAS_"))
+      features.push_back(name);
+  return features;
+}
+
 void Compiler::prepare(bool common_headers) const {
   if (!kernel_config_)
     throw std::invalid_argument("prepare requires Compiler(KernelCompilerConfig)");
@@ -1132,12 +1328,15 @@ void Compiler::prepare(bool common_headers) const {
   const auto policy = generated_project(request, sdk, policy_path);
   std::optional<CommandResult> configuration;
   const auto rules = prepare_rules(request, sdk, rule_identity(request, sdk, policy), configuration);
-  if (!common_headers)
+  if (!common_headers || !supports_pch(request, rules))
     return;
   std::map<fs::path, std::string> headers;
+  request.toolchain.pch = PchPolicy::Always;
   request.generated_compile_options.push_back("-ffp-contract=off");
-  for (const auto streaming : {false, true}) {
-    request.precompiled_header = dsl_header_prefix(streaming);
+  request.precompiled_header = dsl_header_prefix(false);
+  (void)prepare_pch(request, rules, headers);
+  if (target_macros(request, rules, false).contains("__ARM_FEATURE_SME")) {
+    request.precompiled_header = dsl_header_prefix(true);
     (void)prepare_pch(request, rules, headers);
   }
 }
@@ -1165,6 +1364,7 @@ std::string Compiler::batch_key() const {
   append(config.toolchain.configuration_cache.string());
   append(config.toolchain.installed_configuration_cache.string());
   append(config.toolchain.configuration_identity);
+  append(std::to_string(static_cast<int>(config.toolchain.pch)));
   for (const auto& [name, value] : config.toolchain.environment) {
     append(name);
     append(value);

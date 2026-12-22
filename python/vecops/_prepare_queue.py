@@ -147,7 +147,7 @@ class PreparationQueue:
     groups = defaultdict(list)
     for key, aliases in pending.items():
       compiler = declaration_for(aliases[0].operator).compiler
-      policy = (compiler.cc, compiler.cxx, compiler.cmake, compiler.generator,
+      policy = (compiler.cc, compiler.cxx, compiler.cmake, compiler.generator, compiler.pch,
                 compiler._kernel_target_options(), tuple(sorted(compiler.environment.items())),
                 compiler.include_dirs, compiler.library_dirs, compiler.libraries, compiler.ldflags)
       groups[policy].append(key)

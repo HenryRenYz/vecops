@@ -8,15 +8,14 @@ emission. A certificate is intersected across lexical occurrences and never
 turns a descriptor into a capacity or nonalias promise.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import islice
 from types import MappingProxyType
 
 from .... import _dtype as DT
 from ....types import TensorType
 from ... import ir as I
-from ...analysis.effects import assigned_scalars, scalar_references
-from ...analysis.facts import induction_facts
+from ...analysis.effects import assigned_scalars
 from ...ir.pipeline import PipelineFor
 from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
@@ -73,14 +72,7 @@ def _loop_scope(loop, scope):
   if not _ordinary_loop(loop):
     return None
   written = assigned_scalars(loop.body)
-  references = set().union(*(scalar_references(x) for x in (loop.start, loop.stop, loop.step)))
-  if loop.target in written or references & written:
-    return None
-  incoming = scope.copy().forget(written | {loop.target})
-  header = tuple(incoming.normalize(x) for x in (loop.start, loop.stop, loop.step))
-  if any(x is None or not incoming.safe(x) for x in header):
-    return None
-  fact = induction_facts(replace(loop, start=header[0], stop=header[1], step=header[2]), incoming.facts)
+  incoming, fact = scope.loop_entry(loop, written)
   if fact is None:
     return None
   entry = incoming.copy()

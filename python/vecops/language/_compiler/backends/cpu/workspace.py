@@ -13,11 +13,13 @@ from ...analysis.affine import (
   logical_join,
   nonnegative_extent,
   positive_extent,
+  simplify_ordered,
 )
 from ...analysis.constraints import IterationConstraints
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import IntegerFacts, ValueFacts
-from ...analysis.scoped_geometry import ScopedGeometry, clipped_span
+from ...analysis.scoped_geometry import ScopedGeometry
+from ...analysis.view_footprints import clipped_span
 from ...ir.traversal import walk_unique
 from .geometry import total_geometry
 from .invariants import EntryGeometry
@@ -44,7 +46,8 @@ class _CapacityFacts(ValueFacts):
 class ScratchGeometry:
   """Capacity proof shared by declared, materialized and historical views."""
 
-  def __init__(self, kernel, catalog):
+  def __init__(self, kernel, catalog, *, context=None):
+    self.context = context
     self.kernel = kernel
     self.catalog = catalog
     self.effects = ValueEffects(catalog, ValueFacts.from_kernel(kernel))
@@ -53,7 +56,7 @@ class ScratchGeometry:
 
   @cached_property
   def lexical(self):
-    return ScopedGeometry(self.kernel, self.effects.facts.bindings)
+    return ScopedGeometry.for_kernel(self.kernel, self.context, self.effects.facts.bindings)
 
   @cached_property
   def entry(self):
@@ -185,14 +188,18 @@ class ScratchGeometry:
     if span is None:
       structural = self._structural_upper(value, scope)
     else:
-      requested, backing = (self.upper(part, scope) for part in (span.requested, span.backing))
+      requested, backing = (self.upper(part, scope) for part in (canonical_integer(span.requested), span.backing))
       structural = self.intersect(backing, requested)
       if structural is not None and span.step != 1:
         structural = I.binary("ceildiv", structural, I.literal(span.step))
     domain = self.domain(scope)
     endpoint = domain.extent_endpoint(value) if domain.bounds else None
     if endpoint is not None:
-      endpoint = canonical_integer(endpoint, distribute=False)
+      # Projection can introduce redundant arms such as
+      # min(INT64_MAX - 1 + lanes, tile - 1 + lanes). Scratch arithmetic
+      # checks both inputs eagerly. Eliminate dominated bounds before
+      # emitting them, without relaxing checks on the live expression.
+      endpoint = simplify_ordered(canonical_integer(endpoint, distribute=False), domain.bounds)
       if not self.entry.metadata(endpoint):
         endpoint = None
     projected = None if endpoint is None else I.binary("max", I.literal(0), endpoint)

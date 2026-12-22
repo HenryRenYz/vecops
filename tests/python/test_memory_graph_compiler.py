@@ -758,13 +758,15 @@ def test_cost_repack_keeps_more_total_savings_in_the_fast_pool(runtime, reject_a
             return result
     queries = Queries()
     engine = compiler.GraphMemoryCompiler(queries, view, value.snapshot(view), native_module=native)
+    # Make the small buffers less dense per live tick so the first pass
+    # places large first. Repacking still wins on total access cost.
     requests = [
         Buffer('large', 8*Q, read_bytes=80*Q, consumers=('compute',)),
-        Buffer('left', 4*Q, read_bytes=56*Q, consumers=('compute',)),
-        Buffer('right', 4*Q, read_bytes=56*Q, consumers=('compute',)),
+        Buffer('left', 4*Q, lifetimes=((0,2),), read_bytes=56*Q, consumers=('compute',)),
+        Buffer('right', 4*Q, lifetimes=((0,2),), read_bytes=56*Q, consumers=('compute',)),
     ]
     if large_graph:
-        requests.extend(Buffer(f'other-call-{i}', Q, lifetimes=((i+1,i+2),), allowed_pools=('uma',))
+        requests.extend(Buffer(f'other-call-{i}', Q, lifetimes=((i+2,i+3),), allowed_pools=('uma',))
                         for i in range(96))
     program = engine.compile(requests)
     placements = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
@@ -789,12 +791,14 @@ def test_local_repack_keeps_an_untouched_slab_immutable_when_reusing_it():
             self.first_slabs = slabs
             return super()._repack_spills(requirements, slabs, *args, **kwargs)
     engine = Engine(value, view, value.snapshot(view), native_module=native)
+    # Make the small buffers less dense per live tick so the first pass
+    # places large first. Repacking still wins on total access cost.
     requests = [
         Buffer('large', 8*Q, read_bytes=80*Q, consumers=('compute',), allowed_pools=('uma','third')),
-        Buffer('left', 4*Q, read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
-        Buffer('right', 4*Q, read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
+        Buffer('left', 4*Q, lifetimes=((0,2),), read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
+        Buffer('right', 4*Q, lifetimes=((0,2),), read_bytes=56*Q, consumers=('compute',), allowed_pools=('uma','cowos_superdie')),
     ]
-    requests.extend(Buffer(f'sentinel-{i}', Q, allowed_pools=('third',), lifetimes=((i+1,i+2),))
+    requests.extend(Buffer(f'sentinel-{i}', Q, allowed_pools=('third',), lifetimes=((i+2,i+3),))
                     for i in range(65))
     program = engine.compile(requests)
     placements = {slot.id: slot.placement.segments[0].pool for slot in program.memory.addresses.slots}
@@ -1340,6 +1344,14 @@ class _TestLayoutCache:
         self.entries[key] = json.dumps(payload)
 
 
+def materialized_layout(engine, programs, calls, *, serialized, layout_cache):
+    prepared = engine.prepare_model(programs, calls, serialized=serialized, layout_cache=layout_cache)
+    try:
+        return prepared.materialize().program
+    finally:
+        prepared.close()
+
+
 def test_layout_cache_hits_and_falls_back_when_placement_becomes_available(runtime):
     value, view = runtime
     cache = _TestLayoutCache()
@@ -1355,7 +1367,7 @@ def test_layout_cache_hits_and_falls_back_when_placement_becomes_available(runti
         return compiler.GraphMemoryCompiler(value,view,budgets,native_module=native)
 
     cold = engine_with_limit(Q)
-    first = cold.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    first = materialized_layout(cold, programs,calls,serialized=True,layout_cache=cache)
     assert first.memory.backings[0].pool == 'cowos_superdie'
     warm = engine_with_limit(Q)
     restored = warm.prepare_model(programs,calls,serialized=True,layout_cache=cache)
@@ -1368,11 +1380,11 @@ def test_layout_cache_hits_and_falls_back_when_placement_becomes_available(runti
     restored.close()
 
     changed = engine_with_limit(8*Q)
-    updated = changed.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    updated = materialized_layout(changed, programs,calls,serialized=True,layout_cache=cache)
     assert changed.query_counts['layout_cache_misses'] == 1
     assert updated.memory.backings[0].pool == 'uma'
     returned = engine_with_limit(Q)
-    earlier = returned.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    earlier = materialized_layout(returned, programs,calls,serialized=True,layout_cache=cache)
     assert earlier.dumps() == first.dumps()
     assert returned.query_counts == {'layout_cache_hits': 1}
 
@@ -1389,7 +1401,7 @@ def test_layout_cache_small_headroom_reuse_prefers_exact_variant(runtime):
         next(pool for pool in entries if pool.pool == 'uma').allocatable_bytes = limit
         budgets.pools = entries
         engine = compiler.GraphMemoryCompiler(value, view, budgets, native_module=native)
-        program = engine.compile_model(programs, calls, serialized=True, _layout_cache=cache)
+        program = materialized_layout(engine, programs, calls, serialized=True, layout_cache=cache)
         return program, engine.query_counts
 
     fallback, _ = plan(Q)
@@ -1447,6 +1459,7 @@ def test_layout_cache_and_growth_reuse_execute_resource_protocol(runtime, monkey
             if previous is not None:
                 assert prepared.program.dumps() == previous
             previous = prepared.program.dumps()
+            prepared.materialize()
         finally:
             prepared.close()
     assert len(cache.entries) == 1
@@ -1473,7 +1486,7 @@ def test_layout_cache_rechecks_native_estimate_that_triggered_compact_retry(monk
 
     def prepare():
         engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
-        program = engine.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+        program = materialized_layout(engine, programs,calls,serialized=True,layout_cache=cache)
         return program,engine.query_counts
 
     first,_ = prepare()
@@ -1493,7 +1506,7 @@ def test_failed_cached_admission_replans_even_if_snapshot_is_unchanged(runtime,m
     programs = {'p': (Buffer('buf', Q, allowed_pools=('uma',)),)}
     calls = (compiler.ProgramCall('run','p'),)
     engine = compiler.GraphMemoryCompiler(value,view,value.snapshot(view),native_module=native)
-    first = engine.compile_model(programs,calls,serialized=True,_layout_cache=cache)
+    first = materialized_layout(engine, programs,calls,serialized=True,layout_cache=cache)
     admit = compiler.PreparedProgram.admit
     attempts = []
 
@@ -1540,7 +1553,7 @@ def test_cached_admission_rejection_refunds_peers_before_replanning(runtime, mon
 
     guard = (engine().compile([Buffer('published', Q, allowed_pools=('cowos_superdie',))])
              .prepare(value, view).materialize())
-    engine().compile_model(programs, calls, serialized=True, _layout_cache=cache)
+    materialized_layout(engine(), programs, calls, serialized=True, layout_cache=cache)
     engines = [engine(), engine()]
     barrier = threading.Barrier(2, timeout=10)
     thread_rank = threading.local()
@@ -3070,3 +3083,417 @@ def test_component_headroom_pool_constraint_reference_joins_omitted_group(change
     next(g for g in after.groups if g.capacity_group == changed_group).unbacked_reserved_bytes = Q
     _component_apply(policy, after)
     assert policy.losses == ({'a': 2*Q} if retained else {})
+
+
+def test_explicit_backing_is_keyed_and_checked_on_layout_restore(runtime):
+    value, view = runtime
+    cache = _TestLayoutCache()
+
+    def plan(mode):
+        engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+        result = materialized_layout(engine, {'p': (Buffer('workspace', Q, backing=mode, allowed_pools=('uma',)),)},
+            (compiler.ProgramCall('run', 'p'),), serialized=True, layout_cache=cache)
+        return result, engine.query_counts['layout_cache_hits']
+
+    modes = native.BackingMode
+    private, hits = plan(modes.private_movable)
+    assert not hits
+    private_entry, = cache.entries.values()
+    shared, hits = plan(modes.shareable_remappable)
+    assert not hits and len(cache.entries) == 2
+    assert plan(modes.shareable_remappable)[1] == 1
+    # A valid but private recipe must not satisfy the explicit shared request.
+    for key in cache.entries:
+        cache.entries[key] = private_entry
+    restored, hits = plan(modes.shareable_remappable)
+    assert not hits and restored.dumps() == shared.dumps() != private.dumps()
+
+
+def test_layout_diagnostics_identify_the_first_ineligible_requirement(runtime):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+    placement = obj('PlacementPlan', address_space='host', stripe_bytes=Q, weights={'uma': 1})
+    calls = (compiler.ProgramCall('run', 'p'),)
+
+    def plan(fixed):
+        materialized_layout(engine, {'p': (Buffer('x', Q), Buffer('y', Q, placement=fixed))},
+                             calls, serialized=True, layout_cache=cache)
+        event, = engine.layout_events
+        return event
+
+    event = plan(placement)
+    assert event['outcome'] == 'bypass' and event['reason'] == 'placement'
+    assert event['requirement'].endswith('y')
+    assert not cache.entries
+    assert plan(None)['outcome'] == 'miss'
+    assert plan(None)['outcome'] == 'hit'
+
+
+@pytest.mark.parametrize('pages', [1, 3, 5])
+def test_only_materialized_layout_survives_a_physical_rejection(runtime, monkeypatch, pages):
+    value, view = runtime
+    cache = _TestLayoutCache()
+    calls = (compiler.ProgramCall('entry', 'work'),)
+    programs = {'work': (Buffer('result', pages*Q, preferred_pools=('uma',)),)}
+
+    def prepare():
+        engine = compiler.GraphMemoryCompiler(value, view, value.snapshot(view), native_module=native)
+        return engine, engine.prepare_model(programs, calls, serialized=True, layout_cache=cache)
+
+    _, unused = prepare()
+    unused.close()
+    assert not cache.entries
+    _, first = prepare()
+    first.materialize().close()
+    previous = cache.entries.copy()
+    reserve = compiler.reserve_recipe_latest
+    def deny(runtime, view, recipe, *args, **kw):
+        if any(b.pool == 'uma' for b in recipe.backings):
+            message = ('shared_capacity.physical_free: physical free sample minus pending reservations is exhausted: '
+                       f'group=capacity:uma, requested_bytes={pages*Q}, sampled_free_bytes=0, pending_bytes=0')
+            raise compiler._ReservePhysicalCapacityError(
+                message, compiler._reserve_physical_evidence(message, kw['planning_snapshot']))
+        return reserve(runtime, view, recipe, *args, **kw)
+    monkeypatch.setattr(compiler, 'reserve_recipe_latest', deny)
+    engine, replacement = prepare()
+    assert cache.entries == previous
+    assert [e['admission'] for e in engine.layout_events] == ['rejected', 'accepted']
+    assert replacement.recipe.backings[0].pool == 'cowos_superdie'
+    replacement.materialize().close()
+    assert cache.entries.keys() == previous.keys() and cache.entries != previous
+    engine, restored = prepare()
+    try:
+        event, = engine.layout_events
+        assert event['outcome'] == 'hit' and event['admission'] == 'accepted'
+        assert restored.recipe.backings[0].pool == 'cowos_superdie'
+    finally:
+        restored.close()
+
+
+def test_contiguous_geometry_matches_full_query_for_arbitrary_sizes():
+    value, view = packing_runtime(capacity_bytes=4 << 20)
+    mode = native.BackingMode.shareable_remappable
+    access = [native.AccessMode.read, native.AccessMode.write]
+    plan = obj('PlacementPlan', address_space='host', stripe_bytes=2*Q, weights={'uma': 3}, phase=2)
+    geometry = value.prepare_contiguous(view, plan, mode, access)
+    sizes = [1, Q - 1, Q, Q + 1, 39*Q, 7, 2**40 + 3]
+    for n, actual in zip(sizes, geometry.resolve_all(sizes), strict=True):
+        reference = value.resolve_placement(view, plan, n, mode, access)
+        assert (actual.key, actual.address_space, actual.page_bytes) == (
+            reference.key, reference.address_space, reference.page_bytes)
+        assert [(x.pool,x.offset_bytes,x.size_bytes) for x in actual.segments] == [
+            (x.pool,x.offset_bytes,x.size_bytes) for x in reference.segments]
+    for n in (0, 2**64-1):
+        with pytest.raises((ValueError, RuntimeError, OverflowError)):
+            geometry.resolve_all([1, n])
+    striped = obj('PlacementPlan',address_space='host',stripe_bytes=Q,weights={'uma':1,'cowos_superdie':1})
+    with pytest.raises((ValueError, RuntimeError), match='single-pool'):
+        value.prepare_contiguous(view, striped, mode, access)
+
+
+@pytest.mark.parametrize("page", [4096, 16384, 65536])
+def test_incremental_private_intervals_are_checked_again(page):
+    from dataclasses import replace
+    runtime, view = packing_runtime(page_bytes=(page,page), capacity_bytes=page*12)
+    def plan(requests, previous=None):
+        engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+            native_module=native, previous=previous)
+        return engine.compile(requests), engine.query_counts
+
+    def request(name, pages, ends):
+        return Buffer(name, page*pages, allowed_pools=('uma',), lifetimes=(ends,),
+                      consumers=('compute',), read_bytes=page*pages)
+
+    base = [request('a', 2, (0,3)), request('b', 2, (2,4)), request('c', 1, (4,6))]
+    prior, _ = plan(base)
+    current = [*base[:2], request('c', 3, (1,5)), request('d', 1, (5,7))]
+    result, counts = plan(current, prior)
+    assert counts['preserved_ranges'] == 2 and counts['repacked_ranges'] == 2
+    assert all(prior.bindings[k] == result.bindings[k] for k in ('a','b'))
+    assert result.bindings['c'].view_offset_bytes >= 4*page
+    # A stale overlapping hint must not bypass the lifetime index.
+    broken = dict(prior.bindings)
+    broken['b'] = replace(broken['b'], view_offset_bytes=broken['a'].view_offset_bytes)
+    checked, _ = plan(current, replace(prior, bindings=broken))
+    for k,j in [('a','b'),('a','c'),('b','c')]:
+        a,b = checked.bindings[k], checked.bindings[j]
+        assert (a.view_offset_bytes + a.size_bytes <= b.view_offset_bytes or
+                b.view_offset_bytes + b.size_bytes <= a.view_offset_bytes)
+
+
+@pytest.mark.parametrize('pages', [1, 3])
+def test_resize_preserves_private_address_only_inside_current_limits(pages):
+    runtime, view = packing_runtime(page_bytes=(Q,Q), capacity_bytes=Q*8)
+    def solve(n, previous=None):
+        engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+            native_module=native, previous=previous)
+        requests = [Buffer('scratch', Q*n, allowed_pools=('uma',), consumers=('compute',), read_bytes=n*Q)]
+        return engine.compile(requests), engine.query_counts
+    previous, _ = solve(2)
+    result, counts = solve(pages, previous)
+    assert counts['updated_in_place'] == 1
+    assert result.bindings['scratch'].size_bytes == pages*Q
+    assert result.bindings['scratch'].view_offset_bytes == 0
+    with pytest.raises(MemoryError):
+        solve(9, result)
+
+
+def test_incremental_three_roots_against_exhaustive_placement():
+    """A stale hint must not hide a feasible placement or permit a live overlap."""
+    from itertools import combinations, product
+    page, limit = 16384, 4
+    runtime, view = packing_runtime(page_bytes=(page, page), capacity_bytes=limit * page)
+    budget = runtime.snapshot(view)
+
+    def plan(sizes, lives, previous=None):
+        engine = compiler.GraphMemoryCompiler(runtime, view, budget, native_module=native, previous=previous)
+        return engine.compile([Buffer(name, n * page, alignment=page, allowed_pools=('uma',),
+                                      lifetimes=(life,), consumers=('compute',), read_bytes=n * page)
+                               for name, n, life in zip('abc', sizes, lives, strict=True)])
+
+    windows = [(0, 1), (1, 2), (0, 2)]
+    previous = plan((1, 2, 1), windows)
+    for lives in product(windows, repeat=3):
+        edges = [(i, j) for i, j in combinations(range(3), 2)
+                 if max(lives[i][0], lives[j][0]) < min(lives[i][1], lives[j][1])]
+        for sizes in product((1, 2, 3), repeat=3):
+            def legal(offsets):
+                return all(offsets[i] + sizes[i] <= offsets[j] or offsets[j] + sizes[j] <= offsets[i]
+                           for i, j in edges)
+
+            slots = [range(limit - size + 1) for size in sizes]
+            if not any(map(legal, product(*slots))):
+                with pytest.raises(MemoryError):
+                    plan(sizes, lives, previous)
+                continue
+            result = plan(sizes, lives, previous)
+            offsets = []
+            for name, choices in zip('abc', slots, strict=True):
+                offset, remainder = divmod(result.bindings[name].view_offset_bytes, page)
+                assert remainder == 0 and offset in choices
+                offsets.append(offset)
+            assert legal(offsets)
+
+
+def test_page_supply_respects_grants_and_zone_order(monkeypatch):
+    from vecops.memory import _page_supply as page
+    rows = ['Node 0, zone DMA 1 2 3 4 5', 'Node 0, zone Normal 8 4 2 1 2',
+            'Node 3, zone Normal 6 4 3 2 4']
+    assert page._orders(rows, 16384, 131072) == {'0': 655360, '3': 1310720}
+    pools = [SimpleNamespace(id=p, capacity_group=p) for p in ('a','b')]
+    view = SimpleNamespace(graph=SimpleNamespace(pools=pools), borrow_pools=[], allocation_tiers={})
+    def binding(pool, node):
+        return SimpleNamespace(backend='linux_numa', object=pool,
+            labels=dict(os_numa=node, ordinary_allocation='true', memory_type='test', socket='s'))
+    raw = [binding('a','0'), binding('b','3')]
+    runtime = SimpleNamespace(describe_bindings=lambda: raw)
+    monkeypatch.setattr(page, '_sample', lambda: {'0': 1000, '3': 2000})
+    groups = {p.id: p.id for p in pools}
+    assert page.preferences(runtime, view, groups) == {'a': 1000}
+    view.allocation_tiers['b'] = 1
+    assert not page.preferences(runtime, view, groups)
+    view.allocation_tiers.clear()
+    raw.append(binding('c','0'))
+    assert not page.preferences(runtime, view, groups)
+    raw.pop()
+    monkeypatch.setattr(page, '_sample', lambda: (_ for _ in ()).throw(PermissionError()))
+    assert not page.preferences(runtime, view, groups)
+
+
+@pytest.mark.parametrize('restricted', [True, False])
+def test_page_supply_is_only_a_preference(monkeypatch, restricted):
+    from vecops.memory import _page_supply
+    m = 1 << 20
+    runtime, view = packing_runtime(capacity_bytes=8*m)
+    engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=native)
+    monkeypatch.setattr(_page_supply, 'preferences', lambda *args: {'uma': m})
+    request = Buffer('scratch', 2*m, lifetimes=((0, 1),), read_bytes=2*m, consumers=('compute',),
+                     allowed_pools=('uma',) if restricted else ())
+    program = engine.prepare_model({'op': [request]}, [compiler.ProgramCall('c', 'op')], serialized=True)
+    try:
+        assert not engine._page_preferences
+        assert engine._budget_pools['uma'] == 8*m
+        assert engine._budget_groups['capacity:uma'][0] == 8*m
+        assert {b.pool for b in program.program.memory.backings} == ({'uma'} if restricted else {'cowos_superdie'})
+        assert any(e.get('page_preference_fallback') for e in engine.layout_events) == restricted
+    finally:
+        program.close()
+
+
+def test_incremental_release_only_live_neighbors():
+    from dataclasses import replace
+    runtime, view = packing_runtime(page_bytes=(Q, Q), capacity_bytes=4*Q)
+
+    def compile_with_hint(requests, previous=None):
+        engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+            native_module=native, previous=previous)
+        return engine.compile(requests), engine.query_counts
+
+    def request(name, pages, pool='uma'):
+        return Buffer(name, pages * Q, alignment=Q, allowed_pools=(pool,), lifetimes=((0, 2),),
+                      consumers=('compute',), read_bytes=pages * Q)
+
+    a, b, c = request('a', 1), request('b', 3), request('c', 2, 'cowos_superdie')
+    prior, _ = compile_with_hint([a, c])
+    # The old address fragments the first pool. No contiguous three-page
+    # interval exists until a moves. The other slab must stay pinned.
+    old = dict(prior.bindings)
+    old['a'] = replace(old['a'], view_offset_bytes=Q)
+    result, counts = compile_with_hint([b, a, c], replace(prior, bindings=old))
+    assert counts['released_ranges'] == counts['preserved_ranges'] == 1
+    assert counts['repair_rounds'] == 2
+    assert prior.bindings['c'] == result.bindings['c']
+    assert result.bindings['a'].view_offset_bytes in (0, 3*Q)
+    assert result.bindings['b'].view_offset_bytes == (0 if result.bindings['a'].view_offset_bytes else Q)
+
+
+@pytest.mark.parametrize('remaining,expected', [(8, 'uma'), (1, 'cowos_superdie')])
+def test_page_supply_cannot_override_affinity_or_expand_capacity(monkeypatch, remaining, expected):
+    from vecops.memory import _page_supply
+    m = 1 << 20
+    runtime, view = packing_runtime(capacity_bytes=8*m)
+    engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=native)
+    monkeypatch.setattr(_page_supply, 'preferences', lambda *args: {'uma': m})
+    request = Buffer('value', 2*m, read_bytes=8*m, consumers=('compute',),
+                     preferred_pools=('uma',), allowed_pools=('uma', 'cowos_superdie'))
+    limits = _page_supply.respect_affinity({'uma': m}, [request], {'uma': remaining*m})
+    assert limits == ({'uma': 2*m} if remaining == 8 else {})
+    requests = [request]
+    if remaining < 8:
+        requests.append(Buffer('pinned', (8-remaining)*m, read_bytes=16*m, consumers=('compute',),
+                               allowed_pools=('uma',)))
+    result = engine.prepare_model({'op': requests}, [compiler.ProgramCall('c', 'op')], serialized=True)
+    try:
+        pools = {b.pool for b in result.program.memory.backings}
+        assert pools == {'uma', expected}
+    finally:
+        result.close()
+
+
+def test_incremental_spill_preserves_preferred_live_ranges(monkeypatch):
+    runtime, view = packing_runtime(page_bytes=(Q, Q), capacity_bytes=3*Q)
+    monkeypatch.setattr(compiler.GraphMemoryCompiler, '_MAX_COST_REPACK_BUFFERS', 1)
+
+    def request(name, size, passes):
+        return Buffer(name, Q*size, alignment=Q, lifetimes=((0, 3),),
+                      read_bytes=passes*size*Q, consumers=('compute',))
+
+    def solve(requests, previous=None):
+        engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+            native_module=native, previous=previous)
+        return engine.compile(requests), engine.query_counts
+
+    hot, cold = request('hot', 2, 10), request('cold', 1, 1)
+    first, _ = solve([hot, cold])
+    program, counts = solve([hot, request('new', 1, 5), request('bulk', 2, 2), cold], first)
+    assert counts['preserved_ranges'] == counts['deferred_ranges'] == 1
+    assert not counts['released_ranges'] and counts['repair_rounds'] == 1
+    assert not counts['expanded_repairs']
+    assert program.bindings['hot'] == first.bindings['hot']
+    assert program.bindings['new'].placement_key == first.bindings['hot'].placement_key
+    assert program.bindings['bulk'].placement_key != first.bindings['hot'].placement_key
+
+
+@pytest.mark.parametrize('quantum', [Q, Q * 16])
+@pytest.mark.parametrize('extra', [0, 64])
+def test_immovable_blocker_does_not_discard_a_feasible_spill(quantum, extra):
+    runtime, view = packing_runtime(page_bytes=(quantum, quantum), capacity_bytes=3 * quantum)
+    def request(key, pages, reads, start=0, pools=()):
+        return Buffer(key, quantum * pages, alignment=quantum, lifetimes=((start, start+1),),
+                      allowed_pools=pools, consumers=('compute',), read_bytes=pages * quantum * reads)
+    fixed = request('fixed', 1, 1, pools=('uma',))
+    old = compile_buffers((runtime, view), [fixed])
+    engine = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+                                           native_module=native, previous=old)
+    plan = engine.compile([fixed, request('hot', 3, 20),
+                           *(request(str(i), 1, 1, i+1) for i in range(extra))])
+    assert old.bindings['fixed'] == plan.bindings['fixed']
+    assert engine.query_counts['preserved_ranges'] == 1
+    assert not engine.query_counts['expanded_repairs']
+
+
+def test_resident_headroom_uses_individual_pools_groups_and_shared_constraints():
+    from vecops.planner._residency import _spare_pools
+    demand = dict.fromkeys('ab', 3*Q)
+    budget = SimpleNamespace(groups=[SimpleNamespace(capacity_group=g, free=4*Q, idle_available_bytes=0)
+                                     for g in 'xy'],
+        pools=[SimpleNamespace(pool=p, capacity_group=g, allocatable_bytes=4*Q)
+               for p, g in zip('ab', 'xy')], constraints=[])
+
+    def spare():
+        return _spare_pools(budget, demand, lambda item: item.free)
+
+    assert spare() == {'a', 'b'}
+    budget.pools[0].allocatable_bytes = 2*Q
+    assert spare() == {'b'}
+    budget.constraints.append(SimpleNamespace(capacity_groups=('x','y'), remaining_bytes=5*Q))
+    assert not spare()
+    budget.groups[1].idle_available_bytes = Q
+    assert spare() == {'b'}
+
+
+@pytest.mark.parametrize('quantum', [Q, Q * 16])
+def test_forecast_charges_growth_once_per_slab(quantum):
+    from vecops.planner._residency import working_set
+    runtime = packing_runtime(page_bytes=(quantum, quantum), capacity_bytes=16 * quantum)
+
+    def requests(size):
+        return [Buffer(str(i), size * quantum, alignment=quantum, lifetimes=((i, i+1),),
+                       allowed_pools=('uma',)) for i in range(3)]
+
+    prior = compile_buffers(runtime, requests(2))
+    assert working_set(prior) == {'uma': 2 * quantum}
+    assert not working_set(prior, requests(1))
+    assert working_set(prior, requests(5)) == {'uma': 5 * quantum}
+    assert working_set(prior, [Buffer(str(i), 3 * quantum) for i in range(3)]) == {'uma': 9 * quantum}
+
+
+@pytest.mark.parametrize('page', [Q, Q * 16])
+def test_tier_priority_defers_competing_pins_but_not_adjacent_windows(page):
+    runtime, view = packing_runtime(page_bytes=(page, page), capacity_bytes=12*page)
+
+    def request(name, size, window, reads):
+        return Buffer(name, page*size, alignment=page, lifetimes=(window,),
+                      read_bytes=page*size*reads, consumers=('compute',))
+
+    def solve(rows, previous=None):
+        compiler_ = compiler.GraphMemoryCompiler(runtime, view, runtime.snapshot(view),
+                                                 native_module=native, previous=previous)
+        return compiler_.compile(rows), compiler_.query_counts
+
+    # No small, fixed-size exchange of adjacent blockers can make room.
+    # Replay the unchanged, half-open windows on either side of the conflict.
+    neighbors = [request(f'neighbor-{i}', 1, (i, i+1), 1)
+                 for i in range(65) if i != 32]
+    cold = [request(f'cold-{i}', 1, (32, 33), 1) for i in range(11)]
+    old, _ = solve(neighbors + cold)
+    current = [*neighbors, *cold, request('hot', 12, (32, 33), 50)]
+    plan, stats = solve(current, old)
+    best, _ = solve(current)
+    assert plan.bindings['hot'] == best.bindings['hot']
+    assert plan.bindings == best.bindings
+    assert stats['reused_bindings'] == len(neighbors)
+    assert all(plan.bindings[r.id] == old.bindings[r.id] for r in neighbors)
+    assert stats['preserved_ranges'] == len(neighbors)
+    assert stats['deferred_ranges'] == len(cold)
+    assert stats['repair_rounds'] == 1
+    assert not stats['expanded_repairs']
+
+
+@pytest.mark.parametrize('page', [Q, Q * 16])
+def test_lifetime_and_membership_growth_without_larger_buffers(page):
+    from vecops.planner._residency import working_set
+    runtime = packing_runtime(page_bytes=(page, page), capacity_bytes=16 * page)
+
+    def rows(n, overlapping, pages=2):
+        return [Buffer(str(i), pages * page, alignment=page, allowed_pools=('uma',),
+                       lifetimes=((0, 1),) if overlapping else ((i, i+1),)) for i in range(n)]
+
+    prior = compile_buffers(runtime, rows(3, False))
+    assert working_set(prior, rows(3, True)) == {'uma': 6 * page}
+    assert working_set(prior, rows(3, True, 1)) == {'uma': 3 * page}
+    assert working_set(prior, rows(4, True)) == {'uma': 8 * page}
+    assert working_set(prior, rows(4, False)) is None
+    assert working_set(prior, rows(2, False)) is None
+    assert working_set(prior, rows(3, True)) == working_set(compile_buffers(runtime, rows(3, True)))

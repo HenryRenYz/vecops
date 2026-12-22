@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <utility>
 #include <vector>
 
 #include "vecops/execution/WorkspaceContext.h"
@@ -134,6 +135,24 @@ struct AbiThreadPoolState {
   std::uint32_t calls = 0;
   std::uint32_t last_task_count = 0;
 };
+
+TEST(WorkspaceContextTest, ScopedTraceMoveAndUnwindCloseExactlyOnce) {
+  BufferTrace trace("trace");
+  BufferTrace other("other");
+  auto outer = trace.serial_scope("outer");
+  auto token = other.serial_scope("temporary");
+  token = std::move(outer);
+  outer.close();
+  EXPECT_NO_THROW(other.finish());
+  EXPECT_THROW({
+    auto first = trace.serial_scope("inner");
+    auto second = std::move(first);
+    throw std::runtime_error("unwind");
+  }, std::runtime_error);
+  token.close();
+  token.close();
+  EXPECT_NO_THROW(trace.finish());
+}
 
 TEST(WorkspaceContextTest, DynamicModeUsesFastArenaAndRewindsScopes) {
   alignas(64) std::array<std::byte, 256> fast{};
@@ -358,6 +377,49 @@ TEST(WorkspaceContextTest, TracePlacementAndReplayShareStableSites) {
   EXPECT_EQ(static_cast<std::byte*>(lane.replica(3)) - static_cast<std::byte*>(lane.replica()), 192);
   phase.close();
   replay.finish_replay();
+
+  replay.restart_replay_with_axes(logical.axes);
+  auto prepared = replay.serial_scope("projection");
+  auto reused =
+    replay.request("scratch", {.bytes = 33, .alignment = 16, .domain = BufferDomain::WorkerLocal, .replicas = 4});
+  EXPECT_EQ(reused.replica(3), lane.replica(3));
+  prepared.close();
+  replay.finish_replay();
+}
+
+TEST(WorkspaceContextTest, ReplaySitesCheckRecipeScopeOrderAndContract) {
+  WorkspaceReplayCache cache{2};
+  int descriptions = 0;
+  auto describe = [&](WorkspaceContext& workspace) {
+    ++descriptions;
+    workspace.request("a", {.bytes = 128});
+    workspace.request("b", {.bytes = 64});
+    auto scope = workspace.serial_scope("sub");
+    workspace.request("a", {.bytes = 32});
+  };
+  auto run = [&](std::string_view recipe, auto fn) {
+    cache.invoke(recipe, {}, [](auto&) {}, fn, nullptr, describe);
+  };
+  void* first = nullptr;
+  void* second = nullptr;
+  run("one", [&](WorkspaceContext& workspace) {
+    first = workspace.request("a", {.bytes = 128}).replica();
+    second = workspace.request("b", {.bytes = 64}).replica();
+    EXPECT_NE(first, second);
+  });
+  run("one", [&](WorkspaceContext& workspace) {
+    auto scope = workspace.serial_scope("sub");
+    EXPECT_NE(first, workspace.request("a", {.bytes = 32}).replica());
+    scope.close();
+    EXPECT_EQ(second, workspace.request("b", {.bytes = 64}).replica());
+    EXPECT_EQ(first, workspace.request("a", {.bytes = 96}).replica());
+  });
+  EXPECT_EQ(descriptions, 1);
+  run("two", [](WorkspaceContext& workspace) { workspace.request("a", {.bytes = 128}); });
+  EXPECT_EQ(descriptions, 2);
+  EXPECT_ANY_THROW(run("one", [](WorkspaceContext& workspace) { workspace.request("a", {.bytes = 129}); }));
+  run("one", [](WorkspaceContext& workspace) { workspace.request("a", {.bytes = 128}); });
+  EXPECT_EQ(descriptions, 3);
 }
 
 TEST(WorkspaceContextTest, DefaultReplayCacheTracesEachAxisShapeOnce) {
@@ -384,6 +446,31 @@ TEST(WorkspaceContextTest, DefaultReplayCacheTracesEachAxisShapeOnce) {
   run(32);
   EXPECT_EQ(traces, 2);
   EXPECT_EQ(replays, 2);
+}
+
+TEST(WorkspaceContextTest, ReplayComparesEveryInlineAndOverflowAxis) {
+  for (int count : {1, 15, 16, 17, 32}) {
+    WorkspaceReplayCache cache{2};
+    int traces = 0;
+    auto run = [&](nint_t last) {
+      cache.invoke(
+        "axes", [&](auto& workspace) {
+          for (int i = 0; i < count; ++i)
+            workspace.observe_axis(AxisContract::from(meta::dyn<1, 1, 256>(i + 1 == count ? last : 1)));
+        },
+        [&](WorkspaceContext& workspace) {
+          if (workspace.is_tracing())
+            ++traces;
+          auto phase = workspace.serial_scope("phase");
+          ASSERT_NE(workspace.request("scratch", {.bytes = last}).replica(), nullptr);
+        });
+    };
+    run(32);
+    run(32);
+    run(64);
+    run(32);
+    EXPECT_EQ(traces, 2) << count;
+  }
 }
 
 TEST(WorkspaceContextTest, PreferredArenaFallsBackAsACompleteSlowPlan) {

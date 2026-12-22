@@ -26,7 +26,9 @@ inline bool whitespace(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
 inline std::string_view first_word(std::string_view s) {
-  return s.substr(0, s.find_first_of(" \t\r\n\f\v"));
+  std::size_t length = 0;
+  while (length < s.size() && !whitespace(s[length])) ++length;
+  return s.substr(0, length);
 }
 inline std::string_view trim(std::string_view s) {
   while (!s.empty() && whitespace(s.front())) s.remove_prefix(1);
@@ -49,10 +51,9 @@ inline LineFields tokens(std::string_view s) {
       ++result.count;
       break;
     }
-    const auto end = s.find_first_of(" \t\r\n\f\v");
-    result.words[result.count++] = s.substr(0, end);
-    if (end == std::string_view::npos) break;
-    s.remove_prefix(end);
+    const auto word = first_word(s);
+    result.words[result.count++] = word;
+    s.remove_prefix(word.size());
   }
   return result;
 }

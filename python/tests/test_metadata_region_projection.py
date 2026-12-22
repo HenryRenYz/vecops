@@ -369,3 +369,27 @@ def test_discovery_charges_live_views_without_pinning_prior_samples(samples):
   with torch.inference_mode(), metadata_mode():
     regions.prepare(Consumer())
   assert adopted == ['sample']
+
+
+def test_supplemental_capture_registers_only_used_alias_groups():
+  module = torch.nn.Module()
+  base = torch.nn.Parameter(torch.arange(16.))
+  module.register_parameter('base', base)
+  module.register_buffer('view', base.detach()[2:7])
+  module.register_buffer('unused', torch.ones(2))
+  with metadata_mode() as mode:
+    proxy = mode.state_proxy(base)
+    assert mode.state_proxy(base) is proxy
+    capture = GraphCapture('supplement')
+    with capture:
+      register_module_state(capture, module, fake_mode=mode, lazy=True)
+      assert not capture.tensors
+      with record_torch(capture):
+        mode.state_proxy(module.view).clone()
+    assert capture.tensor_id(base) == capture.tensor_id(proxy)
+    assert capture.tensors[capture.tensor_id(base)].storage_id == capture.tensors[capture.tensor_id(module.view)].storage_id
+    with pytest.raises(KeyError):
+      capture.tensor_id(module.unused)
+    capture.finish()
+  with metadata_mode() as other:
+    assert other.state_proxy(base) is not proxy

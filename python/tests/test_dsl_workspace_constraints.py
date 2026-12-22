@@ -11,7 +11,7 @@ from dsl_test_utils import make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 OPTIONS = {"private_store_forwarding": False}
-CAPACITY_FOUR = re.compile(r"checked_shape\((?:\{std::int64_t\{4\}\}|std::int64_t\{4\})\)")
+CAPACITY_FOUR = re.compile(r"scratch_bytes<[^>]+>\(std::int64_t\{4\}\)")
 
 
 def scratch_request(source):
@@ -267,3 +267,26 @@ def test_dynamic_pack_grain_bounds_clipped_worker_scratch(compiler, format_name,
       else:
         assert not events or all(event["bytes"] == 0 for event in events)
       np.testing.assert_array_equal(y, expected)
+
+
+def test_projection_drops_overflowing_dominated_lane_arm():
+  """A tail bounded by a tile does not need INT64_MAX + lanes at entry."""
+  from types import SimpleNamespace
+  from vecops.language._compiler import ir as I
+  from vecops.language._compiler.analysis.constraints import IterationConstraints
+  from vecops.language._compiler.backends.cpu.workspace import ScratchGeometry
+
+  dtype = I.ScalarType(T.int64)
+  size = I.Expr(dtype, "local", data="size")
+  width = I.binary("mul", I.literal(2), I.Expr(dtype, "streaming_lanes", data=T.float32))
+  domain = IterationConstraints({"size": (I.literal(1), I.literal(2**63 - 1))})
+  geometry = ScratchGeometry.__new__(ScratchGeometry)
+  geometry.entry = SimpleNamespace(metadata=lambda value: value is not expression)
+  geometry.domain = lambda scope: domain
+  geometry._structural_upper = lambda value, scope: None
+  bias = I.binary("sub", width, I.literal(1))
+  for args in ((size, I.literal(16)), (I.literal(16), size)):
+    expression = I.binary("add", I.binary("min", *args), bias)
+    capacity = geometry._upper(expression, None)
+    expected = I.binary("max", I.literal(0), I.binary("add", I.literal(15), width))
+    assert I.same_expr(capacity, expected)

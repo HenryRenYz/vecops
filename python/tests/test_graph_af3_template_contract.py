@@ -116,7 +116,7 @@ def test_serialized_eager_template_rejects_changed_input_alias_group():
 
 def test_verified_pointwise_recipe_reuses_selection_and_checks_execution_policy(monkeypatch):
   import json
-  from vecops.graph import _pointwise_plan, _pointwise_recipe
+  from vecops.graph import _pointwise_plan, template_cache
   from vecops.graph._template import export_capture, restore_capture
 
   class Affine(torch.nn.Module):
@@ -135,13 +135,17 @@ def test_verified_pointwise_recipe_reuses_selection_and_checks_execution_policy(
     capture.capture_torch(owner, *inputs)
     capture.compile_torch(**options)
     payload = export_capture(capture, owner, inputs)
+    payload['program_digest'] = template_cache.program_digest(
+        capture._torch_replay_tape, capture._torch_execution_graph)
     payload['pointwise_recipe'] = capture._pointwise_recipe
     payload = json.loads(json.dumps(payload))
 
     rebound, current = Affine(7.), (inputs[0] * 3,)
     for verified in (False, True):
       restored = restore_capture(GraphCapture('warm-pointwise'), payload, rebound, current)
-      restored._pointwise_recipe_verified_parent = verified
+      if verified:
+        restored._program_digest = payload['program_digest']
+        restored._stage_key = 'verified-parent'
       with monkeypatch.context() as guard:
         def unexpected_selection(*_args, **_kwargs):
           pytest.fail('restoring a matching recipe selected operators again')
@@ -151,13 +155,14 @@ def test_verified_pointwise_recipe_reuses_selection_and_checks_execution_policy(
 
         guard.setattr(_pointwise_plan, 'select_kernel', unexpected_selection)
         if verified:
-          guard.setattr(_pointwise_recipe, 'contract', unexpected_contract)
+          guard.setattr(template_cache, 'program_digest', unexpected_contract)
         program = restored.compile_torch(**options)
       assert restored._pointwise_recipe_hit
       torch.testing.assert_close(program(*current), rebound(*current), rtol=0, atol=0)
 
     mismatch = restore_capture(GraphCapture('changed-policy'), payload, rebound, current)
-    mismatch._pointwise_recipe_verified_parent = True
+    mismatch._program_digest = payload['program_digest']
+    mismatch._stage_key = 'verified-parent'
     mismatch.compile_torch(**dict(options, borrow_outputs=False))
     assert not mismatch._pointwise_recipe_hit
 
@@ -183,3 +188,42 @@ def test_replay_communication_placement_uses_rebound_alias(monkeypatch):
                       lambda tensor, *_args: {'id': tensor.id})
   assert plan.configure_communication_placements(prepared) == {'current-backing'}
   assert observed == [{'0:1': {'id': 'replacement'}}]
+
+
+@pytest.mark.parametrize('mistake', [None, 'site', 'count'])
+def test_route_compilation_batches_automatic_sites_and_checks_order(mistake):
+  import json
+  from types import SimpleNamespace
+  from vecops.distributed._routing import RoutePlanner
+
+  class Store:
+    writes = reads = 0
+    def set(self, key, payload):
+      self.writes += 1
+      self.rows = json.loads(payload)
+    def get(self, key):
+      self.reads += 1
+      rows = [row[:] for row in self.rows]
+      if key.endswith('/1'):
+        if mistake == 'site':
+          rows[-1][1] += 1
+        elif mistake == 'count':
+          rows.pop()
+        else:
+          rows[-1][-1] = 1 << 21
+      return json.dumps(rows).encode()
+
+  planner = RoutePlanner.__new__(RoutePlanner)
+  planner.store, planner.ordinal, planner.rank, planner.size = Store(), 0, 0, 2
+  planner.records, planner.policy = [], {}
+  planner.compiler = SimpleNamespace(topology=SimpleNamespace(partitions=[0, 1]))
+  leases = [SimpleNamespace(logical_site=i, input_bytes=64, kind='borrowed-consumer',
+                            native=SimpleNamespace(route_modes=[])) for i in range(64)]
+  if mistake:
+    with pytest.raises(ValueError, match='differs'):
+      planner.configure_batch(leases)
+  else:
+    planner.configure_batch(leases)
+    assert leases[-1].routing['quality'] == 'incomplete'
+    assert leases[0].routing['quality'] == 'reference'
+  assert planner.store.writes == 1 and planner.store.reads == 2

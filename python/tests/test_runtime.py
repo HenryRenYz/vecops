@@ -593,3 +593,19 @@ def test_compile_batch_delegates_one_native_build_graph(monkeypatch) -> None:
   assert submitted[0][1] == 2
   assert submitted[0][2] == 7
   assert [item[0] for item in submitted[0][0]] == [request.operator for request in requests]
+
+
+def test_packaged_torch_cpu_runtime_lookup(tmp_path, monkeypatch):
+  from types import SimpleNamespace
+
+  from vecops._installed_torch import installed_cpu_libraries
+
+  extension = pytest.importorskip("torch.utils.cpp_extension")
+
+  package = SimpleNamespace(__file__=str(tmp_path / "__init__.py"))
+  library = tmp_path / "lib"
+  library.mkdir()
+  monkeypatch.setattr(extension, "library_paths", lambda device: [str(tmp_path / device)])
+  assert installed_cpu_libraries(package) == (tmp_path / "cpu",)
+  (library / "libtorch_cpu.so").touch()
+  assert installed_cpu_libraries(package) == (library,)

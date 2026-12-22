@@ -337,3 +337,24 @@ def test_shared_walker_observes_prewrite_scope_after_opaque_invalidation():
   seen = []
   walk_lexical_scopes(ir, lambda statement, scope: seen.append((statement.target, scope.range(x))))
   assert seen == [("x", None), ("copy", (3, 3)), ("opaque", None), ("after", None)]
+
+
+def test_owned_geometry_once_per_destination_per_occurrence(monkeypatch):
+  from vecops.language._compiler.backends.cpu import partitions
+
+  root, first, second, pair = geometry()
+  third = geometry(delta=2)[2]
+  group = I.ElementwiseGroup((*pair.stores, I.Store(third, pair.stores[0].value)))
+  shared = I.Block([group])
+  calls = []
+  original = partitions._owned_axes
+
+  def observe(scope, base, view):
+    calls.append(id(view))
+    return original(scope, base, view)
+
+  monkeypatch.setattr(partitions, "_owned_axes", observe)
+  proofs = collect_partition_proofs(kernel(root, loop(shared), loop(shared, 1, 7)))
+  assert len(proofs) == 3
+  assert all(proof.occurrences == 2 for proof in proofs.values())
+  assert sorted(calls) == sorted([id(first), id(second), id(third)] * 2)

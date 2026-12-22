@@ -19,8 +19,6 @@ from contextlib import contextmanager, nullcontext
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import partial
-from pathlib import Path
 
 import torch
 from torch.utils._pytree import tree_flatten, tree_map, tree_unflatten
@@ -643,7 +641,7 @@ class _PhasedFrameworkArenaBudget:
         _phase_transition(self.consensus if coordinated else None, phase, 'activation', activate)
       finally:
         # A retained traceback must not retain a rejected pending lease.
-        del admission
+        admission = None
     except Exception as error:
       error.add_note(f'while admitting framework budget for phase {phase!r}, window {index}')
       row['error'] = str(error)
@@ -699,6 +697,20 @@ def _admit_framework_budget(reserve, *, fallback_available, consensus, capacity_
   raise RuntimeError('peer framework capacity admission failed')
 
 
+def _dump_graph(name, stage, executable):
+  from vecops._build_session import current_build_session
+  session = current_build_session()
+  if session is None or session.graph_directory is None:
+    return
+  import re
+  directory = session.graph_directory / f'rank-{int(os.environ.get("RANK", "0"))}'
+  directory.mkdir(parents=True, exist_ok=True)
+  stem = re.sub(r"[^A-Za-z0-9_.-]", "_", str(name))[:160] + "." + stage
+  (directory / f'{stem}.ir').write_text(executable.ir)
+  (directory / f'{stem}.json').write_text(
+      json.dumps(executable.allocator_policy, indent=2, default=str) + '\n')
+
+
 @dataclass(frozen=True)
 class SessionPolicy:
   """Application decisions consumed by the VecOps preparation session."""
@@ -713,7 +725,6 @@ class SessionPolicy:
   rebind_cached_tensors: Callable = _session_rebind_cache
   seed_position: Callable = lambda: 0
   advance_seed: Callable = lambda position: None
-  dump_directory: Callable = lambda: None
   address_only_template_restore: bool = False
   phase_local_cache: Callable = lambda region, phase: False
   phase_local_cache_pools: Callable = lambda region, phase, requirement, framework_pool: ()
@@ -744,6 +755,9 @@ class PreparedSession:
     self.recording_seed = None
     self.recording_seed_count = 0
     self._invocation_lock = threading.Lock()
+    self.reclaim_scratch = False
+    self.release_idle = None
+    self._parked = False
     self._invariants = {}
     self._runtime_contract = None
     self.logical_calls = {}
@@ -759,6 +773,7 @@ class PreparedSession:
     self.metadata_region_variants = 0
     self.metadata_projection_regions = 0
     self.memory_program = None
+    self.previous_layout = None
     self.resource_program = None
     self.framework_budget_lease = None
     self._managed_framework_budget = None
@@ -776,6 +791,58 @@ class PreparedSession:
     self._scoped_native=[]
     self._phase_cursor=-1
     self._active_phase=None
+
+  @property
+  def active(self):
+    """True while an invocation or preparation owns the session."""
+    return self._invocation_lock.locked()
+
+  def detach_output(self, value):
+    """Keep graph-owned outputs valid after switching to another variant."""
+    memory = self.memory_program
+    if memory is not None and isinstance(value, torch.Tensor) and value.numel():
+      address = value.data_ptr()
+      for slot in memory.recipe.addresses.slots:
+        start = memory.addresses.slot(slot.id).value
+        if start <= address < start + slot.size_bytes:
+          return value.clone()
+    return value
+
+  def _reserve_resume_budget(self):
+    """Fund the next invocation before retaining inactive physical pages."""
+    budget = self._managed_framework_budget
+    if budget is None:
+      return False
+    if budget.pending is None:
+      lease, recipe = _reserve_framework_budget(budget.runtime, budget.view, budget.arena,
+                                                 budget.pools, budget.peak, local_only=True)
+      budget.pending = recipe, lease
+    return True
+
+  def _set_parked(self, parked, *, reclaim=False):
+    """Only for workers which own all aliases and stop between invocations."""
+    if not self._invocation_lock.acquire(blocking=False):
+      raise RuntimeError('cannot switch an executing session')
+    try:
+      if self._closed:
+        raise RuntimeError('prepared graphs are closed')
+      if self._parked == parked and not (parked and reclaim):
+        return
+      released = False
+      memory = self.memory_program
+      if parked:
+        if not self._parked:
+          self._stop_scoped_native()
+        if self._managed_framework_budget is not None:
+          self._managed_framework_budget.pending = None
+        if reclaim and memory is not None:
+          released = memory._park_scratch()
+      elif memory is not None:
+        memory._resume_scratch()
+      self._parked = parked
+      return released
+    finally:
+      self._invocation_lock.release()
 
   def close(self,*,_during_prepare=False):
     """Stop graph/native consumers before dropping root and pending ownership.
@@ -835,8 +902,7 @@ class PreparedSession:
     from vecops import _C
     # Weight packing may have used ordinary eager instances before the model
     # signature was known. Retire their fallback roots before joint admission.
-    clear_fallback=getattr(_C,'_clear_eager_workspace_cache',None)
-    if clear_fallback is not None:clear_fallback()
+    _C._clear_eager_workspace_cache()
     workspace_requests = NativeWorkspaceRequests()
     self.metadata_frontend_reused = regions is not None
     self.metadata_region_variants = len(regions.regions) if regions is not None else 0
@@ -999,41 +1065,13 @@ class PreparedSession:
         bind_projected_sources, is_template_prototype, resolve_projected_functions,
     )
     from vecops.graph._replay import _Ref
-    from vecops.graph._preparation import GraphPreparation, preparation_phase
-    import torch.distributed as torch_dist
+    from vecops.graph._preparation import BindingCohorts, preparation_phase
 
-    consensus = default_transport = graph_preparation = world = None
-    if torch_dist.is_initialized() and str(torch_dist.get_backend()).lower() == 'vecops':
-      from vecops.distributed import backend as communication_backend
-      default_transport = communication_backend()
-      consensus = default_transport.preparation_consensus
-      if (world := torch_dist.group.WORLD) is not None:
-        graph_preparation = GraphPreparation(world,('prepared-model',))
+    cohorts = BindingCohorts(self.metadata_programs)
+    graph_preparation, world = cohorts.root, cohorts.world
+    default_transport = cohorts.backend
+    consensus = default_transport.preparation_consensus if default_transport is not None else None
     capacity_failure = graph_preparation.capacity_failure if graph_preparation is not None else None
-
-    def declared_group(entry):
-      return getattr(entry['options'].get('native_operators'),'preparation_group',None)
-
-    graph_scopes = {}
-    if graph_preparation is not None:
-      graph_scopes[world] = graph_preparation
-      # Rank-local captures, such as receiver-only output materialization,
-      # may differ. Every rank checks the declared world-cohort sequence.
-      schedule = tuple((entry['name'],len(entry['captures'])) for entry in self.metadata_programs
-                       if declared_group(entry) is world)
-      graph_preparation.at(schedule).check('binding-schedule')
-    site_counts = {}
-
-    def graph_scope(entry):
-      group = declared_group(entry)
-      if group is None:
-        return None
-      if group not in graph_scopes:
-        graph_scopes[group] = GraphPreparation(group,('prepared-model',))
-      key = group,entry['name']
-      occurrence = site_counts.get(key,0)
-      site_counts[key] = occurrence+1
-      return graph_scopes[group].at((entry['name'],occurrence))
     prepare_resident_state, self._prepare_resident_state = self._prepare_resident_state, None
     runtime=memory.current_runtime() or memory.default_runtime()
     native=getattr(runtime,'native',runtime)
@@ -1093,8 +1131,12 @@ class PreparedSession:
           if span is not None and (token:=span[0]>>64) and origin.begin==token<<64:
             return identities.setdefault(token,logical)
       return logical
+    from vecops import _C
+    executables = _C._GraphExecutables()
+    from .template_cache import RegionIndex
+    region_index = RegionIndex(self.template_cache) if self.template_cache is not None else None
     for number,entry in enumerate(self.metadata_programs):
-      scope = graph_scope(entry)
+      scope = cohorts.site(entry)
       for stage,capture in zip(('initialize','steady'),entry['captures']):
         resolve_projected_functions(capture)
         tape=capture._torch_replay_tape
@@ -1104,9 +1146,11 @@ class PreparedSession:
         capture._logical_recipe_enabled=bool(
             self.template_cache is not None and entry.get('cache_key'))
         capture._persist_pointwise_recipe = capture._logical_recipe_enabled
+        if capture._logical_recipe_enabled and not entry.get('cache_hit'):
+          capture._region_index = region_index
         call='region:'+str(number)+':'+stage
         preparation = None if scope is None else scope.at(stage)
-        plan=capture.prepare_torch(_preparation=preparation,**entry['options'])
+        plan=capture.prepare_torch(_preparation=preparation,_executables=executables,**entry['options'])
         requirements=plan.memory_requirements(allowed_pools=working_pools,consumers=consumers)
         # Private native workspace has no Tensor storage to link across
         # calls. Let ProgramCall supply its default call-local identity.
@@ -1159,12 +1203,35 @@ class PreparedSession:
             initial['bindings'][initial_execution.tensors[ref.id].storage_id]
             for ref in cache_refs if isinstance(ref, _Ref)
         }
+        # initializer-only values have no public result lifetime. Carry
+        # their actual steady traffic and liveness into the same placement
+        # problem as scratch, instead of allocating them on first execution.
+        if entry['program'].shared_body and entry['program'].cache_read_only:
+          candidates = cache_ids - excluded
+          for record in (initial, steady):
+            candidates.difference_update(record['bindings'][key] for key in record['transport_storages'])
+          local = {storage for storage, key in initial['bindings'].items() if key in candidates}
+          plan = initial['plan']
+          moved = {req.id for req in plan.own_cache_factories(local)}
+          if moved:
+            requirements = plan.memory_requirements(allowed_pools=working_pools, consumers=consumers)
+            # Preserve the allocator's locality preference when taking ownership.
+            # The runtime is still free to spill within the original grant.
+            initial['requirements'] = tuple(
+                replace(req, preferred_pools=(framework_pool,))
+                if (req.id in moved and framework_pool in req.allowed_pools
+                    and not req.preferred_pools and not req.placement_hints) else req
+                for req in requirements)
         owned_ids = {
             initial['bindings'][req.id] for req in initial['requirements']
             if req.external_role == 'output' and req.allocated and req.id in initial['bindings']
             and not req.export_to and req.sharing_contract is None
         }
         cache_scopes.append((initial, steady, (cache_ids & owned_ids) - excluded))
+    from ._slots import canonicalize_slots
+    slots = canonicalize_slots(records, sources)
+    cache_scopes = [(first, body, {slots.get(key, key) for key in groups})
+                    for first, body, groups in cache_scopes]
     if len(set(phase_order))!=len(phase_order):
       raise ValueError('model memory phases require unique ordered identifiers')
     phase_enabled=bool(phase_order) and all(record['entry'].get('phase') in phase_order for record in records)
@@ -1358,7 +1425,9 @@ class PreparedSession:
     self.native_metadata_plans=eager
     contract = self._runtime_contract or self.policy.runtime_contract()
     compiler=planner.GraphMemoryCompiler(native,view,native.snapshot(view),native_module=memory.native,
-        preferred_alignment_bytes=contract.buffer_alignment)
+        preferred_alignment_bytes=contract.buffer_alignment, release_idle=self.release_idle,
+        previous=self.previous_layout)
+    compiler.reclaim_scratch = self.reclaim_scratch
     # Placement-aware communication can add publication/relay roots. Close that
     # cold resource fixed point before graph capacity is admitted or mapped.
     from vecops.graph._resources import GraphMemoryPreparation
@@ -1404,6 +1473,8 @@ class PreparedSession:
         cohort=world, consensus=consensus, observe_placements=observe_placements)
     prepared = preparation.admit(scoped_requirements=eager_requirements,
         layout_cache=compiler.model_layout_cache(self.template_cache))
+    self._layout_counts = dict(compiler.query_counts)
+    self._layout_events = tuple(compiler.layout_events)
     resource_program=prepared.program
     self.memory_program,self.resource_program=prepared,resource_program
     # Native placement is admitted first. Prefer the whole-invocation
@@ -1537,6 +1608,7 @@ class PreparedSession:
           self.template_cache is not None and record['entry'].get('cache_key'))
       executable=record['plan'].compile(runtime=native,view=view,memory_program=prepared,
                                         memory_call=record['call'],_preparation=record['preparation'])
+      _dump_graph(record['call'], record['stage'], executable)
       program=record['entry']['program']
       if record['stage']=='initialize':
         program.initialize=executable
@@ -1552,6 +1624,11 @@ class PreparedSession:
       session.events.append(dict(kind='graph-recipe-restore', regions=[
           dict(name=record['entry']['name'], stage=record['stage'],
                template_hit=record['entry'].get('cache_hit', False),
+               stage_lookup=getattr(record['capture'], '_stage_lookup', 'parent' if record['entry'].get('cache_hit') else 'disabled'),
+               stage_reason=getattr(record['capture'], '_stage_reason', None),
+               slot_hit=getattr(record['capture'], '_slot_hit', None),
+               ownership_hit=getattr(record['capture'], '_ownership_hit', None),
+               stage_hit=getattr(record['capture'], '_stage_hit', False),
                pointwise=getattr(record['capture'], '_pointwise_restore', None),
                logical_hit=getattr(record['capture'], '_logical_recipe_hit', None),
                executor_hit=getattr(record['capture'], '_executor_recipe_hit', None),
@@ -1560,26 +1637,23 @@ class PreparedSession:
           for record in records]))
     if self.template_cache is not None:
       from vecops.graph._template import export_output_layout,TemplateUnsupported
+      published = []
       for initial,steady in zip(records[::2],records[1::2]):
         entry=initial['entry']
-        parent=entry.get('pointwise_parent')
+        parent=entry.get('recipe_parent')
         if parent is not None:
           captures=(initial['capture'],steady['capture'])
-          if any(getattr(capture,'_pointwise_recipe_hit',None) is False for capture in captures):
-            self.template_cache.save_pointwise(parent,{
-                stage:getattr(capture,'_pointwise_recipe',None)
-                for stage,capture in zip(('initialize','steady'),captures)})
-          if any(not getattr(capture,'_executor_recipe_hit',False)
-                 and getattr(capture,'_executor_recipe',None) is not None for capture in captures):
-            self.template_cache.save_executor(parent,{
-                stage:getattr(capture,'_executor_recipe',None)
-                for stage,capture in zip(('initialize','steady'),captures)})
-          if any(getattr(capture,'_logical_recipe_hit',None) is False for capture in captures):
-            self.template_cache._save_recipes(parent,'logical',{
-                stage:getattr(capture,'_logical_recipe',None)
+          if any(getattr(capture,'_'+kind+'_recipe_hit',None) is False
+                 and getattr(capture,'_'+kind+'_recipe',None) is not None
+                 for capture in captures for kind in ('pointwise','executor','logical')):
+            self.template_cache.save_recipes(parent, {
+                stage:{kind:getattr(capture,'_'+kind+'_recipe',None)
+                       for kind in ('pointwise','executor','logical')}
                 for stage,capture in zip(('initialize','steady'),captures)})
         if 'template' not in initial or 'template' not in steady:continue
         for record in (initial,steady):
+          record['template']['program_digest']=record['capture']._program_digest
+          record['template']['stage_key']=getattr(record['capture'], '_stage_key', None)
           hints=getattr(record['capture'],'_executor_recipe',None)
           if hints is not None:
             record['template']['executor_recipe']=hints
@@ -1588,21 +1662,25 @@ class PreparedSession:
             record['template']['logical_recipe']=logical
         program=entry['program']
         try:
-          self.template_cache.save(entry['cache_key'],dict(metadata_version=1,
+          saved = self.template_cache.save(entry['cache_key'],dict(metadata_version=2,
               initialize=initial['template'],steady=steady['template'],
               initialize_output=export_output_layout(initial['output'],entry['owner'],initial['arguments']),
               initial_seed_count=program.initial_seed_count,steady_seed_count=program.steady_seed_count,
               shared_body=program.shared_body))
+          if saved:
+            published.append(saved)
+            for record in (initial, steady):
+              region_index.publish(saved, record['stage'], record['template'])
         except (TemplateUnsupported,ValueError,KeyError) as error:
           self.template_cache.reason='metadata template bypassed: '+str(error)
+      if (self.metadata_projection_regions and len(published)*2 == len(records)
+          and getattr(self.template_cache,'projected',False)):
+        self.template_cache.publish_regions(published)
     self.resource_program,self.memory_program=resource_program,prepared
     self._framework_budget_bytes=framework_budget_bytes
     self._metadata_prototypes=prototypes
     self.native_metadata_plans=eager
-    self._phase_transports = tuple({
-        transport._routing_id: transport
-        for scope in graph_scopes.values() for transport in scope.transports()
-    }.values())
+    self._phase_transports = cohorts.transports()
     self.metadata_programs.clear()
 
   def _metadata_call(self, name, owner, function, args, kwargs, *, native_operators,
@@ -1638,7 +1716,7 @@ class PreparedSession:
         (borrow_outputs,native_pointwise,cache_read_only,self.native_donation,
          torch.get_float32_matmul_precision()) + ((initializer,) if initializer is not None else ())
         + (('auto-cache-v1',) if auto_cache else ())) if cache else None
-    payload = cache.load(cache_key) if cache_key and not self._skip_metadata_template_load else None
+    payload = cache.load_region(cache_key) if cache_key and not self._skip_metadata_template_load else None
     if cache_key and self._skip_metadata_template_load:
       cache.misses += 1
     if payload is not None:
@@ -1647,16 +1725,14 @@ class PreparedSession:
       if parent is not None and parent[0] != cache_key:
         parent = None
       try:
-        if payload['metadata_version'] != 1:
+        if payload['metadata_version'] != 2:
           raise ValueError('unsupported metadata template version')
         shared_body = payload.get('shared_body',False)
         if not auto_cache and shared_body != (initializer is not None):
           raise ValueError('prepared graph initializer contract changed')
         initial,steady = GraphCapture(variant_name+':initialize'),GraphCapture(variant_name+':steady')
         inventory = getattr(self, '_restore_source_inventory', None)
-        restore = (_template._metadata_restorer(owner, inventory=inventory)
-                   if hasattr(_template, '_metadata_restorer')
-                   else partial(_template.restore_metadata_capture, owner=owner))
+        restore = _template._metadata_restorer(owner, inventory=inventory)
         restore_options = dict(bind_sources=True)
         if prototype_storage is not None:
           restore_options['prototype_storage'] = prototype_storage
@@ -1668,16 +1744,15 @@ class PreparedSession:
         # The metadata restorer constructs only symbolic tapes. Restore the
         # optional lowering hints alongside the initializer/steady contract;
         # compile_torch independently validates them before local rebinding.
-        recipes = cache.load_pointwise(parent) if parent is not None else {}
-        executors = cache.load_executor(parent) if parent is not None else {}
-        logical = cache._load_recipes(parent,'logical') if parent is not None else {}
+        recipes = cache.load_recipes(parent) if parent is not None else {}
         for stage,capture in (('initialize',initial),('steady',steady)):
-          capture._pointwise_recipe=recipes.get(stage,payload[stage].get('pointwise_recipe'))
-          # A sidecar is tied to this exact template's verified payload digest.
-          # Storage/argument geometry was checked by the metadata restorer above.
-          capture._pointwise_recipe_verified_parent = parent is not None
-          capture._executor_recipe=executors.get(stage,payload[stage].get('executor_recipe'))
-          capture._logical_recipe=logical.get(stage,payload[stage].get('logical_recipe'))
+          overrides = recipes.get(stage, {})
+          if parent is not None:
+            capture._program_digest = payload[stage]['program_digest']
+            capture._stage_key = payload[stage]['stage_key']
+          for kind in ('pointwise','executor','logical'):
+            field = kind + '_recipe'
+            setattr(capture, '_'+field, overrides.get(kind, payload[stage].get(field)))
       except (ValueError,KeyError,TypeError,AttributeError) as error:
         cache.reason = 'metadata template rejected: ' + str(error)
         cache.misses += 1
@@ -1691,7 +1766,7 @@ class PreparedSession:
         self.variants.setdefault(name,[]).append(p)
         self.metadata_programs.append(dict(name=name,phase=phase,program=p,tensors=tensors,result=result,
             captures=(initial,steady),owner=owner,cache_key=cache_key,cache_hit=True,
-            pointwise_parent=parent,
+            recipe_parent=parent,
             options=dict(borrow_readonly_state=True,native_pointwise=native_pointwise,
                 native_operators=native_operators,borrow_outputs=borrow_outputs,
                 native_donation=self.native_donation and native_pointwise)))
@@ -1816,7 +1891,9 @@ class PreparedSession:
                 native_activation_scopes=[dict(prefix=scope.prefix,
                     first_phase=self._phase_order[first],last_phase=self._phase_order[last],
                     lifetime=list(scope.lifetime)) for scope,first,last in self._scoped_native],
-                memory_program=(dict(capacity_groups=dict(self.resource_program.peak_bytes_by_capacity_group),
+                memory_program=(dict(layout_queries=getattr(self, '_layout_counts', {}),
+                    layout_events=getattr(self, '_layout_events', ()),
+                    capacity_groups=dict(self.resource_program.peak_bytes_by_capacity_group),
                     virtual_bytes=sum(region.bytes for region in self.resource_program.memory.addresses.regions),
                     framework_budget_bytes=self._framework_budget_bytes,
                     framework_budget_components=dict(self._framework_budget_components))
@@ -1846,6 +1923,8 @@ class PreparedSession:
     if not self._invocation_lock.acquire(blocking=False):
       raise RuntimeError('prepared graph invocations cannot overlap')
     try:
+      if self._parked:
+        raise RuntimeError('prepared graphs are parked')
       if self._native_thread is not None and self._native_thread!=threading.get_ident():
         raise RuntimeError('prepared eager registrations require their preparation thread')
       contract = self.policy.runtime_contract()
@@ -2245,13 +2324,8 @@ class PreparedSession:
               seed_counts=[initial_seed_count, steady_seed_count]))
       self.prepare_seconds += time.perf_counter() - started
       print(f'[prepared-graph rank={os.environ.get("RANK", "0")}] {name}: prepared in {time.perf_counter() - started:.3f}s', flush=True)
-      if directory := self.policy.dump_directory():
-        directory = Path(directory) / f'rank-{os.environ.get("RANK", "0")}'
-        directory.mkdir(parents=True, exist_ok=True)
-        for stage, stage_executable in (('initialize', initial), ('steady', executable)):
-          (directory / f'{variant_name}.{stage}.ir').write_text(stage_executable.ir)
-          (directory / f'{variant_name}.{stage}.json').write_text(
-              json.dumps(stage_executable.allocator_policy, indent=2, default=str) + '\n')
+      _dump_graph(variant_name, 'initialize', initial)
+      _dump_graph(variant_name, 'steady', executable)
       program = _Program(id(owner), initial, executable, metadata, spec, static, seed_input,
                          initial_seed_count, steady_seed_count, values=values, calls=1,
                          borrow_outputs=borrow_outputs, native_pointwise=native_pointwise,

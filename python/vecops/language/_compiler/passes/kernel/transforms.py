@@ -6,18 +6,22 @@ import re
 from dataclasses import replace
 
 from ... import ir as I
-from ...analysis.effects import ValueEffects, assigned_scalars
+from ...analysis.effects import ValueEffects
 from ...analysis.view_footprints import permute_view, reindex_bounded_view
-from ...ir.traversal import nodes, rewrite_expressions
+from ...ir.traversal import declarations, rewrite_expressions
 from ...operations import Trait
 from ..manager import PassResult, register_pass
 
 
 @register_pass("fold-value-transforms", after=("decompose-row-maps",), before=("canonicalize-memory",))
 def fold_value_transforms(ir, context):
+  uses = getattr(context, "uses", None)
+  if uses is not None and uses.refresh(ir.body) and "value_transform" not in uses.operations:
+    return PassResult(ir, changed=False)
   changed = False
   effects = ValueEffects(context.environment.operations)
-  assigned = assigned_scalars(ir.body)
+  sites = declarations(ir.body, context)
+  assigned = {node.target for node in sites if isinstance(node, (I.Assign, I.For))}
   stable = {}
 
   def stable_extent(value):
@@ -38,7 +42,7 @@ def fold_value_transforms(ir, context):
   # so moving the projected load into the old binding is not generally legal.
   captured = {
     id(load)
-    for statement in nodes(ir.body)
+    for statement in sites
     if isinstance(statement, I.BindTile)
     for load in I.loads_unique(statement.value)
   }
@@ -149,4 +153,4 @@ def fold_value_transforms(ir, context):
       return result
     return value
 
-  return PassResult(rewrite_expressions(ir, rewrite), changed=changed)
+  return PassResult(rewrite_expressions(ir, rewrite, context=context, operation="value_transform"), changed=changed)

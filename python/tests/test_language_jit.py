@@ -446,6 +446,15 @@ def test_inferred_torch_binding_rechecks_tensor_metadata_and_factory_dependencie
   torch = pytest.importorskip('torch')
   from torch._subclasses.fake_tensor import FakeTensorMode
 
+  # The synthetic factory below returns a Python callable. It never
+  # materializes a Torch bridge, so install the real guard explicitly
+  # instead of depending on a previous test to have loaded the adapter.
+  from vecops import _schema_bridge
+  from vecops._torch_bridge_build import bridge_artifact
+  if _schema_bridge._adapter is None:
+    library, table, _ = bridge_artifact(torch, build=True)
+    monkeypatch.setattr(_schema_bridge, '_adapter', _schema_bridge._Adapter(library, table, torch))
+
   state = threading.local()
   worker_vectors = _arm_vector_state.VectorState(64, 64)
   monkeypatch.setattr(_arm_vector_state, 'get_vector_state', lambda: getattr(state, 'vectors', worker_vectors))

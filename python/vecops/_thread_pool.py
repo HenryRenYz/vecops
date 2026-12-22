@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import contextmanager
 from collections.abc import Generator
 
@@ -66,3 +67,26 @@ def native_thread_pool_region(
     yield
   finally:
     _C.native_thread_pool_end_active()
+
+def requested_workers():
+  """Execution width requested by the deployment, independent of build jobs."""
+  import torch
+  value = os.environ.get("VECOPS_NUM_THREADS")
+  width = torch.get_num_threads() if value is None else int(value)
+  if not 0 < width <= 0xFFFFFFFF:
+    raise ValueError("VECOPS_NUM_THREADS must fit a positive uint32")
+  return width
+
+
+def deployment_widths(workers=None):
+  """Cover target widths even when installation runs in a narrower CPU set."""
+  import torch
+  requested = requested_workers()
+  target = {requested, min(requested, torch.get_num_threads())}
+  if workers is not None:
+    widths = tuple(workers)
+    if not widths or any(type(n) is not int or not 0 < n <= 0xFFFFFFFF for n in widths):
+      raise ValueError("workers must contain positive uint32 execution widths")
+    target.update(widths)
+  capacity = cpu_thread_pool_capacity()
+  return sorted(target | {min(width, capacity) for width in target})

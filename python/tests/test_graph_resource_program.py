@@ -84,7 +84,12 @@ def test_layout_cache_restores_current_bindings(runtime, monkeypatch):
   calls = (ProgramCall('first', 'p', repeat_count=2),)
 
   def compile_model():
-    return compiler.compile_model(programs, calls, serialized=True, _layout_cache=cache)
+    prepared = compiler.prepare_model(programs, calls, serialized=True, layout_cache=cache)
+    try:
+      prepared.materialize(external={'first/input': object()})
+      return prepared.program
+    finally:
+      prepared.close()
 
   cold = compile_model()
   variant, = cache.payload['variants']
@@ -112,12 +117,20 @@ def test_layout_cache_restores_current_bindings(runtime, monkeypatch):
 
   from dataclasses import fields
   from hashlib import sha256
+  from vecops.planner._layout_trial import LayoutTrial
+  def propose(requests, store, stage, **kw):
+    trial = LayoutTrial(store)
+    result = compiler._compile_with_layout_cache(requests, trial, stage, **kw)
+    if trial.pending:
+      trial.accept().publish()
+    return result
+
   fixed = (BufferRequirement('fixed', 128),)
   encoding = {}
   cache.budget_quantum_bytes = 64
   for stage in (0, 1):
-    compiler._compile_with_layout_cache(fixed, cache, stage, request_encoding=encoding)
-    identity = (compiler._LAYOUT_CACHE_VERSION, cache.identity, stage, compiler.participant,
+    propose(fixed, cache, stage, request_encoding=encoding)
+    identity = (compiler._LAYOUT_CACHE_VERSION, cache.identity, compiler.participant,
                 compiler.preferred_alignment_bytes, compiler._resource_signature(),
                 [tuple(getattr(fixed[0], f.name) for f in fields(BufferRequirement))], 64)
     assert cache.key == sha256(json.dumps(identity, separators=(',', ':')).encode()).hexdigest()
@@ -126,16 +139,16 @@ def test_layout_cache_restores_current_bindings(runtime, monkeypatch):
   pools = ['opaque-bank']
   mutable = (BufferRequirement('mutable', 128, allowed_pools=pools),)
   encoding = {}
-  compiler._compile_with_layout_cache(mutable, cache, 0, request_encoding=encoding)
+  propose(mutable, cache, 0, request_encoding=encoding)
   first = cache.key
   pools.clear()
-  compiler._compile_with_layout_cache(mutable, cache, 0, request_encoding=encoding)
+  propose(mutable, cache, 0, request_encoding=encoding)
   assert not encoding and cache.key != first
 
   fixed = (BufferRequirement('fixed', 128, consumers=('executor',),
                             lifetimes=((1, 3), (2, 4))),)
   caches = (Cache(), Cache())
-  cold = [compiler._compile_with_layout_cache(fixed, cache, stage)
+  cold = [propose(fixed, cache, stage)
           for stage, cache in enumerate(caches)]
   normalizations = []
   bindings_checked = []
@@ -154,7 +167,7 @@ def test_layout_cache_restores_current_bindings(runtime, monkeypatch):
   monkeypatch.setattr(compiler, '_checked_layout_bindings', counted_bindings)
   encoding = {}
   for stage, cache in enumerate(caches):
-    warm = compiler._compile_with_layout_cache(fixed, cache, stage, request_encoding=encoding)
+    warm = propose(fixed, cache, stage, request_encoding=encoding)
     assert compiler.query_counts['layout_cache_hits'] == 1
     assert warm.requirements == cold[stage].requirements
     assert warm.bindings == cold[stage].bindings
@@ -757,10 +770,14 @@ def test_metadata_state_source_identities_survive_weak_conversion_cache_collecti
   with metadata_mode() as mode:
     capture.capture_torch_metadata(owner,mode.from_tensor(torch.ones(1)))
     gc.collect()
-    assert len(capture._metadata_sources)==64
-    for _name,real in owner.named_buffers():
-      fake=mode.from_tensor(real)
-      assert capture._metadata_sources[fake.untyped_storage()._cdata] is real
+    assert len(capture._metadata_sources) == 1
+    for _, real in owner.named_buffers():
+      assert capture.tensors[capture.tensor_id(real)].persistent
+      if real is owner.state0:
+        fake = mode.from_tensor(real)
+        assert capture._metadata_sources[fake.untyped_storage()._cdata] is real
+      else:
+        assert mode.known_proxy(real) is None
 
 
 def test_produced_storage_identity_receipts_belong_to_graph_storage_not_live_token_table():
@@ -1003,3 +1020,255 @@ def test_relocating_resident_graph_state_preserves_view_alias_identity():
   assert alias.storage_offset() == 1 and alias.stride() == (3,)
   assert torch._C._is_alias_of(alias, state['value'])
   torch.testing.assert_close(alias, moved[1::3], atol=0, rtol=0)
+
+
+def test_private_scratch_switch_preserves_addresses_and_releases_credit(runtime):
+  view = runtime.view(runtime.current_scope())
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  layout = compiler.compile((BufferRequirement('a', 65536, backing=m.BackingMode.private_movable),))
+  prepared = layout.prepare(runtime, view, reclaim_scratch=True)
+  a = prepared.tensor('a', (16,), torch.float32)
+  prepared.materialize()
+  address = a.data_ptr()
+  for i in range(3):
+    assert committed(runtime) > 0
+    prepared._park_scratch()
+    assert committed(runtime) == 0
+    prepared._resume_scratch()
+    assert a.data_ptr() == address
+    a.fill_(i)
+    assert a.sum().item() == 16 * i
+  prepared.close()
+  assert a.sum().item() == 32
+  del a
+  assert committed(runtime) == 0
+
+
+def test_cohort_layout_publication_rejects_torn_shards(tmp_path):
+  from vecops.graph.template_cache import TemplateStore
+  from vecops.planner._layout_trial import CohortLayouts
+
+  class Control:
+    rank = 0
+    def gather(self, stage, local):
+      if stage == 'layout-members':
+        return [local, ['peer', 'r1']]
+      return [local, self.peer]
+    def agree(self, stage, local):
+      return local and self.ready
+
+  store = TemplateStore(tmp_path, identity='model')
+  store.budget_quantum_bytes = 32
+  store.headroom_slack_bytes = 8
+  control = Control()
+  control.ready = True
+  control.peer = ['remote', 'remote-one']
+  def begin():
+    return CohortLayouts.open(store, control, 'r0')
+  cold = begin()
+  cold.save('local', {'variants': [1]})
+  assert begin().load('local') is None
+  cold.commit()
+  warm = begin()
+  assert warm.load('local') == {'variants': [1]}
+  assert warm.load('different') is None
+  control.ready = False
+  assert begin().load('local') is None
+  control.ready = True
+  control.peer = ['remote', 'remote-two']
+  assert begin().load('local') is None
+  control.peer = ['remote', 'remote-one']
+  store._path(cold.pending[1]).unlink()
+  assert begin().load('local') is None
+
+
+def test_component_retry_propagates_constraints_and_disables_on_transport():
+  from vecops.planner._layout_trial import _unaffected
+
+  rows = [(True, False, ['first']), (False, False, ['first', 'joint']),
+          (False, False, ['joint']), (False, False, ['private'])]
+  assert [_unaffected(rows, rank) for rank in range(4)] == [False, False, False, True]
+  rows[2] = False, True, ['joint']
+  assert [_unaffected(rows, rank) for rank in range(4)] == [False, False, False, True]
+  rows[3] = False, True, ['private']
+  assert not any(_unaffected(rows, rank) for rank in range(4))
+
+
+def test_cohort_layout_eight_members_agree_on_one_generation(tmp_path):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Barrier
+  from vecops.graph.template_cache import TemplateStore
+  from vecops.planner._layout_trial import CohortLayouts
+
+  size = 8
+  barrier = Barrier(size, timeout=15)
+  votes = [None] * size
+
+  class Control:
+    def __init__(self, rank):
+      self.rank = rank
+    def gather(self, stage, local):
+      votes[self.rank] = (stage, local)
+      barrier.wait()
+      snapshot = votes.copy()
+      barrier.wait()
+      assert all(name == stage for name, _ in snapshot)
+      return [value for _, value in snapshot]
+    def agree(self, stage, local):
+      return all(self.gather(stage, local))
+
+  def participant(rank):
+    control = Control(rank)
+    store = TemplateStore(tmp_path / str(rank), identity='model')
+    store.budget_quantum_bytes = 16384
+    store.headroom_slack_bytes = 8192
+    def begin():
+      barrier.wait()
+      return CohortLayouts.open(store, control, f'rank-{rank}')
+    transaction = begin()
+    key = f'plan-{rank}'
+    assert transaction.load(key) is None
+    transaction.save(key, {'variants': [rank]})
+    transaction.commit()
+    restored = begin()
+    assert restored.load(key) == {'variants': [rank]}
+    # One local solver changed its answer. Unmodified peers keep their shards.
+    if rank == 5:
+      restored.save(key, {'variants': [101]})
+    restored.commit()
+    current = begin()
+    assert current.load(key) == {'variants': [101 if rank == 5 else rank]}
+    # Simulate a crash halfway through replacing replicated indices.
+    if rank == 3:
+      store.save(current.index, restored.previous)
+    assert begin().load(key) is None
+
+  with ThreadPoolExecutor(max_workers=size) as pool:
+    list(pool.map(participant, range(size)))
+
+
+@pytest.mark.parametrize('strategy', ['single', 'fragmented', 'restricted'])
+def test_repair_physical_shortfall_without_moving_views(strategy):
+  import os
+  pools = ('fast', 'slow', 'overflow') if strategy == 'fragmented' else ('fast', 'slow')
+  page = os.sysconf('SC_PAGESIZE')
+  capacity = page * 256
+  graph = value('ResourceGraph',
+      agents=[value('Agent', id='cpu', capabilities=['host_load_store'], address_space='host')],
+      pools=[value('MemoryPool', id=p, capacity_bytes=capacity, address_space='host',
+                   granularity_bytes=page, page_sizes_bytes=[page], capacity_group=p) for p in pools],
+      capacity_groups=[value('CapacityGroup', id=p, capacity_bytes=capacity) for p in pools],
+      access=[value('AccessConnection', id=p, rule='arbitrary', agent='cpu', pool=p,
+                    access=[m.AccessMode.read, m.AccessMode.write], mapping=m.MappingMode.direct) for p in pools])
+  discovery = value('LinuxDiscovery', graph=graph,
+      scope=value('Scope', executable_agents=['cpu'], allocatable_pools=pools,
+                  accessible_pools=pools, execution_slots={'cpu': 1}),
+      pool_bindings=[value('LinuxPoolBinding', pool=p, numa_nodes=[]) for p in pools],
+      pool_available_bytes=dict.fromkeys(pools, capacity))
+  runtime = m.make_linux_runtime(discovery, value('LinuxRuntimeOptions', participant='test'))
+  view = runtime.view(runtime.current_scope())
+  def compile(*requirements):
+    return GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m).compile(requirements)
+  allowed = ('fast',) if strategy == 'restricted' else ()
+  plan = compile(BufferRequirement('x', page*8, backing=m.BackingMode.private_movable, allowed_pools=allowed))
+  worker = plan.prepare(runtime, view, reclaim_scratch=True)
+  worker.materialize()
+  tensor = worker.tensor('x', (page*2,), torch.float32)
+  address = tensor.data_ptr()
+  pool = worker._parts[0].backings[0].pool
+  worker._park_scratch(selective=True)
+  worker._resume_scratch()
+  assert worker.binding.reused_bytes == page*8
+  worker._park_scratch()
+  other = compile(BufferRequirement('pressure', capacity - page*5, allowed_pools=(pool,))).prepare(runtime, view)
+  other.materialize()
+  limits = []
+  if strategy == 'fragmented':
+    for p in pools:
+      if p != pool:
+        reserve = compile(BufferRequirement('fill', capacity - page*2, allowed_pools=(p,))).prepare(runtime, view)
+        reserve.materialize()
+        limits.append(reserve)
+  with pytest.raises(RuntimeError):
+    worker._reserve_scratch()
+  if strategy == 'restricted':
+    # Spare capacity exists but is outside the declared placement authority.
+    with pytest.raises(RuntimeError):
+      worker._reserve_scratch(repair=True)
+    assert not worker.bound_capacity() and not worker.binding.pending
+    other.close()
+    worker._resume_scratch()
+    assert tensor.data_ptr() == address and worker.bound_capacity() == {pool: page*8}
+    worker.close()
+    return
+  worker._reserve_scratch(repair=True)
+  worker._resume_scratch()
+  assert worker.binding.relocated_bytes == page*3
+  assert len(worker.bound_capacity()) == len(pools)
+  for reserve in limits:
+    reserve.close()
+  assert tensor.data_ptr() == address
+  tensor.fill_(23)
+  assert tensor.sum() == 23 * tensor.numel()
+  other.close()
+  worker._park_scratch()
+  worker._resume_scratch()
+  assert worker.binding.relocated_bytes == 0
+  tensor.fill_(11)
+  assert tensor.sum() == 11 * tensor.numel()
+  worker.close()
+
+
+def test_dormant_grants_cannot_displace_a_larger_live_program(runtime):
+  view = runtime.view(runtime.current_scope())
+  first = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  old = first.compile((BufferRequirement('old', 1 << 18, backing=m.BackingMode.private_movable),))
+  idle = old.prepare(runtime, view, reclaim_scratch=True)
+  idle.materialize()
+  assert not idle._park_scratch(selective=True)
+  def release(room):
+    return idle._park_scratch(selective=room is not None, incoming=room)
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m, release_idle=release)
+  layout = compiler.prepare_model({'new': (BufferRequirement('larger', 1 << 20),)},
+                                  (ProgramCall('run', 'new'),), serialized=True)
+  try:
+    layout.materialize()
+    assert not idle.bound_capacity()
+    assert committed(runtime) == 1 << 20
+    assert compiler.query_counts['idle_replans'] == 1
+  finally:
+    layout.close()
+    idle.close()
+
+
+def test_separable_retry_refunds_only_transport_before_admission(runtime):
+  view = runtime.view(runtime.current_scope())
+  compiler = GraphMemoryCompiler(runtime, view, runtime.snapshot(view), native_module=m)
+  layout = compiler.compile((
+      BufferRequirement('private', 65536, backing=m.BackingMode.private_movable),
+      BufferRequirement('exchange', 65536, backing=m.BackingMode.shareable_remappable)))
+
+  def pending():
+    return sum(g.unbacked_reserved_bytes for g in runtime.snapshot(view).groups)
+
+  start = pending()
+  for retry in (False, True):
+    prepared = layout.prepare(runtime, view, reclaim_scratch=True)
+    try:
+      prepared.admit()
+      after = pending()
+      assert after > start
+      private = prepared.addresses.private[0]
+      token = id(prepared._lease[private])
+      size = prepared._retain_private_grants()
+      assert start < pending() == start + size < after
+      if retry:
+        prepared.admit()
+        assert pending() == after and id(prepared._lease[private]) == token
+        prepared.materialize()
+        with pytest.raises(RuntimeError, match='separable'):
+          prepared._retain_private_grants()
+        assert pending() == start
+    finally:
+      prepared.close()
+    assert pending() == start and committed(runtime) == 0

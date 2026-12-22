@@ -17,7 +17,7 @@ from threading import BoundedSemaphore
 
 from ... import _C
 from ..._cache_lock import file_lock
-from ..._compiler import Compiler
+from ..._compiler import Compiler, sdk_observation
 from ..._generated_sources import GeneratedSources
 from ..._identity import compiler_identity, digest, implementation_identity, include_roots, source_inputs
 from ..._operator import DeferredOperator, Operator
@@ -53,8 +53,9 @@ class Lowering:
     self.pipeline = pipeline
     self.options = dict(options or {})
     self.debug = debug
-    self.implementation = implementation_identity()
-    self.registry = registry_fingerprint()
+    with sdk_observation():
+      self.implementation = implementation_identity()
+      self.registry = registry_fingerprint()
     self.policy = _compiler_key(compiler)
     persistent_options, unknown = persistent_pass_options(self.options)
     self.local_reason = None
@@ -108,9 +109,10 @@ class Lowering:
     names = [name for name, _ in files]
     if len(names) != len(set(names)) or any(Path(name).name != name or not name.endswith(".cpp") for name in names):
       raise ValueError("lowering must emit distinct, relative C++ translation-unit names")
+    implementation = implementation_identity()
     if self.registry != registry_fingerprint() or self.policy != _compiler_key(self.compiler):
       raise RuntimeError("lowering inputs changed while generating C++")
-    if implementation_identity() != self.implementation:
+    if implementation != self.implementation:
       raise RuntimeError("the DSL implementation changed while generating C++")
     directory = self.directory if self.shareable else self.directory / digest(files)
     directory.mkdir(parents=True, exist_ok=True)
@@ -135,12 +137,17 @@ class Lowering:
   def bind(self, operator, *, cached=None, output=None):
     if not cached:
       artifact, session, _ = output
-      bundle = self._publish(artifact)
-    else:
-      bundle = cached
-      session = DebugSession(self.debug or DebugOptions())
-      session.sources.update(self.template.debug._session.sources)
-      session.sources["kernel"] = bundle.paths[0].read_text()
+      # Start a fresh observation *after* lowering. Publication must not
+      # inherit any of the earlier cache lookup's verified contents.
+      with sdk_observation():
+        self._bind_bundle(operator, self._publish(artifact), session, artifact)
+      return
+    session = DebugSession(self.debug or DebugOptions())
+    session.sources.update(self.template.debug._session.sources)
+    session.sources["kernel"] = cached.paths[0].read_text()
+    self._bind_bundle(operator, cached, session, None)
+
+  def _bind_bundle(self, operator, bundle, session, artifact):
     cached_files = bundle.paths
     ir = replace(self.template.ir, source=cached_files[0], translation_units=cached_files[1:])
     recipe = (f"language-generated-v2:{ir.recipe_id or ir.name}" if self.shareable
@@ -152,13 +159,13 @@ class Lowering:
     )
     previous = self.result.debug
     debug = DebugInfo(session, name=ir.name, compiler=self.compiler,
-                      cache={**previous._cache, "lowering_hit": cached is not None,
+                      cache={**previous._cache, "lowering_hit": artifact is None,
                              "source_path": str(ir.source), "source_identity": native_operator._source_identity,
                              "build_identity": self.build_identity})
     debug.owner = self.result
     debug._validate_cache = previous._validate_cache
     debug._validate_binding = previous._validate_binding
-    if output and artifact.kernel is not None:
+    if artifact is not None and artifact.kernel is not None and session.capture_stages:
       self._set_ir(artifact, debug)
     previous.__dict__.update(debug.__dict__)
     self.result.source = ir.source
@@ -180,7 +187,7 @@ class Lowering:
 
     with operator._lock:
       if "kernel_ir" not in self.result.__dict__:
-        artifact, session, _ = lower_source(self.inputs())
+        artifact, session, _ = lower_source(self.inputs(), capture_stages=True)
         if artifact.source != self.result.generated_source:
           raise RuntimeError("inspected DSL source differs from the materialized declaration")
         debug = self.result.debug
@@ -190,7 +197,7 @@ class Lowering:
 
 def prepare_lowerings(operators, *, parallelism, cache_only=False):
   """Resolve declarations before passing a mixed source batch to CMake."""
-  from ..._build_session import build_frontier, current_build_session
+  from ..._build_session import build_frontier
   from ._worker import lower as lower_source
 
   pending = tuple(dict.fromkeys(op for op in operators if isinstance(op, DeferredOperator)))
@@ -199,7 +206,7 @@ def prepare_lowerings(operators, *, parallelism, cache_only=False):
   waiting = []
   with build_frontier("lowering-cache-lookup", validate=False, declarations=len(pending)):
     for op in pending:
-      with op._lock:
+      with op._lock, sdk_observation():
         if op._resolved is not None:
           continue
         op.lowering.identify()
@@ -273,8 +280,15 @@ def _lower_missing(waiting, parallelism, lower_source):
         completed = []
         for op, future in ready:
           try:
-            output = future.result() if future is not None else lower_source(op.lowering.inputs())
-          except Exception as error:
+            if future is not None:
+              output = future.result()
+            elif op.lowering.shareable:
+              # As with worker results, format full IR only on inspection.
+              # Custom pipelines can have side effects and must run once.
+              output = lower_source(op.lowering.inputs())
+            else:
+              output = lower_source(op.lowering.inputs(), capture_stages=True)
+          except Exception as error:  # noqa: BLE001 -- drain peers before reraising
             error.add_note(f"while lowering DSL kernel {op.kernel_def.name}")
             if failure is None:
               failure = error
@@ -293,7 +307,7 @@ def _lower_missing(waiting, parallelism, lower_source):
             with op._lock:
               if op._resolved is None:
                 op.lowering.bind(op, output=output)
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 -- drain peers before reraising
           failure = error
       if failure is not None:
         raise failure
@@ -330,9 +344,10 @@ def compile(
     inputs = source_inputs(ir.source, include_roots(selected), (*ir.dependencies, *ir.translation_units),
                            definition_cwd=selected.definition_cwd,
                            inventory_excludes=selected._source_include_inventory_excludes)
-    build_identity = compiler_identity(selected)
+    with sdk_observation():
+      build_identity = compiler_identity(selected)
+      implementation = implementation_identity()
     key = (ir.canonical(), indices, identity, inputs, build_identity, _compiler_key(selected))
-    implementation = implementation_identity()
 
   with _compile_lock:
     cacheable = not is_dsl or lowering.shareable
@@ -369,23 +384,28 @@ def compile(
     policy = _compiler_policy_key(original)
     result.debug._validate_binding = lambda vector_state=None: (
       (selected.is_environment_current() if vector_state is None else selected.vector_state == vector_state)
-      and (compiler is None or _compiler_policy_key(original) == policy)
-    )
-    result.debug._validate_cache = lambda: (
-      result.debug._validate_binding()
-      and implementation_identity() == implementation
       and _compiler_policy_key(original) == policy
-      and (registry_fingerprint() == lowering.registry if is_dsl else
-           source_inputs(ir.source, include_roots(selected), (*ir.dependencies, *ir.translation_units),
-                         definition_cwd=selected.definition_cwd,
-                         inventory_excludes=selected._source_include_inventory_excludes) == inputs)
+      and (is_dsl or source_inputs(
+        ir.source, include_roots(selected), (*ir.dependencies, *ir.translation_units),
+        definition_cwd=selected.definition_cwd,
+        inventory_excludes=selected._source_include_inventory_excludes) == inputs)
     )
+
+    def validate_cache():
+      with sdk_observation():
+        return (
+          result.debug._validate_binding()
+          and implementation_identity() == implementation
+          and (not is_dsl or registry_fingerprint() == lowering.registry)
+        )
+
+    result.debug._validate_cache = validate_cache
     template_function.debug = result.debug
   if is_dsl and not _declare:
     from ..._precompile import is_precompiling
 
     if not is_precompiling():
-      core.operator.native
+      _ = core.operator.native
       if hit:
         # The core owns source and IR, while this inspection records a cache hit
         # without rewriting the previous caller's diagnostics.

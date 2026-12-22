@@ -161,17 +161,17 @@ def test_partial_executor_assignment_and_unobserved_bandwidth_are_unknown():
   assert any('bridge-reverse' in fact for fact in missing)
 
 
-def test_materialization_and_sum_profiles_are_installed_separately(monkeypatch):
-  from types import SimpleNamespace
+def test_materialization_and_sum_profiles_are_installed_separately():
   from vecops.distributed import _routing
   class Backend:
     def configure_routes(self,routes,sums):self.routes,self.sums=routes,sums
-  backend=Backend();planner=SimpleNamespace(_cache={'old':1})
-  monkeypatch.setattr(_routing,'for_backend',lambda _:planner)
+  backend=Backend()
   _routing.install_profiles(backend,{'all_gather:layout':[1],'sum/4096':2})
   assert backend.routes=={'all_gather:layout':[1]}
   assert backend.sums=={4096:2}
-  assert planner._cache=={}
+  _routing.install_profiles(backend,{'sum/8192':3})
+  assert backend.routes=={}
+  assert backend.sums=={8192:3}
 
 
 def test_laminar_fabric_preserves_intermediate_levels_and_unequal_branches():

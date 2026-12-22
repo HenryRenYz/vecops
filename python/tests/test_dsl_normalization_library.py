@@ -4,6 +4,7 @@
 
 import importlib.util
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -161,8 +162,10 @@ def test_layernorm_full_reduction_omits_inactive_lane_mask_but_keeps_tail():
   assert "vecops::vec::mwhilelt" not in full
   tail = source.split("/* masked vector tail */", 1)[1].split("#else", 1)[0]
   assert "vecops::vec::blend" in tail
-  assert "VECOPS_ALWAYS_INLINE Span span" in source
-  assert "VECOPS_ALWAYS_INLINE bool overlap" in source
+  assert '#include "vecops/execution/KernelSupport.h"' in source
+  support = (Path(__file__).resolve().parents[2] / "include/vecops/execution/KernelSupport.h").read_text()
+  assert "VECOPS_ALWAYS_INLINE Span span" in support
+  assert "VECOPS_ALWAYS_INLINE bool overlap" in support
 
 
 @pytest.fixture(scope="module")

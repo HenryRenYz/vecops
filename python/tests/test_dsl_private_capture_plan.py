@@ -11,8 +11,8 @@ from vecops.language._compiler import ir as I
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.backends.cpu.captures import plan_private_captures
 from vecops.language._compiler.backends.cpu.planning import PreparedKernel
-from vecops.language._compiler.ir.vector import VectorKernel
 from vecops.language._compiler.backends.cpu.verification import verify_private_captures
+from vecops.language._compiler.ir.vector import VectorKernel
 from vecops.language._compiler.ir.verification import IRVerificationError
 from vecops.language._compiler.passes.manager import PassContext
 
@@ -234,6 +234,7 @@ def test_grid_captures_immutable_abi_pointers_by_value():
   plan, = artifact.backend_ir.private_captures.values()
   assert plan.pointers == ("A", "Y")
   assert not plan.snapshot_reads
-  for name in ("grid_lanes(", "grid_programs("):
-    line = next(line for line in artifact.source.splitlines() if "vecops::execution::" + name in line)
+  lanes = "dsl_invocation.lanes(" if artifact.backend_ir.resident_grid is not None else "vecops::execution::grid_lanes("
+  for name in (lanes, "vecops::execution::grid_programs("):
+    line = next(line for line in artifact.source.splitlines() if name in line)
     assert "[&," in line and "parameter_A_data" in line and "parameter_Y_data" in line

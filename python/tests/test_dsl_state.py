@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
+from dsl_test_utils import compute_body
 
 
 @pytest.mark.parametrize("shape", [(37,), (3, 17)])
@@ -91,7 +92,7 @@ def test_branch_new_values_and_helper_early_return(compiler):
     y, scale = (a + 1, 2) if choice > 0 else (a - 1, 3)
     expected = y * -2 if choice < 0 else y + 3 if choice == 0 else y * 4
     np.testing.assert_array_equal(kernel(a, choice=choice), expected * scale)
-  assert "VECOPS_INLINE_LAMBDA" not in kernel.generated_source.split("void __kernel__", 1)[1]
+  assert "VECOPS_INLINE_LAMBDA" not in compute_body(kernel.generated_source)
 
 
 def test_tuple_simultaneous_state_swap(compiler):

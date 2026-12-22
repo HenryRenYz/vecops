@@ -46,6 +46,7 @@
 #include "vecops/execution/VectorLength.h"
 #include "vecops/kernel/Workspace.h"
 #include "vecops/runtime/Executable.h"
+#include "vecops/runtime/GraphExecutables.h"
 #include "vecops/runtime/OperatorBridgeAbi.h"
 #include "vecops/runtime/Provider.h"
 #include "ContentWatch.h"
@@ -623,83 +624,23 @@ private:
 
 struct BridgeHotEntry;
 
-// Resolving an artifact is independent of binding its workspace and producing
-// a mutable grid instance. One graph preparation can share the former across
-// equal metadata calls. The cache never owns a plan or a tensor address.
-class GraphExecutables {
-  struct Entry {
-    ArgumentMetadata arguments;
-    vecops::runtime::SpecializationValues specialization;
-    const VecopsThreadPoolV1* pool;
-    decltype(VecopsExecutionContext::requested_threads) threads;
-    vecops::execution::ArmVectorLengths vector_lengths;
-    std::shared_ptr<Executable> executable;
-  };
-
-public:
-  std::size_t size() const {
-    return owner_ == std::this_thread::get_id() ? size_ : 0;
-  }
-
-  std::shared_ptr<Executable> lookup(std::uint64_t handle, const ArgumentMetadata& arguments,
-      const vecops::runtime::SpecializationValues& specialization, const VecopsExecutionContext& context,
-      vecops::execution::ArmVectorLengths lengths) const {
-    if (owner_ != std::this_thread::get_id())
-      return {};
-    const auto found = entries_.find(handle);
-    if (found == entries_.end())
-      return {};
-    for (const auto& entry : found->second) {
-      if (entry.threads == context.requested_threads && entry.pool == context.thread_pool &&
-          entry.vector_lengths == lengths && entry.specialization == specialization &&
-          equal_arguments(entry.arguments.values(), arguments.values()))
-        return entry.executable;
-    }
-    return {};
-  }
-
-  void remember(std::uint64_t handle, const ArgumentMetadata& arguments,
-      const vecops::runtime::SpecializationValues& specialization, const VecopsExecutionContext& context,
-      vecops::execution::ArmVectorLengths lengths, const std::shared_ptr<Executable>& executable) {
-    if (owner_ != std::this_thread::get_id() || size_ == 1024)
-      return;
-    for (const auto& value : arguments.values()) {
-      if (const auto* tensor = std::get_if<TensorView>(&value); tensor && tensor->data != nullptr)
-        return;
-    }
-    entries_[handle].push_back({arguments, specialization, context.thread_pool, context.requested_threads,
-                                lengths, executable});
-    ++size_;
-  }
-
-private:
-  static bool equal_arguments(std::span<const Value> a, std::span<const Value> b) {
-    if (a.size() != b.size())
-      return false;
-    for (std::size_t index = 0; index < a.size(); ++index) {
-      if (a[index].index() != b[index].index())
-        return false;
-      if (const auto* tensor = std::get_if<TensorView>(&a[index])) {
-        const auto& other = std::get<TensorView>(b[index]);
-        if (other.data != nullptr || tensor->byte_offset != other.byte_offset || tensor->dtype != other.dtype ||
-            tensor->device_type != other.device_type || tensor->device_index != other.device_index ||
-            tensor->flags != other.flags || tensor->sizes != other.sizes || tensor->strides != other.strides)
-          return false;
-      } else if (const auto* scalar = std::get_if<Scalar>(&a[index])) {
-        const auto& other = std::get<Scalar>(b[index]);
-        if (scalar->dtype != other.dtype || std::memcmp(&scalar->value, &other.value, sizeof(scalar->value)) != 0)
-          return false;
-      }
-    }
-    return true;
-  }
-
-  const std::thread::id owner_ = std::this_thread::get_id();
-  std::map<std::uint64_t, std::vector<Entry>> entries_;
-  std::size_t size_ = 0;
-};
+using vecops::runtime::GraphExecutables;
 
 class PyOperator {
+  using CompilerFactory = std::function<std::shared_ptr<compiler::Compiler>()>;
+
+  // Preserve the raw Compiler overload. Python snapshots supply a factory
+  // instead, so even the SDK can stay unresolved on persistent cache hits.
+  static CompilerFactory compiler_factory(const py::object& value) {
+    if (value.is_none())
+      return {};
+    if (py::isinstance<compiler::Compiler>(value)) {
+      auto instance = value.cast<std::shared_ptr<compiler::Compiler>>();
+      return [instance] { return instance; };
+    }
+    return value.cast<CompilerFactory>();
+  }
+
 public:
   struct BatchItem {
     const PyOperator* operation = nullptr;
@@ -707,13 +648,13 @@ public:
   };
 
   PyOperator(std::filesystem::path kernel_file, KernelDef definition,
-             std::shared_ptr<compiler::Compiler> compiler_instance, vecops::runtime::ArtifactCacheMode cache_mode,
+             py::object compiler_instance, vecops::runtime::ArtifactCacheMode cache_mode,
              std::filesystem::path cache_directory, std::string namespace_key, std::string recipe_id,
              std::string source_fingerprint, std::function<bool()> validate_inputs = {},
              std::vector<std::filesystem::path> translation_units = {},
              std::filesystem::path generated_source_root = {})
     : definition_(std::make_shared<KernelDef>(std::move(definition))) {
-    add_operator(std::move(kernel_file), definition_, std::move(compiler_instance), cache_mode,
+    add_operator(std::move(kernel_file), definition_, compiler_factory(compiler_instance), cache_mode,
                  std::move(cache_directory), std::move(namespace_key), std::move(recipe_id),
                  std::move(source_fingerprint), {}, std::move(validate_inputs), std::move(translation_units),
                  std::move(generated_source_root));
@@ -906,7 +847,7 @@ public:
 
 private:
   void add_operator(std::filesystem::path kernel_file, std::shared_ptr<const KernelDef> definition,
-                    std::shared_ptr<compiler::Compiler> compiler_instance,
+                    CompilerFactory compiler_instance,
                     vecops::runtime::ArtifactCacheMode cache_mode, std::filesystem::path cache_directory,
                     std::string namespace_key, std::string recipe_id, std::string source_fingerprint,
                     vecops::runtime::SpecializationValues default_values, std::function<bool()> validate_inputs = {},
@@ -929,7 +870,10 @@ private:
       if (compiler_instance == nullptr)
         throw py::value_error("ReadWrite and CompileOnly operators require a Compiler");
       provider_config.build = [compiler_instance](const vecops::runtime::BoundKernelRecipe& bound) {
-        return compiler_instance->compile_kernel(bound);
+        auto compiler = compiler_instance();
+        if (!compiler)
+          throw std::runtime_error("kernel compiler factory returned null");
+        return compiler->compile_kernel(bound);
       };
     }
     auto provider = std::make_shared<vecops::runtime::ArtifactExecutableProvider>(std::move(provider_config));
@@ -952,7 +896,7 @@ private:
     std::vector<std::unique_ptr<vecops::runtime::Operator>> operator_instances;
     std::vector<std::shared_ptr<const vecops::runtime::SourceKernelRecipe>> recipes;
     std::vector<std::shared_ptr<vecops::runtime::ArtifactExecutableProvider>> providers;
-    std::vector<std::shared_ptr<compiler::Compiler>> compilers;
+    std::vector<CompilerFactory> compilers;
     std::vector<vecops::runtime::SpecializationValues> default_values;
   };
   static std::atomic<std::uint64_t> next_operator_handle;
@@ -1029,8 +973,10 @@ Status PyOperator::prepare_batch(std::span<const BatchItem> items, std::size_t p
         return vecops::runtime::missing_prepared_artifact(bound.value(), cached.status().message());
       if (operation.state_->compilers[index] == nullptr)
         return Status(StatusCode::InternalError, "batch kernel request has no compiler");
-      planned.push_back(
-        Planned{operation.state_->compilers[index], operation.state_->providers[index], std::move(bound).value()});
+      auto compiler = operation.state_->compilers[index]();
+      if (!compiler)
+        return Status(StatusCode::InternalError, "batch compiler factory returned null");
+      planned.push_back(Planned{std::move(compiler), operation.state_->providers[index], std::move(bound).value()});
       satisfied = true;
       break;
     }
@@ -1651,7 +1597,7 @@ Most applications should use :mod:`vecops`, whose Python wrappers normalize
 dtypes, derive schemas, and own framework integration. This module mirrors C++
 value types for diagnostics, explicit build control, and wrapper implementation;
 its constructor-level interfaces intentionally expose native concepts.)doc";
-  module.attr("build_api_version") = 17;
+  module.attr("build_api_version") = 20;
   module.def("_worker_buffer_alignment", [](vecops::nint_t access_alignment) {
     if (access_alignment <= 0 ||
         !std::has_single_bit(static_cast<std::uint64_t>(access_alignment)))
@@ -2212,6 +2158,10 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readonly("log_path", &compiler::BuildEvent::log_path)
     .def_readonly("elapsed_seconds", &compiler::BuildEvent::elapsed_seconds)
     .def_readonly("exit_code", &compiler::BuildEvent::exit_code);
+  py::enum_<compiler::PchPolicy>(module, "PchPolicy")
+    .value("auto", compiler::PchPolicy::Auto)
+    .value("always", compiler::PchPolicy::Always)
+    .value("never", compiler::PchPolicy::Never);
   py::class_<compiler::ToolchainSpec>(module, "ToolchainSpec", "Native tools and environment for a kernel build.")
     .def(py::init<>())
     .def_readwrite("cmake_program", &compiler::ToolchainSpec::cmake_program)
@@ -2225,6 +2175,7 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     .def_readwrite("build_type", &compiler::ToolchainSpec::build_type)
     .def_readwrite("parallel_jobs", &compiler::ToolchainSpec::parallel_jobs)
     .def_readwrite("environment", &compiler::ToolchainSpec::environment)
+    .def_readwrite("pch", &compiler::ToolchainSpec::pch)
     .def_readwrite("output_mode", &compiler::ToolchainSpec::output_mode)
     .def_readwrite("observer", &compiler::ToolchainSpec::observer);
 
@@ -2298,6 +2249,7 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
     module, "Compiler", "C++ kernel compiler without Python subprocess callbacks.")
     .def(py::init<>())
     .def(py::init<compiler::KernelCompilerConfig>(), py::arg("config"))
+    .def("target_features", &compiler::Compiler::target_features, py::call_guard<py::gil_scoped_release>())
     .def("prepare", &compiler::Compiler::prepare, py::arg("common_headers") = false,
          py::call_guard<py::gil_scoped_release>())
     .def(
@@ -2330,10 +2282,10 @@ its constructor-level interfaces intentionally expose native concepts.)doc";
 
   py::class_<PyOperator>(module, "Operator",
                          "Raw native source operator; public vecops.Operator adds dtype and call conveniences.")
-    .def(py::init<std::filesystem::path, KernelDef, std::shared_ptr<compiler::Compiler>,
+    .def(py::init<std::filesystem::path, KernelDef, py::object,
                   vecops::runtime::ArtifactCacheMode, std::filesystem::path, std::string, std::string, std::string,
                   std::function<bool()>, std::vector<std::filesystem::path>, std::filesystem::path>(),
-         py::arg("kernel_file"), py::arg("kernel_def"), py::arg("compiler") = nullptr,
+         py::arg("kernel_file"), py::arg("kernel_def"), py::arg("compiler") = py::none(),
          py::arg("cache_mode") = vecops::runtime::ArtifactCacheMode::CacheOnly,
          py::arg("cache_directory") = std::filesystem::path{}, py::arg("namespace_key") = std::string{},
          py::arg("recipe_id") = std::string("source-kernel-v1"), py::arg("source_fingerprint") = std::string{},

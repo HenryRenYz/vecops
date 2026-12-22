@@ -409,7 +409,6 @@ def test_action_rejects_unproved_storage_on_dynamic_rebind(monkeypatch,native_fi
 def test_warm_action_recipe_restores_guarded_effects_and_all_plan_addresses(
     monkeypatch,native_fixture,structured,split):
   import copy
-  import re
   capture,inputs,owners,binding=prepare(monkeypatch,native_fixture,split=split,
                                        structured=structured,return_capture=True)
   capture._executor_recipe_enabled=True
@@ -426,18 +425,16 @@ def test_warm_action_recipe_restores_guarded_effects_and_all_plan_addresses(
       layout=graph.allocator_policy['structured_scans']
       assert (layout[0]['iterations'] if layout else 0)==(3 if structured else 0)
       packet=capture._executor_recipe
-      assert packet['version']==2
-      assert set(re.findall(r'vecops_plan_address=(\d+)',packet['ir']))=={'0'}
+      assert packet['version'] == 5 and packet['effects']
+      assert 'vecops_plan_address' not in packet['ir'] and 'vecops_plan_slot=' in packet['ir']
       irs.append(graph.ir)
     finally:
       graph.close()
     if expected_hit:
       packet=copy.deepcopy(packet)
-      next(row for row in packet['effects'] if row[2])[2].clear()
+      packet['effects'][0][1].clear()
       capture._executor_recipe=packet
-  addresses=[set(re.findall(r'vecops_plan_address=(\d+)',ir)) for ir in irs]
-  assert addresses[0].isdisjoint(addresses[1])
-  assert addresses[2]==addresses[0]
+  assert irs[0] == irs[1] == irs[2]
 
 
 def test_certified_mapped_input_cannot_rebind_to_another_storage(monkeypatch,native_fixture):
@@ -688,3 +685,33 @@ def test_indexed_action_conflicts_match_pairwise_alias_rules():
                          if other != action and overlaps(effects[action], effects[other])}
                 for action in actions}
     assert action_range_conflicts(effects, actions) == expected
+
+
+@pytest.mark.parametrize('change', ['scalar', 'view'])
+def test_executor_packet_cannot_cross_embedded_arguments(change):
+  import torch
+  from vecops.graph import GraphCapture
+
+  packet = None
+  for version in (0, 0, 1):
+    x = torch.arange(18.).reshape(3, 6)
+    offset = version if change == 'view' else 0
+    value = 2 + (version if change == 'scalar' else 0)
+
+    def body(data):
+      return data[:, offset:offset + 3] + value
+
+    with torch.inference_mode():
+      capture = GraphCapture('guard')
+      capture.capture_torch(body, x)
+      capture._torch_replay_tape.resource_output_prototypes = body(x)
+      capture._executor_recipe_enabled = True
+      capture._executor_recipe = packet
+      graph = capture.compile_torch()
+      try:
+        assert capture._executor_recipe_hit == (packet is not None and not version)
+        torch.testing.assert_close(graph.run_tensors((x,)), body(x))
+        packet = capture._executor_recipe
+        assert packet is not None
+      finally:
+        graph.close()

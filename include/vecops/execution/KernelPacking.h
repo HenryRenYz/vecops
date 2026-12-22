@@ -1,8 +1,11 @@
-# SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
-# SPDX-License-Identifier: MIT
-"""Small target-side packing/cache helpers, not matrix-product kernels."""
+// SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
+// SPDX-License-Identifier: MIT
+/** @file KernelPacking.h
+ * @brief Packed panel geometry, storage checks and cache hints for source kernels.
+ */
+#pragma once
 
-PREAMBLE = r"""
+#include "vecops/execution/KernelSupport.h"
 #include "vecops/platform/CacheInfo.h"
 #include "vecops/vec/SVE.h"
 namespace vecops_dsl {
@@ -121,4 +124,3 @@ VECOPS_ALWAYS_INLINE vecops::vec::Vec<Tag> load_amx_a_panel(
   return load_convert(tag, reordered.data(), opt::first(active));
 }
 } // namespace vecops_dsl
-"""

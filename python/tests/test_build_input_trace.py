@@ -118,7 +118,7 @@ def test_source_mismatch_trace_preserves_compiler_identity_short_circuit(tmp_pat
 
 def test_cache_only_trace_does_not_write_or_resolve_tools(tmp_path, monkeypatch):
   compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache", cache_mode="cache-only")
-  monkeypatch.setattr(_identity, "implementation_identity", lambda: "sdk-id")
+  monkeypatch.setattr(_identity, "binary_implementation_identity", lambda: "sdk-id")
   monkeypatch.setattr(_identity, "file_identity", lambda path: (str(path), "file-id"))
   trace = tmp_path / "trace.jsonl"
   monkeypatch.setenv("VECOPS_BUILD_INPUT_TRACE", str(trace))
@@ -135,7 +135,7 @@ def test_cache_only_trace_does_not_write_or_resolve_tools(tmp_path, monkeypatch)
 
 def test_compiler_trace_preserves_identity_and_enriches_legacy_attestation(tmp_path, monkeypatch):
   compiler = vecops.Compiler(target="Scalar", cache_dir=tmp_path / "cache")
-  monkeypatch.setattr(_identity, "implementation_identity", lambda: "sdk-id")
+  monkeypatch.setattr(_identity, "binary_implementation_identity", lambda: "sdk-id")
   monkeypatch.setattr(_identity, "file_identity", lambda path: (str(path), "file-id"))
   monkeypatch.setattr(_identity, "tree_identity", lambda _path: ())
   monkeypatch.setattr("vecops._compiler._tool", lambda configured, _var, _choices, *, environ: Path(configured or "/mock/tool"))

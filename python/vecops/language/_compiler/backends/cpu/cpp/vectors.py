@@ -8,6 +8,7 @@ from contextlib import contextmanager
 
 from ..... import _dtype as DT
 from .... import ir as I
+from ....analysis.facts import IntegerFacts
 from ....ir.vector import VectorGroup
 from ....operations.pointwise import FUSED_SIGNS, PointwiseOptions, admits_zero
 from ..capabilities import CPP_TYPES
@@ -237,13 +238,16 @@ class VectorsEmitter:
         if mask is not None:
           expression = f"vecops::vec::blend({tag}{{}}, {other}, {mask}, (vecops::vec::mask_any({tag}{{}}, {mask}) ? {expression} : {other}))"
       else:
-        stride = self.scalar(view.strides[view_axis])
-        contiguous = self.contiguous_load(view, tag, pointer, active, options)
-        if I.constant(view.strides[view_axis]) == 1:
-          expression = contiguous
+        known_stride = I.constant(view.strides[view_axis])
+        if known_stride == 1:
+          expression = self.contiguous_load(view, tag, pointer, active, options)
         else:
+          stride = self.scalar(view.strides[view_axis])
           strided = f"vecops::vec::load_convert({tag}{{}}, {pointer}, {options}, vecops::vec::opt::strided({stride}))"
-          expression = f"(({stride}) == 1 ? {contiguous} : {strided})"
+          expression = strided
+          if known_stride is None:
+            contiguous = self.contiguous_load(view, tag, pointer, active, options)
+            expression = f"(({stride}) == 1 ? {contiguous} : {strided})"
         if I.constant(view.shape[view_axis]) is None and not self.same_geometry(
           view.shape[view_axis], root_shape[axis]
         ):
@@ -692,9 +696,13 @@ class VectorsEmitter:
     return roots
 
   def exact_vector_group(self, region, base, base_power, native_bytes, *, peel):
+    if not native_bytes or peel or self.hardware_scope is not None or not region.full_chunks:
+      return None
     fact = region.extent_fact
-    if (not native_bytes or peel or self.hardware_scope is not None or not region.full_chunks
-        or I.constant(region.shape[-1]) is not None or fact is None or fact.lower < 0):
+    extent = region.shape[-1]
+    if extent.op == "literal" and type(extent.data) is int and 0 <= extent.data <= DT.int64.integer_max:
+      fact = IntegerFacts(extent.data, extent.data)
+    if fact is None or fact.lower < 0:
       return None
     native = native_bytes // region.dtype.itemsize
     lanes = native << base_power if base_power >= 0 else native >> -base_power

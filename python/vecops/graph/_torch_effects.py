@@ -13,7 +13,7 @@ from .ir import AccessKind
 
 
 # Bump when a serialized capture's effects or a prepared lowering can change.
-EFFECTS_VERSION = 4
+EFFECTS_VERSION = 6
 
 
 def schema_key(schema):
@@ -78,6 +78,29 @@ class TorchEffects:
   relocatable: bool
   metadata_query: bool
   options: tuple[str, ...]
+  aliases: tuple[object, ...]
+  defaults: tuple[tuple[bool, object], ...]
+  signature: str
+
+  def bind(self, positional, keywords, result, encode):
+    """Resolve arguments for executable recording and artifact selection."""
+    import torch
+    values = []
+    for index, name in enumerate(self.options):
+      if index < len(positional):
+        value = positional[index]
+      elif name in keywords:
+        value = keywords[name]
+      else:
+        available, default = self.defaults[index]
+        if not available:
+          raise ValueError(f'missing schema argument {name}')
+        value = encode(default)
+      if name == 'dtype' and value is None and isinstance(result, torch.Tensor):
+        # Preserve the observed dtype, including for factories and like ops.
+        value = result.dtype
+      values.append(value)
+    return tuple(values)
 
   def static_empty(self, args):
     return self.empty and ('pin_memory' not in self.options or
@@ -125,7 +148,10 @@ def _describe(schema):
   )
   return TorchEffects(accesses, mutations, explicit_outputs, factory, empty,
                       not (empty or view or metadata), view, may_copy,
-                      key in _RELOCATABLE, metadata, tuple(arg.name for arg in arguments))
+                      key in _RELOCATABLE, metadata, tuple(arg.name for arg in arguments),
+                      tuple(arg.alias_info for arg in arguments),
+                      tuple((arg.has_default_value(), arg.default_value) for arg in arguments),
+                      str(schema))
 
 
 def constant_initializer(schema, args):

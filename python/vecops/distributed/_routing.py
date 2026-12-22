@@ -38,9 +38,6 @@ def install_profiles(backend,routes):
   backend.configure_routes(
       {key:value for key,value in routes.items() if not key.startswith('sum/')},
       {int(key.removeprefix('sum/')):value for key,value in routes.items() if key.startswith('sum/')})
-  planner=for_backend(backend)
-  if planner is not None:
-    planner._cache.clear()
 
 
 def has_shared_routes():
@@ -64,7 +61,6 @@ class RoutePlanner:
     self.policy,self.synchronization=policy,synchronization
     self.ordinal=0
     self.records=[]
-    self._cache={}
     self.shared_profile={}
     self.shared_ordinal=0
     from ._publication import PublicationState
@@ -76,39 +72,42 @@ class RoutePlanner:
     self.shared_cases=()
     self.shared_kinds=frozenset()
 
-  def configure(self, native, *, kind, inputs, outputs, input_bytes, consumer=None, logical_site=0):
-    # Explicit per-operation routes and applicable empirical profiles already
-    # selected by Backend.prepare are authoritative user performance policy.
-    if native.route_modes:
-      return {'source':'explicit-or-calibrated','modes':list(native.route_modes)}
-    if self.policy.get('algorithm','auto')=='flat' or not self.compiler.topology.partitions:
-      return {'source':'flat','quality':self.compiler.topology.quality,
-              'missing_facts':list(self.compiler.topology.missing_facts)}
-    ordinal=self.ordinal;self.ordinal+=1
-    local={'kind':kind,'bytes':input_bytes,'inputs':inputs,'outputs':outputs,'consumer':consumer}
-    prefix=f'vecops/route-compile/{ordinal}/'
-    self.store.set(prefix+str(self.rank),json.dumps({**local,'logical_site':logical_site},sort_keys=True))
-    rows=[json.loads(self.store.get(prefix+str(rank)).decode()) for rank in range(self.size)]
-    sites=[(row['kind'],row.pop('logical_site')) for row in rows]
-    if len(set(sites))!=1:
-      raise ValueError(f'collective placement compilation order differs between ranks '
-                       f'at ordinal {ordinal}: {dict(enumerate(sites))}')
-    key=json.dumps(rows,sort_keys=True)
-    if key not in self._cache:
-      if max((row['bytes'] for row in rows),default=0)<self.policy.get('relay_threshold_bytes',1<<20):
-        result={'source':'native-transfer-plan','quality':'reference','modes':None}
-      elif kind=='borrowed-consumer':
-        # Its fused consumer may have private writes/compute overlapping loads.
-        # A plain AllGather-copy estimate cannot certify those differences.
-        result={'source':'native-transfer-plan','quality':'incomplete',
-                'missing_facts':['fused consumer access/compute schedule is not described'],
-                'modes':None}
+  def configure_batch(self, leases):
+    """Validate one ordered graph segment with a single exchange per group.
+
+    Transfer plans already own route selection. The advisory classification
+    only consumes the site, operation and maximum local payload. Physical
+    endpoint and consumer proofs belong to shared-page lowering.
+    """
+    topology = self.compiler.topology
+    pending = []
+    for lease in leases:
+      if lease.native.route_modes:
+        lease.routing = dict(source='explicit-or-calibrated', modes=list(lease.native.route_modes))
+      elif self.policy.get('algorithm', 'auto') == 'flat' or not topology.partitions:
+        lease.routing = dict(source='flat', quality=topology.quality, missing_facts=list(topology.missing_facts))
       else:
-        result={'source':'native-transfer-plan','quality':'reference','modes':None}
-      self._cache[key]=result
-    result=self._cache[key]
-    self.records.append(result)
-    return result
+        pending.append(lease)
+    if not pending:
+      return
+    prefix = f'vecops/route-compile/{self.ordinal}/'
+    self.ordinal += 1
+    local = [[lease.kind, lease.logical_site, lease.input_bytes] for lease in pending]
+    self.store.set(prefix + str(self.rank), json.dumps(local, separators=(',', ':')))
+    peers = [json.loads(self.store.get(prefix + str(rank))) for rank in range(self.size)]
+    for rank, rows in enumerate(peers):
+      if len(rows) != len(local):
+        raise ValueError(f'collective route count differs on rank {rank}: {len(rows)} vs {len(local)}')
+      for index, row in enumerate(rows):
+        if row[:2] != local[index][:2]:
+          raise ValueError(f'collective placement compilation order differs on rank {rank} at site {index}')
+    threshold = self.policy.get('relay_threshold_bytes', 1 << 20)
+    for lease, rows in zip(pending, zip(*peers, strict=True), strict=True):
+      result = dict(source='native-transfer-plan', quality='reference', modes=None)
+      if lease.kind == 'borrowed-consumer' and max(row[2] for row in rows) >= threshold:
+        result.update(quality='incomplete', missing_facts=['fused consumer access/compute schedule is not described'])
+      lease.routing = result
+      self.records.append(result)
 
 
 def install(backend,compiler,store,rank,size,policy,*,authority,page):

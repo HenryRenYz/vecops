@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 
+from ...._layout import disjoint_axes
 from ... import _dtype as DT
 from .. import ir as I
 from ..ir.iteration import domain
@@ -264,14 +265,9 @@ def nonoverlap_proven(view):
     return False
   if any(v == 0 for v in shape):
     return True
-  covered = 1
-  for stride, extent in sorted((abs(s), n) for n, s in zip(shape, strides) if n > 1):
-    if stride < covered:
-      return False
-    covered += (extent - 1) * stride
-    if covered > (1 << 63) - 1:
-      return False
-  return True
+  return disjoint_axes(
+    ((abs(s), abs(s), n) for n, s in zip(shape, strides) if n > 1), limit=DT.int64.integer_max
+  )
 
 
 def fusion_guard(left, right, catalog):

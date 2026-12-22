@@ -5,6 +5,7 @@
 import numpy as np
 import pytest
 import vecops.language as T
+from dsl_test_utils import compute_body
 
 
 def permutation_template(size):
@@ -36,7 +37,7 @@ def permutation_template(size):
 @pytest.mark.parametrize("target", ["AVX512", "SVE"])
 def test_permutation_complete_register_codegen(target):
   source = T.lower(permutation_template(4), target=target).artifact.source
-  kernel = source.split("void __kernel__(", 1)[1]
+  kernel = compute_body(source)
   for name in ("even", "odd", "concat_even", "concat_odd", "interleave_even", "interleave_odd"):
     assert f"vecops::vec::{name}(" in kernel
 
@@ -166,7 +167,7 @@ def test_runtime_local_shuffle_pattern_lowering():
     T.store(B, T.local_shuf(T.load(A), (first, 1, 2, 3)))
 
   for target in ("AVX512", "SVE"):
-    body = T.lower(kernel, target=target).artifact.source.split("void __kernel__(", 1)[1]
+    body = compute_body(T.lower(kernel, target=target).artifact.source)
     assert "local_shuf index out of range" in body
     assert "vecops::vec::local_shuf(" in body
     assert "opt::LaneOrder" not in body
@@ -196,5 +197,5 @@ def test_scalar_mask_fill_reference_and_lowering():
     compiled.interpret(output, active)
     np.testing.assert_array_equal(output, np.full(71, active))
   for target in ("AVX512", "SVE"):
-    body = T.lower(kernel, target=target).artifact.source.split("void __kernel__(", 1)[1]
+    body = compute_body(T.lower(kernel, target=target).artifact.source)
     assert "vecops::vec::mfill(" in body

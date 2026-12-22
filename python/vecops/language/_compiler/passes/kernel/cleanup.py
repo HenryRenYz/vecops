@@ -15,7 +15,15 @@ from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts, type_range
 from ...ir.matmul import packed_contract
-from ...ir.traversal import children, node_fields, nodes
+from ...ir.traversal import (
+  BlockSummary,
+  _frozen_ir_node,
+  children,
+  declarations,
+  node_fields,
+  nodes,
+  same_sequence,
+)
 from ...operations import Trait
 from ..manager import PassResult, register_pass
 
@@ -23,36 +31,23 @@ from ..manager import PassResult, register_pass
 class _StableBlocks:
   """Reuse local cleanup only while a block and its nested inputs are stable."""
 
-  def __init__(self):
+  def __init__(self, index):
+    self.index = index
     self.statements = {}
-    self.nested = {}
     self.assumptions = None
-
-  def nested_blocks(self, statement):
-    key = id(statement)
-    if key not in self.nested:
-      # Matching simplify_ir's ownership walk: an Expr and its owned
-      # metadata are handled as one value, not as lexical cleanup blocks.
-      blocks = tuple(node for node in nodes(statement, skip=(I.Expr,), stop=(I.Block,))
-                     if isinstance(node, I.Block))
-      self.nested[key] = statement, blocks
-    return self.nested[key][1]
 
   def unchanged(self, body):
     entry = self.statements.get(id(body))
-    if entry is None:
+    if entry is None or self.index is None or not same_sequence(entry[1], body.statements):
       return False
-    _, previous = entry
-    return self.same_statements(previous, body.statements) and all(
-      self.unchanged(child) for statement in previous for child in self.nested_blocks(statement)
-    )
-
-  @staticmethod
-  def same_statements(first, second):
-    return len(first) == len(second) and all(a is b for a, b in zip(first, second))
+    for statement in entry[1]:
+      nested = self.index.nested_blocks(statement)
+      if nested is None or not all(map(self.unchanged, nested)):
+        return False
+    return True
 
   def finish(self, body, output):
-    if self.same_statements(body.statements, output):
+    if same_sequence(body.statements, output):
       self.statements[id(body)] = body, tuple(output)
     else:
       self.statements.pop(id(body), None)
@@ -61,7 +56,11 @@ class _StableBlocks:
 
 def _stable_blocks(context, assumptions=None):
   cache = getattr(context, "iteration_cache", None)
-  state = _StableBlocks() if cache is None else cache.setdefault("stable-blocks", _StableBlocks())
+  state = None if cache is None else cache.get("stable-blocks")
+  if state is None:
+    state = _StableBlocks(getattr(context, "uses", None))
+    if cache is not None:
+      cache["stable-blocks"] = state
   if state.assumptions != assumptions:
     state.statements.clear()
     state.assumptions = assumptions
@@ -72,11 +71,14 @@ def _stable_blocks(context, assumptions=None):
 def simplify_ir(ir, context):
   changed = False
   memo = {}
+  uses = getattr(context, "uses", None)
   effects = ValueEffects(context.environment.operations)
   blocks = _stable_blocks(context)
 
   def expression(value):
     nonlocal changed
+    if uses is not None and value in uses.simplified:
+      return value
     if id(value) in memo:
       return memo[id(value)]
     arguments = value.args
@@ -135,6 +137,8 @@ def simplify_ir(ir, context):
           result = candidate
     if result.op == "identity" and len(result.args) == 1 and result.args[0].type == result.type:
       result = result.args[0]
+    if result is value and uses is not None and uses.immutable(value):
+      uses.simplified.add(value)
     changed |= result is not value
     memo[id(value)] = result
     return result
@@ -175,6 +179,7 @@ def simplify_ir(ir, context):
     blocks.finish(body, output)
 
   block(ir.body)
+  block = visit = expression = None  # noqa: F811 -- release recursive closures and their IR
   return PassResult(ir, changed=changed)
 
 
@@ -190,7 +195,7 @@ def dead_store_elimination(ir, context):
   catalog = context.environment.operations
   facts = ValueFacts.from_kernel(ir)
   effects = ValueEffects(catalog, facts)
-  private = frozenset(value.view.storage for value in nodes(ir.body)
+  private = frozenset(value.view.storage for value in declarations(ir.body, context)
                       if isinstance(value, I.Allocate) and value.view.owned)
   blocks = _stable_blocks(context, (private, facts.bindings))
   changed = False
@@ -233,6 +238,7 @@ def dead_store_elimination(ir, context):
     blocks.finish(body, output)
 
   visit(ir.body)
+  visit = None
   return PassResult(ir, changed=changed)
 
 
@@ -265,13 +271,25 @@ def _unused_state_checks(statement, effects):
   return (packed_contract(packed)[1],)
 
 
-@register_pass("dead-code-elimination", stage="kernel-cleanup")
-def dead_code_elimination(ir, context):
-  effects = ValueEffects(context.environment.operations)
+def _local_liveness(body, entries):
+  """Cache local reads, never transitive results across mutable control edges."""
+  key = id(body)
+  entry = entries.get(key)
+  if entry is not None and entry.matches():
+    return entry.result
   live_nodes, referenced_names, storage_uses = set(), set(), set()
   used_states = set()
 
-  for node in nodes(ir.body, skip=(I.BindTile, I.Allocate)):
+  nested, updates, lists = [], [], {}
+  stable = type(body.statements) is list
+  statements = tuple(body.statements)
+  for node in nodes(statements, skip=(I.BindTile, I.Allocate), stop=(I.Block,), _lists=lists):
+    kind = type(node)
+    if isinstance(node, I.Block):
+      nested.append(node)
+      continue
+    if kind not in (I.Expr, I.ScalarType) and not _frozen_ir_node(kind):
+      stable = False
     if isinstance(node, I.Expr):
       live_nodes.add(id(node))
       if node.op in {"local", "frozen", "symbol"} and isinstance(node.data, str):
@@ -282,10 +300,36 @@ def dead_code_elimination(ir, context):
       storage_uses.add(node.storage)
     elif isinstance(node, I.UpdateState):
       used_states.add(node.state.name)
-    elif isinstance(node, I.Assign) and not node.declare and not effects.discardable(node.value):
-      # An observable/trapping update still needs its lexical declaration,
-      # even when no later expression reads the scalar's resulting value.
-      referenced_names.add(node.target)
+    elif isinstance(node, I.Assign) and not node.declare:
+      updates.append(node)
+  result = nested, live_nodes, referenced_names, storage_uses, used_states, updates
+  return BlockSummary.record(entries, body, tuple(lists.values()), stable, result)
+
+
+@register_pass("dead-code-elimination", stage="kernel-cleanup")
+def dead_code_elimination(ir, context):
+  effects = ValueEffects(context.environment.operations)
+  index = getattr(context, "uses", None)
+  entries = index.live if index is not None else {}
+  pending, seen = [ir.body], set()
+  live_nodes, referenced_names, storage_uses, used_states = set(), set(), set(), set()
+  while pending:
+    body = pending.pop()
+    if id(body) in seen:
+      continue
+    seen.add(id(body))
+    nested, live, names, storage, states, updates = _local_liveness(body, entries)
+    # Recompute effect-dependent roots against the current operation catalog.
+    referenced_names.update(node.target for node in updates if not effects.discardable(node.value))
+    # Always retain the edge, even for an empty arm. Check emptiness on
+    # each traversal so a subsequent insertion becomes visible immediately.
+    for child in nested:
+      if type(child.statements) is not list or child.statements:
+        pending.append(child)
+    live_nodes.update(live)
+    referenced_names.update(names)
+    storage_uses.update(storage)
+    used_states.update(states)
   capture_memo = {}
 
   def live_capture(value):
@@ -336,4 +380,5 @@ def dead_code_elimination(ir, context):
     body.statements = output
 
   visit(ir.body)
+  visit = live_capture = None  # noqa: F811 -- release recursive closures and their IR
   return PassResult(ir, changed=changed)

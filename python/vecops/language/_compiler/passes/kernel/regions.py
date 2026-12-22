@@ -13,7 +13,7 @@ from .... import _dtype as DT
 from ... import ir as I
 from ...analysis.effects import ValueEffects
 from ...analysis.projection import broadcast_coordinate
-from ...analysis.scoped_geometry import ScopedGeometry, prove_writable_layout
+from ...analysis.scoped_geometry import ScopedGeometry
 from ...analysis.view_footprints import select_view_axis
 from ...ir.traversal import children, map_expression_arguments, nodes, walk_unique
 from ...operations import Trait
@@ -227,14 +227,7 @@ def stream_row_maps(ir, context):
       body.append(sink)
       # Per-row writable checks cannot prove that distinct output rows do
       # not overlap. Invalid full layouts must take the original diagnostic.
-      layout_proven = all(scope.total(v, effects) for v in (*destination.shape, *destination.strides)) and (
-        prove_writable_layout(
-          tuple(scope.normalized(v) for v in destination.shape),
-          tuple(scope.normalized(v) for v in destination.strides),
-          scope.value_facts(geometry.bindings),
-          total=lambda value: scope.total(value, effects),
-        )
-      )
+      layout_proven = scope.writable_layout(destination, geometry.bindings, catalog)
       guard = (
         I.literal(True) if layout_proven
         else I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=destination)

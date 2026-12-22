@@ -200,10 +200,101 @@ runtime threads to use the matching SVE vector length; use `Native` when that
 contract is not controlled by the embedding.
 
 A wheel contains a relocatable compiler SDK below `vecops/_sdk`, including
-headers, `libvecops`, and the CMake package. An editable installation maps
-Python modules and headers to the checkout while keeping `_C`, libraries, and
-generated CMake state in its isolated build/install directory; it does not
-place `.so` or `.a` files in `python/vecops`. The packaged CMake target also
+headers, `libvecops`, and the CMake package. An editable installation loads
+Python modules from the checkout. It keeps native files beside the installed
+`_C`. The JIT checks `_sdk/editable.json` against the current extension, SDK
+headers and libraries, and native inputs under `include`, `src`, `cmake`,
+`third_party`, `python/bindings` and the top-level CMake file. A mismatch
+selects the source tree for kernel compilation. Reinstall after changing
+native interfaces or installed extensions. Already loaded operators retain
+their original bindings. Restart the interpreter to load a new extension.
+
+Receipt version 2 records separate directory digests for each source
+component and each installed SDK tree. A legacy receipt selects the source
+tree until reinstallation. SDK and system inventories use up to eight readers
+for a standalone lookup and up to four within a build session, subject
+to the available CPU grant. Overlapping system roots can share
+file reads by absolute path inside one synchronous observation. Each root
+is still enumerated. Subsequent observations and publication checkpoints
+read fresh bytes, including changes with a restored timestamp.
+
+Read-write artifact hits skip native builder initialization in eager and
+batch execution. Normal build input checks still apply. Changes in DSL
+library helpers invalidate lowering. If the generated units, native schema
+and build inputs still match, the compiled module can be reused. Built-in
+DSL pipelines materialize full IR snapshots on inspection and check the
+recreated source against the compiled declaration.
+
+On a matrix capability cache miss, the packaged SDK (including a verified
+editable SDK) queries the configured native kernel rules. A raw source
+checkout can use a small standalone probe without building libvecops.
+Read-only lookup requires an existing attestation. User include contents
+participate in the target key, including potential header shadowing.
+Separate validation at publication rejects inputs changed during a query.
+
+SDK and system inventories can be shared inside a single lookup. They
+are rechecked at independent publication boundaries. Standalone native
+GCC and Clang driver queries can overlap within the compiler job limit.
+Independent tool binaries can be hashed in parallel. Session validation
+continues to register and check each input. A build
+session retains its own checkpoint and scheduling policy.
+
+For CPU lowering, each analysis region can number immutable scalar
+subexpressions and share referenced names and integer term keys. Bounds,
+lexical definitions, branch assumptions and proof results remain scoped.
+Opaque metadata and graphs exceeding the indexing budget use full traversal.
+
+With spare build slots, eligible generated DSL kernels can compile their
+ABI adapter and compute body concurrently. GNU and Clang builds can also
+reuse either validated object independently. See [Compiler.md](Compiler.md)
+for eligibility and cache inputs. A restored unit appears as
+`# Restored` in the build graph. It does not imply a final artifact hit
+and cannot satisfy cache-only execution.
+
+GCC, Clang and AppleClang use the same policy for eligible DSL kernels.
+Set `Compiler(pch=...)` or use `VECOPS_PCH` before constructing compilers.
+An explicit argument overrides the environment. Existing compiler snapshots
+retain the selected policy.
+
+| Policy | Cold build without a prefix | Prepared prefix | `prepare(common_headers=True)` |
+|---|---|---|---|
+| `auto` (default) | Compile directly | Reuse | Prepare |
+| `always` | Build and use | Reuse | Prepare |
+| `never` | Compile directly | Ignore | Rules only |
+
+For multiple kernels, prepare headers once with the intended compiler,
+target, environment and cache directory.
+
+```python
+import vecops
+
+compiler = vecops.Compiler(pch="auto")
+compiler.prepare(common_headers=True)
+```
+
+A call to `prepare()` alone prepares only the rules. A compiled module hit
+skips PCH work even under `always`. Unsupported configurations still use
+textual headers. See `docs/Compiler.md` for target and toolchain checks.
+
+To share setup across empty user caches, run the following once after
+installing a current, writable SDK, using the deployment compiler and CPU.
+
+```python
+import vecops
+
+generation = vecops.Compiler().prepare(shared=True, common_headers=True)
+```
+
+This publishes compiler rules, native target features and supported common
+prefixes in the SDK. It does not import Torch or specialize a kernel. The
+default local preparation above still works without a writable SDK. Shared
+preparation rejects cache-only mode and custom header search paths. Set
+`CC`, `CXX` and the search path consistently during preparation and use.
+Repeat preparation after reinstalling or changing the toolchain. A new
+kernel still needs compilation. Existing model preparation takes precedence
+for installed rules.
+
+The packaged CMake target also
 exports vecops' transitive runtime dependencies, including OpenMP when enabled;
 JIT modules that link the static archive therefore do not need to rediscover
 or spell those dependencies themselves.
@@ -232,7 +323,7 @@ extension-specific JIT compiler settings apply to on-demand builds.
 Finalize a Torch-enabled developer installation after placing it at its final
 prefix, using that environment's Python, compilers and target CPU. The install
 step emits the Torch libraries. The following step prepares the resident pool
-for Torch's OpenMP runtime, the reusable CMake rules and supported Clang PCH,
+for Torch's OpenMP runtime, the reusable CMake rules and supported Clang or GCC PCH,
 the DSL target capability receipt, and the shared byte-row transfer and
 weight-pack kernels. Use the intended compiler and header search paths when
 finalizing the installation.
@@ -242,8 +333,8 @@ CC=/path/to/clang CXX=/path/to/clang++ python -m vecops._installation --parallel
 ```
 
 This command is the target-environment part of installation. Generic wheels
-are unpacked by pip, and an editable source-tree installation still uses its
-development JIT. After installation, VecOps resolves compatible prepared
+are unpacked by pip. Editable installations can use prepared products while
+their implementation and installation receipts match. After installation, VecOps resolves compatible prepared
 products below `vecops/_sdk/prepared`. A preparation is published under a
 filesystem lock with a receipt. The receipt records normalized build inputs
 and identifies its SDK, Torch ABI, final path, CPU features, and vector state.
@@ -1555,6 +1646,17 @@ named and every nested callback is snapshotted before compilation begins.
 Analyses declared preserved remain cached across callbacks and nested groups
 within the same stage. Entering or leaving a different stage clears the cache;
 per-invocation option overrides also isolate their analyses.
+The built-in declaration index additionally validates the identities and
+order of statements and owned list elements on reuse, including nested
+expression metadata. Custom passes must still report changes and preserve
+only analyses whose assumptions remain valid. Numeric proof caches are
+local to one analysis region and never certify a different access or path.
+
+Only the automatic pipeline with the original built-in pass registry can
+reuse a converged cleanup sequence within a compilation. The debug pass
+record marks such entries with `reused_fixed_point=True`. Explicit pipelines
+and replaced callbacks preserve their ordinary invocation behavior. This
+analysis state is discarded after the run and has no disk representation.
 
 The default CPU pipeline runs reusable cleanup after normalization, source
 recipe expansion, loop optimization, serial unrolling and software-pipeline
@@ -2246,6 +2348,151 @@ rejected; compilation itself is concurrent and starts only after collection
 has ended. A model that stores intermediate tensors in application-level
 caches should clear or restore those caches after the tracing pass.
 
+### CPU inference functions and dynamic axes
+
+Use `vecops.compile` for a pure CPU inference function or a Torch module
+with immutable configuration. The returned callable owns one loaded program by default.
+Calling it prepares on demand. `prepare` returns a guarded executable for
+callers who need a hard boundary between loading and execution. Set
+`max_variants` to retain several input signatures in least-recently-used
+order. Each retained program owns its leases. Eviction retires the handle,
+and calling a retired handle raises. Model or runtime changes invalidate
+the whole set.
+`explain` observes guards and counters without preparing or invoking the function.
+
+```python
+import torch
+import vecops
+
+def project(x, y):
+    return (x + y).relu() * y
+
+M = vecops.Dim("M", alignment=8, min=0, max=37)
+with vecops.compile(project, dynamic_shapes={"x": {0: M}, "y": {0: M}}) as model:
+    execute = model.prepare(torch.ones(8, 32), torch.zeros(8, 32))
+    for n in (8, 0, 32, 16):
+        x, y = torch.rand(n, 32), torch.rand(n, 32)
+        torch.testing.assert_close(execute(x, y), project(x, y))
+    assert model.explain(x, y)["loads"] == 1
+```
+
+Min and max are inclusive signed 64-bit bounds. An extent is nonnegative and
+divisible by its positive power-of-two alignment. The legal extents above are
+0, 8, 16, 24 and 32. Empty domains fail at declaration. A singleton domain
+uses a static guard. A repeated name ties axes together across arguments.
+The equivalent DSL declaration is `M = vecops.language.dynamic(8, 0, 37)`
+after importing `vecops.language`. Reuse the same DSL object for tied axes.
+`T.any` introduces an independent dimension at each occurrence. A missing
+upper bound retains the framework allocator for intermediates of unknown size.
+
+Optional `buckets` divide a named dimension into separately admitted capacity
+intervals. For example, `vecops.Dim("M", alignment=8, min=8, max=96,
+buckets=(32, 64))` selects upper bounds of 32, 64 and 96. The worker checks
+the original input before selecting a bucket. Each program keeps the real
+extent for computation, views and outputs. The planner uses the selected
+upper bound for eligible scratch requests. Bucket endpoints must be legal,
+strictly increasing extents. For an unbounded tail after explicit buckets,
+the capacity grows geometrically. A prepared handle only accepts its own
+interval. To reuse the previous two intervals, pass `max_variants=2` to
+`vecops.compile`. A worker retains the full-domain export independently of
+physical buckets. A bucket miss can reuse that export after a binding was
+evicted. State or runtime generation changes invalidate both levels.
+
+Use `vecops.graph.ShapeDomain` to constrain coupled lengths. A relation
+maps an axis name to its required value. Derived quantities can also be
+evaluated independently for memory sizing or partitioning.
+
+```python
+domain = vecops.graph.ShapeDomain(
+    {"tokens": {0: M}, "pairs": {0: vecops.Dim("P", max=320)}},
+    relations=lambda d: {"P": d["M"] * 10},
+)
+plan = domain.compile(lambda d: {"rows": d["M"] // 8, "tiles": d["P"].ceildiv(32)})
+sizes = domain.bind({"tokens": torch.empty(16), "pairs": torch.empty(160)})
+assert plan(sizes) == {"rows": 2, "tiles": 5}
+assert plan.dependencies("rows") == ("M",)
+```
+
+Use `dynamic_shapes=domain` when the function parameters are named
+`tokens` and `pairs`. The shape evaluator rejects overflow and nonpositive
+divisors. Both operands of a `select` must be defined. The binding and
+compiled entry points validate relations before specialization.
+
+Dynamic inputs are positional CPU tensor parameters with zero offset, dense
+strides in a fixed axis order, and a storage size equal to their byte count.
+A transpose may have its own axis order. Empty and size-one axes retain
+observable strides. Input storage must be disjoint from other inputs and
+module state. Python checks the worker contract. The native executor also
+checks bounds, divisibility, equality, exact strides and byte overlap at
+invocation. For example, a view of shape `(16, 1)` with stride `(1, 53)`
+cannot enter an executable prepared with stride `(1, 1)`.
+
+FX folds shape decisions when integer bounds or congruences prove them over
+the whole domain. In the example above, `if x.shape[0] % 8 == 0` is always
+true. If a supported shape predicate varies over the domain, the worker
+records its outcome and checks the expression before reusing a branch.
+Comparisons on tensor payloads cannot select a Python branch. Torch export supplies schemas and additional
+guards. For a single symbolic root, a zero or unit quotient rejected by
+export requires equivalent data flow in an independent boundary export.
+
+The native executor handles shape arithmetic, ATen calls and registered DSL
+kernels with fresh explicit or automatically allocated outputs. Fixed-geometry
+scan bodies and factories specializing on tensor metadata select exact
+variants. Supported calls remain in the FX template. A new length can
+instantiate the scan or the explicit kernel without re-entering the Python
+model. A scan that closes over a symbolic tensor needs exact tracing.
+Passing it through `invariants` makes that dependency explicit. The public
+bounds still apply before specialization. Collective
+schedules, external writes and arbitrary actions require a separately
+validated physical program. Unsupported operations fail during preparation.
+
+The planner follows views to their last use and uses aligned upper bounds
+for eligible pointwise, reduction, concatenation and matrix operations.
+Every invocation constructs views of the actual lengths. Escaped results,
+unknown capacities and operations lacking an exact out schema retain
+framework allocation. The framework counts and allocates `nonzero` and
+`masked_select` results. Subsequent planned operations can use their actual
+lengths with an independent capacity proof. `explain(*args)` reports
+`exports` for semantic exports, `loads` for prepared variants,
+`specialization` for a concrete target, `workspace_bytes` for managed
+storage and `framework_outputs` for remaining tensor producers. This last
+list includes returned results and gives no estimate of peak bytes.
+
+Close the worker before dropping its resource runtime. An executable cannot
+be invoked concurrently. Keep captured Python configuration and any weights
+without version counters immutable. The guard observes direct public scalar
+module fields, tensor bindings and training mode. It cannot observe arbitrary
+closure mutation or changes inside a mutable container.
+
+### Declaring regions and scans
+
+A model can use a method as an explicit boundary during discovery and
+prepared execution. In ordinary eager execution it calls the same method.
+
+```python
+class Block(torch.nn.Module):
+    @vecops.region(name="step", invariants=("bias",))
+    def step(self, state, bias):
+        return (state + bias).relu()
+
+    def forward(self, x, bias):
+        return vecops.scan(self.step, x, length=3, invariants=(bias,))
+```
+
+For a dynamically selected bound method use `vecops.Region(name, method,
+invariants=...)`. An integration can bind varying arguments by name with
+`region.bind(*args, varying=...)` inside a loaded invocation. For a local
+tensor-only eager loop, `@vecops.region(local=True)` records the first call
+in `vecops.graph.local.local_regions()` and shares compatible calls until
+scope exit. `RecurrentRegion` handles an initial conditioning call followed
+by repeated steps and scans. These are adapter facilities for integrations
+that need invocation-local state.
+
+Use `vecops.region_stats()` for a scalar diagnostic snapshot in a model
+hook. It reports per-region calls and seed counts for the loaded invocation,
+and capture, replay, module counts and setup time for local regions.
+Keeping this snapshot alive does not keep executables or memory leases alive.
+
 ### Framework-neutral execution graph capture
 
 Pass `capture_graph=True` to reuse the same FakeTensor or real-tensor model
@@ -2400,7 +2647,7 @@ decision.
 `vecops.graph.prepared.PreparedSession` owns regional recording, native
 workspace observation, joint capacity admission, current-process bindings,
 executor construction, and teardown. Declare recurrent regions with
-`current_session().call(name, owner, function, *args, ...)` inside the model
+`@vecops.region(name=..., invariants=...)` inside the model
 and enter `session.scope(prepare=True)` to call
 `session.prepare_metadata_model(model, example)`. Enter `session.scope()`
 for each inference. The scope owns initializer values for that invocation.
@@ -4065,6 +4312,12 @@ Persistent metadata templates can use versioned compact graph rows. Tensor
 geometry and lexical scopes are interned on disk, and decoding reconstructs
 and validates the same graph. Templates validate each registered custom
 operator against its schema and implementation receipt before binding.
+Relocatable collective templates use a rank-relative topology for certified
+Linux scopes. Equivalent placements can share these templates. Restore
+resolves operators on the live group, and actual memory layout and admission
+use current resources and capacities. Discovery records and optional native
+manifests have separate readiness checks. A mixed native-manifest result can
+use restored source requests for the whole group.
 Pointwise recipe keys use logical tensor IDs in canonical order. If a recipe
 needs rebuilding, identical kernel specializations share the factory result
 within that graph while each instruction keeps its own tensor references.
@@ -4971,13 +5224,36 @@ scratch in slab-owned arrays. Installations without this binding use the same
 half-open interval and placement rules through the Python fallback.
 When page alignment forces a compact retry in the native runtime, both passes
 can reuse exact queries tied to the same resource view and cost context.
+The native runtime prepares contiguous geometry once per automatic pool,
+backing mode and access set. Every size is rounded with the resource model's
+checked page charge. A striped policy always uses its full cycle, even when
+a particular small allocation would occupy only one segment.
 
 `GraphMemoryCompiler.prepare_model(..., layout_cache=cache)` can publish and
 restore address-free layouts for ordinary native buffers. The caller's cache
 identity must attest the model and immutable runtime cost contract. Restoring
 requires the same linked buffer contract, compatible bounds for both accepted
 and rejected packing decisions, and matching estimates for competing recipes.
-Each entry can retain up to three observed capacity variants.
+Each entry can retain up to three observed capacity variants. Only a
+successful materialization publishes a newly solved entry. This includes
+initialization and binding external workspaces. Closing an unmaterialized
+proposal drops the pending write. A physical rejection can narrow the
+preferred search interval for a group. The resulting layout may be restored
+within that observed range but must pass current minimum capacity, quota,
+shared constraint, estimate and reservation checks. Additional headroom
+outside the range reopens the choice. Attempt numbers are diagnostic.
+
+Distributed graph preparation publishes immutable, content-addressed local
+shards followed by an ordered index. Peers compare their shard vector and
+index before using it. Lost shards, concurrent torn publications and member
+changes force a miss. A cached rejection releases dependent grants before
+resampling. Only the first rejection can retain a disjoint allocation domain
+without communication, workspace changes, rewrites or borrowing.
+`memory_program.layout_events` in session statistics distinguishes proposal
+outcome from admission, including per-attempt planning CPU, reservation time,
+physical rejection details and native timing deltas. Shared wait and physical
+sampling are included in capacity time. All native counters use nanoseconds
+on the submitting thread and must not be added to their parent intervals.
 An optional cache attribute `headroom_slack_bytes` defaults to zero. A positive
 value lets a feasible cached layout survive an increase past an observed
 group or pool rejection bound by less than that many bytes. Exact variants
@@ -5177,6 +5453,24 @@ Opaque ATen allocation interiors remain owned by the framework.
 
 ## Shared preparation policy
 
+A metadata trace registers resident storage independently of FakeTensor
+conversion. Supplemental regions materialize an entire alias group on demand.
+An input view of a parameter and a directly returned buffer count as uses.
+The conversion index belongs to one metadata mode.
+
+`GraphCapture.prepare_torch()` validates and lowers once. The resulting plan
+describes resource requirements and its `compile()` binds one executable.
+Static and dynamic programs bind through the same CPU image interface.
+Capacity retries release cold variants in LRU order, reusing the plan after
+a physical failure. Symbolic shape checks continue to run before invocation.
+
+Set `graph_directory` on `BuildSession` to write per-rank graph IR and placement
+reports. Set `profile_directory` independently for diagnostic Python profiles.
+A deployment with multiple target widths can run
+`python -m vecops._installation --workers 1 8 36` at installation. The widths
+refer to execution teams. Build parallelism is independent.
+
+
 ```python
 with vecops.BuildSession(parallelism=16, report_path="build-session.json"):
     # Bootstrap/parameter packing, native request discovery, then real graphs.
@@ -5218,10 +5512,9 @@ checks. Code replacement and source-location changes are observed; weak cache
 entries disappear when their code objects are unloaded. Mutable code constants or metadata
 use the uncached path.
 
-A model integration can call `vecops.graph.discover_pointwise_requests` around
-its prepared region while `vecops.is_discovering_graph_artifacts()` is true.
-The function returns the ordinary fake result while appending storage-free
-artifact requests. `borrow_outputs` must match real graph lowering. Native
+A region declared with `@vecops.region` automatically collects pointwise
+requests during artifact discovery. Its `borrow_outputs` policy applies to
+both discovery and graph lowering. Native
 builds and Torch registrations have independent preparation frontiers.
 Pointwise jobs can be scheduled before real capture.
 
@@ -5314,6 +5607,19 @@ Qualified application discovery caches can record the native binaries used by
 each Torch bridge. On a matching prepared installation, discovery validates
 those binaries and restores cache-only providers and Torch registrations
 directly. Ranks agree on the restore mode before publishing registrations.
+A live registration can serve the same verified specialization set or a
+subset for the same installation, worker contract, definition and bridge
+implementation. An expanded or conflicting set takes the source path.
+Discovery of explicit DSL calls can reuse per-specialization generated
+declarations across graph signatures. It rechecks the factory and its
+helpers, normalized arguments, vector state, pass registry, generated files
+and compiler contract. Custom pipelines and unverified calls elaborate
+normally. Discovery events report factory calls, factory seconds and binding
+hits. Strict metadata recording shares weak state proxies within one mode.
+Supplemental traces register state alias groups on demand. A native liveness
+pass extends scan invariants, retained values and persistent aliases.
+Executor recipes bind a checked byte-offset table to the address-free IR.
+The runtime relocates this table against current handles before first replay.
 Local tensor addresses, workspace placement and communication bindings are
 reestablished for each execution. A missing or rejected entry uses the full
 discovery and preparation path.
@@ -5384,7 +5690,15 @@ The private discovery recipe adapter serializes JSON schemas, source/compiler
 attestations and storage-free arguments. Its application must separately attest
 model code/structure, inputs and control configuration and agree on hits across
 all participating ranks. Restoring a recipe revalidates compiler, vector state
-and source dependencies. On a complete CPU template hit, a prepared session may
+and source dependencies. The execution fingerprint attests the Torch ABI and
+compiled libraries. Torch extension build identities separately attest compiler
+inputs. The JIT Torch resident provider uses the compiler's preprocessed input,
+including conditional includes and headers selected through the active search
+order. A miss compiles a byte-matched preprocessed translation unit. Build
+sessions recheck the preprocessor proof before execution. Explicit frontend
+options for modules or PCH retain the SDK inventory check. A prepared resident
+provider is selected through the installed preparation receipt. On a complete
+CPU template hit, a prepared session may
 opt in with `SessionPolicy.address_only_template_restore` when the application
 has disabled Torch compilation. The restore creates temporary address-only
 views for checking shape, strides, offsets and aliases, then binds the actual
@@ -5417,6 +5731,24 @@ policy. Restored recipes require current published native owners; missing or
 changed contracts fall back to normal selection. Workspace, tensors and native
 addresses are always rebound in the current process.
 
+
+### Reuse across input geometries
+
+In multi-region preparation, exact stage selection runs before slot discovery,
+including stages without pointwise lowering. A stage link must match a verified
+parent. A second lookup can reuse just the def-use order and ownership proof.
+View compatibility, traffic, native implementation selection, executable
+literals and placement remain separate checks. In `graph-recipe-restore`,
+`stage_lookup` distinguishes parent restores, disabled lookups, hits and misses.
+A nullable `slot_hit` or `ownership_hit` is absent from the denominator when
+the corresponding analysis was bypassed.
+
+The planner treats previous placements as hints. It rechecks live intervals,
+alignment and capacity, then packs the remaining requests. Any forced spill
+expands to ordinary placement. Independent private grants can survive a
+single admission retry while shared grants are withdrawn. No pages become
+accessible through a pending grant. The `physical-binding` event separates
+backing acquisition from address mapping and reports the roots in that call.
 
 ### Logical communication in metadata templates
 
@@ -5600,3 +5932,52 @@ Within an SME region, `T.sme.addha(tile, rows, columns, value)` accumulates
 a 32-bit integer streaming vector horizontally into ZA. Both predicates
 come from `T.sme.mask` in the same region. The column predicate is also
 restricted by the vector's active prefix.
+
+## Staging a metadata program
+
+VecOps 0.2 requires Python 3.11 or newer. Build the native extensions and
+the SDK from the same sources. The native graph extension exports its shape
+operation table and lifetime analysis. Importing an older extension fails
+before discovery can publish entries using an incompatible instruction set.
+When building against Torch, the configuration probe writes a dedicated JSON
+file so runtime diagnostics on standard output cannot corrupt the result.
+
+Use `vecops.graph.is_recording(executable=True)` to ask whether an executable
+capture is active. Use `is_staging()` when either capture or precompilation
+requires recordable effects. `is_collecting_requests()` applies to sampling
+that can skip complete projected bodies. Tensor storage checks and numerical
+policies remain separate decisions.
+
+`ShapeDomain.family_key(inputs, dynamic=names, partition=policy)` first
+validates bounds, alignment, repeated names and relations. Unsupported
+storage layouts return `None`. The returned signature carries the current
+extents for specialization. Its equality and portable key describe the
+structure, static dimensions, dynamic constraints and partition. Pass the
+signature through the session. Use the invocation's `attach_cache` to associate
+an implementation identity and any application operation exports. Applications
+do not need to encode the signature or import the image implementation.
+
+Use the following decorators from `vecops.graph.metadata_regions` in a model
+that already has staged entry points.
+
+* `descriptor` declares a frozen dataclass for reconstruction. Keep every
+  input dependency in the constructor fields. A descriptor constructed inside
+  a region is rebuilt from the current operands. Repeated references to the
+  same frozen value share its slot. A staged result can supply a slot directly.
+* `mapped` preserves a counted mapping as one call. Its first positional
+  argument is the body. Pass the current inputs and options explicitly.
+  Calculate the count, remainder and output slices inside the mapping. It runs
+  the required iterations for each new geometry. Functional module row
+  bindings are restored for the duration of the call, including an empty
+  or partial tail. The mapping owns the output layout and zero-length policy.
+
+Unknown operands and unsupported results disable recording for the affected
+entry and are reported under `rejected`. A valid in-process program can still
+lack a portable symbol. Only live catalogue symbols can be restored. The
+image status records a bypass, a rejected image, a hit or a successful write.
+After a guard failure workers agree which entries must be recorded again,
+discard speculative observations, and replay unaffected entries. Overrides
+are bounded by the session's variant capacity. An internal failure propagates
+after the vote. No new instructions become visible before a successful vote.
+A hit still evaluates operations, guards and layout requirements. It makes
+no claim about an executor hit or an available physical grant.

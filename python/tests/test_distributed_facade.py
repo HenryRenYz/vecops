@@ -59,3 +59,48 @@ def test_portable_facade_graph(tmp_path,backend):
     from vecops.distributed._build import load
     load()
   mp.spawn(_facade,args=(3,str(tmp_path/'store'),backend),nprocs=3,join=True)
+
+
+def _symbolic_worker(rank, world, store, backend):
+  import torch
+  import torch.distributed as dist
+  import vecops
+  import vecops.distributed as vd
+  torch.set_num_threads(2)
+  vd.register_backend()
+  dist.init_process_group(backend, init_method='file://' + store, rank=rank, world_size=world)
+  try:
+    group = vd.group()
+    def forward(x):
+      y = group.reshard(x + 1, source_axis=-2, target_axis=-1)
+      return group.all_gather(x, dim=1), y, group.all_gather(y - 1, dim=-1)
+    axis = vecops.Dim('columns', min=4, alignment=2, max=16)
+    with vecops.compile(forward, dynamic_shapes={'x': {1: axis}}) as run:
+      for n in (6, 16, 4, 8):
+        sources = [torch.arange(3*n).reshape(3, n) + 100*r for r in range(world)]
+        gather, shard, recovered = run(sources[rank])
+        assert torch.equal(gather, torch.cat(sources, dim=1))
+        assert torch.equal(shard, torch.cat([t.chunk(world, dim=1)[rank] for t in sources]) + 1)
+        assert torch.equal(recovered, torch.cat(sources))
+        assert run.explain(sources[rank])['exports'] == 1
+      with pytest.raises(ValueError, match='peer collective'):
+        run(torch.ones(3, 8 + 2 * rank, dtype=torch.long))
+      with pytest.raises(ValueError, match='violates|peer collective'):
+        run(torch.ones(3, 8 + rank, dtype=torch.long))
+      run(torch.ones(3, 8, dtype=torch.long))
+    def counted(x):
+      return group.all_gather(torch.nonzero(x), dim=0)
+    with vecops.compile(counted, dynamic_shapes={'x': {1: axis}}) as run:
+      with pytest.raises(ValueError, match='data-dependent collective'):
+        run.prepare(torch.ones(3, 8, dtype=torch.long))
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('backend', ['vecops', 'gloo'])
+def test_dynamic_collectives(tmp_path, backend):
+  import torch.multiprocessing as mp
+  if backend == 'vecops':
+    from vecops.distributed._build import load
+    load()
+  mp.spawn(_symbolic_worker, args=(2, str(tmp_path / 'store'), backend), nprocs=2, join=True)

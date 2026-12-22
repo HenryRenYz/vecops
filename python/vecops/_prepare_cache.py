@@ -20,7 +20,7 @@ from ._operator import DeferredOperator, Operator, declaration_for
 from ._prepare_exchange import _definition_key, _encode_argument, _decode_argument
 
 
-_COMPILER_FIELDS = ('target','cc','cxx','cmake','generator','jobs','output','environment',
+_COMPILER_FIELDS = ('target','cc','cxx','cmake','generator','pch','jobs','output','environment',
                     'cache_namespace','include_dirs','cflags','library_dirs','libraries','ldflags')
 
 
@@ -32,7 +32,7 @@ def _compiler_record(compiler):
   for key in ('include_dirs','library_dirs'):
     result[key]=list(map(str,result[key]))
   return dict(kwargs=result,cwd=str(compiler.definition_cwd),identity=compiler_identity(compiler),
-              vector_state=compiler.vector_state.env_token,
+              vector_state=compiler.vector_state.env_token, translation_flags=compiler._translation_unit_cflags,
               inventory_excludes=list(map(str,compiler._source_include_inventory_excludes)))
 
 
@@ -63,6 +63,9 @@ def export_requests(collector, *, native_only=False):
           else:
             record['source'] = str(declaration.source)
             record['translation_units'] = list(map(str, declaration._translation_units))
+            record['relocatable'] = (declaration._source_is_absolute
+                and declaration.compiler.definition_relocatable
+                and all(Path(path).is_absolute() for path in declaration._dependencies))
       record['bridges'] = []
       for registration in bridge._registrations.values():
         if (registration.operator._handle != handle
@@ -84,7 +87,7 @@ def export_requests(collector, *, native_only=False):
     requests.append(dict(operator=handles[handle],name=request.name,phase=request.phase,
         signature=request.key[1],values=values,
         arguments=[_encode_argument(x) for x in request.call.arguments.values]))
-  return dict(version=7,operators=operators,requests=requests)
+  return dict(version=8,operators=operators,requests=requests)
 
 
 def export_native_manifest(collector, packet):
@@ -133,14 +136,14 @@ class NativeManifestInUse(ValueError):
 
 def load_native_manifest(packet, manifest, *, required_bridges=None, shared_proofs=None):
   """Stage verified runtime owners without constructing compiler requests."""
-  if packet.get('version') != 7:
+  if packet.get('version') != 8:
     raise ValueError('unsupported native discovery recipe version')
   import torch
 
   from . import _schema_bridge as bridge
   from ._compiler import default_cache_dir
   from ._installed_kernels import installed_kernel
-  from ._artifact_identity import preparation_proofs, record_observation, verify
+  from ._artifact_identity import preparation_proofs, record_observation, verify_batch
 
   if (manifest['version'] != 1 or manifest['workers'] != torch.get_num_threads()
       or manifest['requests'] != len(packet['requests'])):
@@ -148,60 +151,95 @@ def load_native_manifest(packet, manifest, *, required_bridges=None, shared_proo
   root = (default_cache_dir() / 'artifacts').resolve()
   registrations = {}
   files = preparation_proofs()
+  from ._installation import runtime_cache_identity
+  installation = runtime_cache_identity()
+  selected_rows = []
+  entries = []
   for record, libraries in zip(packet['operators'], manifest['libraries'], strict=True):
     bridges = [item for item in record['bridges'] if required_bridges is None
                or (item['library'], item['name']) in required_bridges]
-    if not bridges:
-      continue
+    if bridges:
+      selected_rows.append((record, libraries, bridges))
+      if 'installed_kernel' not in record:
+        entries.extend(libraries.values())
+  resolved = verify_batch(root, entries, files, shared_proofs or {})
+  for record, libraries, bridges in selected_rows:
+    existing = {}
+    for item in bridges:
+      key = item['library'], item['name']
+      if key in registrations or key in existing:
+        raise ValueError(f'duplicate native manifest bridge {"::".join(key)}')
+      previous = bridge._registrations.get(key)
+      order = item['spec_order']
+      if previous is not None and (previous.spec_order != (None if order is None else tuple(order))
+                                   or previous.implementation != item['_implementation']):
+        raise NativeManifestInUse(f'native manifest bridge contract changed for {"::".join(key)}')
+      existing[key] = previous
+    contract = None
+    artifacts = ()
     if 'installed_kernel' in record:
       selected = installed_kernel(record['installed_kernel'])
       if (selected is None or selected.installation != record['installation']
           or selected.digest != record['digest']):
         raise ValueError('native manifest requires its original installed kernels')
       operator, definition, compiler = selected.operator, selected.definition, selected.compiler
-      artifacts = ()
+      if any(old is not None and old.operator is not operator for old in existing.values()):
+        raise NativeManifestInUse('native manifest cannot replace a live installed bridge')
     else:
       if not libraries:
         raise ValueError('native manifest is missing executable specializations')
-      definition = _restore_definition(record['definition'])
-      paths, owners = {}, []
+      paths, verified = {}, {}
       for specialization, (relative, checksum) in libraries.items():
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root):
-          raise ValueError('native manifest contains an artifact outside its cache')
-        proof = files.get(path)
-        if proof is None:
-          shared = None if shared_proofs is None else shared_proofs.get((relative, checksum))
-          proof = verify(path, checksum, shared=shared)
-        else:
-          record_observation('load-reuse')
+        path = resolved[relative]
+        proof = files[path]
         proof.check_path(path)
-        executable = proof.executable
-        if executable is None:
-          executable = _C.Executable.load(str(path))
-          proof.check_path(path)
-          files[path] = replace(proof, executable=executable)
-        if (checksum != proof.checksum or executable.operator_name != definition.name
-            or executable.specialization_key != specialization):
+        if checksum != proof.checksum:
           raise ValueError(f'native manifest artifact identity changed: {relative}')
         paths[specialization] = path
-        owners.append(executable)
-      operator = _C.Operator._from_installed(definition, paths)
-      compiler = SimpleNamespace(cache_mode=_C.ArtifactCacheMode.cache_only, cache_dir=root)
-      artifacts = tuple(owners)
+        verified[specialization] = proof
+      # The content check above also applies to existing live dispatchers.
+      # A subset may reuse an operator, but no specialization may be added
+      # to or replaced on an active bridge.
+      contract = (installation, manifest['workers'], json.dumps(record['definition'], sort_keys=True),
+                  frozenset((name, paths[name], proof.checksum) for name, proof in verified.items()))
+      live = None
+      for key, previous in existing.items():
+        if previous is None:
+          continue
+        prior = previous.manifest_contract
+        if (not prior or prior[:-1] != contract[:-1] or not contract[-1] <= prior[-1]
+            or not previous.manifest_artifacts):
+          raise NativeManifestInUse(f'native manifest cannot replace live bridge {"::".join(key)}')
+        live = previous
+      if live is not None:
+        operator, definition, compiler = live.operator, live.kernel_def, live.compiler
+        artifacts = live.manifest_artifacts
+        record_observation('operator-reuse')
+      else:
+        definition = _restore_definition(record['definition'])
+        owners = []
+        for specialization, proof in verified.items():
+          path = paths[specialization]
+          executable = proof.executable
+          if executable is None:
+            executable = _C.Executable.load(str(path))
+            proof.check_path(path)
+            files[path] = replace(proof, executable=executable)
+          if executable.operator_name != definition.name or executable.specialization_key != specialization:
+            raise ValueError(f'native manifest artifact identity changed: {path}')
+          owners.append(executable)
+        operator = _C.Operator._from_installed(definition, paths)
+        compiler = SimpleNamespace(cache_mode=_C.ArtifactCacheMode.cache_only, cache_dir=root)
+        artifacts = tuple(owners)
     for item in bridges:
       key = item['library'], item['name']
-      if previous := bridge._registrations.get(key):
-        if previous.operator is not operator:
-          raise NativeManifestInUse(f'native manifest cannot replace live bridge {"::".join(key)}')
-        registrations[key] = previous
-      else:
+      registration = existing[key]
+      if registration is None:
         registration = bridge._make_registration(
             *key, operator, definition, compiler, item['spec_order'], None, item['_implementation'])
         registration.manifest_artifacts = artifacts
-        if key in registrations:
-          raise ValueError(f'duplicate native manifest bridge {"::".join(key)}')
-        registrations[key] = registration
+        registration.manifest_contract = contract
+      registrations[key] = registration
   if required_bridges is not None and registrations.keys() != required_bridges:
     raise ValueError('native manifest is missing required bridges')
   return registrations
@@ -310,18 +348,32 @@ def _restore_definition(record):
   return definition
 
 
-def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
+class DeclarationPool:
+  """Immutable parts of recipes restored during one discovery transaction."""
+
+  def __init__(self):
+    self.compilers = {}
+    self.bundles = {}
+    self.definitions = {}
+
+
+def restore_requests(collector,payload,*,cache_dir=None,build_dir=None,staged=None,pool=None):
   """Recreate operators under the current byte attestation, without execution."""
   from ._installed_kernels import installed_kernel
   from ._precompile import CompileRequest
   from ._schema_bridge import register_torch_operator
-  if payload.get('version')!=7:raise ValueError('unsupported discovery recipe version')
+  if payload.get('version')!=8:raise ValueError('unsupported discovery recipe version')
   declarations=[]
   operators=[]
-  compilers={}
-  bundles={}
-  definitions={}
-  cwd=Path.cwd().resolve()
+  from ._arm_vector_state import get_vector_state
+  from ._compiler import _toolchain_environment_key
+  import os
+  pool = pool or DeclarationPool()
+  compilers, bundles, definitions = pool.compilers, pool.bundles, pool.definitions
+  cwd = Path.cwd().resolve()
+  context = (cwd, cache_dir, build_dir, get_vector_state(), _toolchain_environment_key(os.environ),
+             tuple(os.environ.get(k) for k in ('CC', 'CXX', 'CMAKE', 'VECOPS_TARGET_ARCH',
+                   'VECOPS_TOOLCHAIN_BASE', 'VECOPS_CACHE_DIR', 'VECOPS_BUILD_DIR', 'HOME')))
   for record in payload['operators']:
     if 'installed_kernel' in record:
       selected=installed_kernel(record['installed_kernel'])
@@ -331,18 +383,20 @@ def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
       operators.append((selected.operator,None))
       for registration in record['bridges']:
         register_torch_operator(operator=selected.operator,kernel_def=selected.definition,
-                                compiler=selected.compiler,**registration)
+                                compiler=selected.compiler,_staged=staged,**registration)
       continue
     policy=record['compiler']
     generated=record.get('generated')
-    if generated is None and cwd!=Path(policy['cwd']):
-      raise ValueError('discovery compiler definition directory changed')
+    if generated is None and cwd != Path(policy['cwd']) and not record.get('relocatable'):
+      raise ValueError('discovery request depends on its compiler definition directory')
     # A restored declaration owns an immutable snapshot. Only byte-identical
     # complete policies share it, within this restoration (never process-wide).
     policy_key=json.dumps((policy, generated is not None),sort_keys=True,separators=(',',':'),allow_nan=False)
+    policy_key = context, policy_key
     compiler=compilers.get(policy_key)
     if compiler is None:
       compiler=Compiler(**policy['kwargs'],cache_dir=cache_dir,build_dir=build_dir).snapshot()
+      compiler._translation_unit_cflags = tuple(policy['translation_flags'])
       compiler._source_include_inventory_excludes=tuple(
           cwd if generated is not None and Path(x)==Path(policy['cwd']) else Path(x)
           for x in policy['inventory_excludes'])
@@ -380,7 +434,7 @@ def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
     operators.append((declaration.native,str(declaration.source)))
     for registration in record['bridges']:
       register_torch_operator(operator=declaration.native,kernel_def=native,compiler=declaration.compiler,
-                              source=str(declaration.source),**registration)
+                              source=str(declaration.source),_staged=staged,**registration)
   pending=[]
   for record in payload['requests']:
     operator,source=operators[record['operator']]
@@ -394,3 +448,4 @@ def restore_requests(collector,payload,*,cache_dir=None,build_dir=None):
     pending.append(CompileRequest(operator,call,key,record['name'],source,record['phase']))
   collector._restored_declarations=declarations
   for request in pending:collector.add(request)
+  return pending

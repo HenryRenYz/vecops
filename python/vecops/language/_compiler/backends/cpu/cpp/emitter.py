@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 from ..... import _dtype as DT
@@ -22,13 +23,12 @@ from .grid import GridEmitter
 from .hardware import HardwareEmitter
 from .memory import STREAM_STORE_SUPPORT, MemoryEmitter
 from .packed_memory import PackedMemoryEmitter
-from .packing_support import PREAMBLE as _PACKING_PREAMBLE
 from .primitives import PrimitivesEmitter
 from .printing import PrintEmitter
 from .register_intrinsics import RegisterIntrinsicsEmitter
 from .registers import RegistersEmitter
 from .state import StateEmitter
-from .support import _FUSED_VECTOR_SUPPORT, _PREAMBLE, _ROOT_SPAN_SUPPORT, _SME_MATH_POLICY
+from .support import _PREAMBLE, _SME_MATH_POLICY
 from .transpose import TransposeEmitter
 from .vectors import VectorsEmitter
 from .workspace import WorkspaceEmitter
@@ -96,7 +96,6 @@ class CPUEmitter(
     # an outlined architectural owner. Runtime metadata stays snapshotted.
     self.hardware_geometry_definitions = prepared.immutable_geometry
     self.uses_streaming_math_policy = False
-    self.uses_fused_vector = False
     self.preserve_bf16_dot_subnormals = vector_ir.manager.options.get("cpu_preserve_bf16_dot_subnormals", False)
     if type(self.preserve_bf16_dot_subnormals) is not bool:
       raise TypeError("cpu_preserve_bf16_dot_subnormals must be bool")
@@ -109,6 +108,7 @@ class CPUEmitter(
     self.active_buffer_branches = {}
     self.parallel_depth = 0
     self.grid_root_aliases = {}
+    self.grid_program_unit = None
     # Identity-indexed emission caches also see transient panel/proxy Exprs.
     # Hold strong references until emission ends: CPython can otherwise reuse
     # an id and attach another ISA branch's out-of-scope scratch/coordinates.
@@ -211,6 +211,25 @@ class CPUEmitter(
     self.indent -= 1
     self.line("}")
 
+  def data_arguments(self, body, snapshots, declaration):
+    """Find data-only tensor inputs in the closed, generated entry.
+
+    Omit snapshot definitions when testing liveness. Any other reference
+    except an exact .data() read keeps the real tensor. DataArgument provides
+    a second, compile-time check even if new emitter code bypasses snapshots.
+    """
+    if not snapshots or self.environment.codegen_target.architecture != "x86":
+      return set()
+    candidates = {name for name, _ in snapshots.values()}
+    text = "\n".join((*self.lines[declaration + 1:], *(line for line in body[1:] if line not in snapshots)))
+    for name, local in snapshots.values():
+      if name in candidates and local in text:
+        candidates.remove(name)
+    if candidates:
+      references = re.compile(r"\b(?:" + "|".join(map(re.escape, candidates)) + r")\b(?!\.data\(\))")
+      candidates.difference_update(references.findall(text))
+    return candidates
+
   def generate(self):
     self.line("#include <bit>")
     self.line('#include "vecops/util/ScalarConvert.h"')
@@ -240,6 +259,7 @@ class CPUEmitter(
     snapshot_parameters = self.vector_ir.manager.options.get("cpu_parameter_metadata_snapshot", True)
     if not isinstance(snapshot_parameters, bool):
       raise TypeError("cpu_parameter_metadata_snapshot must be bool")
+    snapshots = {}
     if snapshot_parameters:
       self.line("/* invocation-invariant ABI tensor metadata, not tensor contents */")
       # Materialize data pointers only for planned value captures. Keeping
@@ -269,6 +289,7 @@ class CPUEmitter(
             )
             self.line(f"[[maybe_unused]] const auto {local} = {value};")
             self.parameter_metadata[expression] = local
+            snapshots[self.lines[-1]] = name, local
     if self.vector_ir.manager.options.get("debug_timeline", False):
       import json
 
@@ -294,6 +315,19 @@ class CPUEmitter(
     self.lines = kernel[:declaration]
     self.scratch_descriptor(parameters)
     body = kernel[declaration:]
+    # The adapter always receives complete descriptors. Narrow only the
+    # inner computation and only when both it and scratch use data alone.
+    program = self.grid_program_unit
+    projected = self.data_arguments(body, snapshots, declaration) if program is None else set()
+    if projected:
+      def signature(fields):
+        return ", ".join(f"auto {name}" if (name := field.rsplit(" ", 1)[-1]) in projected else field
+                         for field in fields)
+
+      self.lines[declaration] = f"auto __vecops_dsl_scratch__({signature(parameters)}) {{"
+      body = [line for line in body if line not in snapshots or snapshots[line][0] not in projected]
+      body[0] = f"void __vecops_dsl_compute__({signature(body_parameters)}) {{"
+
     if self.scratch_requests or self.uses_worker_capacity or self.uses_executor:
       arguments = ", ".join(("dsl_workspace", *self.ir.parameters))
       body[1:1] = [
@@ -302,7 +336,29 @@ class CPUEmitter(
           f"__vecops_dsl_scratch__({arguments});"
         )
       ]
-    self.lines.extend(body)
+    # Delimit complete function bodies explicitly. The native adapter can
+    # emit declarations without parsing braces in arbitrary generated C++.
+    unit = body if program is None else program
+    unit[0] += " // vecops-compute-v1"
+    unit[-1] += " // vecops-end-compute"
+    boundary = ["// vecops-adapter-only-v1"]
+    if program is None:
+      self.lines.extend((*body, *boundary))
+    else:
+      self.lines[declaration:declaration] = [*program, *boundary, "// vecops-grid-program-v1"]
+      self.lines.extend(body)
+    if projected:
+      self.line("// vecops-data-arguments-v1 " + "".join(
+        "1" if name in projected else "0" for name in self.ir.parameters
+      ))
+      self.opening(f"void {kernel_name}({', '.join(body_parameters)})")
+      forwarded = ["dsl_workspace"]
+      if resident is not None:
+        forwarded.append("dsl_invocation")
+      forwarded.extend(f"vecops_dsl::DataArgument{{{name}.data()}}" if name in projected else name
+                       for name in self.ir.parameters)
+      self.line(f"__vecops_dsl_compute__({', '.join(forwarded)});")
+      self.close()
     if resident is not None:
       self.resident_grid_capacity(resident, parameters)
       if resident.preflight:
@@ -343,12 +399,14 @@ class CPUEmitter(
       "// SPDX-License-Identifier: MIT\n"
       "// Generated support code is project-owned; user kernel logic retains its original terms.\n"
     )
-    support = _PREAMBLE + _PACKING_PREAMBLE
-    if self.prepared.loop_versions or self.prepared.grids:
-      support += _ROOT_SPAN_SUPPORT
-    if self.uses_fused_vector:
-      support += _FUSED_VECTOR_SUPPORT
-    return notices + headers + support + "\n".join(self.lines) + "\n"
+    source = headers + _PREAMBLE + "\n".join(self.lines) + "\n"
+    # The native splitter enforces this promise by compiling without
+    # vecops_spec.h. Leave explicit extension references on the old ABI.
+    # A literal prefix lets the regex engine skip most of a large kernel.
+    # This also catches vecops_spec.h and conservatively rejects suffixes.
+    if not re.search(r"spec\b", source):
+      notices = "// vecops-standalone-compute-v1\n" + notices
+    return notices + source
 
 
 def generate(prepared, inplace=()):

@@ -42,7 +42,7 @@ def encode(value):
   return stream.getvalue()
 
 
-def lower(inputs, *, capture_stages=True):
+def lower(inputs, *, capture_stages=False):
   from .backends.cpu.backend import CPUBackend
   from .environment import registry_fingerprint
 
@@ -68,7 +68,7 @@ def lower(inputs, *, capture_stages=True):
     current_session.reset(token)
 
 
-def main():
+def main(grant=None):
   # Keep the protocol separate from diagnostics written by Python passes.
   output = sys.stdout.buffer
   sys.stdout = sys.stderr
@@ -87,12 +87,16 @@ def main():
         acquired = time.perf_counter_ns()
         if cpus:
           affinity = os.sched_getaffinity(0)
-          if not set(cpus) <= affinity:
-            raise ValueError("lowering CPUs outside worker affinity grant")
-          os.sched_setaffinity(0, {cpus[slot % len(cpus)]})
+          allowed = affinity if grant is None else grant
+          if not set(cpus) <= allowed:
+            raise ValueError(f"lowering CPUs outside worker affinity grant: {cpus} vs {sorted(allowed)}")
+          target = {cpus[slot % len(cpus)]}
+          os.sched_setaffinity(0, target)
+          if os.sched_getaffinity(0) != target:
+            raise RuntimeError("lowering CPU assignment is no longer available")
           import json
           (budget[0] / f"lower-{os.getpid()}-{acquired}.json").write_text(json.dumps({
-              "requested": cpus, "allowed": sorted(affinity), "bound": sorted(os.sched_getaffinity(0)),
+              "requested": cpus, "allowed": sorted(allowed), "bound": sorted(os.sched_getaffinity(0)),
               "slot": slot, "queued_ns": queued, "started_ns": acquired,
           }))
       if hasattr(signal, "alarm"):

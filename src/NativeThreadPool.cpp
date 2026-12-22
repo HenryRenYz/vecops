@@ -152,14 +152,21 @@ std::vector<int> pool_cpus(bool constrain_to_caller = false) {
   return result;
 }
 
-std::vector<int> physical_first(std::vector<int> cpus) {
-#if defined(__linux__)
+struct CoreOrder {
+  std::vector<int> order;
+  std::uint32_t physical;
+};
+
+// The ordered CPU list is also the binding contract. Reuse its topology for
+// width selection and placement, but always re-evaluate live quota separately.
+const CoreOrder& core_order(const std::vector<int>& cpus) {
   static std::mutex mutex;
-  static std::map<std::vector<int>, std::vector<int>> cache;
+  static std::map<std::vector<int>, CoreOrder> cache;
   std::lock_guard lock(mutex);
   if (const auto found = cache.find(cpus); found != cache.end())
     return found->second;
-  const auto key = cpus;
+  CoreOrder result{cpus, static_cast<std::uint32_t>(cpus.size())};
+#if defined(__linux__)
   std::set<std::pair<int, int>> cores;
   std::vector<int> first, siblings;
   for (int cpu : cpus) {
@@ -168,15 +175,14 @@ std::vector<int> physical_first(std::vector<int> cpus) {
     std::ifstream(base + "physical_package_id") >> package;
     std::ifstream(base + "core_id") >> core;
     if (package < 0 || core < 0)
-      return cpus;
+      return cache.emplace(cpus, std::move(result)).first->second;
     (cores.emplace(package, core).second ? first : siblings).push_back(cpu);
   }
+  result.physical = static_cast<std::uint32_t>(first.size());
   first.insert(first.end(), siblings.begin(), siblings.end());
-  cache.emplace(key, first);
-  return first;
-#else
-  return cpus;
+  result.order = std::move(first);
 #endif
+  return cache.emplace(cpus, std::move(result)).first->second;
 }
 
 void pin_worker(const std::vector<int>& cpus, std::uint32_t ordinal) noexcept {
@@ -578,27 +584,7 @@ std::uint32_t cpu_capacity(void*) noexcept {
       return 1; // malformed budgets must not silently oversubscribe
     }
 #if defined(__linux__)
-    static std::mutex topology_mutex;
-    static std::map<std::vector<int>, std::uint32_t> topology_cache;
-    std::lock_guard lock(topology_mutex);
-    if (auto it = topology_cache.find(cpus); it != topology_cache.end())
-      return std::min(it->second, allowed);
-    std::set<std::pair<int, int>> cores;
-    for (auto cpu : cpus) {
-      int package = -1, core = -1;
-      const auto base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/";
-      std::ifstream(base + "physical_package_id") >> package;
-      std::ifstream(base + "core_id") >> core;
-      if (package < 0 || core < 0) {
-        cores.clear();
-        break;
-      }
-      cores.emplace(package, core);
-    }
-    const auto capacity =
-      cores.empty() ? static_cast<std::uint32_t>(cpus.size()) : static_cast<std::uint32_t>(cores.size());
-    topology_cache.emplace(cpus, capacity);
-    return std::min(std::max(1u, capacity), allowed);
+    return cpus.empty() ? allowed : std::min(core_order(cpus).physical, allowed);
 #else
     return allowed;
 #endif
@@ -617,7 +603,7 @@ NativeThreadPool& adaptive_pool(std::uint32_t selected) {
   // Only the requested prefix participates; extra capacity receives no mail.
   const auto rounded = std::bit_ceil(static_cast<std::uint64_t>(needed));
   const auto capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(rounded, available));
-  auto cpus = physical_first(pool_cpus(true));
+  auto cpus = core_order(pool_cpus(true)).order;
   std::lock_guard lock(mutex);
   auto& pool = pools[{capacity, cpus}];
   if (!pool)

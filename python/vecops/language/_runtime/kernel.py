@@ -13,6 +13,7 @@ from ..._dtype import DType as SchemaDType
 from ..._dtype import framework_dtype
 from ..._operator import DeferredOperator, Operator
 from ..._schema import KernelDef
+from ..._shape_trace import ConcreteTarget, specialize, tracing, current_metadata_trace
 from .._debug.report import InspectionMixin
 from ..expr import _TorchTensorSpecialization
 from ..template import TemplateFunction
@@ -83,6 +84,8 @@ def torch_tensor_specializations(arguments):
   import torch
 
   compiling = torch.compiler.is_compiling()
+  if not compiling and tracing(arguments):
+    return specialize('operand metadata', torch_tensor_specializations, arguments)
   specs = []
   for argument in arguments:
     if type(argument) is torch.Tensor and not compiling and argument.device.type == 'cpu':
@@ -114,6 +117,33 @@ def invoke_torch(factory, specializations, arguments, *, tensor_specializations=
   import torch
 
   compiling = torch.compiler.is_compiling()
+  if not compiling and (trace := current_metadata_trace.get()) is not None:
+    return trace.call(invoke_torch, (factory, specializations, arguments),
+                      dict(tensor_specializations=tensor_specializations))
+  if not compiling and tracing(arguments):
+    deferred = tensor_specializations or tracing(specializations)
+    if not deferred:
+      kernel = factory(*specializations)
+      if isinstance(kernel, CompiledKernel):
+        return kernel._symbolic_call(torch, list(arguments))
+
+    # Factory configuration includes immutable DSL objects which are not
+    # FX constants. Pass only live operands through the graph. Keep no
+    # proxies, state tensors or example layouts in the factory closure.
+    from torch.utils._pytree import tree_flatten, tree_unflatten
+    leaves, tree = tree_flatten(specializations)
+    dynamic = tuple(i for i, x in enumerate(leaves) if isinstance(x, (torch.fx.Proxy, torch.Tensor)))
+    constants = tuple(None if i in dynamic else x for i, x in enumerate(leaves))
+
+    def explicit_kernel(values, operands):
+      specs = list(constants)
+      for i, value in zip(dynamic, values, strict=True):
+        specs[i] = value
+      return invoke_torch(factory, tree_unflatten(specs, tree), operands,
+                          tensor_specializations=tensor_specializations)
+
+    return specialize('tensor specialization' if deferred else 'explicit kernel',
+                      explicit_kernel, tuple(leaves[i] for i in dynamic), arguments)
   if tensor_specializations:
     arguments = tuple(arguments)
     if not compiling and (prepared := getattr(factory, "_explicit_tensor_binding", None)) is not None:
@@ -305,9 +335,50 @@ class CompiledKernel(InspectionMixin):
         ordered[index] = _allocate(annotation, environment, reference, inferred_dtype)
     return ordered
 
+  def _symbolic_call(self, torch, ordered):
+    """Derive outputs from declared symbols without reading example sizes."""
+    from ..expr import Dynamic
+    from .binding import _evaluate
+
+    annotations = self.template.ir.annotations
+    names = tuple(self.template.ir.signature.parameters)
+    environment = {}
+    reference = None
+    for name, value in zip(names, ordered, strict=True):
+      tensor = annotations.get(name)
+      if not isinstance(tensor, TensorType) or not isinstance(value, torch.fx.Proxy):
+        continue
+      if reference is None:
+        reference = value
+      for axis, dim in enumerate(tensor.shape):
+        if isinstance(dim, Dynamic) and dim.name:
+          environment.setdefault(dim.name, value.size(axis))
+    for index in self.out_idx:
+      if ordered[index] is not _AUTO and ordered[index] is not None:
+        continue
+      tensor = annotations[names[index]]
+      if reference is None:
+        raise ConcreteTarget("native output placement")
+      try:
+        shape = tuple(_evaluate(dim, environment) for dim in tensor.shape)
+        strides = tuple(_evaluate(dim, environment) for dim in tensor.concrete_strides)
+      except ValueError as error:
+        raise ConcreteTarget("native output shape") from error
+      options = {} if tensor.dtype is None else {"dtype": framework_dtype(tensor.dtype, "torch")}
+      ordered[index] = reference.new_empty_strided(shape, strides, **options)
+    wrapper = self._core.torch()
+    if not wrapper._vecops_ready[0]:
+      wrapper._vecops_prepare()
+    operation, specs = self.explicit_torch_binding()
+    operation(*ordered, *specs)
+    outputs = tuple(ordered[index] for index in self.out_idx)
+    return outputs[0] if len(outputs) == 1 else outputs or None
+
   def __call__(self, *args, **kwargs):
-    ordered = self._materialize_outputs(self._arguments(args, kwargs))
     torch = __import__("sys").modules.get("torch")
+    if torch is not None and tracing((args, kwargs)):
+      return self._symbolic_call(torch, self._arguments(args, kwargs))
+    ordered = self._materialize_outputs(self._arguments(args, kwargs))
     use_torch = torch is not None and any(isinstance(value, torch.Tensor) for value in ordered)
     target = self._core.torch() if use_torch else self._core.operator
     specializations = self._core.specialization_values

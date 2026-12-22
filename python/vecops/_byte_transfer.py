@@ -102,7 +102,21 @@ def _prepare_byte_copy_lane(vector_token, parallelism, generation):
 def byte_copy_parallelism():
   import torch
 
-  return min(torch.get_num_threads(), int(os.environ.get('VECOPS_NUM_THREADS', torch.get_num_threads())))
+  from ._thread_pool import requested_workers
+  return min(torch.get_num_threads(), requested_workers())
+
+
+def _provider_key():
+  # Torch binds the provider at schema registration. The adaptive process
+  # pool and a fixed native team can have the same requested width today,
+  # but they have different lifetime and resizing contracts.
+  from . import _C, _schema_bridge
+
+  mode = os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch'
+  selected = _schema_bridge._native_thread_pool
+  if mode == 'native' and selected is not None and getattr(selected, "value", selected) == _C.cpu_thread_pool_address():
+    return 'native_adaptive'
+  return mode
 
 
 @lru_cache(maxsize=64)
@@ -182,7 +196,7 @@ def prepare_affine_byte_copy(source, target=None):
   if target is not None and (source.shape != target.shape or source.dtype != target.dtype):
     raise ValueError('affine copy requires matching shapes and dtypes')
   parallelism = byte_copy_parallelism()
-  provider = os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch'
+  provider = _provider_key()
   operation = _affine_copy_operation(source.ndim, normalize_dtype(str(source.dtype).removeprefix('torch.')),
                                      get_vector_state().env_token, parallelism, provider,
                                      _build_session.kernel_binding_scope())
@@ -206,7 +220,7 @@ def prepare_byte_rows(*, grain=_COPY_GRAIN, bytes_per_lane=None, payload_bytes=N
 
   parallelism = byte_copy_parallelism()
   operation = _byte_row_operation(get_vector_state().env_token, parallelism,
-                                  os.environ.get('VECOPS_THREAD_POOL', 'torch').strip().lower() or 'torch',
+                                  _provider_key(),
                                   _build_session.kernel_binding_scope())
   if bytes_per_lane is None or payload_bytes is not None:
     count = parallelism if bytes_per_lane is None else _copy_lanes(payload_bytes, parallelism, bytes_per_lane)

@@ -46,3 +46,15 @@ def test_native_dependencies_and_inventory_still_refresh(identity_tree,kind):
   elif kind=='new_runtime_module':(package/'graph/unclassified.py').write_text('# new code\n')
   else:(package/'lowering.py').unlink()
   assert identity._implementation_identity(binary=True)!=native
+
+
+def test_library_edits_invalidate_lowering_but_not_toolchain(identity_tree):
+  identity, package, _ = identity_tree
+  helper = package / "language/_library/attention.py"
+  helper.parent.mkdir(parents=True)
+  helper.write_text("# initial helper\n")
+  before = identity._implementation_identity()
+  native = identity._implementation_identity(binary=True)
+  helper.write_text("# amended helper\n")
+  assert identity._implementation_identity() != before
+  assert identity._implementation_identity(binary=True) == native

@@ -94,14 +94,18 @@ def test_discovered_runtime_reuses_a_detached_fixed_scope_contract(runtime, monk
     wrapped = Runtime.discover()
     reference = Runtime(runtime).contract()
     reference['configuration'] = {'hardware': None}
-    snapshot = wrapped.snapshot
+    observe_contract = wrapped._resource_contract
     calls = []
 
-    def observe(view=None, **kwargs):
-        calls.append(view)
-        return snapshot(view, **kwargs)
+    def observe():
+        calls.append(None)
+        return observe_contract()
 
-    monkeypatch.setattr(wrapped, 'snapshot', observe)
+    def unexpected_snapshot(*args, **kwargs):
+        pytest.fail('fixed resource identity must not query volatile capacity')
+
+    monkeypatch.setattr(wrapped, '_resource_contract', observe)
+    monkeypatch.setattr(wrapped, 'snapshot', unexpected_snapshot)
     first = wrapped.contract()
     assert first == reference
     first['graph']['pools'][0]['id'] = 'caller-owned'

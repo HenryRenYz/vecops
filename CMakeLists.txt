@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.22)
-project(Vecops VERSION 0.1.0 LANGUAGES C CXX)
+project(Vecops VERSION 0.2.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -145,9 +145,24 @@ if(VECOPS_BUILD_PYTHON)
         @ONLY
     )
 
-    # A wheel is a self-contained compiler SDK. Editable builds continue to
-    # reference the checkout directly, while wheel installs use this relocatable
-    # package below vecops/_sdk.
+    # Editable installs may consume this same SDK while both sides of the
+    # installation receipt still match. Never bless a mid-build edit.
+    set(_sdk_receipt "${CMAKE_CURRENT_SOURCE_DIR}/python/vecops/_sdk_receipt.py")
+    set(_sdk_inputs "${CMAKE_CURRENT_BINARY_DIR}/editable-inputs.json")
+    execute_process(COMMAND "${Python_EXECUTABLE}" -B "${_sdk_receipt}"
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${_sdk_inputs}" COMMAND_ERROR_IS_FATAL ANY)
+    # Ninja alone cannot see edits which preserve timestamps. Make the
+    # configured input digest a build dependency even on incremental installs.
+    file(SHA256 "${_sdk_inputs}" _sdk_hash)
+    foreach(_dir src python/bindings)
+        get_property(_native_targets DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_native IN LISTS _native_targets)
+            get_target_property(_type "${_native}" TYPE)
+            if(_type MATCHES "^(STATIC|SHARED|MODULE|OBJECT)_LIBRARY$")
+                target_compile_definitions("${_native}" PRIVATE VECOPS_SDK_INPUTS_${_sdk_hash}=1)
+            endif()
+        endforeach()
+    endforeach()
     install(
         DIRECTORY include/vecops
         DESTINATION vecops/_sdk/include
@@ -203,6 +218,12 @@ if(VECOPS_BUILD_PYTHON)
     install(DIRECTORY LICENSES/
         DESTINATION vecops/_sdk/share/licenses/vecops/LICENSES
         COMPONENT python)
+    install(CODE "
+        execute_process(COMMAND \"${Python_EXECUTABLE}\" -B \"${_sdk_receipt}\"
+            \"${CMAKE_CURRENT_SOURCE_DIR}\" \"${_sdk_inputs}\"
+            \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/vecops/$<TARGET_FILE_NAME:_C>\"
+            COMMAND_ERROR_IS_FATAL ANY)
+    " COMPONENT python)
 endif()
 
 # -------------------------------- Test Config ---------------------------------

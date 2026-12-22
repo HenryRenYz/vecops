@@ -85,7 +85,9 @@ class Operator:
     build_identity: str | None = None,
     _generated_sources=None,
   ) -> None:
-    self.source = Path(source).expanduser().resolve()
+    resolved_source = Path(source).expanduser()
+    self._source_is_absolute = resolved_source.is_absolute()
+    self.source = resolved_source.resolve()
     self._translation_units = tuple((self.source.parent / Path(path).expanduser()).resolve() for path in translation_units)
     if self.source in self._translation_units or len(set(self._translation_units)) != len(self._translation_units):
       raise ValueError("translation units must be distinct from the entry source and each other")
@@ -123,6 +125,9 @@ class Operator:
     source_path, selected = self.source, self.compiler
     dependencies, translation_units = self._dependencies, self._translation_units
 
+    from ._compiler import sdk_observation
+
+    @sdk_observation()
     def validate_inputs():
       from ._build_session import current_build_session
       session = current_build_session()
@@ -154,7 +159,11 @@ class Operator:
           },
           compiler=selected,
         )
-      return bool(source_equal and compiler_equal)
+      if source_equal and compiler_equal:
+        from ._prepared_toolchain import generation_valid
+
+        return generation_valid(getattr(selected, "_prepared_generation", None))
+      return False
 
     source_options = {"translation_units": self._translation_units} if self._translation_units else {}
     if _generated_sources is not None:
@@ -162,7 +171,7 @@ class Operator:
     self._native = _C.Operator(
       self.source,
       kernel_def._native(),
-      self.compiler.native,
+      None if selected.cache_mode == _C.ArtifactCacheMode.cache_only else lambda: selected.build_backend,
       self.compiler.cache_mode,
       self.compiler.cache_dir,
       namespace,

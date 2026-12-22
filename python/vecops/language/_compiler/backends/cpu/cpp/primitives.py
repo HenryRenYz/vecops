@@ -274,7 +274,7 @@ class PrimitivesEmitter:
       return f"vecops::vec::local_shuf({tag}{{}}, {source}, {order})"
     if value.op == "shuf":
       source = self.vector(value.args[0], tag, shape, coords, active, axis)
-      dtype = f"int{value.type.dtype.itemsize * 8}"
+      dtype = DT.DType(f"int{value.type.dtype.bits}")
       itag = self.rebound_tag(dtype, tag)
       indices = self.vector(value.args[1], itag, shape, coords, active, axis)
       return f"vecops::vec::shuf({tag}{{}}, {source}, {indices})"
@@ -495,7 +495,7 @@ class PrimitivesEmitter:
       return self.project_register_lanes(value, tag, shape, coords, active, axis)
 
     def native():
-      dtype = f"int{value.type.dtype.itemsize * 8}"
+      dtype = DT.DType(f"int{value.type.dtype.bits}")
       itag = self.rebound_tag(dtype, tag)
       order = self.vector(indices, itag, shape, coords, active, axis)
       origin_value = self.vector(source, tag, shape, coords, active, axis)

@@ -12,8 +12,9 @@ from graph_test_utils import committed_bytes, resource_runtime
 @pytest.fixture(scope='module',params=['context','owner'])
 def source_workspace_call(request,tmp_path_factory):
   root=tmp_path_factory.mktemp('source-workspace-authority')
+  mode=request.param
   path=root/'kernel.cpp'
-  if request.param=='context':
+  if mode=='context':
     signature='execution::WorkspaceContext& workspace, auto x, auto y'
     body='auto slot=workspace.request("temp", {.bytes=x.size(0)*nint_t(sizeof(float))}); auto* temp=static_cast<float*>(slot.replica());'
   else:
@@ -34,7 +35,7 @@ void __kernel__('''+signature+''') {
   @T.jit(out_idx=[1])
   def factory():
     N=T.dynamic(lower=1)
-    @T.template(source=str(path),recipe_id='source-workspace-authority-'+request.param)
+    @T.template(source=str(path),recipe_id='source-workspace-authority-'+mode)
     def kernel(x:T.Tensor((N,),(1,),T.float32),y:T.Tensor((N,),(1,),T.float32)):
       pass
     return kernel

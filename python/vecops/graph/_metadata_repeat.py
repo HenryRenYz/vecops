@@ -225,7 +225,7 @@ class MetadataInvocation:
             or shifts.setdefault(source_storage, shift) != shift):
           raise MetadataRepeatUnsupported('metadata invocation storage alias contract changed')
         if source_storage in output_storage_ids and source_storage not in roots:
-          fake = value if is_fake(value) else mode.from_tensor(value)
+          fake = value if is_fake(value) else mode.state_proxy(value)
           roots[source_storage] = fake.untyped_storage()
         tensor_ids[identity], values[identity] = target_id, value
 

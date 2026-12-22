@@ -17,7 +17,7 @@ When an SDK uses a Conda-provided compiler with its own sysroot, set
 outside that sysroot. CMake uses that installation's headers and libcrypto
 for the optional native content-hash extension.
 
-The installed Python build API is version 17. It includes the Linux template
+The installed Python build API is version 20. It includes the Linux template
 binding and placement inspection interfaces and the native worker alignment
 query. The loader checks this version independently of Torch operator bridge
 version 5. Reinstall the native extension and Python package together after an
@@ -51,11 +51,50 @@ artifacts are linked to temporary files and renamed after successful links.
 `compile()` delegates to a one-task batch. Executable artifact lookup belongs
 to the runtime provider.
 
-For generated DSL adapters, Clang precompiles the shared SDK header prefix
-inside the toolchain cache. The prefix and effective compiler options
-identify each PCH entry. The preparation lock covers dependency checks and
-atomic publication, and Ninja tracks transitive headers. Specialization
-declarations and generated kernel bodies are compiled for each adapter.
+### Target capabilities and common headers
+
+`Compiler::target_features()` returns the sorted `HAS_*` macro names from
+`vecops/platform/Features.h` for the configured kernel. It prepares missing
+rules, then runs the recorded frontend with the effective target options
+and definitions. The same argument projection serves streaming detection
+and shared headers. FA64 is excluded when a fixed ordinary SVE width is
+incompatible with the streaming width. No kernel or PCH is needed for the
+query. Callers persisting results must validate SDK, compiler, option,
+header search and vector-length inputs at publication and lookup.
+
+For eligible generated DSL adapters, GCC, Clang and AppleClang use the
+same `ToolchainSpec::pch` policy. `PchPolicy::Auto` is the default and
+reuses prepared prefixes. `Always` additionally builds a missing prefix
+on demand. `Never` disables both loading and creation. `prepare(true)`
+populates eligible entries for Auto and Always and inspects the configured
+compiler's target macros with the actual options. Only targets defining
+`__ARM_FEATURE_SME` also prepare the streaming prefix. `prepare(false)`
+only prepares rules. The policy separates pending compiler batches while
+keeping the configured rules and final executable identities reusable.
+
+The adapter and any separate DSL compute unit share a generator-provided
+stable prefix. This covers tensor and execution types, workspace state,
+grid/resources, and the vector and matrix interfaces. Generated programs
+include the SDK headers `execution/KernelSupport.h` and
+`execution/KernelPacking.h` directly. Both also belong to the shared prefix,
+so disabling PCH uses the same definitions. A translation unit with legacy
+inline definitions cannot consume that prefix. Streaming preparation
+applies the streaming policy before the matrix headers. Macro-dependent
+`SourceWorkspacePlan.h` stays in each program. Extra user translation
+units do not inherit the prefix.
+Its content and effective options identify an entry within the configured
+toolchain. The preparation lock covers dependency checks and atomic
+publication. Ninja tracks transitive headers. The module still compiles
+specialization declarations and kernel bodies. Hand-written source kernels
+do not automatically opt in. Other compilers or ineligible requests use
+textual headers, including under Always.
+
+Clang loads a validated `prefix.pch`. GCC loads `prefix.h.gch` through
+`-include` and treats invalid PCH diagnostics as errors. GCC requires a
+content-attested toolchain and declines custom compiler options, extra
+include search paths, toolchain files and other untracked inputs.
+Keep macro-dependent workspace policy and declarations referencing
+kernel-specific functions after the shared prefix.
 
 `compile_kernel(kernel_file, definition, call)` is the source-kernel adapter:
 
@@ -68,7 +107,105 @@ declarations and generated kernel bodies are compiled for each adapter.
 
 `compile_kernels()` performs the same operation for a span of already-bound
 source recipes. It generates one task per specialization and submits the whole
-set through `compile_batch()`.
+set through the same internal build graph as `compile_batch()`.
+
+With spare build slots, the source compiler can split a validated, generated
+non-streaming DSL kernel into an adapter and a compute unit. Versioned
+function boundaries let the adapter retain the original declarations and
+planning code. For a resident grid the compute unit instantiates just the
+lane. The adapter owns the serial entry, capacity, and preflight checks.
+Other kernels instantiate their ordinary entry. One axis contract emits
+both the concrete tensor signature and the adapter construction. A static
+assertion verifies type equality, including dynamic dimensions and strides.
+The compute unit never needs a dummy call frame to deduce types. A missing
+or ambiguous boundary falls back to the combined entry. Both units use
+the same optimization policy. The adapter
+includes the specialization header. A generator may declare an independent
+compute unit with the versioned marker immediately after the compiler
+environment line. That unit receives only the invariant headers. Including
+`vecops_spec.h` from it causes a compile error. Unmarked units and source
+that explicitly references the specialization namespace keep the header.
+The linker produces one library with the original query ABI.
+Single-slot builds, saturated batches, missing tensor bindings, extra
+translation units, unsupported source layouts and custom compile policies
+retain the combined adapter.
+
+For eligible GNU and Clang builds, `objects-v1` under the writable toolchain
+root holds independent records for these two units. The full framed key
+includes the attested compiler/SDK configuration, configured project,
+effective frontend arguments, prefix selection, unit name and contents,
+and the specialization header for units that consume it. Independent units
+use a distinct key version. The full generated computation and explicit
+instantiations still encode relevant shapes, pitches, dtypes and constants.
+Matching tile counts or remainder classes alone never authorize reuse.
+
+On x86 the emitter can project a tensor onto a typed base pointer. It
+checks the complete generated computation and scratch plan for uses of the
+descriptor and each metadata snapshot. Unknown references keep the full
+descriptor. The adapter retains the original tensor, validates its full
+type, and forwards a `DataArgument<T>` only for a projected position. This
+type exposes only `data()`. An overlooked metadata access fails compilation.
+The versioned projection mask selects matching explicit instantiations.
+ABI checks, argument order, element type and constness still apply. A new
+outer extent can therefore share a compute object when the *whole* compute
+translation unit and its build dependencies agree. Accesses to root extents,
+alias guards and strides can prevent sharing. The combined build can execute
+the same forwarder without the object cache.
+
+A large x86 resident grid with one closed program can instead move just
+the program into a concrete function. The adapter retains the descriptor
+checks, scratch plan, cursor, dispatch and serial fallback. The function
+takes worker and coordinate values, typed data pointers, referenced
+metadata and alias snapshots, and the slot table when required. Both
+paths call the same function. The native splitter requires both the
+concrete signature and the `vecops-grid-program-v1` boundary. There is no
+explicit specialization in this case. This uses the same two object
+records and the same complete input checks as ordinary generated units.
+Unknown captures, multiple grids, optional or non-tensor arguments,
+additional buffer scopes and small programs keep their original bodies.
+
+Inside a static x86 grid, emission can remove a literal min/max clamp
+when the other signed 64-bit operand provably wins for every coordinate.
+Facts apply only to stable coordinates and single-definition temporaries
+with the built-in arithmetic contracts. Nested scopes restore the outer
+facts. Scratch sizing keeps checked arithmetic. Thresholds on program
+count and generated size only decide whether to try these transformations.
+They never certify a bound or a cache hit.
+
+The directory digest only locates candidates.
+Each independent lookup observes current contents, including the compiler
+driver and auxiliary tools. For executables of at least 16 MiB the tool
+inventory uses `sha256-blocks-v1`, an ordered hash of the length and 8 MiB
+block digests. Worker count does not affect the format. Native directory
+enumeration is optional. File links are read through their targets and
+directory links are not traversed. Overlapping roots may share file reads
+within one observation, never across independent observations.
+Compiler system directories use the `inventory-v1` digest of sorted raw
+paths, each followed by NUL, the lowercase SHA-256 of the file, and NUL.
+Both readers use this encoding. A failed native scan falls back to the
+portable per-path diagnostics. Build sessions retain individual directory
+leaves for revalidation. Changing the encoding invalidates older identities.
+Outside a build session, lookups with at least six granted CPUs can
+overlap driver discovery and system inventories with SDK and tool
+validation. A standalone implementation lookup can overlap the Python
+tree walk with SDK validation. The smaller walk gets two reader slots.
+The other walk uses the remaining grant. Nested reads share their lane.
+The worker owns a separate observation and publishes only completed
+results in the caller's original order. The native queue sorts each
+root's indices concurrently with file reads, then hashes the ordered
+records after joining all readers. The editable receipt batches the
+extension, archives and source files in one bounded reader queue. Each
+tree still uses its own sorted relative paths and full file digests.
+Serial installation and parallel validation produce identical receipts.
+No file observation survives a lookup. Cache-only execution reads the
+existing attestation without starting a driver probe.
+
+A hit requires a matching key and object checksum. The link uses private
+copies in the build attempt. After successful linking and source input
+revalidation, writers replace whole records under a per-key lock. This is
+a trusted build cache. It does not authorize execution on its own. A
+read-only lookup still requires the complete attested module.
+
 Python's native operator batch planner first matches/binds every request, then
 shares exact source-artifact identities within one compiler configuration. The
 representative recipe retains every independent cold-build validator owner.
@@ -150,6 +287,84 @@ bounds use the immutable cache geometry of the loaded native image. A tighter
 lexical projection that requires checked arithmetic is evaluated under its
 own validity guard when the descriptor has a total structural fallback.
 Runtime checks still apply at the allocation's original execution point.
+The descriptor folds a literal signed 64-bit shape only after checking each
+extent and every prefix product in order. A zero later in the shape cannot
+erase an earlier overflow. Dynamic and potentially trapping products stay
+under their original activation guards.
+
+Hardware planning, memory planning and value propagation each own a bounded
+affine query region. A region numbers equivalent pure integer and predicate
+syntax with ordered operands, exact scalar type, literal kind and symbol
+namespace. Interval and order keys include the ordered inclusive endpoints
+and query options. Recursive canonicalization still owns a traversal-local
+memo. Unknown operations and storage reads retain identity. Each register
+store group occurrence checks root density and individual containment once
+before testing pairwise separation. Shared blocks still require every
+lexical occurrence to pass.
+
+A miss on a pure numeric query can delegate to a smaller ordered domain.
+For each coordinate, a bit mask covers the coordinate and all predecessors
+used by either inclusive endpoint. Only the transitive closure of the
+queried names is needed. Both the caller and the delegated problem retain
+their complete ordered keys. Opaque endpoints, forward or cyclic references,
+more than 64 coordinates and exhausted dependency tables use the original
+solver. Clamp simplification preserves the distinction between an empty
+environment and an unrelated nonempty one. Emptiness, path activation and
+access legality always belong to the original lexical domain.
+
+Within one region, a sparse int64 sum keeps a constant and at most 64
+ordered symbol coefficients. Canonicalization combines these before emitting
+expressions. An endpoint projection can use the sign of each coefficient
+when each required coordinate resolves to a weak literal. Dependent bounds,
+typed constants, nonlinear terms and unrepresentable coefficients take the
+general path. A clamp-free DAG needs no ordering rewrite. This is separate
+from proving the original arithmetic and each access safe. A register store
+can use disjoint enclosing half-open intervals after containment succeeds.
+Overlapping intervals still require the correlated separation proof.
+
+Each pass run owns a bounded index of block summaries. A summary contains
+only local events and child edges. A rewrite replays surviving summaries in
+lexical order, deduplicating shared sites, and rescans the changed shells.
+Kernel passes reuse the complete declaration index only while the root, ordered
+statement identities in every block and the contents of all independently
+owned lists match. A frozen owner may still carry a mutable list in an
+expression descriptor. Replacing a block's statement list by a copy is
+safe because the witness reads through the block and separately tracks
+any aliases to the old list. Extension nodes and sequence subclasses
+disable index reuse. Use occurrence-aware traversal for execution
+multiplicities. The same index records unique writer sites and possible
+adjacent private stores. The latter is only a necessary condition for
+forwarding. Value propagation caches nested write sets for one pass while
+preserving separate lexical facts and definition counts.
+
+Hardware and memory analyses in the same run can share a scalar numbering
+pool under the identical operation catalog. Cross-pass interval, ordering
+and canonical queries require a structurally numbered expression and all
+ordered bound endpoints, including query options and direction. Opaque
+identities and dependency projections remain local. Each access still
+checks its domain and obligations. The pool also stores normalized integer
+reductions and zero comparisons. The reduction key includes distribution policy,
+and clamp distribution retains its local memo. Sufficient conditions
+are scoped by iteration domain, numbering owner and polarity.
+
+After testing emptiness on the complete domain, a sufficient-condition
+query can restrict its numeric bounds to the ordered dependency closure.
+Bound and free locals receive slots. The key preserves repeated uses,
+frozen versus local reads, and the spelling of raw and symbolic inputs.
+On a hit all residual guard slots bind to the current names. The result
+is a sufficient condition only. Failure still takes the original exact
+check when required, under the current activation and declarations.
+
+Value propagation and hardware preflight use the same read-set projection
+for pure scalar DAGs. Keys include missing bindings, range and congruence
+facts, and both the frozen and local views of a frozen name. Cache hits
+register reads for subsequent write invalidation. Only numerical safety
+can be reused by structural number in value propagation. Rewrite results
+also require the original subject and live aliases. Hardware folds are
+private to one plan with fixed catalog, ABI constants and streaming width.
+Each region expands its own definitions and checks availability, control
+flow, accesses and fallback placement independently.
+
 Pair it with `KernelDef.runtime_parallelism=true` for a runtime grid scheduler;
 otherwise execution parallelism retains legacy compile-time specialization.
 
@@ -171,11 +386,63 @@ elimination reuse unchanged blocks after checking nested blocks and their
 analysis assumptions. Analyses that depend on cross-block uses retain their
 whole-kernel view.
 
+The automatic pipeline can reuse a converged cleanup group during the same
+run. The witness checks the root, the identity and order of statements and
+other owned sequences, parameter ranks, ABI facts and bindings. A changed
+group recomputes its lexical inputs. The value propagation worklist can
+survive across builtin cleanup groups under matching assumptions. It marks
+edited blocks and their ancestors dirty and checks incoming integer facts,
+aliases and write versions before skipping siblings. Parent write kills
+still run. Shared lexical blocks, untracked programs and opaque dependencies
+disable that block optimization. A round that exhausts its budget while
+still changing the IR provides no convergence witness.
+
+Within an automatic kernel run the pass manager also maintains an ordered
+expression-use index. Only argument edges participate in substitution.
+A changed value schedules its users, then the statements owning changed
+roots. After structural edits it validates the ordered prefix of expression
+identities and lexical sites. It rolls back user edges, sites and opcode
+counts in reverse order to the first difference, then indexes the remaining
+suffix. CSE selects representatives anew. State-reference summaries for
+closed DAGs survive only under an equal mutable-name set. The structural
+walk can also prune closed fragments without declaration or write events. Every
+consumer rechecks block contents even after an unreported in-place edit.
+Shared blocks and unsupported nodes use the generic visitor. Analyses
+that observe owned metadata still inspect nested descriptors and lists.
+Only closed immutable DAGs retain simplification fixed points and opacity
+results across passes. No such result survives a compiler run.
+
+Statement shells also expose lexical children to cleanup when all control
+edges are known. Structural analysis and dead-code elimination use the same
+block witness, with separate payloads for their different ownership rules.
+Each witness holds the ordered statements and snapshots of mutable lists,
+including lists in expression metadata. Liveness merges local reads over
+currently reachable blocks and checks the current operation effects on
+every invocation. A deleted edge therefore retracts the child's contribution.
+The fact worklist invalidates subtree write sets together with dirty ancestors.
+An unchanged lexical layout certifies the ownership scan only after proving
+that the unique block lists account for all mutable owners and that there
+are no shared blocks or unresolved guard dependencies. Incoming facts,
+alias versions and effects are still checked. Independent verification
+does not consume these cleanup summaries.
+
 Matrix recipe expansion shares frozen helper source and dependencies for the
 life of the pass. It still binds each call with fresh lexical names and its
 own operands, epilogue and IR. For recipes with proven static dimensions
 that already specialize against a guarded streaming vector length, the
 frontend can use that length while selecting compile-time branches.
+
+Builtin library recipes cache parsed grammar by source contents and first
+line. Bindings, captured helper dependencies and overrides are observed
+separately. Each compiler thread keeps up to 24 typed constructor programs
+for the current operation catalog. The key covers body identity, lexical
+prefix, hardware and streaming context, ordered argument and override
+structure, scalar bits, and the sharing pattern of immutable inputs.
+Replay resolves formal slots against current inputs and builds fresh IR,
+including blocks and statement lists. A changed prefix or input shape
+requires restaging. Unsupported descriptors, mutable formals, cycles and
+oversized recipes use ordinary frontend expansion. This cache stores no
+analysis verdicts or compiled objects.
 
 Logical iteration contracts are shared by explicit local loops, folds, axis
 folds, grids and backend ScheduleLoops. Contracts retain domain, carried state,
@@ -233,9 +500,12 @@ Dynamic coordinates before entering `__kernel__`.
 `SdkLayout::SourceTree` uses `add_subdirectory()` on a checkout.
 `SdkLayout::Package` uses the installed `VecopsConfig.cmake`; `Auto` detects
 which form the path provides. The Python wheel ships a relocatable SDK under
-`vecops/_sdk` (headers, library, and CMake package), while editable Python
-installs resolve the checkout SDK and keep built shared/static libraries out of
-the Python source package.
+`vecops/_sdk` (headers, library, and CMake package). An editable install
+uses the same package after comparing the checkout native inputs, extension
+and SDK inventories with the install receipt. If verification fails, kernel
+builds use the checkout. Source-tree rule reuse also checks the private
+archives against their recorded bytes. A missing or modified archive forces
+configuration under the rule lock. Reinstall after a native ABI change.
 
 Package SDK configuration preserves the native ARM feature contract detected
 when vecops was built. In particular, `Native` JIT targets reuse the expanded
@@ -264,6 +534,16 @@ toolchain identities use separate configurations. Torch registrations and
 graph replay share `libvecops_torch_rt.so` per compatible environment. Its
 compile, link, load and registration timings appear in the build session
 report.
+
+Python can also publish a compiler-only SDK generation with
+`Compiler.prepare(shared=True, common_headers=True)`. The writer builds
+at the final physical path under a lock and switches the current pointer
+only after rechecking the toolchain and target. Rules and prefix consumers
+validate the recorded file inventory and retain their generation through
+compilation. Native rule and prefix compatibility checks still apply.
+A target-only lookup checks the generation digest and the separate target
+key without loading a prefix. Installed generations can be shared across
+user artifact directories. Never edit a published generation in place.
 
 The configured rules and their child processes use the same `PATH`, with
 exact duplicates removed and search order preserved. Keep the installation
@@ -299,6 +579,12 @@ referenced functions and source file identities are still read on each lookup;
 replacing `__code__` changes identity immediately. Nonstandard mutable constants
 or metadata in a code object disable digest reuse. No registry or complete callable identity
 is persistently cached by this optimization.
+
+Within one synchronous observation outside a build session, an exact
+absolute source path already in the Python inventory can supply its content
+digest to callback inspection. External files still require their own reads.
+Publication and subsequent lookups take fresh observations. A build session
+keeps its per-file source resolution and revalidation checks.
 
 `compile_commands.json` is retained for read-only adapter, specialization and
 object inspection. Source/IR getters never invoke a build to synthesize missing
@@ -744,11 +1030,19 @@ An explicit `VECOPS_BUILD_COST_PROFILE` selects a read-only history. The
 batch publication check re-reads its source and compiler dependency leaves.
 The final session seal still validates the complete input inventory. Session reports retain observed source costs,
 per-command queue/start/end timestamps, per-leaf validation times and graph
-capture versus lowering/binding stages. `VECOPS_PREPARE_PROFILE=<directory>`
+capture versus lowering/binding stages. `BuildSession(profile_directory=directory)`
 additionally records cProfile data for metadata discovery and lowering/binding,
 never inside executable capture's data-escape guard. Keep those diagnostic runs
 separate from unprofiled latency samples. Failed sibling frontiers are joined
 before their session is released.
+
+A build session resolves ordered include paths once per effective environment
+and base directory. Empty entries keep their implicit search semantics.
+Validation at publication and seal resolves links again. A discovery collector
+belongs to its current context. Background builds inherit the session but have
+no writable request collector. Restored declarations share a pool only inside
+the discovery transaction. A stored compiler policy must still match the live
+toolchain before its declarations may be used.
 
 The `scalable-sink` toolchain event reports the compiler version subprocess,
 wrapper and installed-driver content identities, opening the lock file,
@@ -773,13 +1067,15 @@ Changing source, SDK, toolchain, Torch headers/libraries or adding shadowing
 headers rejects the preparation session. The underlying `_watch` primitives
 remain uncached and existing provider locks/validators remain in force. Inputs
 must remain stable during preparation; this is not an atomic filesystem view
-or an mtime-based persistent cache. Large library files are hashed as independent
-SHA256 streams with up to four readers on the build CPU mask; small header
-inventories remain serial. Every checkpoint still reads fresh bytes and returns
+or an mtime-based persistent cache. Library and header inventories can use native readers on the build CPU mask.
+Ordinary lookups use at most eight readers within the process affinity and configured build CPU mask.
+The block hash format for large Torch libraries is independent of reader count. Every checkpoint still reads fresh bytes and returns
 the same identity as a serial scan. `report_path` writes frontier timings,
 request counts, budget and snapshot hit/validation costs.
 
-Source-tree SDKs are built once into a toolchain/content-addressed package under
+A read-write Python operator requests its native compiler only after a
+persistent artifact miss. Explicit preparation still constructs a compiler.
+When a session needs a source-tree SDK it builds a content-addressed package under
 `sdk-packages-v1`, locked across processes and atomically published only after
 installation and file hashing. Generated kernel projects consume exported
 CMake targets and do not rebuild the runtime. Kernel-specific flags are kept
@@ -833,7 +1129,7 @@ separate `graph-capture` and `graph-lower-bind`; captures are not C++ rebuilds.
 
 ### Planning graph source kernels before real capture
 
-`graph.discover_pointwise_requests` observes an explicitly selected region
+`@vecops.region` collects pointwise requests for its body
 during the existing FakeTensor request trace. Discovery and real replay share
 `_pointwise_plan.select_kernel`, including dtype/layout/broadcast guards and
 short reductions. The requests enter the same collector as model native
@@ -921,3 +1217,41 @@ The capability receipt is keyed by build-input identity and stored under
 `cache_dir/target-capabilities`. Cache-only execution reads the receipt
 without running compiler tools. Explicit native matrix requests must match
 the recorded instruction family and operand subfeatures.
+
+## Iteration facts and proof lifetimes
+
+The kernel cleanup pass reads an ordered snapshot of the IR. It commits
+only changed statement lists after completing the traversal. A shared
+control block and its descendants cannot be specialized along one incoming
+edge. Writes still kill dependent facts. The lexical index distinguishes
+control edges from other ownership, including hidden metadata. Incremental
+worklists and geometry caches live for one pipeline invocation. A hit
+requires current ordered contents, and geometry additionally checks the
+operation catalog and projected ABI inputs. The final memory proof witness
+independently walks the final program.
+
+Within the built-in pipeline the use index certifies closed immutable
+subgraphs by walking ownership edges. Cleanup can skip those subgraphs,
+while retaining witnesses for lists and blocks. CSE may reuse structural
+keys of closed expressions in one shape-number namespace. It reconstructs
+representatives in lexical order on every run and rechecks state reads
+against the current mutable names. Both key tables are retired together
+at the size limit. The automatic pipeline releases its indexes on success
+and failure. Recursive visitors detach their working sets after use without
+changing the process garbage collector.
+
+A scoped result can prove a fact without changing the executable expression.
+For example, simplifying a clipped loop bound independently of a captured
+view can break their correspondence. Preserve the symbolic header unless
+it becomes constant. Apply signed induction bounds only with stable inputs
+and a representable exit increment. A clipped length can have a tighter
+range than either endpoint suggests. Restrict both possible operands of
+min/max before taking their interval and congruence hull. Round the two
+reachable endpoints before joining when only two values are feasible.
+
+The emitter may replace a normalized `min(B, E - i * B)` by a last-tile
+choice inside the exact static grid. It requires a unique coordinate,
+positive native constants, a nonempty remainder and exact coverage. This
+does not split the loop or duplicate the body. Physical padding never
+authorizes a logical read. Unknown or unsafe layouts retain the original
+whole-output check, and unproved hardware accesses retain an exact check.

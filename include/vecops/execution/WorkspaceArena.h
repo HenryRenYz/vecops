@@ -153,54 +153,7 @@ public:
     return {arena.data, static_cast<nint_t>(arena.capacity), std::move(owner)};
   }
 
-  BufferPlacement place(const LogicalBufferPlan& logical) override {
-    if (provider_.struct_size <
-          offsetof(VecopsWorkspaceArenaProvider, place_buffers) + sizeof(provider_.place_buffers) ||
-        provider_.place_buffers == nullptr)
-      return WorkspaceArenaProvider::place(logical);
-    std::vector<VecopsBufferRequirementV1> requests;
-    std::vector<std::vector<VecopsBufferLifetimeV1>> lifetimes;
-    lifetimes.reserve(logical.allocations.size());
-    requests.reserve(logical.allocations.size());
-    for (const auto& allocation : logical.allocations) {
-      auto& times = lifetimes.emplace_back();
-      for (const auto& t : allocation.lifetimes)
-        times.push_back({t.begin, t.end});
-      const auto& r = allocation.request;
-      requests.push_back({allocation.canonical_path.c_str(), static_cast<std::uint64_t>(r.bytes),
-                          static_cast<std::uint64_t>(r.alignment), static_cast<std::uint64_t>(r.replicas),
-                          static_cast<std::uint32_t>(r.domain), static_cast<std::uint32_t>(r.placement),
-                          r.estimated_traffic_bytes, times.data(), times.size()});
-    }
-    std::vector<VecopsBufferPlacementV1> placements(requests.size());
-    std::array<char, 512> message{};
-    VecopsError error{sizeof(error), 0, message.data(), message.size(), 0};
-    const auto status =
-      provider_.place_buffers(provider_.context, requests.data(), requests.size(), placements.data(), &error);
-    if (status != VECOPS_STATUS_OK)
-      throw WorkspaceArenaUnavailable(message.data());
-    BufferPlacement result{logical.fingerprint, logical.axes, {}, 0, 0};
-    for (std::size_t i = 0; i < placements.size(); ++i) {
-      const auto& p = placements[i];
-      const auto& a = logical.allocations[i];
-      const auto candidate = buffer_plan_details::candidate(logical, i);
-      if (p.tier != VECOPS_WORKSPACE_TIER_FAST && p.tier != VECOPS_WORKSPACE_TIER_SLOW)
-        throw WorkspaceArenaUnavailable("buffer provider returned an invalid tier");
-      const auto tier = p.tier == VECOPS_WORKSPACE_TIER_FAST ? BufferTier::Fast : BufferTier::Slow;
-      if (p.offset > static_cast<std::uint64_t>(capacity(tier)) ||
-          static_cast<std::uint64_t>(candidate.bytes) > static_cast<std::uint64_t>(capacity(tier)) - p.offset ||
-          p.offset % candidate.alignment ||
-          (a.request.placement == BufferPlacementPolicy::FastRequired && tier != BufferTier::Fast) ||
-          (a.request.placement == BufferPlacementPolicy::SlowAllowed && tier != BufferTier::Slow))
-        throw WorkspaceArenaUnavailable("buffer provider violated the allocation contract");
-      result.entries.push_back({a.site, tier, static_cast<nint_t>(p.offset), a.request.bytes, candidate.stride,
-                                a.request.replicas, candidate.alignment, a.request.domain, a.request.alignment,
-                                a.request.placement});
-      auto& size = tier == BufferTier::Fast ? result.fast_bytes : result.slow_bytes;
-      size = std::max(size, buffer_plan_details::checked_add(p.offset, candidate.bytes));
-    }
-    return result;
-  }
+  BufferPlacement place(const LogicalBufferPlan& logical) override;
 
   [[nodiscard]] std::uint64_t identity() const noexcept {
     return provider_.identity;

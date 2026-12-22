@@ -11,6 +11,7 @@
 namespace vecops::platform {
 
 struct CacheInfo {
+  bool operator==(const CacheInfo&) const = default;
   nint_t line_bytes = 64;
   nint_t l1d_bytes = 32 * 1024;
   nint_t l2_bytes = 1024 * 1024;

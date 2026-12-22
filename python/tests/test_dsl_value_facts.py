@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 import pytest
 import vecops.language as T
+from dsl_test_utils import compute_body
 from vecops.language._compiler import ir as I
 from vecops.language._compiler.analysis.facts import (
   IntegerFacts,
@@ -106,7 +107,7 @@ def test_branch_refines_only_the_dominating_compatible_congruence():
     if A.shape[0] % 8 != 0:
       T.store(Y[0], 103)
 
-  body = CPUBackend().lower(kernel.ir, (), target="AVX512").source.split("void __kernel__", 1)[1]
+  body = compute_body(CPUBackend().lower(kernel.ir, (), target="AVX512").source)
   assert "{101}" in body and "{102}" not in body and "{103}" in body
 
 

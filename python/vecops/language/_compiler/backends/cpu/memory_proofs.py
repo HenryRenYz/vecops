@@ -6,8 +6,9 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from ... import ir as I
+from ...analysis.affine import metadata_queries
 from ...analysis.scoped_geometry import prove_writable_layout
-from ...ir.traversal import children
+from ...ir.traversal import lexical_blocks, same_sequence
 from ...operations import current
 from ...passes.manager import register_pass
 from .alignment import make_alignment_collector
@@ -24,18 +25,6 @@ class MemoryProofs:
   alignment: object
   loop_versions: object
   writable_stores: object
-
-
-def _blocks(root):
-  pending, seen = [root], set()
-  while pending:
-    block = pending.pop()
-    if id(block) in seen:
-      continue
-    seen.add(id(block))
-    yield block, tuple(block.statements)
-    for statement in block.statements:
-      pending.extend(children(statement))
 
 
 def _metadata(vectors):
@@ -63,14 +52,14 @@ class MemoryProofWitness:
       return False
     if self.metadata != _metadata(vectors):
       return False
-    blocks = tuple(_blocks(vectors.kernel.body))
+    blocks = tuple(lexical_blocks(vectors.kernel.body).blocks.values())
     return len(self.blocks) == len(blocks) and all(
-      a is b and len(before) == len(after) and all(x is y for x, y in zip(before, after))
+      a is b and same_sequence(before, after)
       for (a, before), (b, after) in zip(self.blocks, blocks)
     )
 
 
-def collect_memory_proofs(kernel, *, region_shapes=None, align_stores=False, loop_target=None):
+def collect_memory_proofs(kernel, *, region_shapes=None, align_stores=False, loop_target=None, context=None):
   partition, finish_partition = make_partition_collector()
   broadcast, finish_broadcast = make_broadcast_collector(region_shapes)
   alignment, finish_alignment = (
@@ -95,7 +84,8 @@ def collect_memory_proofs(kernel, *, region_shapes=None, align_stores=False, loo
         else:
           unproved.add(id(store))
 
-  walk_lexical_scopes(kernel, observe)
+  with metadata_queries(context=context):
+    walk_lexical_scopes(kernel, observe)
   extents = finish_broadcast()
   return MemoryProofs(
     finish_partition(), extents.proofs, extents.geometry, finish_alignment(), finish_loop_version(),
@@ -110,7 +100,7 @@ def plan_memory_proofs(prepared, context):
     raise TypeError("cpu_loop_versioning must be bool")
   proofs = collect_memory_proofs(
     prepared.vectors.kernel,
-    region_shapes={identity: region.shape for identity, region in prepared.vectors.plans.items()},
+    context=context, region_shapes={identity: region.shape for identity, region in prepared.vectors.plans.items()},
     align_stores=context.environment.codegen_target.architecture == "x86",
     loop_target=context.environment.codegen_target if loop_versions else None,
   )
@@ -118,7 +108,7 @@ def plan_memory_proofs(prepared, context):
     prepared,
     memory_proof_witness=MemoryProofWitness(
       context.environment.operations, context.environment.codegen_target,
-      _metadata(prepared.vectors), tuple(_blocks(prepared.vectors.kernel.body)), proofs,
+      _metadata(prepared.vectors), tuple(lexical_blocks(prepared.vectors.kernel.body, context).blocks.values()), proofs,
     ),
     partition_proofs=proofs.partitions,
     broadcast_proofs=proofs.broadcasts,

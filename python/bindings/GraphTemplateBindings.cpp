@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/graph/Liveness.h"
+#include "vecops/graph/ShapeProgram.h"
+#include <pybind11/stl.h>
 #include <array>
+#include <initializer_list>
+#include <utility>
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -87,13 +92,31 @@ py::object materialize(py::dict packet, py::handle metadata, py::handle scopes,
         fields[4] = table_entry(kind_table, row[4]);
         add_unique(tensors, row[0], make(tensor_value, fields.data(), row.size));
     }
+    // Keep the dictionary compact through the adapter. A single immutable
+    // operation row can serve many events, each with private attributes.
+    const Row operations(packet["operations"]);
+    std::vector<Row> dictionary;
+    dictionary.reserve(operations.size);
+    for (std::size_t i = 0; i < operations.size; ++i) {
+        const auto& op = dictionary.emplace_back(operations[i]);
+        if (op.size != 3 || !PyUnicode_CheckExact(op[0]) || !PyUnicode_CheckExact(op[1]) ||
+            (op[2] != Py_None && !PyUnicode_CheckExact(op[2])))
+            throw std::invalid_argument("invalid replay operation");
+    }
     auto events = checked(PyList_New(event_rows.size));
     for (std::size_t i = 0; i < event_rows.size; ++i) {
         const Row row(event_rows[i]);
-        std::array<PyObject*, 8> fields;
-        if (row.size != fields.size())
+        if (row.size != 7 || !PyDict_CheckExact(row[6]))
             throw std::invalid_argument("invalid packed replay event row");
-        const Row use_rows(row[5]);
+        const auto& op = dictionary[table_index(row[2], dictionary.size())];
+        auto attributes = checked(PyDict_Copy(row[6]));
+        if (op[2] != Py_None) {
+            if (PyDict_GetItemString(attributes.ptr(), "schema"))
+                throw std::invalid_argument("ambiguous replay operator schema");
+            if (PyDict_SetItemString(attributes.ptr(), "schema", op[2]) != 0)
+                throw py::error_already_set();
+        }
+        const Row use_rows(row[4]);
         auto uses = checked(PyList_New(use_rows.size));
         for (std::size_t j = 0; j < use_rows.size; ++j) {
             const Row use(use_rows[j]);
@@ -104,9 +127,8 @@ py::object materialize(py::dict packet, py::handle metadata, py::handle scopes,
             fields[1] = table_entry(access_table, use[1]);
             PyList_SET_ITEM(uses.ptr(), j, make(tensor_use, fields.data(), use.size).release().ptr());
         }
-        std::copy_n(row.values, row.size, fields.data());
-        fields[4] = table_entry(scope_table, row[4]);
-        fields[5] = uses.ptr();
+        const std::array<PyObject*, 8> fields{row[0], row[1], op[0], op[1], table_entry(scope_table, row[3]),
+                                               uses.ptr(), row[5], attributes.ptr()};
         PyList_SET_ITEM(events.ptr(), i, make(event, fields.data(), fields.size()).release().ptr());
     }
     for (std::size_t i = 0; i < storage_rows.size; ++i) {
@@ -234,6 +256,49 @@ py::object materialize_instructions(py::handle rows, py::handle schemas,
 } // namespace
 
 PYBIND11_MODULE(_graph_template_native, module) {
+    using namespace vecops::graph;
+    using Size = ShapeProgram::Size;
+    // Translate by name at the language boundary. Numeric instruction IDs
+    // belong to the native evaluator and are never duplicated by callers.
+    using Op = ShapeProgram::Op;
+    py::dict opcodes;
+    for (const auto& [name, op] : std::initializer_list<std::pair<const char*, Op>>{
+             {"input", Op::input}, {"constant", Op::constant}, {"add", Op::add},
+             {"sub", Op::subtract}, {"mul", Op::multiply}, {"floordiv", Op::floor_divide},
+             {"mod", Op::modulo}, {"ceildiv", Op::ceil_divide}, {"min", Op::minimum},
+             {"max", Op::maximum}, {"eq", Op::equal}, {"lt", Op::less}, {"le", Op::less_equal},
+             {"bit_and", Op::bit_and}, {"select", Op::select}, {"bit_or", Op::bit_or},
+             {"lshift", Op::shift_left}, {"rshift", Op::shift_right}, {"require_eq", Op::require_equal}})
+        opcodes[name] = static_cast<Size>(op);
+    module.attr("shape_opcodes") = opcodes;
+    using Rows = std::vector<std::array<Size, 4>>;
+    auto instructions = [](const Rows& rows) {
+        std::vector<ShapeProgram::Instruction> code;
+        code.reserve(rows.size());
+        for (const auto& [op, a, b, c] : rows)
+            code.push_back({static_cast<ShapeProgram::Op>(op), a, b, c});
+        return code;
+    };
+    py::class_<ShapeProgram>(module, "ShapeProgram")
+        .def(py::init([instructions](const std::vector<std::array<Size, 3>>& bounds, const Rows& rows) {
+            std::vector<AxisGuard> axes;
+            for (const auto& [low, high, step] : bounds)
+                axes.push_back({0, low, high, step, 0, 0});
+            return ShapeProgram(std::move(axes), instructions(rows));
+        }))
+        .def_static("block", [instructions](std::size_t arity, const Rows& rows) {
+            return ShapeProgram::block(arity, instructions(rows));
+        })
+        .def("dependencies", &ShapeProgram::dependencies)
+        .def("evaluate", [](const ShapeProgram& program, const std::vector<Size>& sizes) {
+            return program.evaluate(sizes);
+        });
+    module.def("lifetimes", [](Index end, const std::vector<Index>& allocations, const std::vector<Value>& values,
+                              const std::vector<Access>& reads, const std::vector<Access>& writes,
+                              const std::vector<Scan>& scans) {
+        auto out = analyze_liveness(end, allocations, values, reads, writes, scans);
+        return std::make_pair(std::move(out.values), std::move(out.storage));
+    });
     module.def("materialize_rows", &materialize);
     module.def("materialize_instructions", &materialize_instructions);
 }

@@ -22,12 +22,14 @@
 #include <system_error>
 #include <sstream>
 #include <tuple>
+#include <thread>
 
 #if defined(__linux__)
 #  include <fcntl.h>
 #  include <linux/magic.h>
 #  include <linux/memfd.h>
 #  include <linux/mempolicy.h>
+#  include <sched.h>
 #  include <sys/file.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
@@ -116,6 +118,56 @@ U huge_alignment() {
   }();
   return result;
 }
+// When ordinary anonymous mappings already qualify for THP, asking for
+// huge pages before the faults can additionally request direct compaction.
+// Keep opportunistic allocation and defer only that extra hint. Probe at
+// allocation time because administrators may change the policy at runtime.
+bool defer_huge_advice(U bytes) {
+  if (bytes < huge_alignment()) return false;
+  std::string enabled, defrag;
+  std::ifstream mode("/sys/kernel/mm/transparent_hugepage/enabled");
+  if (!std::getline(mode, enabled) || enabled.find("[always]") == std::string::npos)
+    return false;
+  std::ifstream policy("/sys/kernel/mm/transparent_hugepage/defrag");
+  return std::getline(policy, defrag) &&
+         (defrag.find("[madvise]") != std::string::npos ||
+          defrag.find("[defer+madvise]") != std::string::npos);
+}
+// The whole mapping already has its final mbind policy. Fault disjoint PMD
+// ranges before publication. Keep the caller's cpuset, include the caller
+// in the team and join every writer before inspecting or moving the root.
+void populate_private(void* base, U bytes) {
+  auto* data = static_cast<volatile unsigned char*>(base);
+  const U page = system_page();
+  const U grain = std::max<U>(huge_alignment(), 8ULL << 20);
+  const auto touch = [=](U begin, U end) noexcept {
+    for (U offset = begin; offset < end; offset += page) data[offset] = 0;
+  };
+  cpu_set_t cpus{};
+  if (bytes < grain * 4 || ::sched_getaffinity(0, sizeof(cpus), &cpus) != 0)
+    return touch(0, bytes);
+  const U lanes = std::min<U>({8, static_cast<U>(CPU_COUNT(&cpus)), bytes / (2 * grain)});
+  if (lanes < 2) return touch(0, bytes);
+  std::atomic<U> cursor{0};
+  const auto work = [&]() noexcept {
+    for (;;) {
+      const U offset = cursor.fetch_add(grain, std::memory_order_relaxed);
+      if (offset >= bytes) break;
+      touch(offset, std::min(bytes, offset + grain));
+    }
+  };
+  std::vector<std::jthread> writers;
+  writers.reserve(lanes - 1);
+  for (U i = 1; i < lanes; ++i) {
+    try {
+      writers.emplace_back(work);
+    } catch (const std::system_error&) {
+      break;  // The caller can finish even with a restricted thread quota.
+    }
+  }
+  work();
+}
+
 void* aligned_reservation(U bytes, U alignment) {
   require(alignment <= static_cast<U>(std::numeric_limits<std::ptrdiff_t>::max()) &&
             bytes <= static_cast<U>(std::numeric_limits<std::ptrdiff_t>::max()) - alignment,
@@ -881,9 +933,10 @@ Result<std::shared_ptr<SharedBacking>> LinuxPageStore::allocate(const BackingReq
       os_require(::madvise(memory, r.bytes, MADV_DONTFORK) == 0, "exclude private_movable from fork");
       bind_address(memory, r.bytes, it->numa_nodes);
       // Advisory only; ordinary physical pages remain a valid result.
-      ::madvise(memory, r.bytes, MADV_HUGEPAGE);
-      auto* dst = static_cast<volatile unsigned char*>(memory);
-      for (U i = 0; i < r.bytes; i += system_page()) dst[i] = 0;
+      const bool defer = defer_huge_advice(r.bytes);
+      if (!defer) ::madvise(memory, r.bytes, MADV_HUGEPAGE);
+      populate_private(memory, r.bytes);
+      if (defer) ::madvise(memory, r.bytes, MADV_HUGEPAGE);
       root->location = root->parking;
       out->anonymous = std::move(root);
       std::ifstream boot("/proc/sys/kernel/random/boot_id"); std::string host; std::getline(boot, host);

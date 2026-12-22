@@ -73,6 +73,12 @@ struct BuildEvent {
   int exit_code = 0;
 };
 
+/** @brief Creation policy for eligible shared header prefixes.
+ * Auto reuses prepared entries, Always also builds missing entries on demand,
+ * and Never disables both loading and explicit preparation.
+ */
+enum class PchPolicy { Auto, Always, Never };
+
 struct ToolchainSpec {
   /** @brief CMake executable to invoke. */
   std::filesystem::path cmake_program = "cmake";
@@ -104,6 +110,8 @@ struct ToolchainSpec {
   /** quiet/progress/verbose; presentation does not change artifact identity. */
   std::string output_mode = "progress";
   std::function<void(const BuildEvent&)> observer;
+  /** @brief Build-time optimization only. Does not change module compatibility. */
+  PchPolicy pch = PchPolicy::Auto;
 };
 
 /**
@@ -187,7 +195,8 @@ struct KernelBuildRequest {
 
   /** @brief Stable header prefix of the first translation unit, if supplied by its generator.
    *
-   * Clang caches this prefix under the configured toolchain. The generator must
+   * ToolchainSpec::pch controls creation and reuse for GCC and Clang.
+   * GCC requires a content-attested toolchain. The generator must
    * preserve the include order and macro state of the textual translation unit.
    */
   std::string precompiled_header;
@@ -305,8 +314,17 @@ public:
    */
   [[nodiscard]] BuildResult compile(const KernelBuildRequest& request) const;
 
-  /** Prepare the configured rules used by subsequent kernel builds. */
+  /** Prepare configured rules and optionally shared DSL headers.
+   * With common_headers, Auto and Always populate eligible entries for
+   * the configured target. Only SME targets need the streaming prefix.
+   */
   void prepare(bool common_headers = false) const;
+
+  /** @brief Query enabled HAS_* macros of the configured kernel target.
+   * Uses the same SDK, target flags and per-translation-unit options as a
+   * kernel. Materializes missing build rules but never builds a PCH or DSO.
+   */
+  [[nodiscard]] std::vector<std::string> target_features() const;
 
   /**
    * @brief Build many kernel module targets through one Ninja graph.

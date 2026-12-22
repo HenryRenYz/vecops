@@ -52,3 +52,21 @@ def test_layout_cache_rounds_only_fresh_physical_headroom():
   stable={'constraints':[],'bounds':[('group','physical',100,104)]}
   assert engine._layout_budget_matches(stable,0,groups=rounded)
   assert not engine._layout_budget_matches(stable,0)
+
+
+def test_priority_prices_only_live_byte_time_without_changing_authority():
+  from vecops.planner.compiler import BufferRequirement, _packing_priority, _normal_lifetimes
+  # The first and last events can be arbitrarily far apart. Overlaps are
+  # charged once, and disjoint intervening work can reuse the same bytes.
+  short = BufferRequirement('short', 1024, read_bytes=4096,
+      lifetimes=_normal_lifetimes(((0, 2), (1, 3), (500, 501))))
+  wide = BufferRequirement('wide', 1024, read_bytes=8192, lifetimes=((0, 20),))
+  static = BufferRequirement('resident', 1024, read_bytes=1024, lifetimes=((0, 501),),
+                             boundary='external', external_role='state', retained=True)
+  remote = BufferRequirement('transfer', 1024, independent_mapping=True, allowed_pools=('shared',))
+  rows = [static, wide, remote, short]
+  assert sorted(rows, key=lambda r: _packing_priority(r, time_weighted=True)) == [
+      remote, short, wide, static]
+  assert sorted(rows, key=lambda r: _packing_priority(r, time_weighted=False)) == [
+      static, remote, wide, short]
+  assert remote.allowed_pools == ('shared',)

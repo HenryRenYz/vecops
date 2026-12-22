@@ -14,6 +14,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from ._value_cache import CacheBindings, cache_scope
+from ._metadata_program import MetadataFamily, descriptor, primitive, stage, scoped, mapped
 
 
 
@@ -24,6 +25,12 @@ _phase_observers = ContextVar('vecops_memory_phase_observers', default=())
 
 def current_regions():
   return _regions.get()
+
+
+def validation_cache(namespace):
+  """Worker-owned validation facts, only under a frozen model identity."""
+  frozen = getattr(current_regions(), 'frozen_identity', None)
+  return None if frozen is None else frozen.setdefault(namespace, set())
 
 
 def current_phase():
@@ -42,6 +49,10 @@ def memory_phase(name, *, session_provider=None):
     raise ValueError('memory phase needs a nonempty name')
   if current_phase() is not None:
     raise RuntimeError('nested memory phases are unsupported')
+  from ._metadata_program import _current, _begin, _end
+  trace = _current.get()
+  if trace is not None:
+    trace.emit(_begin, (memory_phase, name), count=0)
   observers=_phase_observers.get()
   for observer in observers:
     observer._record_phase(name)
@@ -77,6 +88,8 @@ def memory_phase(name, *, session_provider=None):
           observer._finish_phase(name)
       finally:
         _phase.reset(token)
+        if trace is not None:
+          trace.emit(_end, (), count=0)
 
 
 class _FrameworkStorageReceipt:
@@ -180,7 +193,7 @@ class FrameworkStorageObserver(TorchDispatchMode):
       # converts them. Preserve that conversion through the operation so an
       # output view is recognized as borrowed state, rather than a new root.
       with torch._C.DisableTorchFunction():
-        tensor=mode.from_tensor(tensor)
+        tensor = getattr(mode, "state_proxy", mode.from_tensor)(tensor)
       self._input_conversions.append(tensor)
     with torch._C.DisableTorchFunction():
       storage=tensor.untyped_storage()
@@ -529,7 +542,12 @@ class MetadataRegions:
   """
   def __init__(self, policy: RegionCapturePolicy | None = None):
     self.policy = policy if policy is not None else RegionCapturePolicy()
+    self.reset_observation()
+
+  def reset_observation(self):
+    """Drop the whole unpublished group, including lifetimes and weak identities."""
     self.regions = []
+    self.family = None
     self.resident_state_facts = None
     self._projection = None
     self.recording_seed = None
@@ -902,7 +920,16 @@ class MetadataRegions:
     self._projection=projection
     self.recording_seed,self.recording_seed_count=seed,0
     try:
-      result, split = projection.record_call(invoke, cache_invariants=cache_invariants if auto else None)
+      body = invoke
+      if self.family is not None:
+        def body():
+          name = region.name + (':initial' if first else ':steady')
+          inputs = (args, region.values, seed)
+          if first and initializer is not None:
+            region.values = self.family.run(name, inputs, lambda: getattr(region.owner, initializer)(*args))
+            return None
+          return self.family.run(name, inputs, invoke)
+      result, split = projection.record_call(body, cache_invariants=cache_invariants if auto else None)
       if split is not None:
         region.values, initial, steady = split
         region.auto_cache_split = True
@@ -968,11 +995,13 @@ class MetadataRegions:
         parent=GraphCapture(region.name+':complete-variant')
         with parent:
           register_inputs(parent,(region.first_args,region.values))
-          register_module_state(parent,region.owner,fake_mode=mode)
+          register_module_state(parent, region.owner, fake_mode=mode, lazy=True)
           with record_torch(parent):
             self._depth+=1
             try:self._record_region(parent,region,region.first_args)
-            finally:self._depth-=1
+            finally:
+              self._depth -= 1
+              parent._pending_state.clear()
         parent.finish()
 
   def observe_native(self, registration, arguments):

@@ -12,7 +12,6 @@ from functools import partial
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import simplify_loop_metadata
 from ...analysis.effects import ValueEffects
 from ...analysis.facts import ValueFacts
 from ...analysis.physical_reads import physical_reads
@@ -26,6 +25,7 @@ from ...ir.traversal import children, nodes, walk_unique
 from ...operations import Trait
 from ...passes.manager import PassResult, register_pass
 from .geometry import GeometryDAG
+from .instruction_metadata import simplify_loop_metadata
 from .matrix_selection import native_matrix_family, prefer_native_matrix
 from .matrix_values import matrix_epilogue_products
 from .packed_views import aligned_packed_view
@@ -35,7 +35,13 @@ from .policies import prefer_amx_stream_b, prefer_sme_paired_fringe, recompute_l
 
 @register_pass("cpu-expand-dot-recipes", after="orient-matmul", before="fuse-elementwise")
 def expand_dot_recipes(ir, context):
-  from ...._library.matmul import blocked_dot_into, vector_dot_into, vector_gemv_into, vector_short_k_into, vector_tile_dot
+  from ...._library.matmul import (
+    blocked_dot_into,
+    vector_dot_into,
+    vector_gemv_into,
+    vector_short_k_into,
+    vector_tile_dot,
+  )
 
   environment = context.environment
   captures = CaptureGraph()
@@ -212,7 +218,7 @@ def expand_dot_recipes(ir, context):
             consumers.setdefault(id(product), set()).add(id(statement))
 
   current_read, disjoint_read = physical_reads(ir, environment.operations)
-  geometry = ScopedGeometry(ir)
+  geometry = ScopedGeometry.for_kernel(ir, context)
   def current_physical_read(operand, block, index):
     return current_read(operand, block, index, raw_amx=target.architecture == "x86")
 
@@ -304,6 +310,11 @@ def expand_dot_recipes(ir, context):
       return None
     return view
 
+  def check_output_layout(output, destination, scope):
+    if not scope.writable_layout(destination, geometry.bindings, environment.operations):
+      condition = I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=destination)
+      output.append(I.Assert(condition, "matrix output layout overlaps"))
+
   def visit(block, *, top=False):
     nonlocal serial
     output = []
@@ -347,12 +358,7 @@ def expand_dot_recipes(ir, context):
             if paired_fringe:
               ir.diagnostics.append("paired SME tiles along the complete spatial axis")
             serial += 1
-            output.append(
-              I.Assert(
-                I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=statement.destination),
-                "matrix output layout overlaps",
-              )
-            )
+            check_output_layout(output, statement.destination, scope)
             _, body = expand_recipe(
               direct_dot,
               (*[operand.data for operand in product.args], statement.destination),
@@ -372,12 +378,7 @@ def expand_dot_recipes(ir, context):
             product_loads = {id(load) for load in I.loads_unique(product)}
             output.extend(I.BindTile(load) for load in I.loads_unique(statement.value)
                           if id(load) not in product_loads)
-            output.append(
-              I.Assert(
-                I.Expr(I.ScalarType(DT.bool_), "view_nonoverlap", data=statement.destination),
-                "matrix output layout overlaps",
-              )
-            )
+            check_output_layout(output, statement.destination, scope)
             output.extend(packed_checks(product, statement.destination))
             short_k = short_k_axis(product)
             if short_k is not None:

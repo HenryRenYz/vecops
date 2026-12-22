@@ -6,10 +6,18 @@ from __future__ import annotations
 
 import os
 
-from . import _C, graph, planner
+from . import _C, _graph_template_native
+
+if not hasattr(_graph_template_native, 'shape_opcodes') or not hasattr(_graph_template_native, 'lifetimes'):
+  raise ImportError("VecOps native graph ABI mismatch. Reinstall the matching Python package and native extensions.")
+
+from . import graph, planner
 
 if hasattr(_C, "memory"):
   from . import memory as memory
+from .graph.region import Region, region, region_stats
+from .graph.compiled import Dim, compile
+from .graph import scan
 from ._build_session import BuildSession
 from ._compiler import Compiler, cached_artifact_execution, default_cache_dir
 from ._dtype import (
@@ -79,8 +87,10 @@ def prepare_torch_runtime(options=None, *, prepare_rank=None, prepare_exchange=N
       enabled["cmake"] = False
       if enabled["communication"] and installed.communication:
         enabled["communication"] = False
-      if enabled["kernels"] and byte_copy_parallelism() in installed.byte_copy_workers:
-        enabled["kernels"] = False
+      if enabled["kernels"]:
+        width = byte_copy_parallelism()
+        needed = {width, min(width, cpu_thread_pool_capacity())}
+        enabled["kernels"] = not needed.issubset(installed.byte_copy_workers)
       if enabled["resident_pool"]:
         _resident_pool_artifact(torch)
         enabled["resident_pool"] = False
@@ -200,6 +210,12 @@ __all__ = [  # noqa: RUF022 - retain the established public API grouping
   "cpu_thread_limit",
   "cpu_thread_pool_capacity",
   "graph",
+  "Region",
+  "region",
+  "region_stats",
+  "compile",
+  "Dim",
+  "scan",
   "planner",
   "precompile",
   "prepare_torch_runtime",

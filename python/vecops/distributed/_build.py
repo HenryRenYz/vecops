@@ -128,7 +128,11 @@ def _communication_artifact(torch):
     raise ImportError("cache-only execution requires the prepared communication extension")
   from vecops._build_session import build_parallelism, current_build_session
   from vecops._cache_lock import library_writer
-  sdk, _ = _sdk()
+  sdk, layout = _sdk()
+  if (layout == _C.SdkLayout.source_tree and not os.environ.get('VECOPS_MEMORY_LIBRARY') and
+      (Path(_C.__file__).absolute().parent / '_sdk/lib/libvecops_memory.a').is_file()):
+    raise RuntimeError('Editable SDK does not match the checkout. Reinstall vecops or set '
+                       'VECOPS_MEMORY_LIBRARY to the rebuilt archive.')
   checkout = Path(__file__).resolve().parents[3]
   source_root = checkout if (checkout/'src/comm/Sources.json').is_file() else sdk/'comm-native'
   include = checkout/'include' if source_root == checkout else sdk/'include'

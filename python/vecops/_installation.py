@@ -202,19 +202,31 @@ def installed_preparation(vector_token=None):
   root, expected = selection
   result = snapshot_value('installed-preparation', (root, expected), lambda: _read(root, key),
                           leaf=True, late_observation=True)
-  return result if result is not None and result.generation == expected else None
+  if result is None or result.generation != expected:
+    return None
+  # An editable install can change independently of an otherwise intact
+  # installed generation, including without a new extension timestamp.
+  if (_directory().parent == Path(_C.__file__).absolute().parent / "_sdk" and
+      (Path(__file__).parents[2] / "CMakeLists.txt").is_file()):
+    from ._identity import implementation_identity
+    if result.implementation != implementation_identity():
+      return None
+  return result
+
+
+def runtime_target():
+  """Thread-local vector geometry and installation target for session snapshots."""
+  return get_vector_state().env_token, (os.getenv('VECOPS_TARGET_ARCH') or 'Native').lower()
 
 
 def runtime_cache_identity():
   """Identify an installed generation without rebuilding its toolchain snapshot."""
   from ._build_session import snapshot_value
 
-  return snapshot_value('installed-runtime', None, _runtime_cache_identity)
+  return snapshot_value('installed-runtime', runtime_target(), _runtime_cache_identity)
 
 
 def _runtime_cache_identity():
-  if not hasattr(_C.Operator, '_set_dispatch_target'):
-    return None
   prepared = installed_preparation()
   if prepared is None or not prepared.implementation:
     return None
@@ -228,10 +240,10 @@ def _runtime_cache_identity():
       dependencies.append(sdk_torch / 'libvecops_torch_comm.so')
     if prepared.resident_pool:
       dependencies.append(prepared.root / prepared.resident_pool)
-    from ._identity import file_identity
+    from ._identity import binary_identities
 
-    runtime = tuple(file_identity(path) for path in dependencies)
-    return ('vecops-installed-runtime-v3', prepared.identity, prepared.implementation, prepared.generation,
+    runtime = binary_identities(dependencies)
+    return ('vecops-installed-runtime-v4', prepared.identity, prepared.implementation, prepared.generation,
             runtime)
   except (OSError, ValueError):
     return None
@@ -285,12 +297,13 @@ def preparing_root():
   return _preparing.get()
 
 
-def prepare_installation(*, parallelism=None):
+def prepare_installation(*, parallelism=None, workers=None):
   """Finalize the Torch-enabled developer install at its final prefix."""
   import torch
 
   from . import BuildSession, prepare_torch_runtime
-  from ._byte_transfer import byte_copy_parallelism, record_byte_copy
+  from ._byte_transfer import record_byte_copy
+  from ._thread_pool import deployment_widths
   from ._compiler import _sdk, require_native_build_api
   from ._identity import implementation_identity
   from ._installed_torch import installed_extension
@@ -306,8 +319,7 @@ def prepare_installation(*, parallelism=None):
     raise RuntimeError('install VecOps with VECOPS_BUILD_TORCH_RUNTIME=ON for the active Torch ABI')
   key = _key(torch, get_vector_state().env_token)
   build_policy = _build_policy()
-  workers = byte_copy_parallelism()
-  worker_counts = sorted({workers, min(workers, _C.cpu_thread_pool_capacity())})
+  worker_counts = deployment_widths(workers)
   destination = _directory()
   destination.mkdir(parents=True, exist_ok=True)
   slot = destination / _identifier(key)
@@ -337,7 +349,7 @@ def prepare_installation(*, parallelism=None):
             prepare_torch_runtime(options, parallelism=parallelism)
             timing[name] = time.perf_counter() - begin
           kernels = dict(byte_rows=record_byte_copy(root, worker_counts))
-          kernels.update(record_weight_packs(root, workers))
+          kernels.update(record_weight_packs(root, worker_counts))
           library = None
           runtimes = _mapped_openmp_runtime_paths()
           if runtimes:
@@ -346,6 +358,7 @@ def prepare_installation(*, parallelism=None):
             timing['resident_pool'] = time.perf_counter() - begin
         required = {str(path.relative_to(root)): content_hash(path) for subtree, pattern in (
           ('artifacts', '*.so'), ('dsl-sources', 'sources.json'), ('toolchain', 'ready'),
+          ('toolchain', 'prefix.h.gch'), ('toolchain', 'prefix.h'), ('toolchain', 'inputs'),
           ('toolchain', 'prefix.pch'), ('artifacts', '*.json'), ('artifacts', '*.cpp'),
           ('artifacts', '*.h'), ('toolchain', '*.ninja'), ('toolchain', '*.txt'),
         ) for path in sorted((root / subtree).rglob(pattern)) if path.is_file()}
@@ -376,9 +389,10 @@ if __name__ == '__main__':
 
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--parallelism', type=int)
+  parser.add_argument('--workers', type=int, nargs='+', help='Deployment kernel widths (not compilation jobs)')
   args = parser.parse_args()
   # Use the canonical module so the compiler and artifact providers see the
   # same preparation context when invoked through python -m.
   from ._installation import prepare_installation
 
-  print(prepare_installation(parallelism=args.parallelism))
+  print(prepare_installation(parallelism=args.parallelism, workers=args.workers))

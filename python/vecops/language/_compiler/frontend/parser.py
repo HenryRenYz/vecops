@@ -9,7 +9,8 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import ModuleType
 
-from ... import _dtype as DT, fp
+from ... import _dtype as DT
+from ... import fp
 from ...dsl import DSLFunction, ExecutionLayout, Intrinsic, Vector
 from ...expr import Dynamic
 from ...types import TensorType
@@ -19,8 +20,8 @@ from ..ir.attention import AttentionBlocks, AttentionSchedule
 from ..ir.promotion import cast_operands, floating_dtype
 from ..operations import Trait, use_catalog
 from ..operations import current as operation_snapshot
-from .capture import DSL_MODULES, Body, SelfCall, capture, symbol
 from .allocation import AllocationFrontend
+from .capture import DSL_MODULES, Body, SelfCall, capture, symbol
 from .collectives import CollectiveFrontend
 from .conversion import access_hints, apply_conversion, cast_value, numeric_conversion, widening_dot
 from .diagnostics import DSLError
@@ -32,8 +33,8 @@ from .pipeline import PipelineFrontend
 from .pointwise import lower_pointwise
 from .primitives import PrimitivesFrontend
 from .printing import PrintFrontend
-from .register_intrinsics import RegisterIntrinsicsFrontend
 from .reducers import ReducersFrontend
+from .register_intrinsics import RegisterIntrinsicsFrontend
 from .shapes import ShapesFrontend
 from .state import StateFrontend
 
@@ -212,7 +213,7 @@ class Frontend(
     result = self.value(self.expression(node.values[0], scalar_condition=scalar_condition), node.values[0])
     for operand in node.values[1:]:
       result = self.logical_rhs(
-        operation, result, lambda: self.value(self.expression(operand, scalar_condition=scalar_condition), operand),
+        operation, result, lambda operand=operand: self.value(self.expression(operand, scalar_condition=scalar_condition), operand),
         scalar_condition=scalar_condition,
       )
     return result
@@ -1283,7 +1284,9 @@ class Frontend(
       )
       return memo[identity]
 
-    return freeze(value)
+    result = freeze(value)
+    freeze = needs_freeze = None  # noqa: F811 -- release recursive closures and their IR
+    return result
 
   def statements(self, nodes):
     for node in nodes:

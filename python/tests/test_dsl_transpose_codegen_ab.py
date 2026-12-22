@@ -6,9 +6,7 @@
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import make_compiler
-
-from dsl_test_utils import benchmark_imports
+from dsl_test_utils import benchmark_imports, make_compiler
 
 with benchmark_imports():
   import dsl_transpose_codegen_ab
@@ -97,3 +95,11 @@ def test_row_hint_replaces_an_attached_pragma_without_conflicting_directives(hin
 def test_row_hint_diagnostic_rejects_unknown_source_shape(source):
   with pytest.raises(ValueError):
     row_hint_source(source, "two")
+
+
+def test_row_hint_modifies_only_the_delimited_compute_unit():
+  loop = "  for (vecops::nint_t dsl_c_axis_1 = 0; i < 16; ++i) {}\n"
+  prefix = "void __vecops_dsl_compute__(auto A) { // vecops-compute-v1\n"
+  adapter = "} // vecops-end-compute\nvoid __kernel__(auto A) {\n" + loop + "}\n"
+  transformed, count = row_hint_source(prefix + loop + adapter, "two")
+  assert count == 1 and transformed.startswith(prefix) and transformed.endswith(adapter)

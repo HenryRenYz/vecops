@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 // SPDX-License-Identifier: MIT
+#include "vecops/memory/PreparationMetrics.h"
+#include "vecops/memory/ContiguousPlacement.h"
 #include "vecops/memory/Placement.h"
+#include "vecops/memory/ScratchPlacement.h"
 #include "MemoryRuntimeBindings.h"
 #include "vecops/memory/LinuxRuntime.h"
 #include "vecops/memory/LinuxSdma.h"
@@ -167,6 +170,13 @@ MemoryBinding& native(Binding& b) {
 }
 } // namespace
 void bind_memory_runtime(py::module_& m) {
+  m.def("preparation_metrics_ns", [] {
+    const auto& x = PreparationMetrics::current();
+    return std::map<std::string, std::uint64_t>{
+      {"authorization", x.authorization}, {"validation", x.validation}, {"admission_wait", x.admission_wait},
+      {"encoding", x.encoding}, {"cache_claim", x.cache_claim}, {"capacity", x.capacity},
+      {"shared_wait", x.shared_wait}, {"sampling", x.sampling}, {"placement", x.placement}};
+  });
   using namespace vecops::memory::model;
   py::class_<VirtualAddress>(m, "VirtualAddress")
     .def(py::init<>())
@@ -507,6 +517,12 @@ void bind_memory_runtime(py::module_& m) {
       },
       py::arg("query"), py::arg("wait"), py::arg("cancel"), py::arg("owner"), py::arg("context"));
 
+  m.def("relocate_scratch", &ScratchPlacement::relocate, py::call_guard<py::gil_scoped_release>());
+  py::class_<ContiguousPlacement>(m, "ContiguousPlacement")
+    .def("resolve", &ContiguousPlacement::resolve)
+    .def("resolve_all", [](const ContiguousPlacement& p, const std::vector<std::uint64_t>& sizes) {
+      return p.resolve_all(sizes);
+    });
   py::class_<MemoryRuntime, std::shared_ptr<MemoryRuntime>>(m, "MemoryRuntime")
     .def("export_bridge", [](std::shared_ptr<MemoryRuntime> runtime) {
       namespace bridge = vecops::memory::bridge;
@@ -580,6 +596,10 @@ void bind_memory_runtime(py::module_& m) {
          [](MemoryRuntime& r, const ResourceView& v, const std::vector<std::string>& pools, BackingMode mode) {
            return unwrap(r.mapping_capabilities(v, pools, mode));
          }, py::arg("view"), py::arg("pools"), py::arg("mode") = BackingMode::shareable_remappable)
+    .def("prepare_contiguous", [](MemoryRuntime& r, const ResourceView& v, const PlacementPlan& p,
+                                   BackingMode mode, const std::vector<AccessMode>& access) {
+      return unwrap(ContiguousPlacement::prepare(r, v, p, mode, access));
+    })
     .def(
       "resolve_placement",
       [](MemoryRuntime& r, const ResourceView& v, const PlacementPlan& p, std::uint64_t bytes, BackingMode mode,
@@ -632,15 +652,15 @@ void bind_memory_runtime(py::module_& m) {
            return retain(unwrap(r.acquire_backing(v, recipe, lease)));
          })
     .def("prepare_addresses",
-         [](MemoryRuntime& r, ResourceView v, AddressLayout layout) {
+         [](MemoryRuntime& r, ResourceView v, AddressLayout layout, bool flexible) {
            auto p = std::make_shared<Prepared>();
            p->layout = layout;
            {
              py::gil_scoped_release release;
-             p->native = unwrap(r.prepare_addresses(v, layout));
+             p->native = unwrap(r.prepare_addresses(v, layout, flexible));
            }
            return p;
-         })
+         }, py::arg("view"), py::arg("layout"), py::arg("flexible_private") = false)
     .def("agree_layout",
          [](MemoryRuntime& r, DistributedLayout layout) {
            py::gil_scoped_release release;

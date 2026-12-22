@@ -39,6 +39,7 @@ class _BridgeRegistration:
   torch_op: list[Any] = field(default_factory=lambda: [None])
   declaration: Any = None
   manifest_artifacts: tuple = ()
+  manifest_contract: tuple | None = None
   preparation_operator: Any = None
   _replay_contract: Any = field(default=None, init=False, repr=False, compare=False)
 
@@ -143,7 +144,7 @@ def _replay_bridge_contract(registration):
   values = definition.values
   specializations = tuple((name, int if values[name] == native.ConstInt else normalize_dtype)
                           for name in _ordered_values(definition, registration.spec_order))
-  return registration.execution_pool, _argument_contract(definition), specializations
+  return _argument_contract(definition), specializations
 
 
 def _update_workspace_observer():
@@ -172,7 +173,14 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
     return None
   if registration._replay_contract is None:
     registration._replay_contract = _replay_bridge_contract(registration)
-  pool, parameters, specializations = registration._replay_contract
+  parameters, specializations = registration._replay_contract
+  # Eager leases must use the pool pinned by their dispatcher registration.
+  # An explicit graph provider belongs to this binding, regardless of which
+  # application first registered the operator in this process.
+  pool = registration.execution_pool
+  if not for_eager:
+    import torch
+    pool = _thread_pool_pointer(torch).value or pool
   records, flags, dtypes = [], [], []
   for (flag, dtype), value in zip(parameters, arguments):
     if flag:
@@ -198,7 +206,7 @@ def prepare_replay_plan(function, arguments, describe_tensor, *, describe_only=F
   describe_graph = None
   if describe_only and not for_eager:
     describe_graph = (graph_executables.describe if graph_executables is not None
-                      else getattr(native, '_describe_graph_operator_plan', None))
+                      else native._describe_graph_operator_plan)
   if describe_graph is None:
     prepared = native.prepare_operator_plan(registration.operator._handle, records, values, pool,
                                             describe_only=describe_only)
@@ -347,7 +355,7 @@ def _public_wrapper(
     # declaration order.
     if (
       ready[0]
-      and _precompile_mod._active_collector is None
+      and _precompile_mod.current_collector() is None
       and not kwargs
       and len(args) in (n_parameters, n_parameters + n_specs)
     ):
@@ -358,7 +366,7 @@ def _public_wrapper(
 
     if (
       ready[0]
-      and _precompile_mod._active_collector is None
+      and _precompile_mod.current_collector() is None
       and len(args) == n_parameters
       and all(keyword in spec_names for keyword in kwargs)
     ):
@@ -404,7 +412,7 @@ def _public_wrapper(
       source=registration.source,
     )
     if collected:
-      observer = _precompile_mod._active_collector.torch_call_observer
+      observer = _precompile_mod.current_collector().torch_call_observer
       if observer is not None:
         # Metadata observers retain descriptors, never execute a native call.
         # The bridge may still be unmaterialized on a cold trace.
@@ -428,6 +436,7 @@ def _public_wrapper(
   invoke._vecops_operator = operator
   invoke._vecops_torch_op_holder = torch_op_holder
   invoke._vecops_ready = ready
+  invoke._vecops_prepare = lambda: _materialize((registration,), build=True)
   return invoke
 
 
@@ -593,6 +602,14 @@ class _Adapter:
     self.library_definitions.pop(qualified)._destroy()
 
 
+def dynamic_dispatch_ready(schema):
+  """Only live DSL kernels with descriptor-based dispatch may bypass plan capture."""
+  if not schema.name.startswith('vecops_language::') or schema.returns or not schema.is_mutable:
+    return False
+  registration = _registrations.get(tuple(schema.name.split('::', 1)))
+  return registration is not None and registration.materialized and registration.ready[0]
+
+
 def _pending_registrations():
   with _registration_lock:
     return tuple(item for item in _registrations.values() if not item.materialized
@@ -652,19 +669,24 @@ def _build_missing_torch_bridges(missing) -> int:
   return _materialize(missing, build=True)[0]
 
 
-def publish_manifest_registrations(registrations):
+def publish_restored_registrations(staged):
+  """Publish a validated source-bridge batch without exposing partial restores."""
   with _registration_lock:
-    for key, registration in registrations.items():
-      if _registrations.get(key, registration) is not registration:
-        raise RuntimeError(f'Torch bridge changed while preparing {"::".join(key)}')
-    _registrations.update(registrations)
+    for key, (previous, _, _) in staged.items():
+      if key in _manifest_bindings or _registrations.get(key) is not previous:
+        raise RuntimeError(f'Torch bridge changed while restoring {"::".join(key)}')
+    for key, (previous, registration, operator) in staged.items():
+      if previous is None:
+        _registrations[key] = registration
+      elif previous.manifest_artifacts and previous.operator is not operator:
+        previous.preparation_operator = operator
 
 
 def bind_manifest_registrations(registrations):
   """Materialize only the verified bridges, using the installed adapter."""
   with _registration_lock:
-    for key in registrations:
-      if key in _registrations or key in _manifest_bindings:
+    for key, registration in registrations.items():
+      if key in _manifest_bindings or _registrations.get(key, registration) is not registration:
         raise RuntimeError(f'Torch bridge changed while preparing {"::".join(key)}')
     _manifest_bindings.update(registrations)
   try:
@@ -681,11 +703,16 @@ def use_prepared_source_operators(requests):
   """Retarget a manifest bridge after a later workload prepares source calls."""
   handles = {request.operator._handle for request in requests}
   with _registration_lock:
+    for key in _manifest_bindings:
+      current = _registrations.get(key)
+      if current is not None and current.preparation_operator is not None and current.preparation_operator._handle in handles:
+        raise RuntimeError(f'Torch bridge is being bound by a native manifest: {"::".join(key)}')
     for registration in _registrations.values():
       operator = registration.preparation_operator
       if operator is not None and operator._handle in handles:
         registration.operator._set_dispatch_target(native_operator(operator))
         registration.manifest_artifacts = ()
+        registration.manifest_contract = None
 
 
 def _operator_implementation(operator):
@@ -730,6 +757,7 @@ def register_torch_operator(
   source: str | None = None,
   _implementation: str | None = None,
   _separate_cache_roots: bool = False,
+  _staged: dict | None = None,
 ):
   """Declare one mutable Torch bridge and return its public wrapper.
 
@@ -754,7 +782,10 @@ def register_torch_operator(
         key = (library, name)
     if key in _manifest_bindings:
       raise RuntimeError(f'Torch bridge is being bound by a native manifest: {library}::{name}')
-    if (previous := _registrations.get(key)) is not None:
+    previous = _registrations.get(key)
+    if _staged is not None and key in _staged:
+      previous = _staged[key][1]
+    if previous is not None:
       old_schema = _torch_schema(name, previous.kernel_def, spec_order=previous.spec_order)
       new_schema = _torch_schema(name, kernel_def, spec_order=spec_order)
       if old_schema != new_schema or previous.kernel_def.canonical() != kernel_def.canonical():
@@ -763,12 +794,17 @@ def register_torch_operator(
         implementation = _implementation or _operator_implementation(operator)
         if implementation is None or previous.implementation != implementation:
           raise ValueError(f'Torch bridge implementation changed for {library}::{name}')
-      if previous.manifest_artifacts and previous.operator is not operator:
+      if _staged is not None:
+        _staged[key] = (_registrations.get(key), previous, operator)
+      elif previous.manifest_artifacts and previous.operator is not operator:
         previous.preparation_operator = operator
       return previous.wrapper
     registration = _make_registration(
         library, name, operator, kernel_def, compiler, spec_order, source, _implementation)
-    _registrations[key] = registration
+    if _staged is None:
+      _registrations[key] = registration
+    else:
+      _staged[key] = (None, registration, operator)
     return registration.wrapper
 
 

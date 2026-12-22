@@ -16,7 +16,8 @@ from ....types import TensorType
 from ... import ir as I
 from ...analysis.affine import canonical_integer, interval, simplify_ordered
 from ...analysis.effects import ValueEffects, assigned_scalars, scalar_references
-from ...analysis.facts import IntegerFacts, ScalarAliases, ValueFacts, induction_facts
+from ...analysis.facts import ScalarAliases, ValueFacts, grid_coordinate, induction_facts
+from ...analysis.scalar_proofs import ScalarProofs
 from ...analysis.scoped_geometry import GeometryRelations, block_has_no_fallthrough
 from ...ir.traversal import children, nodes, owned_values, walk_unique
 from ...operations import current
@@ -35,7 +36,8 @@ def partition_key(group, first, second):
 
 
 class _Scope(GeometryRelations):
-  def __init__(self, base, bindings=None, aliases=None, roots=None, abi=None, effects=None, references=None):
+  def __init__(self, base, bindings=None, aliases=None, roots=None, abi=None, effects=None, references=None,
+               proofs=None):
     self.base = base
     self.facts = ValueFacts(base if bindings is None else bindings)
     self.aliases = aliases or ScalarAliases()
@@ -43,14 +45,17 @@ class _Scope(GeometryRelations):
     self.abi = dict(abi or {})
     self.effects = effects or ValueEffects(current())
     self.references = {} if references is None else references
+    self.proofs = proofs or ScalarProofs(current())
     self.normalized = {}
     self.total = {}
+    self.magnitudes = {}
     self.ranges = {}
     self.bound_expressions = {}
+    self.expressions = {}
 
   def copy(self):
     return _Scope(self.base, self.facts.bindings, self.aliases.copy(), self.roots, self.abi, self.effects,
-                  self.references)
+                  self.references, self.proofs)
 
   def referenced_scalars(self, value):
     # Syntax can be reused between scopes. Range and alias facts remain local
@@ -70,11 +75,16 @@ class _Scope(GeometryRelations):
     self.roots = {storage: root for storage, root in self.roots.items() if not self.referenced_scalars(root) & names}
     bindings = {key: value for key, value in self.facts.bindings.items() if key[1] not in names}
     self.facts = ValueFacts(bindings)
+    self.invalidate()
+    return self
+
+  def invalidate(self):
     self.normalized.clear()
     self.total.clear()
+    self.magnitudes.clear()
     self.ranges.clear()
     self.bound_expressions.clear()
-    return self
+    self.expressions.clear()
 
   def bind(self, name, fact):
     self.forget({name})
@@ -90,13 +100,15 @@ class _Scope(GeometryRelations):
     """
     if value in self.total:
       return self.total[value]
-    magnitudes, active = {}, set()
+    # Check the root budget even when all of its children are cached.
+    # Only completed subproofs survive within this binding environment.
+    magnitudes, active = self.magnitudes, set()
     ordered = list(walk_unique(value))
     if len(ordered) > ScalarAliases.max_nodes:
       return False
 
     def visit(node):
-      if id(node) in magnitudes:
+      if node in magnitudes:
         return True
       if type(node) is not I.Expr or id(node) in active or self.effects.owned_expressions(node) != ():
         return False
@@ -124,7 +136,7 @@ class _Scope(GeometryRelations):
       elif node.op in {"add", "sub", "mul", "min", "max", "floordiv", "mod"} and len(node.args) == 2:
         if node.data is not None:
           return False
-        sizes = [magnitudes.get(id(argument)) for argument in node.args]
+        sizes = [magnitudes.get(argument) for argument in node.args]
         if any(size is None for size in sizes) or not self.facts.integer_semantics_modeled(node):
           return False
         if node.op == "mul":
@@ -141,11 +153,12 @@ class _Scope(GeometryRelations):
         return False
       if size > (1 << 63) - 1 or not self.facts.arithmetic_fits(node):
         return False
-      magnitudes[id(node)] = size
+      magnitudes[node] = size
       active.remove(id(node))
       return True
 
     self.total[value] = visit(value)
+    visit = None
     return self.total[value]
 
   def bounds(self, value):
@@ -160,10 +173,13 @@ class _Scope(GeometryRelations):
   def normalize(self, value):
     if value in self.normalized:
       return self.normalized[value]
+    result = self.proofs.query(value, self, self._normalize)
+    self.normalized[value] = result
+    return result
+
+  def _normalize(self, value):
     if not self.safe(value):
-      self.normalized[value] = None
       return None
-    original = value
     if value.op in {"local", "frozen"}:
       alias = self.aliases.lookup(value)
       if alias is not None and alias.type == value.type:
@@ -175,12 +191,10 @@ class _Scope(GeometryRelations):
         value = replace(value, op="local")
     args = tuple(self.normalize(argument) for argument in value.args)
     if any(argument is None for argument in args):
-      self.normalized[original] = None
       return None
     value = replace(value, args=args) if any(a is not b for a, b in zip(args, value.args)) else value
     value = canonical_integer(simplify_ordered(value, self.bounds(value)))
-    self.normalized[original] = value if self.safe(value) else None
-    return self.normalized[original]
+    return value if self.safe(value) else None
 
   def range(self, value):
     if value not in self.ranges:
@@ -197,11 +211,43 @@ class _Scope(GeometryRelations):
     limits = tuple(I.constant(endpoint) for endpoint in endpoints)
     return limits if all(type(limit) is int for limit in limits) else None
 
+  def loop_entry(self, loop, written):
+    """The header and induction range must survive every body write."""
+    incoming = self.copy().forget(written | {loop.target})
+    values = loop.start, loop.stop, loop.step
+    if loop.target in written or any(written & self.referenced_scalars(v) for v in values):
+      return incoming, None
+    start, stop, step = (incoming.normalize(v) for v in values)
+    if start is None or stop is None or step is None:
+      return incoming, None
+    normalized = replace(loop, start=start, stop=stop, step=step)
+    return incoming, induction_facts(normalized, incoming.facts)
+
+  def binary(self, operation, first, second):
+    # Only intern the expression. Its range and its safety depend on
+    # the live bindings and must be discarded together on every write.
+    key = operation, first, second
+    if key not in self.expressions:
+      self.expressions[key] = I.binary(operation, first, second)
+    return self.expressions[key]
+
   def prove_equal(self, first, second):
+    # Avoid normalizing offsets with disjoint ranges. This is only
+    # a rejection filter; it cannot authorize a missing runtime check.
+    left, right = self.facts.infer(first), self.facts.infer(second)
+    if left is not None and right is not None and (left.upper < right.lower or right.upper < left.lower):
+      return False
     a, b = self.normalize(first), self.normalize(second)
-    return a is not None and b is not None and (
-      I.same_extent(a, b) or self.range(I.binary("sub", a, b)) == (0, 0)
-    )
+    if a is None or b is None:
+      return False
+    if I.same_extent(a, b):
+      return True
+    # Compare a whole family of constants against the same projected
+    # interval once, without building N equivalent difference DAGs.
+    for constant, other in ((a, b), (b, a)):
+      if constant.op == "literal":
+        return self.range(other) == (constant.data, constant.data)
+    return self.range(self.binary("sub", a, b)) == (0, 0)
 
   def assign(self, statement):
     value = self.normalize(statement.value)
@@ -216,10 +262,7 @@ class _Scope(GeometryRelations):
     additions = self.facts.refinement(condition, taken=taken, native_locals=True)
     if additions:
       self.facts = ValueFacts({**self.facts.bindings, **additions})
-      self.normalized.clear()
-      self.total.clear()
-      self.ranges.clear()
-      self.bound_expressions.clear()
+      self.invalidate()
 
 
 def _address_span(scope, view):
@@ -239,32 +282,66 @@ def _address_span(scope, view):
     count, step = scope.range(extent), scope.range(stride)
     if count is None or step is None or count[0] < 0 or step[0] < 0:
       return None
-    span = I.binary("add", span, I.binary("mul", I.binary("sub", extent, I.literal(1)), stride))
+    span = scope.binary("add", span, scope.binary("mul", scope.binary("sub", extent, I.literal(1)), stride))
   count = scope.range(span)
   # Checking the end as well as the difference prevents cancellation from
   # hiding a signed overflow in the actual address-span arithmetic.
-  end = scope.range(I.binary("add", view.offset, span))
+  end = scope.range(scope.binary("add", view.offset, span))
   return span if count is not None and count[0] >= 0 and end is not None else None
 
 
-def _abi_separated(scope, first, second):
+def _abi_separated(scope, first, second, spans):
   if first.owned or second.owned or scope.abi.get(first.storage) != first.dtype:
     return False
-  spans = _address_span(scope, first), _address_span(scope, second)
-  if any(span is None for span in spans):
-    return False
-  for a, b, span in ((first, second, spans[0]), (second, first, spans[1])):
-    gap = scope.range(I.binary("sub", I.binary("sub", b.offset, a.offset), span))
+  for view in (first, second):
+    if id(view) not in spans:
+      spans[id(view)] = _address_span(scope, view)
+    if spans[id(view)] is None:
+      return False
+  for a, b in ((first, second), (second, first)):
+    span = spans[id(a)]
+    gap = scope.range(scope.binary("sub", scope.binary("sub", b.offset, a.offset), span))
     if gap is not None and gap[0] >= 0:
       return True
   return False
 
 
-def _separated(scope, first, second):
+def _separated(scope, first, second, spans):
   if first.storage != second.storage or first.dtype != second.dtype:
     return False
   if not first.owned or not second.owned:
-    return _abi_separated(scope, first, second)
+    return _abi_separated(scope, first, second, spans)
+  # The root layout and each destination's containment are independent
+  # of the other destination. Reuse them only in this group occurrence.
+  root_key = ("root", first.storage, first.dtype)
+  if root_key not in spans:
+    spans[root_key] = _dense_root(scope, first)
+  root = spans[root_key]
+  if root is None:
+    return False
+  intervals = []
+  for view in (first, second):
+    key = ("region", id(view))
+    if key not in spans:
+      spans[key] = _owned_axes(scope, root, view)
+    if spans[key] is None:
+      return False
+    intervals.append(spans[key])
+  for (start_a, width_a, lo_a, end_a), (start_b, width_b, lo_b, end_b) in zip(*intervals):
+    # The half-open hulls are already available from the containment
+    # proof. Only overlapping hulls need correlated symbolic differences.
+    if end_a <= lo_b or end_b <= lo_a:
+      return True
+    gap = scope.range(scope.binary("sub", scope.binary("sub", start_b, start_a), width_a))
+    if gap is not None and gap[0] >= 0:
+      return True
+    reverse = scope.range(scope.binary("sub", scope.binary("sub", start_a, start_b), width_b))
+    if reverse is not None and reverse[0] >= 0:
+      return True
+  return False
+
+
+def _dense_root(scope, first):
   root = scope.roots.get(first.storage)
   if (
     root is None
@@ -273,82 +350,78 @@ def _separated(scope, first, second):
     or not root.shape
     or len(root.shape) != len(root.strides)
   ):
-    return False
+    return None
   expected = I.literal(1)
   for extent, stride in zip(reversed(root.shape), reversed(root.strides)):
-    difference = scope.range(I.binary("sub", stride, expected))
+    difference = scope.range(scope.binary("sub", stride, expected))
     if difference != (0, 0):
-      return False
-    expected = I.binary("mul", expected, extent)
+      return None
+    expected = scope.binary("mul", expected, extent)
   if not scope.safe(expected):
-    return False
-  intervals = []
-  for view in (first, second):
-    region = view.region
-    rank = len(root.shape)
-    if region is None or any(
-      len(values) != rank
-      for values in (
-        region.root_shape,
-        region.root_strides,
-        region.starts,
-        region.widths,
-        region.steps,
-        region.clipped,
-        region.exact_starts or region.starts,
-      )
-    ):
-      return False
+    return None
+  return root
+
+
+def _owned_axes(scope, root, view):
+  region = view.region
+  rank = len(root.shape)
+  if region is None or any(
+    len(values) != rank
+    for values in (
+      region.root_shape,
+      region.root_strides,
+      region.starts,
+      region.widths,
+      region.steps,
+      region.clipped,
+      region.exact_starts or region.starts,
+    )
+  ):
+    return None
+  if (
+    len(region.axes) != len(view.shape)
+    or len(view.shape) != len(view.strides)
+    or (
+      len(set(region.axes)) != len(region.axes)
+      or any(type(axis) is not int or not 0 <= axis < rank for axis in region.axes)
+    )
+  ):
+    return None
+  if any(step != 1 for step in region.steps):
+    return None
+  if not all(
+    I.same_extent(a, b) for a, b in zip((*region.root_shape, *region.root_strides), (*root.shape, *root.strides))
+  ):
+    return None
+  starts = region.exact_starts or region.starts
+  offset = root.offset
+  for start, stride in zip(starts, root.strides):
+    offset = scope.binary("add", offset, scope.binary("mul", start, stride))
+  if not scope.prove_equal(offset, view.offset):
+    return None
+  widths = [I.literal(1) for _axis in root.shape]
+  for axis, extent, stride in zip(region.axes, view.shape, view.strides):
+    if not scope.prove_equal(stride, root.strides[axis]):
+      return None
+    widths[axis] = extent
+  axes = []
+  for start, width, requested, extent in zip(starts, widths, region.widths, root.shape):
+    lower, count = scope.range(start), scope.range(width)
+    coverage = scope.range(scope.binary("sub", width, requested))
+    remainder = scope.range(scope.binary("sub", scope.binary("add", start, width), extent))
     if (
-      len(region.axes) != len(view.shape)
-      or len(view.shape) != len(view.strides)
-      or (
-        len(set(region.axes)) != len(region.axes)
-        or any(type(axis) is not int or not 0 <= axis < rank for axis in region.axes)
-      )
+      lower is None
+      or count is None
+      or coverage is None
+      or remainder is None
+      or lower[0] < 0
+      or count[0] < 0
+      or coverage[1] > 0
+      or remainder[1] > 0
     ):
-      return False
-    if any(step != 1 for step in region.steps):
-      return False
-    if not all(
-      I.same_extent(a, b) for a, b in zip((*region.root_shape, *region.root_strides), (*root.shape, *root.strides))
-    ):
-      return False
-    starts = region.exact_starts or region.starts
-    offset = root.offset
-    for start, stride in zip(starts, root.strides):
-      offset = I.binary("add", offset, I.binary("mul", start, stride))
-    if not scope.prove_equal(offset, view.offset):
-      return False
-    widths = [I.literal(1) for _axis in root.shape]
-    for axis, extent, stride in zip(region.axes, view.shape, view.strides):
-      if not scope.prove_equal(stride, root.strides[axis]):
-        return False
-      widths[axis] = extent
-    axes = []
-    for start, width, requested, extent in zip(starts, widths, region.widths, root.shape):
-      lower, count = scope.range(start), scope.range(width)
-      coverage = scope.range(I.binary("sub", width, requested))
-      remainder = scope.range(I.binary("sub", I.binary("add", start, width), extent))
-      if (
-        lower is None
-        or count is None
-        or coverage is None
-        or remainder is None
-        or lower[0] < 0
-        or count[0] < 0
-        or coverage[1] > 0
-        or remainder[1] > 0
-      ):
-        return False
-      axes.append((start, width))
-    intervals.append(axes)
-  for (start_a, width_a), (start_b, width_b) in zip(*intervals):
-    gap = scope.range(I.binary("sub", I.binary("sub", start_b, start_a), width_a))
-    reverse = scope.range(I.binary("sub", I.binary("sub", start_a, start_b), width_b))
-    if gap is not None and gap[0] >= 0 or reverse is not None and reverse[0] >= 0:
-      return True
-  return False
+      return None
+    axes.append((start, width, lower[0], lower[1] + count[1]))
+  return axes
 
 
 class _CyclicSyntax(Exception):
@@ -378,11 +451,12 @@ def walk_lexical_scopes(kernel, callback):
   catalog = current()
   effects = ValueEffects(catalog)
   references = {}
+  proofs = ScalarProofs(catalog)
   summaries, opacity = {}, {}
   active_syntax = set()
 
   def new_scope(**kwargs):
-    return _Scope(base, effects=effects, references=references, **kwargs)
+    return _Scope(base, effects=effects, references=references, proofs=proofs, **kwargs)
   # The frontend rejects optional/default-None DSL operands; explicitly filter
   # optional annotations too for manually constructed or transformed IR.
   # This records only pointer identity/dtype, never a capacity or nonalias
@@ -404,11 +478,12 @@ def walk_lexical_scopes(kernel, callback):
     return opacity[key][1]
 
   empty = frozenset()
+  neutral = empty, empty, empty
 
   def syntax(value):
     """Scalar assignments, structural writes and allocations for a subtree."""
     if not isinstance(value, (I.Node, tuple, list)):
-      return empty, empty, empty
+      return neutral
     key = id(value)
     if key not in summaries:
       if key in active_syntax:
@@ -417,19 +492,30 @@ def walk_lexical_scopes(kernel, callback):
         raise _CyclicSyntax
       active_syntax.add(key)
       try:
-        assigned = {value.target} if isinstance(value, (I.Assign, I.For)) else set()
-        writes = set(value.targets) if isinstance(value, I.Grid) else (
-          {value.target} if isinstance(value, I.TeamReduce) else set()
+        assigned = frozenset((value.target,)) if isinstance(value, (I.Assign, I.For)) else empty
+        writes = frozenset(value.targets) if isinstance(value, I.Grid) else (
+          frozenset((value.target,)) if isinstance(value, I.TeamReduce) else empty
         )
-        allocations = {value.view.storage} if isinstance(value, I.Allocate) else set()
+        allocations = frozenset((value.view.storage,)) if isinstance(value, I.Allocate) else empty
         structural = not isinstance(value, (I.Expr, I.View))
         for item in owned_values(value) if isinstance(value, I.Node) else value:
           child_assigned, child_writes, child_allocations = syntax(item)
-          assigned.update(child_assigned)
-          if structural:
+          if child_assigned:
+            if not isinstance(assigned, set):
+              assigned = set(assigned)
+            assigned.update(child_assigned)
+          if structural and child_writes:
+            if not isinstance(writes, set):
+              writes = set(writes)
             writes.update(child_writes)
+          if structural and child_allocations:
+            if not isinstance(allocations, set):
+              allocations = set(allocations)
             allocations.update(child_allocations)
-        summaries[key] = value, (frozenset(assigned), frozenset(writes), frozenset(allocations))
+        summary = (frozenset(assigned), frozenset(writes), frozenset(allocations)) if (
+          assigned or writes or allocations
+        ) else neutral
+        summaries[key] = value, summary
       finally:
         active_syntax.remove(key)
     return summaries[key][1]
@@ -483,8 +569,8 @@ def walk_lexical_scopes(kernel, callback):
           incoming = scope.copy().forget(written | coordinates)
           for name, extent in zip(statement.targets, statement.extents, strict=True):
             size = incoming.range(extent)
-            if name not in written and size is not None and size[1] > 0:
-              incoming.bind(name, IntegerFacts(0, size[1] - 1))
+            if name not in written and size is not None:
+              incoming.bind(name, grid_coordinate(size[1]))
           if block(statement.body, incoming):
             scope = new_scope()
             uncertain = True
@@ -494,14 +580,7 @@ def walk_lexical_scopes(kernel, callback):
             scope.roots.pop(storage, None)
         elif isinstance(statement, I.For):
           written = writes(statement.body)
-          incoming = scope.copy().forget(written | {statement.target})
-          header_references = set().union(
-            *(scope.referenced_scalars(v) for v in (statement.start, statement.stop, statement.step))
-          )
-          header = [incoming.normalize(v) for v in (statement.start, statement.stop, statement.step)]
-          fact = None
-          if statement.target not in written and not header_references & written and all(v is not None for v in header):
-            fact = induction_facts(replace(statement, start=header[0], stop=header[1], step=header[2]), incoming.facts)
+          incoming, fact = scope.loop_entry(statement, written)
           incoming.bind(statement.target, fact)
           if block(statement.body, incoming):
             scope = new_scope()
@@ -558,6 +637,7 @@ def walk_lexical_scopes(kernel, callback):
     return uncertain
 
   block(kernel.body, new_scope(abi=abi))
+  block = syntax = None  # noqa: F811 -- release recursive closures and their IR
 
 
 def make_partition_collector():
@@ -567,6 +647,9 @@ def make_partition_collector():
   def collect(statement, scope):
     if not isinstance(statement, I.ElementwiseGroup):
       return
+    # Pairwise separation reuses each destination N-1 times. The group
+    # holds all views alive. Never share spans across lexical occurrences.
+    spans = {}
     occurrence_pairs = set()
     for index, first in enumerate(statement.stores):
       for second in statement.stores[index + 1 :]:
@@ -575,7 +658,7 @@ def make_partition_collector():
           continue
         occurrence_pairs.add(key)
         counts[key] = counts.get(key, 0) + 1
-        if not _separated(scope, first.destination, second.destination):
+        if not _separated(scope, first.destination, second.destination, spans):
           failed.add(key)
         proofs[key] = PartitionProof(statement, first.destination, second.destination, counts[key])
 

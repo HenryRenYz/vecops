@@ -22,6 +22,7 @@ import tempfile
 import threading
 import types
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 
 try:
@@ -189,19 +190,88 @@ def file_identity(path):
   return snapshot_value('file', name, observe, leaf=True)
 
 
+def binary_identities(paths, *, readers=None):
+  """Use a versioned block format for large binaries.
+
+  Hash bytes even on hot hits. Choose the format by input size only, never by
+  affinity, session or worker availability. Small executables keep ordinary
+  file identities and can run as a single parallel batch.
+  """
+  from ._build_session import current_build_session, snapshot_value
+  from ._watch import _block_content_hash
+
+  names = [str(Path(path).absolute()) for path in paths]
+  width, cpus = reader_budget() if readers is None else (len(readers), readers)
+  workers = sorted(cpus)[:width] if width > 1 else []
+  results = {}
+  for name in dict.fromkeys(names):
+    try:
+      if os.stat(name).st_size < 16 << 20:
+        continue
+    except OSError:
+      continue
+    def observe(name=name):
+      return "sha256-blocks-v1:" + _block_content_hash(name, workers)
+    results[name] = snapshot_value("binary-blocks", name, observe, leaf=True)
+  small = list(dict.fromkeys(name for name in names if name not in results))
+  if current_build_session() is None and workers and len(small) > 1:
+    try:
+      from ._content_hash_native import hash_files
+      hashes = hash_files([os.fsencode(name) for name in small], workers[:len(small)])
+      if len(hashes) == len(small) and all(len(checksum) == 64 for checksum in hashes):
+        results.update(zip(small, hashes))
+    except (ImportError, RuntimeError):
+      pass
+  for name in small:
+    if name not in results:
+      results[name] = file_identity(name)[1]
+  return tuple((name, results[name]) for name in names)
+
+
+def reader_budget():
+  """Share the same CPU grant for SDK verification and compiler inventories."""
+  from ._build_session import current_build_session
+  session = current_build_session()
+  if session is not None:
+    parallelism = min(4, session.parallelism)
+    cpus = session.hash_cpus()
+  else:
+    from ._compiler import _observation
+
+    observed = _observation.get()
+    if observed is not None and (grant := observed.get("reader-grant")) is not None:
+      return len(grant), grant
+    # The native readers produce identical SHA-256 streams. Stay inside
+    # both the process affinity and any explicit compiler CPU grant.
+    cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else set()
+    if os.environ.get("VECOPS_BUILD_CPU_LIST"):
+      from ._build_session import _configured_compiler_ranges
+      ranges = _configured_compiler_ranges()
+      cpus = {cpu for cpu in cpus if any(lo <= cpu <= hi for lo, hi in ranges)}
+    parallelism = min(8, len(cpus)) or 1
+  return parallelism, cpus
+
+
 def tree_identity(path, suffixes=None, *, block_hash=False):
   from ._build_session import current_build_session, snapshot_value
   from ._watch import tree_hash
   path = Path(path).absolute()
   suffixes = frozenset(suffixes) if suffixes is not None else None
   session = current_build_session()
-  parallelism = min(4, session.parallelism) if session is not None else 1
-  cpus = session.hash_cpus() if session is not None else None
+  parallelism, cpus = reader_budget()
   key = (str(path), suffixes)
   if block_hash:
     key += ('sha256-blocks-v1',)
   def observe():
     validation = session._validation_file_digests if session is not None and session._validating else None
+    if session is None and not block_hash and suffixes is None:
+      # A driver can name both /usr/include and one of its subdirectories.
+      # Re-enumerate each root, sharing only identical absolute paths in
+      # this lookup. BuildSession checkpoints own a different, fresh table.
+      from ._compiler import _observation
+      observation = _observation.get()
+      if observation is not None:
+        validation = observation.setdefault("tree-file-digests", {})
     return tree_hash(path, suffixes, parallelism=parallelism, cpus=cpus,
                      block_hash=block_hash, file_digests=validation)
   return snapshot_value('tree', key,
@@ -238,28 +308,80 @@ _RUNTIME_ONLY_PYTHON = frozenset({
 })
 
 
+@contextmanager
+def _parallel_reader(*, jobs=None, heavy=False):
+  """Split a single lookup's CPU grant between two independent walks.
+
+  The worker has a private observation. Callers merge complete results
+  only on success. Never fork a session leaf, a nested read or a small
+  grant. Keep at least two CPUs per lane for native batch validation.
+  """
+  from ._build_session import current_build_session
+  from ._compiler import _observation, sdk_observation
+
+  observed = _observation.get()
+  if observed is None or current_build_session() is not None or "reader-grant" in observed:
+    yield None
+    return
+  width, cpus = reader_budget()
+  grant = sorted(cpus)[:min(width, jobs or width)]
+  if len(grant) < 6:
+    yield None
+    return
+  from concurrent.futures import ThreadPoolExecutor
+
+  background, foreground = grant[:-2], grant[-2:]
+  if not heavy:
+    background, foreground = foreground, background
+
+  def worker(read, args):
+    with sdk_observation() as local:
+      local["reader-grant"] = background
+      return read(*args)
+
+  with ThreadPoolExecutor(1) as pool:
+    observed["reader-grant"] = foreground
+    try:
+      yield lambda read, *args: pool.submit(worker, read, args)
+    finally:
+      del observed["reader-grant"]
+
+
+def _implementation_inputs(package):
+  from ._compiler import _observation, observed_input, sdk_identity_inputs
+
+  def sources():
+    return tree_identity(package, {".py"})
+
+  key = "python", package
+  observed = _observation.get()
+  if observed is not None and key not in observed:
+    with _parallel_reader() as submit:
+      if submit is not None:
+        pending = submit(sources)
+        sdk = sdk_identity_inputs()
+        observed[key] = pending.result()
+        return sdk, observed[key]
+  return sdk_identity_inputs(), observed_input(key, sources)
+
+
 def _implementation_identity(*, binary=False):
-  from ._compiler import _sdk
-
-  sdk, layout = _sdk()
-  package = Path(__file__).parent
-  import sys
-
   from . import _C
-
+  package = Path(__file__).parent
+  (sdk, layout, verified), python = _implementation_inputs(package)
   if binary:
-    from ._build_session import snapshot_value
-    def native_sources():
-      paths = (str(path.relative_to(package)) for path in sorted(package.rglob('*.py')) if path.is_file())
-      return tuple(path for path in paths if path not in _RUNTIME_ONLY_PYTHON)
-
-    paths = snapshot_value('binary-python-inventory', str(package), native_sources, leaf=True)
-    python = ['native-python-v1', [(name, file_identity(package / name)) for name in paths]]
-  else:
-    python = tree_identity(package, {".py"})
+    # Every Python edit still invalidates lowering. The generated source
+    # bundle and the native KernelDef capture the effects of DSL helpers.
+    prefix = str(package) + os.sep
+    python = tuple((path, checksum) for path, checksum in python
+                   if path.removeprefix(prefix) not in _RUNTIME_ONLY_PYTHON
+                   and not path.startswith(prefix + "language/_library/"))
+  if verified is not None:
+    return digest(("verified-sdk-v2", sys.version, str(_C.__file__), str(sdk), verified, python))
   items = [sys.version, file_identity(_C.__file__), python, tree_identity(sdk / "include")]
   if layout.name == "source_tree":
-    items += [tree_identity(sdk / "src"), tree_identity(sdk / "cmake"), file_identity(sdk / "CMakeLists.txt")]
+    items += [tree_identity(sdk / "src"), tree_identity(sdk / "cmake"), tree_identity(sdk / "third_party"),
+              tree_identity(sdk / "python/bindings"), file_identity(sdk / "CMakeLists.txt")]
   else:
     items += [tree_identity(sdk / "lib")]
   return digest(items)
@@ -272,10 +394,28 @@ def _callable_source_identity(function):
   retained by the session's leaf validator, so recycled IDs cannot alias it.
   Changed source resolution or file bytes reject publication at checkpoint.
   """
-  from ._build_session import snapshot_value
+  from ._build_session import current_build_session, snapshot_value
+  from ._compiler import _observation
+
   def compute():
-    source=inspect.getsourcefile(function)
-    return file_identity(source) if source else None
+    source = inspect.getsourcefile(function)
+    if not source:
+      return None
+    # The full Python inventory may already own this exact pathname in
+    # the same lookup. Preserve live code/closure inspection, standalone
+    # reads, extension paths, and per-leaf build session validators.
+    observed = _observation.get()
+    if observed is not None and current_build_session() is None:
+      inventory = observed.get(("python", Path(__file__).parent))
+      if inventory is not None:
+        if "python-digests" not in observed:
+          observed["python-digests"] = dict(inventory)
+        path = str(Path(source).absolute())
+        checksum = observed["python-digests"].get(path)
+        if checksum is not None and len(checksum) == 64:
+          return path, checksum
+    return file_identity(source)
+
   return snapshot_value('callable-source',
       (id(function),id(function.__code__),function.__module__),compute,leaf=True,
       late_observation=True)
@@ -479,7 +619,7 @@ def _source_inputs(source, include_dirs=(), dependencies=(), *, definition_cwd=N
           for root in search:
             candidate = root / name
             observation = snapshot_value('include-candidate', candidate,
-                lambda: _include_candidate(candidate), share_during_validation=True)
+                lambda candidate=candidate: _include_candidate(candidate), share_during_validation=True)
             candidates.append(observation)
             if observation[1]:
               break
@@ -551,9 +691,10 @@ def compiler_identity(compiler):
 
 def cmake_toolchain_inputs(compiler, environment, tools):
   """Attest the input files CMake loads for an explicit toolchain."""
+  import subprocess
+
   from . import _C
   from ._cache_lock import file_lock
-  import subprocess
 
   toolchain = environment.get('CMAKE_TOOLCHAIN_FILE')
   if not toolchain:
@@ -595,7 +736,7 @@ def cmake_toolchain_inputs(compiler, environment, tools):
                  '-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_C_COMPILER={cc}', f'-DCMAKE_CXX_COMPILER={cxx}',
                  f'-DCMAKE_TOOLCHAIN_FILE={toolchain}']
       result = subprocess.run(command, env=environment, cwd=compiler.definition_cwd, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180, check=False)
       if result.returncode:
         raise RuntimeError(f'CMake toolchain input attestation failed:\n{result.stdout}')
       response, = (build / '.cmake/api/v1/reply').glob('cmakeFiles-v1-*.json')
@@ -609,6 +750,73 @@ def cmake_toolchain_inputs(compiler, environment, tools):
       pending.write_text(json.dumps(records))
       pending.replace(receipt)
     return seed, records
+
+
+def _system_component(path):
+  records = tree_identity(path)
+  errors = tuple((name, value) for name, value in records if value.startswith("unreadable:"))[:16]
+  data = sorted((os.fsencode(name), value.encode()) for name, value in records)
+  checksum = hashlib.sha256(b"".join(name + b"\0" + value + b"\0" for name, value in data))
+  return "inventory-v1:" + checksum.hexdigest(), errors
+
+
+def _system_components(paths, *, readers=None):
+  """Batch only fresh roots. Session leaves must remain individually revalidatable."""
+  from ._build_session import current_build_session
+  from ._compiler import _observation, observed_input
+  from ._watch import _SCANDIR
+
+  observed = _observation.get()
+  if observed is not None and current_build_session() is None and os.scandir is _SCANDIR:
+    fresh = tuple(dict.fromkeys(path for path in paths if ("system", path) not in observed))
+    parallelism, cpus = reader_budget() if readers is None else (len(readers), readers)
+    workers = sorted(cpus)[:min(parallelism, 8)] if cpus else []
+    if fresh and len(workers) > 1:
+      try:
+        from ._content_hash_native import hash_inventories
+        hashes = hash_inventories([os.fsencode(path.absolute()) for path in fresh], "__pycache__", workers)
+      except (ImportError, RuntimeError, OSError, UnicodeError):
+        pass  # Portable walk retains precise filesystem errors.
+      else:
+        for path, checksum in zip(fresh, hashes, strict=True):
+          observed["system", path] = "inventory-v1:" + checksum, ()
+  return tuple(observed_input(("system", path), lambda path=path: _system_component(path)) for path in paths)
+
+
+def _driver_dependencies(discover, jobs, *, configuration):
+  """Join two dependency chains in a single observation.
+
+  Probe the driver before reading its roots. SDK validation and build
+  tools are independent of the probe. Keep sessions synchronous so every
+  leaf is registered on its owner's validation stack.
+  """
+  from ._compiler import _observation
+
+  def tools(programs, libraries):
+    return [file_identity(path) for path in libraries], list(binary_identities(programs))
+
+  with _parallel_reader(jobs=jobs, heavy=True) as submit:
+    if submit is not None:
+      observed = _observation.get()
+      known = {key[1] for key in observed if type(key) is tuple and len(key) == 2 and key[0] == "system"}
+
+      def inventories(probe):
+        roots, _, _ = probe.result()
+        fresh = tuple(dict.fromkeys(path for _, path in roots if path not in known))
+        return {("system", path): record for path, record in
+                zip(fresh, _system_components(fresh), strict=True)}
+
+      probe = submit(discover)
+      pending = submit(inventories, probe)
+      config = configuration()
+      roots, programs, libraries = probe.result()
+      result = tools(programs, libraries)
+      observed.update(pending.result())
+      return tuple((name, observed["system", path]) for name, path in roots), *result, config
+  roots, programs, libraries = discover()
+  components = _system_components(tuple(path for _, path in roots))
+  config = configuration()
+  return tuple(zip((name for name, _ in roots), components, strict=True)), *tools(programs, libraries), config
 
 
 def _compiler_identity(compiler, environment, build_environment):
@@ -630,7 +838,7 @@ def _compiler_identity(compiler, environment, build_environment):
     build_environment,
     toolchain_file,
   )
-  sdk_identity = binary_implementation_identity()
+  from ._compiler import observed_input
   libraries = []
   for name in compiler.libraries:
     p = Path(name)
@@ -642,9 +850,14 @@ def _compiler_identity(compiler, environment, build_environment):
           candidate = root / f"lib{name}{ext}"
           if candidate.is_file():
             libraries.append(file_identity(candidate))
-  config_key = digest((policy, sdk_identity, libraries))
-  attestation = compiler.cache_dir / "identities" / f"{config_key}.json"
+
+  def configuration():
+    sdk_identity = observed_input("binary-implementation", binary_implementation_identity)
+    key = digest((policy, sdk_identity, libraries))
+    return key, compiler.cache_dir / "identities" / f"{key}.json"
+
   if compiler.cache_mode == _C.ArtifactCacheMode.cache_only or _C._artifact_read_only():
+    _, attestation = configuration()
     if not attestation.is_file():
       raise ImportError("cache-only execution has no matching build-input attestation")
     records = json.loads(attestation.read_text())
@@ -652,13 +865,14 @@ def _compiler_identity(compiler, environment, build_environment):
       raise ImportError("cache-only build identity is ambiguous across toolchains; select a unique cache namespace")
     return records[0]["identity"]
   cc, cxx, cmake = tools_for_configure or compiler._build_tools(environment)
-  tools = tuple(map(file_identity, (cc, cxx, cmake)))
+  tool_paths = [cc, cxx, cmake]
   if ninja := shutil.which("ninja", path=environment.get("PATH", os.defpath)):
-    tools += (file_identity(ninja),)
+    tool_paths.append(ninja)
   if pkg_config := shutil.which(environment.get("PKG_CONFIG", "pkg-config"),
                                  path=environment.get("PATH", os.defpath)):
-    tools += (file_identity(pkg_config),)
+    tool_paths.append(pkg_config)
   import shlex
+
   from ._build_session import snapshot_value
 
   # Share the driver observations across operators that differ only in their
@@ -667,14 +881,21 @@ def _compiler_identity(compiler, environment, build_environment):
   flags = (*shlex.split(environment.get("CXXFLAGS", "")), *compiler.cflags)
   definition_cwd = compiler.definition_cwd
   driver_key = (str(cxx), flags, str(definition_cwd), tuple(sorted(environment.items())))
-  search_paths, runtime_paths, program_paths = snapshot_value('compiler-driver', driver_key,
-      lambda: _driver_inputs(cxx, flags, definition_cwd, environment))
   user_roots = {str(root) for root in include_roots(compiler)}
-  system_roots = tuple((line, tree_identity(definition_cwd / line))
-      for line in search_paths if str((definition_cwd / line).resolve()) not in user_roots)
-  system = tuple(records for _, records in system_roots)
-  linked_runtime = [file_identity(path) for path in runtime_paths]
-  driver_tools = [file_identity(path) for path in program_paths]
+
+  def discover():
+    search_paths, runtime_paths, program_paths = snapshot_value(
+      "compiler-driver", driver_key, lambda: _driver_inputs(cxx, flags, definition_cwd, environment, compiler.jobs)
+    )
+    roots = tuple((line, definition_cwd / line) for line in search_paths
+                  if str((definition_cwd / line).resolve()) not in user_roots)
+    return roots, program_paths, runtime_paths
+
+  system_roots, linked_runtime, driver_tools, config = _driver_dependencies(
+    discover, compiler.jobs, configuration=lambda: (*configuration(), binary_identities(tool_paths))
+  )
+  config_key, attestation, tools = config
+  system = tuple((root, checksum) for root, (checksum, _) in system_roots)
   import platform
 
   hardware = platform.machine()
@@ -701,14 +922,10 @@ def _compiler_identity(compiler, environment, build_environment):
     "system_roots": [
       {
         "path": root,
-        "tree_digest": digest(records),
-        "unreadable": [
-          {"path": path, "identity": value}
-          for path, value in records
-          if isinstance(value, str) and value.startswith("unreadable:")
-        ][:16],
+        "tree_digest": checksum,
+        "unreadable": [{"path": path, "identity": value} for path, value in errors],
       }
-      for root, records in system_roots
+      for root, (checksum, errors) in system_roots
     ],
     "linked_runtime": [{"path": path, "content": content} for path, content in linked_runtime],
     "driver_tools": [{"path": path, "content": content} for path, content in driver_tools],
@@ -727,21 +944,37 @@ def _compiler_identity(compiler, environment, build_environment):
 
 
 
-def _driver_inputs(cxx, flags, cwd, environment):
+def _driver_inputs(cxx, flags, cwd, environment, jobs=None):
   import subprocess
+  from concurrent.futures import ThreadPoolExecutor
 
-  def output(*arguments):
+  from ._build_session import build_parallelism, current_build_session
+
+  def output(arguments):
     return subprocess.run([str(cxx), *flags, *arguments], input="", text=True,
                           capture_output=True, check=True, env=environment, cwd=cwd)
 
-  search = output("-E", "-x", "c++", "-v", "-").stderr
-  match = re.search(r"#include <\.\.\.> search starts here:\n(.*?)End of search list", search, re.DOTALL)
+  queries = [("-E", "-x", "c++", "-v", "-")]
+  queries.extend((f"-print-file-name={name}",) for name in ("libstdc++.so", "libgcc_s.so", "libc.so"))
+  queries.extend((f"-print-prog-name={name}",) for name in ("ld", "as", "cc1plus", "collect2"))
+  # Only overlap queries to native GCC and Clang drivers. Never start a nested
+  # worker pool inside an already scheduled build session or a wrapper.
+  width = 1
+  if (current_build_session() is None and not environment.get("CMAKE_TOOLCHAIN_FILE")
+      and re.fullmatch(r"(?:clang|(?:[\w]+-)*g\+\+)(?:-[0-9.]+)?", cxx.resolve().name)):
+    with cxx.open("rb") as stream:
+      if stream.read(4) == b"\x7fELF":
+        width = min(4, build_parallelism(jobs or None))
+  if width > 1:
+    with ThreadPoolExecutor(width) as pool:
+      results = list(pool.map(output, queries))
+  else:
+    results = list(map(output, queries))
+  match = re.search(r"#include <\.\.\.> search starts here:\n(.*?)End of search list", results[0].stderr, re.DOTALL)
   search_paths = tuple(line.strip() for line in match[1].splitlines()) if match else ()
-  runtime_paths = tuple(path for name in ("libstdc++.so", "libgcc_s.so", "libc.so")
-      if (path := cwd / output(f"-print-file-name={name}").stdout.strip()).is_file())
-  program_paths = tuple(resolved for name in ("ld", "as")
-      if (path := output(f"-print-prog-name={name}").stdout.strip())
-      and (resolved := shutil.which(path, path=environment.get("PATH", os.defpath))))
+  runtime_paths = tuple(path for result in results[1:4] if (path := cwd / result.stdout.strip()).is_file())
+  program_paths = tuple(resolved for result in results[4:] if (path := result.stdout.strip())
+                        and (resolved := shutil.which(path, path=environment.get("PATH", os.defpath))))
   return search_paths, runtime_paths, program_paths
 
 

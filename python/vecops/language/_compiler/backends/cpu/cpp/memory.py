@@ -494,19 +494,22 @@ class MemoryEmitter:
           stored = self.predicate_value(tag, decision)
         elif is_predicate:
           stored = self.predicate_value(tag, stored)
-        if I.constant(destination.strides[-1]) == 1:
+        known_stride = I.constant(destination.strides[-1])
+        if known_stride == 1:
           self.contiguous_store(destination, tag, pointer, stored, count, options)
         else:
           stride = self.scalar(destination.strides[-1])
-          self.opening(f"if (({stride}) == 1)")
-          self.contiguous_store(destination, tag, pointer, stored, count, options)
-          self.close()
-          self.opening("else")
+          if known_stride is None:
+            self.opening(f"if (({stride}) == 1)")
+            self.contiguous_store(destination, tag, pointer, stored, count, options)
+            self.close()
+            self.opening("else")
           packing = ", vecops::vec::mem::split" if destination.memory_hints is not None and destination.memory_hints.split else ""
           self.line(
             f"vecops::vec::store_convert({tag}{{}}, {pointer}, {stored}, {options}{packing}, vecops::vec::opt::strided({stride}));"
           )
-          self.close()
+          if known_stride is None:
+            self.close()
         self.close()
 
   def expression_loads(self, block):

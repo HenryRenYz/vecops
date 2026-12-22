@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Lexical integer range proofs, independent of any operator recipe."""
 
-import vecops.language as T
 import pytest
+import vecops.language as T
 from vecops.language._compiler import ir as I
-from vecops.language._compiler.analysis.affine import branch_bounds, canonical_integer, interval, simplify_loop_metadata
+from vecops.language._compiler.analysis.affine import branch_bounds, canonical_integer, interval
 from vecops.language._compiler.analysis.constraints import IterationConstraints, local_references
 from vecops.language._compiler.analysis.scoped_geometry import ScopedGeometry
+from vecops.language._compiler.backends.cpu.instruction_metadata import simplify_loop_metadata
 from vecops.language._debug.interpreter import Interpreter
 
 
@@ -710,3 +711,39 @@ def test_integer_term_numbering_preserves_symbol_namespaces_and_effects():
       assert (I.constant(result) == 0) == (effect == "none")
   raw = I.Expr(kind, "raw", data="i")
   assert I.constant(canonical_integer(I.Expr(kind, "sub", (raw, local("i"))))) is None
+
+
+def test_region_dag_reuses_children_but_never_definition_or_bound_results():
+  from vecops.language._compiler.analysis import affine as analysis
+
+  i, j = local("i"), local("j")
+  shared = I.Expr(i.type, "min", (i, j))
+  roots = [I.Expr(i.type, op, (shared, shared)) for op in ("min", "max")]
+  with analysis.metadata_queries():
+    assert analysis.affine_contains(roots[0], {"i"}, {})
+    assert not analysis.affine_contains(roots[1], {"other"}, {})
+    dag = analysis._metadata_query.get()["dag"]
+    assert len(dag.inputs) == 5
+    assert analysis.affine_contains(roots[1], {"other"}, {"j": local("other")})
+    assert not analysis.affine_contains(roots[1], {"other"}, {"j": i})
+    for hi in (7, 1):
+      endpoint = analysis.interval_endpoint(i, {"i": (I.literal(0), I.literal(hi))}, upper=True)
+      assert I.constant(endpoint) == hi
+    metadata = I.Expr(i.type, "wrapper", data=(roots[0],))
+    assert analysis.affine_contains(metadata, {"j"}, {})
+    assert dag.index(metadata) is None
+    cycle = I.Expr(i.type, "cycle")
+    object.__setattr__(cycle, "args", (cycle, i))
+    assert not analysis.affine_contains(cycle, {"other"}, {})
+    assert analysis.affine_contains(cycle, {"i"}, {})
+  assert analysis._metadata_query.get() is None
+
+
+def test_scalar_walk_preserves_owned_field_order_and_pruning():
+  from vecops.language._compiler.ir.traversal import nodes
+
+  i, j = local("i"), local("j")
+  value = I.Expr(i.type, "wrapper", (i, i), data=(j, i))
+  assert [v.data for v in nodes(value) if isinstance(v, I.Expr) and v.op == "local"] == ["i", "j"]
+  assert list(nodes(value, stop=(I.Expr,))) == [value]
+  assert list(nodes(value, skip=(tuple,))) == [value, value.type]

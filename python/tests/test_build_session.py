@@ -4,12 +4,141 @@
 
 import mmap
 import os
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 from vecops import BuildSession
 from vecops._build_session import build_frontier, build_parallelism
 from vecops._identity import file_identity, include_roots, tree_identity
+
+
+def test_torch_execution_recipes_attest_libraries_without_scanning_headers(tmp_path, monkeypatch):
+  import torch
+  from torch.utils import cpp_extension
+  from vecops import _identity, _installation
+
+  monkeypatch.setattr(_installation, 'runtime_cache_identity', lambda: None)
+  monkeypatch.setattr(_identity, 'implementation_identity', lambda: 'vecops')
+  monkeypatch.setattr(_identity, 'compiler_identity', lambda _: 'compiler')
+  monkeypatch.setattr(cpp_extension, 'include_paths', lambda _: pytest.fail('runtime resolved Torch headers'))
+  monkeypatch.setattr(cpp_extension, 'library_paths', lambda _: [str(tmp_path)])
+  library = tmp_path / 'libtorch_cpu.so'
+  library.write_bytes(b'AAAA')
+
+  with BuildSession(concurrent=False) as session:
+    before = session.runtime_fingerprint(torch)
+  with pytest.raises(RuntimeError, match='build inputs changed'), BuildSession(concurrent=False) as session:
+    assert session.runtime_fingerprint(torch) == before
+    library.write_bytes(b'BBBB')
+    session.seal()
+  with BuildSession(concurrent=False) as session:
+    assert session.runtime_fingerprint(torch) != before
+
+
+@pytest.mark.parametrize('change', ['mmap', 'shadow'])
+def test_torch_extension_identity_still_checks_header_bytes_and_inventory(tmp_path, monkeypatch, change):
+  import torch
+  from torch.utils import cpp_extension
+  from vecops._installed_torch import torch_installation
+
+  headers = tmp_path / 'include'
+  headers.mkdir()
+  library_root = tmp_path / 'lib'
+  library_root.mkdir()
+  header = headers / 'tensor.h'
+  header.write_bytes(b'AAAA')
+  monkeypatch.setattr(cpp_extension, 'include_paths', lambda _: [str(headers)])
+  monkeypatch.setattr(cpp_extension, 'library_paths', lambda _: [str(library_root)])
+
+  before = torch_installation(torch)[-1]
+  with pytest.raises(RuntimeError, match='build inputs changed'), BuildSession(concurrent=False) as session:
+    assert torch_installation(torch)[-1] == before
+    if change == 'mmap':
+      with header.open('r+b') as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+        info = header.stat()
+        mapping[:] = b'BBBB'
+        os.utime(header, ns=(info.st_atime_ns, info.st_mtime_ns))
+        session.seal()
+    else:
+      (headers / 'optional.h').write_bytes(b'#define USE_OPTIONAL')
+      session.seal()
+  assert torch_installation(torch)[-1] != before
+
+
+def test_resident_preprocessing_follows_actual_include_selection(tmp_path):
+  from vecops._torch_pool import _preprocess
+
+  compiler = shutil.which('g++')
+  if compiler is None:
+    pytest.skip('g++ is required')
+  early, late = tmp_path / 'early', tmp_path / 'late'
+  early.mkdir()
+  late.mkdir()
+  source = tmp_path / 'source.cpp'
+  source.write_text('#include <tensor.h>\n#if __has_include(<optional.h>)\n'
+                    '#include <optional.h>\n#else\n#define EXTRA 0\n#endif\n'
+                    'extern "C" int selected() { return VALUE + EXTRA; }\n')
+  header = late / 'tensor.h'
+  header.write_text('#define VALUE 11\n')
+  env = dict(os.environ)
+  args = [compiler, '-std=c++20', '-shared', '-fPIC', '-I'+str(early), '-I'+str(late)]
+  original = _preprocess(args, source, env)
+  (late / 'unreferenced.h').write_text('#error unused\n')
+  assert _preprocess(args, source, env) == original
+  with header.open('r+b') as stream, mmap.mmap(stream.fileno(), 0) as mapping:
+    info = header.stat()
+    mapping[:] = b'#define VALUE 21\n'
+    os.utime(header, ns=(info.st_atime_ns, info.st_mtime_ns))
+    changed = _preprocess(args, source, env)
+  assert changed != original
+  (early / 'tensor.h').write_text('#define VALUE 30\n')
+  shadowed = _preprocess(args, source, env)
+  assert shadowed != changed
+  (early / 'optional.h').write_text('#define EXTRA 12\n')
+  preprocessed, library = tmp_path / 'source.ii', tmp_path / 'source.so'
+  proof = _preprocess(args, source, env, output=preprocessed)
+  assert proof != shadowed and proof == _preprocess(args, source, env)
+  subprocess.run([*args, str(preprocessed), '-o', str(library)], env=env, check=True)
+  import ctypes
+
+  assert ctypes.CDLL(str(library)).selected() == 42
+
+
+@pytest.mark.parametrize('edited', [False, True])
+def test_resident_preprocessing_revalidates_under_execution_affinity(tmp_path, monkeypatch, edited):
+  from vecops._build_session import snapshot_value
+  from vecops._torch_pool import _preprocess
+
+  if not hasattr(os, 'sched_getaffinity') or len(cpus := sorted(os.sched_getaffinity(0))) < 2:
+    pytest.skip('two CPUs in the Linux launch grant are required')
+  compiler = shutil.which('g++')
+  if compiler is None:
+    pytest.skip('g++ is required')
+  monkeypatch.setenv('VECOPS_BUILD_CPU_LIST', ','.join(map(str, cpus[:2])))
+  source = tmp_path / 'source.cpp'
+  source.write_text('int resident() { return 42; }\n')
+  environment = dict(os.environ)
+  with BuildSession() as session:
+    try:
+      snapshot_value('torch-resident-source', str(source), lambda: _preprocess([compiler], source, environment),
+                     leaf=True)
+      session.seal()
+      # Another ordinary observation reopens the session, as can happen
+      # before the worker's final publication check after inference.
+      file_identity(tmp_path / 'another-input')
+      if edited:
+        source.write_text('int resident() { return 43; }\n')
+      os.sched_setaffinity(0, {cpus[0]})
+      if edited:
+        with pytest.raises(RuntimeError, match='build inputs changed'):
+          session.seal()
+        source.write_text('int resident() { return 42; }\n')
+      session.seal()
+      assert os.sched_getaffinity(0) == {cpus[0]}
+    finally:
+      os.sched_setaffinity(0, cpus)
 
 
 def test_build_cpu_list_survives_main_thread_pinning(monkeypatch):
@@ -787,3 +916,70 @@ def test_ready_source_can_be_built_while_independent_lowering_is_pending(monkeyp
     else:
       _lower_missing(ops, 2, lower)
       assert built == ['ready', 'slow']
+
+
+@pytest.mark.skipif(not hasattr(os, 'sched_getaffinity'), reason='Linux CPU affinity required')
+def test_lowering_pool_keeps_owner_grant_when_submitter_is_pinned(monkeypatch):
+  from vecops.language._compiler._lowering_pool import LoweringPool, _worker_environment
+
+  allowed = os.sched_getaffinity(0)
+  if len(allowed) < 2:
+    pytest.skip("need two allowed CPUs")
+  grant = sorted(allowed)[:2]
+  for key in ("OMP_PLACES", "KMP_AFFINITY", "GOMP_CPU_AFFINITY"):
+    monkeypatch.setenv(key, "parent")
+  monkeypatch.setenv("OMP_PROC_BIND", "close")
+  pool = LoweringPool(1, grant)
+  try:
+    os.sched_setaffinity(0, {grant[0]})
+    mask = pool._executor.submit(os.sched_getaffinity, 0).result()
+    assert mask == set(grant)
+    assert os.sched_getaffinity(0) == {grant[0]}
+    env = _worker_environment()
+    assert env["OMP_PROC_BIND"] == "false"
+    assert not {"OMP_PLACES", "KMP_AFFINITY", "GOMP_CPU_AFFINITY"} & env.keys()
+    assert os.environ["OMP_PROC_BIND"] == "close"
+  finally:
+    os.sched_setaffinity(0, allowed)
+    pool.close()
+
+
+@pytest.mark.skipif(not hasattr(os, 'sched_getaffinity'), reason='Linux CPU affinity required')
+def test_lowering_session_retains_grant_before_lazy_pool_creation(monkeypatch):
+  allowed = os.sched_getaffinity(0)
+  if len(allowed) < 2:
+    pytest.skip("need two allowed CPUs")
+  grant = sorted(allowed)[:2]
+  monkeypatch.setenv("VECOPS_BUILD_CPU_LIST", ",".join(map(str, grant)))
+  with BuildSession(parallelism=2) as session:
+    try:
+      os.sched_setaffinity(0, {grant[0]})
+      pool = session.lowering_pool()
+      assert pool._executor.submit(os.sched_getaffinity, 0).result() == set(grant)
+      assert os.sched_getaffinity(0) == {grant[0]}
+    finally:
+      os.sched_setaffinity(0, allowed)
+
+
+def test_execution_generation_checks_new_inputs_and_actual_publication():
+  from vecops._build_session import BuildSession, snapshot_value
+  values = [1, 2]
+  calls = []
+  def observe(index):
+    calls.append(index)
+    return values[index]
+  with BuildSession(concurrent=False) as worker:
+    snapshot_value('input', 0, lambda: observe(0), leaf=True)
+    worker.pin_execution_generation()
+    calls.clear()
+    with worker._preparation():
+      snapshot_value('input', 1, lambda: observe(1), leaf=True)
+    worker.seal()
+    assert calls == [1, 1]
+    with worker.publication_scope():
+      snapshot_value('input', 0, lambda: observe(0), leaf=True)
+      worker._publication_check_required = True
+      values[0] += 1
+      with pytest.raises(RuntimeError, match='build inputs changed'):
+        worker.validate_publication()
+      values[0] -= 1

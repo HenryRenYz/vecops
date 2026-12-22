@@ -8,7 +8,9 @@ import ast
 import hashlib
 import inspect
 import textwrap
+import tokenize
 from dataclasses import dataclass
+from functools import lru_cache
 from types import MappingProxyType, ModuleType
 
 from ... import _dtype as DT
@@ -117,21 +119,21 @@ def _tuple_capture_identity(value):
   return repr(value)
 
 
-def _capture_body(function, local_scope, inline, capture_dependency):
-  try:
-    lines, first_line = inspect.getsourcelines(function)
-  except (OSError, TypeError) as error:
-    raise DSLError("DSL kernels require inspectable Python source") from error
+@dataclass(frozen=True)
+class _Syntax:
+  tree: ast.FunctionDef
+  references: frozenset
+  defaults: frozenset
+  attributes: tuple
+  semantic_source: str
+
+
+@lru_cache(maxsize=256)
+def _syntax(lines):
   tree = ast.parse(textwrap.dedent("".join(lines)))
   target = next((node for node in tree.body if isinstance(node, ast.FunctionDef)), None)
   if target is None:
     raise DSLError("DSL definition must be a regular Python function")
-  closure = inspect.getclosurevars(function)
-  namespace = dict(function.__globals__)
-  namespace.update(local_scope or {})
-  namespace.update(closure.nonlocals)
-  environment = {}
-  fingerprints = []
   # Python's closure/name inventory avoids capturing unrelated factory locals.
   references = {
     node.id
@@ -146,6 +148,49 @@ def _capture_body(function, local_scope, inline, capture_dependency):
     for node in ast.walk(value)
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
   }
+  paths = []
+  # Exclude decorators and source locations from semantic identity.
+  target.decorator_list = []
+  for node in ast.walk(target):
+    if not isinstance(node, ast.Attribute):
+      continue
+    attributes = []
+    root = node
+    while isinstance(root, ast.Attribute):
+      attributes.append(root.attr)
+      root = root.value
+    if not isinstance(root, ast.Name):
+      continue
+    paths.append((root.id, tuple(attributes)))
+  return _Syntax(target, frozenset(references), frozenset(default_names), tuple(paths),
+                 ast.dump(target, include_attributes=False))
+
+
+@lru_cache(maxsize=128)
+def _recipe_syntax(source, first_line):
+  # Key the immutable grammar by actual text. Never retain an environment,
+  # inferred parameter value, filename stamp or mutable dependency graph.
+  return _syntax(tuple(inspect.getblock(source.splitlines(keepends=True)[first_line - 1:])))
+
+
+def _capture_body(function, local_scope, inline, capture_dependency):
+  try:
+    if function.__module__ and function.__module__.startswith("vecops.language._library."):
+      first_line = function.__code__.co_firstlineno
+      with tokenize.open(function.__code__.co_filename) as stream:
+        syntax = _recipe_syntax(stream.read(), first_line)
+    else:
+      lines, first_line = inspect.getsourcelines(function)
+      syntax = _syntax(tuple(lines))
+  except (OSError, TypeError) as error:
+    raise DSLError("DSL kernels require inspectable Python source") from error
+  target, references, default_names = syntax.tree, syntax.references, syntax.defaults
+  closure = inspect.getclosurevars(function)
+  namespace = dict(function.__globals__)
+  namespace.update(local_scope or {})
+  namespace.update(closure.nonlocals)
+  environment = {}
+  fingerprints = []
   used_names = (set(function.__code__.co_freevars) | set(function.__code__.co_names)) & references
   for name in sorted(used_names | default_names):
     if name not in namespace:
@@ -208,19 +253,8 @@ def _capture_body(function, local_scope, inline, capture_dependency):
         raise DSLError(f"unsupported mutable/host capture {name!r}: {type(value).__name__}") from error
     environment[name] = value
     fingerprints.append((name, key))
-  # Exclude decorators and source locations from semantic identity.
-  target.decorator_list = []
-  for node in ast.walk(target):
-    if not isinstance(node, ast.Attribute):
-      continue
-    attributes = []
-    root = node
-    while isinstance(root, ast.Attribute):
-      attributes.append(root.attr)
-      root = root.value
-    if not isinstance(root, ast.Name):
-      continue
-    value = environment.get(root.id)
+  for root_name, attributes in syntax.attributes:
+    value = environment.get(root_name)
     for attribute in reversed(attributes):
       if not isinstance(value, ModuleType) or value.__name__ not in DSL_MODULES:
         value = None
@@ -239,11 +273,11 @@ def _capture_body(function, local_scope, inline, capture_dependency):
       key = value.canonical()
     else:
       continue
-    name = ".".join((root.id, *reversed(attributes)))
+    name = ".".join((root_name, *reversed(attributes)))
     environment[name] = value
     fingerprints.append((name, key))
   identity = hashlib.sha256(
-    (VERSION + ("" if inline else ":private-call") + ast.dump(target, include_attributes=False) + repr(fingerprints)).encode()
+    (VERSION + ("" if inline else ":private-call") + syntax.semantic_source + repr(fingerprints)).encode()
   ).hexdigest()
   return Body(
     target, MappingProxyType(environment), identity, inspect.getsourcefile(function) or "<kernel>", first_line, inline

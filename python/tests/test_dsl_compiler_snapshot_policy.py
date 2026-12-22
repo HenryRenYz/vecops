@@ -59,24 +59,19 @@ def test_jit_cache_validator_tracks_source_compiler_policy(monkeypatch, tmp_path
   monkeypatch.setattr("vecops._compiler_compat.scalable_sink_flags", lambda _: ())
   monkeypatch.setattr(driver, "_source_identity", lambda _ir: "source-id")
   monkeypatch.setattr(driver, "_build_definition", lambda *_args, **_kwargs: (object(), {}, ()))
-  monkeypatch.setattr(driver, "_CompiledCore", type("FakeCore", (), {"__init__": lambda self, *args: None}))
   monkeypatch.setattr(driver, "CompiledKernel", lambda _core, _template: SimpleNamespace())
   monkeypatch.setattr(driver, "Operator", lambda *_args, **_kwargs: SimpleNamespace())
 
-  from vecops.language._debug import report
-
   monkeypatch.setattr(
-    report,
+    driver,
     "lower",
     lambda *_args, **_kwargs: SimpleNamespace(artifact=None, debug=DebugInfo()),
   )
 
-  import vecops._identity as identity
-
-  monkeypatch.setattr(identity, "compiler_identity", lambda _compiler: "build-id")
-  monkeypatch.setattr(identity, "implementation_identity", lambda: "implementation-id")
-  monkeypatch.setattr(identity, "include_roots", lambda _compiler: ())
-  monkeypatch.setattr(identity, "source_inputs", lambda *_args, **_kwargs: (("source", "same"),))
+  monkeypatch.setattr(driver, "compiler_identity", lambda _compiler: "build-id")
+  monkeypatch.setattr(driver, "implementation_identity", lambda: "implementation-id")
+  monkeypatch.setattr(driver, "include_roots", lambda _compiler: ())
+  monkeypatch.setattr(driver, "source_inputs", lambda *_args, **_kwargs: (("source", "same"),))
 
   source = tmp_path / "kernel.cpp"
   source.write_text("// mocked source input\n")
@@ -85,9 +80,11 @@ def test_jit_cache_validator_tracks_source_compiler_policy(monkeypatch, tmp_path
   driver._compile_cache.clear()
   result = driver.compile(template, compiler=compiler)
 
+  assert result.debug._validate_binding()
   assert result.debug._validate_cache()
   frozen = result.debug.compiler
   assert frozen is not compiler
   compiler.cflags = ("-fno-math-errno",)
   assert frozen.cflags == ("-ffp-contract=off",)
+  assert not result.debug._validate_binding()
   assert not result.debug._validate_cache()

@@ -143,3 +143,21 @@ def test_anonymous_dense_copy_native_and_automatic_output(tmp_path):
   for shape in [(2, 5), (3, 7)]:
     a = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
     np.testing.assert_array_equal(compiled(a), a + 1)
+
+
+def test_dynamic_replay_binds_native_outputs_at_actual_shape():
+  torch = pytest.importorskip("torch")
+  kernel = T.compile(_anonymous_dense_copy(), out_idx=-1)
+
+  def body(x):
+    return kernel(x).relu()
+
+  shapes = {"x": {0: vecops.Dim("rows", 2, 2, 64), 1: T.dynamic(4, 4, 32)}}
+  with torch.inference_mode(), vecops.compile(body, dynamic_shapes=shapes) as run:
+    for shape in ((4, 16), (8, 12), (2, 4), (64, 32)):
+      x = torch.randn(shape)
+      torch.testing.assert_close(run(x), (x + 1).relu())
+    assert run.explain(x)["exports"] == run.explain(x)["loads"] == 1
+    for shape in ((3, 16), (8, 6), (66, 12)):
+      with pytest.raises(ValueError, match="violates"):
+        run(torch.randn(shape))

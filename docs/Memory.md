@@ -378,3 +378,18 @@ A successfully reserved budget transfers to the active arena before execution.
 Arena growth converts that reservation to backing with the same
 capacity charge. End the scope with `finish_budget` to release unused credit.
 Materialized ranges retain their allocation and ordinary arena lifetimes.
+
+## Forecasting demand during a variant switch
+
+The residency forecast starts with physical backing bytes per pool. For a
+changed single-pool private slab it considers aligned view ends and the peak
+live payload over half-open intervals. Equal or smaller views can still raise
+that peak. New requests confined to one pool contribute only the excess peak
+after existing reservations. A removal alone cannot increase demand. Pool
+groups and shared capacity constraints apply after aggregation.
+
+A missing growth signal gives no authority to reuse a placement. Segmented,
+shared and ambiguous placements require the real proposal and admission
+checks. An owned program enters the rollback stack before materialization.
+Borrowed prepared programs retain their original owner. Each successful
+binding must identify a call in its linked program.

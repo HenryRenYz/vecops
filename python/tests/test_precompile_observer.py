@@ -88,50 +88,31 @@ def test_discovery_hit_requires_all_rank_agreement(monkeypatch,all_hit):
   assert observed==[True]and result.graph is not None
 
 
-@pytest.mark.parametrize('peer', [(True, True), (True, False), (False, False)])
-def test_native_manifest_requires_unanimous_restore_mode(monkeypatch, peer):
-  published = {}
-  traces = []
-  registrations = {('manifest', 'example'): object()}
+@pytest.mark.parametrize(('peer_present', 'peer_ready'), [(False, False), (True, False), (True, True)])
+def test_discovery_manifest_is_optional_after_group_agreement(monkeypatch, peer_present, peer_ready):
+  from vecops import _prepare_cache
+  from vecops.graph.discovery_cache import DiscoveryCache
+  from vecops.graph.template_cache import TemplateStore
 
-  class Cache:
-    hit = True
-    native_manifest = registrations, 3
-
-    def load(self, collector):
-      assert not collector.requests
-
-    def discard(self, collector):
-      self.hit = False
-      self.native_manifest = None
-
-    def save(self, collector, graph):
-      assert not self.hit
-
-    def stats(self):
-      return {'hit': self.hit}
-
-  def exchange(_phase, local):
-    return [local, peer] if isinstance(local, tuple) else [local, local]
-
-  def slow_prepare(requests, *_):
-    assert not requests
-    return _precompile.PrecompileResult(0, 0, 0, 0.)
-
-  monkeypatch.setattr(_precompile, '_prepare_distributed', slow_prepare)
-  monkeypatch.setattr(_schema_bridge, 'publish_manifest_registrations', published.update)
-  monkeypatch.setattr(_schema_bridge, '_load_pending_torch_bridges', lambda: ())
-  result = vecops.precompile(lambda x: traces.append(x), torch.ones(2),
-      prepare_rank=0, prepare_exchange=exchange, _discovery_cache=Cache())
-  if peer == (True, True):
-    assert not traces
-    assert published == registrations
-    assert result.prepared == 3
-    assert not result._artifact_requests
-  else:
-    assert len(traces) == 1
-    assert not published
-    assert result.prepared == 0
+  from tempfile import TemporaryDirectory
+  with TemporaryDirectory() as root:
+    store = TemplateStore(root, identity='graph')
+    store.runtime_installation = ('fixture',)
+    cache = DiscoveryCache(None, None, store)
+    payload = {'requests': {}}
+    store.save(cache._manifest_key(payload['requests']), {'requests': 3})
+    monkeypatch.setattr(_prepare_cache, 'share_native_verification', lambda *_: {})
+    registrations = {('fixture', 'op'): object()}
+    monkeypatch.setattr(_prepare_cache, 'load_native_manifest', lambda *_, **__: registrations)
+    def exchange(phase, local):
+      assert local is True
+      if phase == 'compile.discovery-native-present':
+        return [local, peer_present]
+      assert phase == 'compile.discovery-native-ready' and peer_present
+      return [local, peer_ready]
+    cache.set_verification_group(0, exchange)
+    cache._load_manifest(payload)
+    assert cache.native_manifest == ((registrations, 3) if peer_ready else None)
 
 
 @pytest.mark.parametrize('local_missing, remote_missing', [

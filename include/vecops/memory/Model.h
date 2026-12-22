@@ -875,7 +875,10 @@ public:
    */
   virtual Result<std::vector<Result<MemoryDescriptor>>> describe_external_batch(
     const ResourceView&, std::span<const ExternalMemoryView>) = 0;
-  virtual Result<std::shared_ptr<PreparedAddresses>> prepare_addresses(const ResourceView&, const AddressLayout&) = 0;
+  /// Flexible reservations accept only private movable recipes. Virtual
+  /// geometry stays exact while each generation validates its own placement.
+  virtual Result<std::shared_ptr<PreparedAddresses>> prepare_addresses(
+      const ResourceView&, const AddressLayout&, bool flexible_private = false) = 0;
   virtual Result<std::unique_ptr<LayoutAgreement>> agree_layout(const DistributedLayout&) = 0;
   virtual Result<std::shared_ptr<BackingSet>> exchange_backing(const LayoutAgreement&,
                                                                std::shared_ptr<BackingSet> owned) = 0;

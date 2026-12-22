@@ -2,21 +2,20 @@
 # SPDX-License-Identifier: MIT
 """Attest the instruction capabilities of the generated-kernel toolchain."""
 
-from dataclasses import replace
 import json
 import os
-from pathlib import Path
 import shlex
 import signal
 import subprocess
+from dataclasses import replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..... import _C
 from ....._cache_lock import file_lock
-from ....._compiler import _sdk
-from ....._identity import digest
+from ....._compiler import _sdk, sdk_observation
+from ....._identity import compiler_identity, digest, file_identity, include_roots, tree_identity
 from .cost import resolve_target
-
 
 FEATURES = (
   "HAS_AMX_TILE", "HAS_AMX_BF16", "HAS_AMX_FP16", "HAS_AMX_INT8",
@@ -45,6 +44,15 @@ def _run_probe_command(command, environment, cwd):
     return stdout
 
 
+def _target_key(compiler, build_identity):
+  # The compiler identity covers SDK and system roots. User search paths
+  # can shadow Features.h even when the previously selected file is intact.
+  excluded = compiler._source_include_inventory_excludes
+  roots = tuple((str(root), file_identity(root / "vecops/platform/Features.h") if root in excluded
+                 else tree_identity(root)) for root in include_roots(compiler))
+  return digest(("dsl-matrix-capabilities-v2", build_identity, roots))
+
+
 def compiler_target(compiler, build_identity):
   """Read the same target macros as a generated kernel, once per build policy."""
   target = resolve_target(compiler.target)
@@ -52,14 +60,14 @@ def compiler_target(compiler, build_identity):
     return target
   from ....._build_session import snapshot_value
 
-  key = digest(("dsl-matrix-capabilities-v1", build_identity))
+  key = _target_key(compiler, build_identity)
   features = snapshot_value('target-capabilities', (str(compiler.cache_dir), key, compiler.cache_mode,
                             _C._artifact_read_only(), compiler.vector_state.env_token),
-                            lambda: _target_capabilities(compiler, key))
+                            lambda: _target_capabilities(compiler, key, build_identity))
   return replace(target, matrix_features=features)
 
 
-def _target_capabilities(compiler, key):
+def _target_capabilities(compiler, key, build_identity):
   relative = Path("target-capabilities") / f"{key}.json"
   from ....._installation import installed_compiler_artifacts
   installed = installed_compiler_artifacts(compiler.vector_state.env_token)
@@ -76,7 +84,24 @@ def _target_capabilities(compiler, key):
       features = json.loads(path.read_text())
     else:
       with TemporaryDirectory(prefix="probe-", dir=path.parent) as temporary:
-        features = _probe(compiler, Path(temporary))
+        from ....._prepared_toolchain import prepared_features
+
+        features = prepared_features(compiler, build_identity, key)
+        if features is None and _sdk()[1] == _C.SdkLayout.package:
+          # Kernel configuration is needed once. Reuse it for every later
+          # compilation instead of configuring a throwaway CMake project.
+          features = sorted(set(compiler.build_backend.target_features()).intersection(FEATURES))
+        elif features is None:
+          # Querying an unbuilt source checkout must not build libvecops.
+          features = _probe(compiler, Path(temporary))
+        # A driver/SDK change during the subprocess must never publish the
+        # new target under the earlier identity. Re-read outside lookup scope.
+        from ....._build_session import current_build_session
+        if (session := current_build_session()) is not None:
+          session.checkpoint()
+        with sdk_observation():
+          if _target_key(compiler, compiler_identity(compiler)) != key:
+            raise RuntimeError("compiler inputs changed during target query")
         pending = Path(temporary) / "features.json"
         pending.write_text(json.dumps(features))
         pending.replace(path)

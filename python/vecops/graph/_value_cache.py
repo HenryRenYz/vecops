@@ -15,6 +15,7 @@ from types import ModuleType
 from typing import Any
 
 from .capture import GraphCapture, current_capture
+from .._shape_trace import current_metadata_trace
 
 
 @dataclass(eq=False, slots=True)
@@ -244,6 +245,10 @@ def _snapshot(value: Any, capture: GraphCapture | None) -> Any:
   return _TensorKey(value, storage, state, revision)
 
 
+def _instantiate(function, scope, key, namespace, args, kwargs):
+  return cacheable(function, scope=scope, key=key, namespace=namespace)(*args, **kwargs)
+
+
 def cacheable(function=None, /, *, scope: str | None = None, key=None, namespace=None):
   """Memoize a synchronous pure producer in the selected cache scope.
 
@@ -313,6 +318,8 @@ def cacheable(function=None, /, *, scope: str | None = None, key=None, namespace
 
   @functools.wraps(function)
   def wrapped(*args, **kwargs):
+    if (trace := current_metadata_trace.get()) is not None:
+      return trace.call(_instantiate, (function, scope, key, namespace, args, kwargs), {})
     owner = next((frame for frame in reversed(_scopes.get())
                   if frame.active and (scope is None or frame.name == scope)), None)
     if owner is None:

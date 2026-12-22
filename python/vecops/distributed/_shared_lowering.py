@@ -503,12 +503,29 @@ class _SharedSite:
     return {self.candidate.source, self.candidate.target}
 
 
+def _exchange_candidates(planner, records):
+  """One store publication per cohort, independent of local eligibility."""
+  if planner.shared_profile or planner.shared_audit:
+    key = f'vecops/shared-lowering/{planner.shared_ordinal}/'
+    planner.shared_ordinal += len(records)
+    planner.store.set(key+str(planner.rank), _json(records))
+    peers = [json.loads(planner.store.get(key+str(rank))) for rank in range(planner.size)]
+  else:
+    peers = [records]
+  if any(len(peer) != len(records) for peer in peers):
+    raise ValueError('shared-page collective preparation count differs between ranks')
+  for column in zip(*peers):
+    if len({r['kind'] for r in column}) != 1 or len({r['site'] for r in column if r['site']}) > 1:
+      raise ValueError('shared-page collective preparation order differs between ranks')
+  return peers
+
+
 def prepare(plan, placement, workspaces, eligible):
   """Select and describe physical owner, borrowed aliases and last-reader edge."""
   from . import backend
   from ._routing import for_backend
   from ._template import live_group
-  from .tuning import profile_context, _complete_performance_context
+  from .tuning import _shared_case
   from vecops.graph._replay import _is_identity_tensor_instruction
   audit = os.environ.get('VECOPS_SHARED_PAGE_AUDIT')
   tape = plan.capture._torch_replay_tape
@@ -567,7 +584,7 @@ def prepare(plan, placement, workspaces, eligible):
       entry = plan.prepared_cache.get(index)
       if entry is not None:
         barriers.append((index, entry[0]))
-  selected, measurements, last = [], {}, -1
+  proposals = []
   for ordinal,instruction,name,handle in indexed:
     planner = planners.get(handle)
     prepared = plan.prepared_cache.get(ordinal)
@@ -592,7 +609,7 @@ def prepare(plan, placement, workspaces, eligible):
                  if collective is not None else None)
     row = None
     fence, fence_site = None, 0
-    if candidate is not None and candidate.first > last and {candidate.source,candidate.target} <= eligible:
+    if candidate is not None and {candidate.source,candidate.target} <= eligible:
       for index,lease in barriers:
         if index > candidate.last and lease.capacity_provider_id == collective.capacity_provider_id:
           fence, fence_site = index, lease.logical_site
@@ -603,62 +620,70 @@ def prepare(plan, placement, workspaces, eligible):
                 if scope.startswith('vecops.calibration:')]
       if scopes:
         row['calibration_scope'] = scopes
-    if planner.shared_profile or planner.shared_audit:
-      step = planner.shared_ordinal
-      planner.shared_ordinal += 1
-      key = f'vecops/shared-lowering/{step}/'
-      # Check the stable graph location without putting it into the empirical
-      # route fingerprint, which is reusable across equivalent graph sites.
-      site = collective.logical_site if collective is not None else 0
-      planner.store.set(key+str(planner.rank),_json({'kind':recipe['kind'],'site':site,'candidate':row,'fence':fence_site}))
+    record = dict(kind=recipe['kind'], site=collective.logical_site if collective is not None else 0,
+                  candidate=row, fence=fence_site, first=candidate.first if row else -1,
+                  last=candidate.last if row else -1)
+    proposals.append((planner, record, ordinal, candidate, fence, group, native, reasons))
 
-      peers = [json.loads(planner.store.get(key+str(rank))) for rank in range(planner.size)]
-      if any(p['kind'] != recipe['kind'] for p in peers) or len({p['site'] for p in peers if p['site']}) > 1:
-        raise ValueError('shared-page collective preparation order differs between ranks')
-      rows = [p['candidate'] for p in peers]
-      if not fence_site or any(p['fence'] != fence_site for p in peers):
+  # Overlapping groups must agree on the preceding local decisions before
+  # their next vote. Within one cohort, every rank can replay the same greedy
+  # selector using the per-rank interval endpoints in the published table.
+  from itertools import groupby
+  selected, measurements, last = [], {}, -1
+  for planner, wave in groupby(proposals, key=lambda p: p[0]):
+    batch = list(wave)
+    records = [p[1] for p in batch]
+    for record in records:
+      if record['first'] <= last:
+        record['candidate'] = None
+        record['fence'] = 0
+    peers = _exchange_candidates(planner, records)
+    limits = [-1] * len(peers)
+    for proposal, column in zip(batch, zip(*peers), strict=True):
+      _, recipe, ordinal, candidate, fence, group, native, reasons = proposal
+      rows = [entry['candidate'] if entry['first'] > end else None
+              for entry, end in zip(column, limits)]
+      if not all(rows) or not recipe['fence'] or any(r['fence'] != recipe['fence'] for r in column):
         fence = None
-    else:
-      rows = [row]
-    complete = (all(rows) and len({(r['bytes'],r['dtype'],tuple(r['stripe_layout'])) for r in rows}) == 1 and
-                all(all(arg.get('placement') is not None for entry in r['interval'] for arg in entry.get('arguments',[])
-                        if isinstance(arg,dict)) for r in rows))
-    context = profile_context(native) if complete else None
-    case = (hashlib.sha256(_json({'context':context,'rows':rows,'last_reader_barrier':fence is not None}).encode()).hexdigest()
-            if context and _complete_performance_context(context) else None)
-    route = (_choose(planner.shared_profile.get(case),candidate.operation,
-                     planner.policy.get('minimum_gain',.05)) if case is not None else None)
-    measure = planner.shared_measure
-    recording = bool(measure and case and
-        (not planner.shared_kinds or candidate.operation in planner.shared_kinds) and
-        (not planner.shared_cases or case in planner.shared_cases))
-    if recording:
-      route = measure if measure in {'source','destination'} and (
-          measure == 'source' or candidate.operation == 'all_to_all') else None
-      measurements[ordinal] = (candidate,case,'copy',planner.rank,planner.size,
-          candidate.last if fence is None else fence)
+      complete = (all(rows) and len({(r['bytes'],r['dtype'],tuple(r['stripe_layout'])) for r in rows}) == 1 and
+                  all(all(arg.get('placement') is not None for entry in r['interval'] for arg in entry.get('arguments',[])
+                          if isinstance(arg,dict)) for r in rows))
+      case = _shared_case(planner, rows, fence is not None) if complete else None
+      route = (_choose(planner.shared_profile.get(case),candidate.operation,
+                       planner.policy.get('minimum_gain',.05)) if case is not None else None)
+      measure = planner.shared_measure
+      recording = bool(measure and case and
+          (not planner.shared_kinds or candidate.operation in planner.shared_kinds) and
+          (not planner.shared_cases or case in planner.shared_cases))
+      if recording:
+        route = measure if measure in {'source','destination'} and (
+            measure == 'source' or candidate.operation == 'all_to_all') else None
+        measurements[ordinal] = (candidate,case,'copy',planner.rank,planner.size,
+            candidate.last if fence is None else fence)
+        last = candidate.last
+        limits = [entry['last'] for entry in column]
+      if route:
+        owner = 'source_placement' if route == 'source' else 'target_placement'
+        if not all(row[owner] and all(endpoint and set(endpoint)=={row['payload_pool']}
+                                      for endpoint in row[owner]) for row in rows):
+          reasons.append('shared backing would change the owning endpoint placement')
+          route = None
+      audit_row = dict(graph=plan.capture.name,ordinal=ordinal,kind=recipe['kind'],
+          local_candidate=candidate is not None,case=case,rows=rows,selected=route,
+          observed_shared_pages=None,shared_backing=None,reasons=reasons,
+          last_reader_barrier=fence is not None)
+      if route is None:
+        _record(audit_row,planner.rank)
+        continue
+      if recording:
+        measurements[ordinal] = (candidate,case,route,planner.rank,planner.size,
+            candidate.last if fence is None else fence)
+      owner = candidate.source if route == 'source' else candidate.target
+      selected.append(_SharedSite(candidate,group,route,case,owner,
+          candidate.last if fence is None else fence,fence is not None,native.payload_page,
+          native.payload_pool,audit_row,planner.rank))
       last = candidate.last
-    if route:
-      owner = 'source_placement' if route == 'source' else 'target_placement'
-      if not all(row[owner] and all(endpoint and set(endpoint)=={row['payload_pool']}
-                                    for endpoint in row[owner]) for row in rows):
-        reasons.append('shared backing would change the owning endpoint placement')
-        route = None
-    audit_row = dict(graph=plan.capture.name,ordinal=ordinal,kind=recipe['kind'],
-        local_candidate=candidate is not None,case=case,rows=rows,selected=route,
-        observed_shared_pages=None,shared_backing=None,reasons=reasons,
-        last_reader_barrier=fence is not None)
-    if route is None:
-      _record(audit_row,planner.rank)
-      continue
-    if recording:
-      measurements[ordinal] = (candidate,case,route,planner.rank,planner.size,
-          candidate.last if fence is None else fence)
-    owner = candidate.source if route == 'source' else candidate.target
-    selected.append(_SharedSite(candidate,group,route,case,owner,
-        candidate.last if fence is None else fence,fence is not None,native.payload_page,
-        native.payload_pool,audit_row,planner.rank))
-    last = candidate.last
+      limits = [entry['last'] for entry in column]
   return selected, measurements
 
 

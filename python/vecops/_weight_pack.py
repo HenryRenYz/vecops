@@ -90,7 +90,7 @@ def collect_default_weight_packs():
         )
 
 
-def record_weight_packs(root, workers):
+def record_weight_packs(root, worker_counts):
     from . import _C
     from ._installation import preparation_compiler
     from ._installed_kernels import record_kernel
@@ -99,5 +99,5 @@ def record_weight_packs(root, workers):
     for key, args, metadata in _default_packs():
         compiled = _pack_factory(preparation_compiler())(*args)
         call = _C.KernelCall([item._native() for item in metadata], compiled._core.specialization_values)
-        records[key] = record_kernel(root, compiled, call, (workers,))
+        records[key] = record_kernel(root, compiled, call, worker_counts)
     return records

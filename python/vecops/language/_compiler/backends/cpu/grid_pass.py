@@ -23,7 +23,7 @@ def plan_grids(prepared, context):
   def scoped():
     nonlocal scope
     if scope is None:
-      scope = ScopedGeometry(kernel)
+      scope = ScopedGeometry.for_kernel(kernel, context)
     return scope
 
   def metadata(value, **kwargs):

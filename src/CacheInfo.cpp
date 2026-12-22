@@ -4,6 +4,7 @@
 //
 
 #include "vecops/platform/CacheInfo.h"
+#include "vecops/platform/Geometry.h"
 #include "vecops/platform/Isolation.h"
 
 #include <bit>
@@ -197,40 +198,72 @@ CacheInfo detect_cache_info() {
 #endif
 }
 
-const CacheInfo& cache_info() {
-  static const CacheInfo info = detect_cache_info();
-  return info;
-}
-
-const Isolation& isolation() {
-  static const Isolation value = [] {
-    auto line = static_cast<std::size_t>(cache_info().line_bytes);
-#if defined(__linux__)
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
-      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
-        if (CPU_ISSET(cpu, &allowed))
-          line = std::max(line, data_cache_line(cpu));
-    }
-#endif
-    if (!std::has_single_bit(line))
-      throw std::runtime_error("invalid CPU cache line size");
-    auto local = line;
-#if defined(__cpp_lib_hardware_interference_size)
-    local = std::max(local, std::hardware_destructive_interference_size);
-#endif
-    auto remote = local;
-    if (const char* override_bytes = std::getenv("VECOPS_INTER_NUMA_BYTES")) {
-      const std::string_view text(override_bytes);
-      const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), remote);
-      if (status != std::errc{} || end != text.data() + text.size() ||
-          !std::has_single_bit(remote) || remote < local)
-        throw std::invalid_argument("VECOPS_INTER_NUMA_BYTES must be a power of two at least as large as local isolation");
-    }
-    return Isolation{line, local, remote};
-  }();
+namespace {
+const CacheInfo& installed_cache(const CacheInfo* host) {
+  static const CacheInfo value = host ? *host : detect_cache_info();
   return value;
 }
 
+Isolation detect_isolation() {
+  auto line = static_cast<std::size_t>(cache_info().line_bytes);
+#if defined(__linux__)
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+      if (CPU_ISSET(cpu, &allowed))
+        line = std::max(line, data_cache_line(cpu));
+  }
+#endif
+  if (!std::has_single_bit(line))
+    throw std::runtime_error("invalid CPU cache line size");
+  auto local = line;
+#if defined(__cpp_lib_hardware_interference_size)
+  local = std::max(local, std::hardware_destructive_interference_size);
+#endif
+  auto remote = local;
+  if (const char* override_bytes = std::getenv("VECOPS_INTER_NUMA_BYTES")) {
+    const std::string_view text(override_bytes);
+    const auto [end, status] = std::from_chars(text.data(), text.data() + text.size(), remote);
+    if (status != std::errc{} || end != text.data() + text.size() ||
+        !std::has_single_bit(remote) || remote < local)
+      throw std::invalid_argument("VECOPS_INTER_NUMA_BYTES must be a power of two at least as large as local isolation");
+  }
+  return Isolation{line, local, remote};
+}
+
+const Isolation& installed_isolation(const Isolation* host) {
+  static const Isolation value = host ? *host : detect_isolation();
+  return value;
+}
+} // namespace
+
+const CacheInfo& cache_info() { return installed_cache(nullptr); }
+const Isolation& isolation() { return installed_isolation(nullptr); }
+
+VecopsPlatformGeometry geometry() {
+  const auto& c = cache_info();
+  const auto& i = isolation();
+  return {c.line_bytes, c.l1d_bytes, c.l2_bytes, c.l3_bytes, c.llc_bytes,
+          c.llc_level, c.fallback, c.l3_present, i.line_bytes, i.intra_numa, i.inter_numa};
+}
+
+int32_t bind_geometry(const VecopsPlatformGeometry* host) noexcept {
+  if (!host || host->cache_line <= 0 || host->l1d_bytes <= 0 || host->l2_bytes <= 0 ||
+      host->l3_bytes <= 0 || host->llc_bytes < 0 || host->fallback > 1 || host->l3_present > 1 ||
+      !std::has_single_bit(host->line_bytes) || !std::has_single_bit(host->intra_numa) ||
+      !std::has_single_bit(host->inter_numa) || host->line_bytes < static_cast<uint64_t>(host->cache_line) ||
+      host->intra_numa < host->line_bytes || host->inter_numa < host->intra_numa ||
+      host->inter_numa > SIZE_MAX)
+    return VECOPS_STATUS_INVALID_ARGUMENT;
+  const CacheInfo cache{host->cache_line, host->l1d_bytes, host->l2_bytes, host->l3_bytes,
+                        bool(host->fallback), host->llc_bytes, host->llc_level, bool(host->l3_present)};
+  const Isolation spacing{static_cast<std::size_t>(host->line_bytes),
+                          static_cast<std::size_t>(host->intra_numa),
+                          static_cast<std::size_t>(host->inter_numa)};
+  // Both pieces must originate from the same host even for concurrent dlopen.
+  if (installed_cache(&cache) != cache || installed_isolation(&spacing) != spacing)
+    return VECOPS_STATUS_ABI_MISMATCH;
+  return VECOPS_STATUS_OK;
+}
 } // namespace vecops::platform

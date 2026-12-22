@@ -97,7 +97,7 @@ class PackingModel:
     elif kind in {"sme.load_hor", "sme.store_ver"}:
       memory = self.memory_slice(operation.view)
       if kind == "sme.load_hor":
-        storage_word = np.dtype(operation.operands[0])
+        storage_word = np.dtype(operation.operands[0].name)
         assert memory.size <= self.svl
         assert memory.size % storage_word.itemsize == 0
         # Tile t's row r is physical byte row r*sizeof(element)+t.
@@ -107,7 +107,7 @@ class PackingModel:
         self.za[tile, row, :] = 0
         self.za[tile, row, :].view(np.uint8)[: memory.size] = memory
       else:
-        assert operation.operands[0] == self.word_dtype.name
+        assert operation.operands[0] == T.DType(self.word_dtype.name)
         count = memory.size // self.word_dtype.itemsize
         assert count <= self.width
         memory[: count * self.word_dtype.itemsize] = self.za[operation.tile, :count, index].copy().view(np.uint8)
@@ -118,7 +118,7 @@ class PackingModel:
       words.view(np.uint8)[: memory.size] = memory
       self.vectors[vector.name] = words
     elif kind in {"sme.write_hor", "sme.read_ver"}:
-      assert vector.dtype == self.word_dtype.name
+      assert vector.dtype == T.DType(self.word_dtype.name)
       count = self.scalar(vector.extent)
       assert 0 <= count <= self.width
       if operation.operands:

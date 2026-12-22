@@ -1,22 +1,18 @@
 # SPDX-FileCopyrightText: 2026 HenryRenYz and vecops contributors
 # SPDX-License-Identifier: MIT
 """Serialized Torch graph bodies with process-local native operands removed."""
-import re
+import hashlib
+import json
 
 
-_ADDRESS_MARKER = 'vecops_plan_address='
-_INTEGER_MARKER = ' : int = prim::Constant[value='
-_ADDRESS = re.compile(r'\b' + _ADDRESS_MARKER + r'(-?[0-9]+)')
-_INTEGER = re.compile(r'%([\w.]+)' + re.escape(_INTEGER_MARKER) + r'(-?[0-9]+)\]\(\)')
+VERSION = 5
+
 COLLECTIVE_PLAN_OPERANDS = {
     'vecops_comm::run': 0,
     'vecops_comm::consume': 0,
     'vecops_comm::start_publication': 2,
     'vecops_comm::wait_publication': 3,
 }
-_SITES = re.compile(r'\bvecops_recipe_sites="([0-9]+)"')
-_EFFECT_ID = re.compile(r'\bvecops_effect_id=([0-9]+)')
-_EFFECT_AFTER = re.compile(r'\bvecops_effect_after="([0-9,]+)"')
 
 
 def collective_operands(instructions, prepared_actions=(), *, folded_starts=()):
@@ -55,128 +51,36 @@ def plan_contract(prepared):
   return result
 
 
-def _verify_effect_site(line, ordinal, effects):
-  expected = (str(ordinal) if ordinal in effects else None,
-              ','.join(map(str, effects.get(ordinal, ()))) or None)
-  actual = tuple(match[1] if match else None for match in (
-      field.search(line) for field in (_EFFECT_ID, _EFFECT_AFTER)))
-  if actual!=expected:
-    raise ValueError('executor graph effect dependencies changed')
+def _receipt(packet):
+  # Bind the validated operand table to the exact address-free image,
+  # including effect sites. Never persist the objects or current addresses.
+  digest = hashlib.sha256(packet['ir'].encode())
+  metadata = [packet[key] for key in ('handles', 'plans', 'contract', 'noops')]
+  digest.update(json.dumps([metadata, packet.get('effects'), packet.get('scans')],
+                           separators=(',', ':'), sort_keys=True).encode())
+  return digest.hexdigest()
 
 
-def _site_edits(ir, plans, effects, *, exporting):
-  seen = set()
-  begin = 0
-  for line in ir.splitlines(keepends=True):
-    site, address = _SITES.search(line), _ADDRESS.search(line)
-    if site or address:
-      if not site or not address:
-        raise ValueError('executor site has no native relocation or identifier')
-      ordinal = int(site[1])
-      if ordinal not in plans or ordinal in seen:
-        raise ValueError('unknown or duplicate executor relocation site')
-      seen.add(ordinal)
-      _verify_effect_site(line, ordinal, effects)
-      original = str(plans[ordinal])
-      if address[1] != (original if exporting else '0'):
-        raise ValueError('executor native relocation changed')
-      low, high = address.span(1)
-      yield begin + low, begin + high, '0' if exporting else original
-    begin+=len(line)
-  if seen!=plans.keys():
-    raise ValueError('executor site relocation count changed')
-
-
-def _relocate(ir, names, values, addresses, *, exporting, columns=False, effects=None):
-  """Match exact SSA constant definitions and native plan attributes."""
-  if type(ir) is not str:
-    ir = str.__str__(ir)
-  edits = []
-  seen = set()
-  if names:
-    cursor = 0
-    while (marker := ir.find(_INTEGER_MARKER, cursor)) >= 0:
-      # The SSA name cannot cross a previous marker containing spaces.
-      begin = ir.rfind('%', cursor, marker)
-      cursor = marker + len(_INTEGER_MARKER)
-      match = _INTEGER.match(ir, begin) if begin >= 0 else None
-      if match is None or match.start(2) != cursor or (name := match[1]) not in names:
-        continue
-      if name in seen:
-        raise ValueError('duplicate executor relocation constant')
-      seen.add(name)
-      value = values[names[name]]
-      if int(match[2]) != (value if exporting else 0):
-        raise ValueError('executor relocation constant changed')
-      edits.append((*match.span(2), f'{0 if exporting else value}'))
-
-  if seen != names.keys():
-    raise ValueError('executor relocation count changed')
-  if columns:
-    effect_dependencies = {site:after for site,_,after in effects or ()}
-    if len(effect_dependencies)!=len(effects or ()):
-      raise ValueError('duplicate executor effect site')
-    edits.extend(_site_edits(ir,addresses,effect_dependencies,exporting=exporting))
-  else:
-    remaining = iter(addresses)
-    cursor = 0
-    while (marker := ir.find(_ADDRESS_MARKER, cursor)) >= 0:
-      cursor = marker + len(_ADDRESS_MARKER)
-      match = _ADDRESS.match(ir, marker)
-      if match is None:
-        continue
-      address = next(remaining, None)
-      if address is None or int(match[1]) != (address if exporting else 0):
-        raise ValueError('executor native relocation changed')
-      edits.append((*match.span(1), f'{0 if exporting else address}'))
-    if next(remaining,None) is not None:
-      raise ValueError('executor relocation count changed')
-  # Every edit covers only its numeric token. Copy the unchanged IR once.
-  parts = []
-  cursor = 0
-  for begin, end, replacement in sorted(edits):
-    parts.extend((ir[cursor:begin], replacement))
-    cursor = end
-  parts.append(ir[cursor:])
-  return ''.join(parts)
-
-
-def export(ir, contract, plans, native_order, names, handles, noops,
-           *, columns=False, scans=(), effects=None):
-  if (native_order != sorted(plans) or len(names) != len(handles)
-      or set(names.values()) != handles.keys()):
+def export(ir, contract, plans, sites, handles, noops, *, scans=(), effects=None):
+  """Only logical slot numbers occur in the IR and effect operands."""
+  if sorted(sites) != sorted(plans):
     return None
-  try:
-    addresses = ({n:plans[n][0].abi_address for n in native_order} if columns
-                 else (plans[n][0].abi_address for n in native_order))
-    ir = _relocate(ir,names,handles,addresses,exporting=True,columns=columns,effects=effects)
-  except ValueError:
-    return None
-  packet = dict(version=2 if columns else 1, contract=contract, ir=ir,
-                plans=plan_contract(plans), handles=names, noops=noops)
-  if columns:
-    packet.update(scans=list(scans),effects=effects)
+  packet = dict(version=VERSION, contract=contract, ir=ir, plans=plan_contract(plans),
+                handles=sorted(handles), noops=noops, scans=list(scans), effects=effects)
+  packet['receipt'] = _receipt(packet)
   return packet
 
 
 def restore(packet, contract, plans, handles, instruction_count):
-  if (not isinstance(packet,dict) or packet.get('version') not in (1,2)
-      or packet.get('contract') != contract):
+  if not isinstance(packet, dict) or packet.get('version') != VERSION or packet.get('contract') != contract:
     return None
   try:
-    names, noops = packet['handles'], packet['noops']
-    if (not isinstance(names,dict) or len(names) != len(handles)
-        or set(names.values()) != handles.keys()
-        or type(noops) is not int or not 0 <= noops <= instruction_count
-        or packet['plans'] != plan_contract(plans)):
+    noops = packet['noops']
+    if (packet['handles'] != sorted(handles) or type(noops) is not int
+        or not 0 <= noops <= instruction_count or packet['plans'] != plan_contract(plans)
+        or not isinstance(packet['scans'], list) or len(packet['scans']) > instruction_count
+        or packet['receipt'] != _receipt(packet)):
       return None
-    columns = packet['version']==2
-    if columns and (not isinstance(packet.get('scans'),list)
-                    or len(packet['scans'])>instruction_count):
-      return None
-    addresses = ({n:plans[n][0].abi_address for n in plans} if columns
-                 else (plans[n][0].abi_address for n in sorted(plans)))
-    return _relocate(packet['ir'],names,handles,addresses,exporting=False,columns=columns,
-                     effects=packet.get('effects')),noops
-  except (ValueError, TypeError, KeyError, AttributeError):
+    return packet['ir'], noops
+  except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
     return None

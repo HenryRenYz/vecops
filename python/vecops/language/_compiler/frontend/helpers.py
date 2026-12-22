@@ -4,6 +4,7 @@
 
 import ast
 from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 
 from ... import _dtype as DT
 from .. import ir as I
@@ -80,6 +81,35 @@ class ValueFunction:
     return visit(self.result)
 
 
+@dataclass(frozen=True)
+class _CallPlan:
+  positional: tuple
+  parameters: tuple
+  defaults: tuple
+  nested_returns: bool
+  value_returning: bool
+
+
+@lru_cache(maxsize=256)
+def _call_plan(tree):
+  """Compile binding and exit policy once per captured syntax tree."""
+  args = tree.args
+  positional = tuple(a.arg for a in args.args)
+  parameters = positional + tuple(a.arg for a in args.kwonlyargs)
+  defaults = tuple(zip(positional[len(positional) - len(args.defaults):], args.defaults))
+  defaults += tuple((a.arg, v) for a, v in zip(args.kwonlyargs, args.kw_defaults) if v is not None)
+  nested = returning = False
+  pending = [(tree, False)]
+  while pending:
+    node, guarded = pending.pop()
+    if isinstance(node, ast.Return):
+      nested |= guarded
+      returning |= node.value is not None
+    guarded |= isinstance(node, (ast.For, ast.While, ast.With))
+    pending.extend((child, guarded) for child in ast.iter_child_nodes(node))
+  return _CallPlan(positional, parameters, defaults, nested, returning)
+
+
 class HelperFrontend:
   def helper(self, body, node, *, arguments=None, keyword_arguments=None):
     overrides = getattr(self, "helper_overrides", None)
@@ -89,8 +119,8 @@ class HelperFrontend:
       self.error(node, "DSL helpers currently require named positional/keyword-only parameters")
     if self.helper_depth >= 32:
       self.error(node, "DSL helper expansion depth exceeds 32")
-    positional = [a.arg for a in body.tree.args.args]
-    parameters = positional + [a.arg for a in body.tree.args.kwonlyargs]
+    plan = _call_plan(body.tree)
+    positional, parameters = plan.positional, plan.parameters
     args = [self.expression(a) for a in node.args] if arguments is None else list(arguments)
     kwargs = (
       {k.arg: self.expression(k.value) for k in node.keywords} if arguments is None else dict(keyword_arguments or {})
@@ -102,8 +132,7 @@ class HelperFrontend:
       if name not in parameters or name in bound:
         self.error(node, "invalid or duplicate helper argument")
       bound[name] = value
-    defaults = dict(zip(positional[len(positional) - len(body.tree.args.defaults) :], body.tree.args.defaults))
-    defaults.update({a.arg: v for a, v in zip(body.tree.args.kwonlyargs, body.tree.args.kw_defaults) if v is not None})
+    defaults = dict(plan.defaults)
     previous_env, previous_body = self.env, self.body
     previous_mutable_names, self.mutable_names = self.mutable_names, set()
     self.env = dict(body.environment)
@@ -117,15 +146,11 @@ class HelperFrontend:
           if name not in defaults:
             self.error(node, f"missing helper argument {name!r}")
           self.env[name] = self.expression(defaults[name])
-      nested_returns = any(
-        isinstance(s, (ast.For, ast.While, ast.With)) and any(isinstance(r, ast.Return) for r in ast.walk(s))
-        for s in ast.walk(body.tree)
-      )
       if not body.inline and self.hardware_regions:
         self.error(node, "private T.func calls cannot cross an active hardware instruction region")
-      if nested_returns or not body.inline:
+      if plan.nested_returns or not body.inline:
         return self.helper_exit_region(body, node)
-      if any(isinstance(s, ast.Return) and s.value is not None for s in ast.walk(body.tree)):
+      if plan.value_returning:
         result = self.unique("helper_result")
         self.statements(helper_returns(body.tree.body, result, self.error))
         if result not in self.env:
@@ -148,7 +173,7 @@ class HelperFrontend:
       "prefix": [],
       "result": None,
       "available": dict(self.env),
-      "value_returning": any(isinstance(s, ast.Return) and s.value is not None for s in ast.walk(body.tree)),
+      "value_returning": _call_plan(body.tree).value_returning,
     }
     self.helper_exits.append(context)
     self.block = I.Block()
@@ -311,27 +336,41 @@ def expand_helper(
   length-specialized recipe. Bindings and generated IR remain local to each
   expansion.
   """
+  from types import MappingProxyType
+
+  from .capture import Body, capture
+
+  snapshot = capture if captures is None else captures.capture
+  body = snapshot(function.function, inline=function.inline)
+  # Scope captured specializations to this expansion; never mutate a helper's
+  # global capture or let the policy escape into another recipe.
+  overrides = dict(helper_overrides or {})
+  if any(not isinstance(key, str) or not isinstance(value, Body) for key, value in overrides.items()):
+    raise TypeError("helper overrides require captured identities and Body values")
+
+  def build():
+    return _build_helper(body, function, arguments, keyword_arguments, catalog, prefix,
+                         hardware_kind, streaming_bytes, MappingProxyType(overrides))
+
+  if (function.function.__module__ or "").startswith("vecops.language._library."):
+    from .recipe import expand
+
+    return expand(body, arguments, keyword_arguments or {}, overrides, catalog, prefix,
+                  hardware_kind, streaming_bytes, build)
+  return build()
+
+
+def _build_helper(body, function, arguments, keyword_arguments, catalog, prefix, hardware_kind,
+                  streaming_bytes, overrides):
   import inspect
 
   from ...template import TemplateIR
   from ..operations import use_catalog
-  from .capture import capture
   from .parser import Frontend
 
-  snapshot = capture if captures is None else captures.capture
-  body = snapshot(function.function, inline=function.inline)
   ir = TemplateIR(prefix, inspect.Signature(), {}, (), None, (), None, body.filename, body)
   frontend = Frontend(ir, catalog=catalog, streaming_bytes=streaming_bytes)
-  # Scope captured specializations to this expansion; never mutate a helper's
-  # global capture or let the policy escape into another recipe.
-  from types import MappingProxyType
-
-  from .capture import Body
-
-  overrides = dict(helper_overrides or {})
-  if any(not isinstance(key, str) or not isinstance(value, Body) for key, value in overrides.items()):
-    raise TypeError("helper overrides require captured identities and Body values")
-  frontend.helper_overrides = MappingProxyType(overrides)
+  frontend.helper_overrides = overrides
   if hardware_kind is not None:
     frontend.hardware_regions.append((hardware_kind, ()))
 

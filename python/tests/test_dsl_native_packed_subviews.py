@@ -7,7 +7,7 @@ import platform
 import numpy as np
 import pytest
 import vecops.language as T
-from dsl_test_utils import make_compiler, matrix_test_target
+from dsl_test_utils import compute_body, make_compiler, matrix_test_target
 from vecops._arm_vector_state import VectorState, get_vector_state
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 from vecops.language._compiler.frontend.parser import lower
@@ -39,7 +39,7 @@ def test_aligned_native_subviews_borrow_root_stride(family, tiled, mixed):
                               target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert "borrowed aligned native packed subview with original panel pitch" in lowered.kernel.diagnostics
-  body = lowered.source.partition("void __kernel__")[2]
+  body = compute_body(lowered.source)
   assert "packed input buffer too small" in body
   assert "packed input and matrix output may not overlap" in body
   assert "pack_offset" not in body
@@ -51,7 +51,7 @@ def test_unaligned_native_subviews_retain_decoder(family):
                               target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert "borrowed aligned native packed subview with original panel pitch" not in lowered.kernel.diagnostics
-  assert "pack_offset" in lowered.source.partition("void __kernel__")[2]
+  assert "pack_offset" in compute_body(lowered.source)
 
 
 def runtime_prefix_template(family, alignment):
@@ -76,7 +76,7 @@ def test_runtime_packed_prefix_preserves_pitch_only_for_complete_groups(family, 
   lowered = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   borrowing = "borrowed aligned native packed subview with original panel pitch"
-  body = lowered.source.partition("void __kernel__")[2]
+  body = compute_body(lowered.source)
   assert (borrowing in lowered.kernel.diagnostics) == (alignment == 32)
   assert ("pack_offset" not in body) == (alignment == 32)
 
@@ -105,7 +105,7 @@ def test_runtime_packed_origins_require_aligned_panels_and_groups(family, alignm
   lowered = CPUBackend().lower(template.ir, (), target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   borrowing = "borrowed aligned native packed subview with original panel pitch"
-  body = lowered.source.partition("void __kernel__")[2]
+  body = compute_body(lowered.source)
   assert (borrowing in lowered.kernel.diagnostics) == (alignment == 32)
   assert ("pack_offset" not in body) == (alignment == 32)
 
@@ -126,7 +126,7 @@ def test_grid_selected_packed_panels_stay_packed(family):
   lowered = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert "borrowed aligned native packed subview with original panel pitch" in lowered.kernel.diagnostics
-  assert "pack_offset" not in lowered.source.partition("void __kernel__")[2]
+  assert "pack_offset" not in compute_body(lowered.source)
 
 
 def packed_state_template(family, *, sliced, observed=False, side="B"):
@@ -164,7 +164,7 @@ def test_packed_state_only_decodes_when_observed(family, sliced, observed, side)
   lowered = CPUBackend().lower(kernel.ir, (), target=matrix_test_target("AVX512" if family == "amx" else "SME"),
                               options={"_vector_state": VectorState(64, 64)})
   assert any(isinstance(node, DeclareState) for node in nodes(lowered.kernel.body)) == observed
-  body = lowered.source.partition("void __kernel__")[2]
+  body = compute_body(lowered.source)
   assert "packed input buffer too small" in body
   assert ("pack_offset" in body or "load_amx_a_panel" in body) == observed
 

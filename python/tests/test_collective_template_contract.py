@@ -22,9 +22,12 @@ def test_collective_recipe_retains_membership_not_handle(monkeypatch):
   monkeypatch.setattr(dist,'get_process_group_ranks',lambda group:list(groups[group]))
   monkeypatch.setattr(dist.distributed_c10d,'_get_default_group',lambda:world)
   monkeypatch.setattr(dist.distributed_c10d,'_world',SimpleNamespace(pg_group_ranks=groups))
-  monkeypatch.setattr(vd,'backend',lambda group=None:SimpleNamespace(tuning_context=json.dumps({
-      'runtime':[{'boot':context['authority']}],
-      'members':[{'platform':context['platform'],'capacity_authority':context['authority']}]})))
+  def backend(group=None):
+    raw = json.dumps({'runtime': [{'boot': context['authority']}],
+        'members': [{'platform': context['platform'], 'capacity_authority': context['authority']}]})
+    return SimpleNamespace(_template_context_snapshot=lambda: (0, None, raw),
+                           _remember_template_context=lambda *_: None)
+  monkeypatch.setattr(vd, 'backend', backend)
   _template.remember('vecops_comm::run',123456789,world,kind='all_gather',options={})
   recipe=json.loads(json.dumps(_template.describe('vecops_comm::run',123456789)))
   assert '123456789'not in json.dumps(recipe)
@@ -85,7 +88,7 @@ def test_canonical_json_keeps_live_collective_preparation_order(monkeypatch):
       _collective_relocations=json.loads(json.dumps(recipes,sort_keys=True)))
   _template.rebind(tape,SimpleNamespace(tensors=tensors))
   assert prepared==[2,10,101]
-  assert resolved==[((0,1),True,'platform')]
+  assert resolved==[((0,1),True,'platform',False)]
   assert [tape.instructions[i].arguments[0]for i in (2,10,101)]==[901,902,903]
   assert input_prototypes[0] is input_prototypes[1] is input_prototypes[2]
   assert tape._collective_relocations=={}
@@ -94,5 +97,5 @@ def test_canonical_json_keeps_live_collective_preparation_order(monkeypatch):
   tape.instructions[2]=_Instruction('2',operation,(None,[_Ref('2')],[_Ref('2')]),None,None)
   tape._collective_relocations={'2':recipes['2']}
   _template.rebind(tape,SimpleNamespace(tensors=tensors))
-  assert resolved==[((0,1),True,'platform')]*2
+  assert resolved==[((0,1),True,'platform',False)]*2
   assert input_prototypes[-1] is not input_prototypes[0]

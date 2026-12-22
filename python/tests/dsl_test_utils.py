@@ -162,10 +162,18 @@ def assert_source_algorithms_lowered(prepared) -> None:
   verify_prepared(replace(prepared, vectors=vectors))
 
 
+def compute_body(source: str) -> str:
+  """Extract only the generated computation, independent of the entry ABI."""
+  _, start, rest = source.partition(" { // vecops-compute-v1\n")
+  body, end, _ = rest.partition("\n} // vecops-end-compute")
+  assert start and end, "expected a delimited DSL computation"
+  return body
+
+
 def parameter_snapshot_name(source: str, expression: str) -> str:
   """Resolve an ABI entry local without hardcoding generated suffixes."""
   if "void __kernel__" in source:
-    source = source.split("void __kernel__", 1)[1]
+    source = compute_body(source)
   spellings = [expression]
   axis = re.fullmatch(r"(\w+)\.(size|stride)\((\d+)\)", expression)
   if axis:

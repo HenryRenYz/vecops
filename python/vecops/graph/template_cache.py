@@ -21,6 +21,7 @@ class TemplateStore:
 
   def __init__(self, root, *, identity=None):
     self.root = Path(root)
+    self.read_only = False
     self.identity = identity
     self.reason = None
     self.hits = self.misses = self.writes = 0
@@ -59,7 +60,10 @@ class TemplateStore:
     return None
 
   def _read(self, key):
-    raw = gzip.decompress(self._path(key).read_bytes())
+    return self._decode(key, self._path(key).read_bytes())
+
+  def _decode(self, key, encoded):
+    raw = gzip.decompress(encoded)
     if not raw.startswith(self.format_magic):
       raise ValueError('unsupported capture cache format')
     _, header, body = raw.split(b'\n', 2)
@@ -69,31 +73,53 @@ class TemplateStore:
       raise ValueError('capture cache checksum mismatch')
     return json.loads(body), digest
 
-  def load_pointwise(self, entry):
-    return self._load_recipes(entry, 'pointwise')
-
-  def save_pointwise(self, entry, recipes):
-    self._save_recipes(entry, 'pointwise', recipes)
-
-  def load_executor(self, entry):
-    return self._load_recipes(entry, 'executor')
-
-  def save_executor(self, entry, recipes):
-    self._save_recipes(entry, 'executor', recipes)
-
-  def _load_recipes(self, entry, family):
+  def load_recipes(self, entry):
+    """All dependent lowering decisions use the same verified parent."""
     key, digest = entry
     try:
-      payload, _ = self._read(f'{key}-{family}-v1')
-      if payload['parent'] == digest and isinstance(payload['recipes'], dict):
+      payload, _ = self._read(f'{key}-lowering')
+      if (isinstance(payload, dict) and payload.get('parent') == digest
+          and isinstance(payload.get('recipes'), dict)
+          and all(isinstance(row, dict) for row in payload['recipes'].values())):
         return payload['recipes']
     except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error):
       pass
     return {}
 
-  def _save_recipes(self, entry, family, recipes):
+  def save_recipes(self, entry, recipes):
     key, digest = entry
-    self.save(f'{key}-{family}-v1', {'parent': digest, 'recipes': recipes})
+    self.save(f'{key}-lowering', {'parent': digest, 'recipes': recipes})
+
+  def publish_regions(self, keys):
+    """Commit a portable set of projections only after every region is durable.
+
+    Keep the canonical records compressed. Recovery can rebuild a lost
+    derived entry without re-running Python or unpacking unrelated graphs.
+    """
+    import base64
+    if not self.identity or not keys or self.read_only:
+      return
+    try:
+      records = {k:base64.b64encode(self._path(k).read_bytes()).decode('ascii') for k in keys}
+    except OSError:
+      return
+    self.save(self.identity+'-projections', records)
+
+  def load_region(self, key):
+    result = self.load(key)
+    if result is not None or not self.identity:
+      return result
+    import base64
+    try:
+      records, _ = self._read(self.identity+'-projections')
+      payload, digest = self._decode(key, base64.b64decode(records[key], validate=True))
+    except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error):
+      return None
+    self.misses -= 1
+    self.read_status = 'recovered'
+    self.loaded_entry = key, digest
+    self.save(key, payload)
+    return payload
 
   def save(self, key, payload, *, content_addressed=False):
     if key is None or getattr(self, "read_only", False):
@@ -130,3 +156,91 @@ class TemplateStore:
           Path(temporary).unlink(missing_ok=True)
         except OSError:
           pass
+
+
+def program_digest(tape, execution):
+  """Fingerprint actual instructions, including scalar literals and views."""
+  def arguments(instruction, name):
+    if name in {'vecops_comm::run','vecops_comm::consume'}:
+      from vecops.distributed._template import describe
+      return (describe(name,instruction.arguments[0]),*instruction.arguments[1:])
+    if name in {'vecops_comm::start_publication', 'vecops_comm::wait_publication'}:
+      from vecops.distributed._template import describe
+      handle = instruction.arguments[-1]
+      if name == 'vecops_comm::start_publication':
+        publications[handle] = len(instructions)
+        identity = describe('vecops_comm::run', handle)
+      else:
+        identity = publications.pop(handle)
+      return (*instruction.arguments[:-1], identity)
+    return instruction.arguments
+  publications = {}
+  schemas = {}
+  instructions = []
+  for instruction in tape.instructions:
+    function = instruction.function
+    if (row := schemas.get(function)) is None:
+      schema = function._schema
+      row = schemas[function] = (schema.name, str(schema))
+    name, schema_text = row
+    instructions.append((schema_text,arguments(instruction,name),instruction.result,instruction.matmul_precision))
+  # Tape ordinals are significant. Tensor table insertion order is not, and
+  # the persistent JSON envelope may sort those keys when saving a template.
+  tensors=[(key,x.metadata.shape,x.metadata.strides,x.metadata.dtype,x.metadata.device,
+            x.metadata.layout,x.metadata.storage_offset,x.storage_id,x.escapes)
+           for key,x in sorted(execution.tensors.items())]
+  return hashlib.sha256(repr((3, instructions, tensors)).encode()).hexdigest()
+
+class RegionIndex:
+  """Index individual stage lowerings, without cloning their IR or native manifests.
+
+  Lookup requires a fresh tape. Only the current projected graph is authoritative
+  for operands, state bindings, transport ownership and resource admission.
+  """
+
+  def __init__(self, store):
+    self.store = store
+    self._parent = None
+    self.links = TemplateStore(store.root / "stage-index")
+    self.links.read_only = store.read_only
+    self.dataflow = TemplateStore(store.root / "dataflow")
+    self.dataflow.read_only = store.read_only
+
+  def lookup(self, capture, contract):
+    from ._template_ir import pack_graph
+    from ._template import encode
+    tape = capture._torch_replay_tape
+    capture._stage_key = None
+    capture._stage_reason = 'unsupported-contract'
+    try:
+      graph = pack_graph(capture._torch_execution_graph)
+      key = _digest([contract, graph, encode(tape.input_refs),
+                                encode(tape.output_leaves), sorted(tape.tensors)])
+      capture._stage_key = key
+      capture._stage_reason = 'index'
+      link, _ = self.links._read(key)
+      parent, stage = link['parent'], link['stage']
+      capture._stage_reason = 'parent'
+      if self._parent is None or self._parent[0] != parent:
+        payload, digest = self.store._read(parent)
+        recipes = self.store.load_recipes((parent, digest))
+        self._parent = parent, payload, recipes
+      _, payload, recipes = self._parent
+      capture._stage_reason = 'stage-contract'
+      record = payload[stage]
+      if record['stage_key'] != key:
+        return
+      extra = recipes.get(stage, {})
+      candidates = {kind: extra.get(kind, record.get(kind + '_recipe'))
+                    for kind in ('pointwise', 'logical', 'executor')}
+      capture._stage_reason = None
+      return candidates
+    except FileNotFoundError:
+      capture._stage_reason += '-absent'
+    except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, IndexError, zlib.error):
+      capture._stage_reason += '-invalid'
+      return
+
+  def publish(self, parent, stage, row):
+    if key := row.get('stage_key'):
+      self.links.save(key, dict(parent=parent, stage=stage))

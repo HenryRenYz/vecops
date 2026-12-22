@@ -13,8 +13,6 @@ class _Lease:
   route_planner: object = None
   kind: str = 'all_gather'
   input_bytes: int = 0
-  output_paths: tuple[str,...] = ()
-  input_paths: tuple[str,...] = ()
   routing: object = None
   consumer_contract: object = None
   logical_site: int = 0
@@ -32,13 +30,6 @@ class _Lease:
     encoded=json.dumps([graph,scope,ordinal,operation],separators=(',',':')).encode()
     self.logical_site=int.from_bytes(sha256(encoded).digest()[:8],'big') or 1
     self.native.set_logical_site(self.logical_site)
-
-  def configure_tensor_placements(self,endpoints):
-    if self.route_planner is not None:
-      self.routing=self.route_planner.configure(self.native,kind=self.kind,
-          inputs=[endpoints.get(path) for path in self.input_paths],
-          outputs=[endpoints.get(path) for path in self.output_paths],input_bytes=self.input_bytes,
-          consumer=self.consumer_contract,logical_site=self.logical_site)
 
   @property
   def collective_workspace_provider(self):
@@ -338,10 +329,8 @@ def install(module):
     if planner is not None and not borrowed:
       kind=recorded_kind
       if kind not in {'all_gather','all_gather_into_tensor','all_gatherv'}:planner=None
-    output_paths=('1',) if borrowed else tuple(f'1:{i}' for i in range(len(outputs)))
-    input_paths=('2',) if borrowed else tuple(f'2:{i}' for i in range(len(inputs)))
     lease = _Lease(native, paths, nested,planner,kind or 'all_gather',
-        in_meta[0].numel()*in_meta[0].element_size() if len(in_meta)==1 else 0,output_paths,input_paths,
+        in_meta[0].numel()*in_meta[0].element_size() if len(in_meta)==1 else 0,
         process_group=live_group(operation, identity))
     if borrowed:
       from ._routing import consumer_contract

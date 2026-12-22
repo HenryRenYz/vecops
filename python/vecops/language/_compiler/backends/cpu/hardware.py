@@ -12,11 +12,12 @@ from types import MappingProxyType
 
 from .... import _dtype as DT
 from ... import ir as I
-from ...analysis.affine import affine_contains, branch_bounds, expand_definitions, positive_extent
+from ...analysis.affine import affine_contains, branch_bounds, expand_definitions, metadata_queries, positive_extent
 from ...analysis.constraints import IterationConstraints, local_references
 from ...analysis.effects import ARCH_MEMORY_WRITES, ValueEffects
 from ...analysis.facts import IntegerFacts, ValueFacts, abi_metadata_constants, induction_facts
 from ...analysis.loops import trivial_true
+from ...analysis.scalar_proofs import ScalarInputs
 from ...analysis.scoped_geometry import ScopedGeometry, prove_writable_layout
 from ...analysis.view_footprints import clipped_extent_upper, index_in_axis
 from ...ir.traversal import children, nodes
@@ -146,26 +147,61 @@ def amx_initializes_tiles(block, initialized=frozenset()):
   return initialized
 
 
+@metadata_queries(reuse=True)
+class _MetadataFolds(ScalarInputs):
+  """One hardware plan has one catalog, ABI and streaming configuration."""
+
+  def __init__(self, catalog, abi_constants, streaming_bytes):
+    super().__init__(catalog)
+    self.constants = dict(abi_constants or {})
+    self.streaming_bytes = streaming_bytes
+    self.folds = {}
+
+
 def preflight(region, catalog=None, *, available, abi_constants=None, streaming_bytes=None, facts=None, ambient=None):
-  catalog = catalog or current()
+  metadata = _MetadataFolds(catalog or current(), abi_constants, streaming_bytes)
+  return _preflight(region, metadata, available=available, facts=facts, ambient=ambient)
+
+
+def _preflight(region, inputs, *, available, facts, ambient):
+  catalog = inputs.syntax.catalog
+  abi_constants = inputs.constants
+  streaming_bytes = inputs.streaming_bytes
   checks, layouts, writes = [], [], []
   established, obligations, layout_checks = set(), set(), set()
   geometry = GeometryDAG()
   resolved = {}
   combined_domains = {}
-  abi_constants = abi_constants or {}
   facts = facts or ValueFacts()
   effects = ValueEffects(catalog, facts)
   external = frozenset(available)
 
+  def number(value):
+    key = inputs.syntax.number(value)
+    return key if key < 0 else geometry.number(value)
+
+  def references(value):
+    if inputs.syntax.number(value) < 0:
+      return frozenset(name for kind, name in inputs.names(value) if kind in {"local", "frozen"})
+    return local_references(value)
+
   def scoped(value, defined=frozenset()):
-    if unknown := local_references(value) - external - defined:
+    if unknown := references(value) - external - defined:
       raise TypeError(f"hardware preflight references unavailable metadata: {', '.join(sorted(unknown))}")
     return value
 
   def metadata(value):
-    key = geometry.number(value)
+    # Negative scalar numbers are structural. Other expressions belong
+    # exclusively to the local geometry DAG. Availability and access
+    # checks still run for every use, including successful fold hits.
+    key = number(value)
     if key not in resolved:
+      proof = None
+      if key < 0 and value.args and len(inputs.folds) < 32768:
+        proof = inputs.projection(value, facts)
+        if proof in inputs.folds:
+          resolved[key] = inputs.folds[proof]
+          return resolved[key]
       if value.op == "streaming_lanes" and streaming_bytes is not None:
         result = I.literal(streaming_bytes // value.data.itemsize)
       elif value.op == "raw" and value.data in abi_constants:
@@ -202,12 +238,14 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
             value_ = bool(known.constant) if result.type.dtype == DT.bool_ else known.constant
             result = I.Expr(result.type, "literal", data=value_)
       resolved[key] = result
+      if proof is not None:
+        inputs.folds[proof] = result
     return resolved[key]
 
   def expand(value, scope):
     return scoped(metadata(expand_definitions(value, scope.definitions)), scope.domain.bounds.keys())
 
-  def prove(condition, domain):
+  def prove(condition, domain, *, access_retry=False):
     result = domain.predicate(condition)
     if result is not None or ambient is None or not (ambient.bounds or ambient.definitions):
       return result
@@ -220,12 +258,17 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
         name: (normalize(lo), normalize(hi))
         for name, (lo, hi) in (ambient.bounds | domain.bounds).items()
       })
-    return combined_domains[domain].predicate(normalize(condition))
+    combined = combined_domains[domain]
+    # Only the optional second proof of a memory access has an exact
+    # executable fallback below. Never budget activity or control proofs.
+    if access_retry and not combined.static_box:
+      return None
+    return combined.predicate(normalize(condition))
 
   def require(condition, scope, message, *, alternative=None):
     condition = expand(condition, scope)
     domain = scope.domain
-    obligation = domain, geometry.number(condition)
+    obligation = domain, number(condition)
     if obligation in obligations:
       return
     obligations.add(obligation)
@@ -241,21 +284,21 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
 
     # A direct invariant check needs no fallback if its precise activation
     # is available. A known failing obligation also needs no loop variables.
-    constant = prove(condition, domain)
+    constant = prove(condition, domain, access_retry=True)
     if constant is True:
       return
     if constant is False:
       condition = I.literal(False)
-    invariant = not (local_references(condition) & domain.bounds.keys())
+    invariant = not (references(condition) & domain.bounds.keys())
     direct = invariant and scope.exact_activity
     if direct:
       guard = condition
-      key = geometry.number(scope.active), geometry.number(condition)
+      key = number(scope.active), number(condition)
     else:
       # Synthetic endpoint arithmetic can overflow even when the original
       # expressions fit. Only speculate a representable endpoint check.
       guard = sufficient if sufficient is not None and effects.speculatable(sufficient) else I.literal(False)
-      key = id(scope.block), geometry.number(condition)
+      key = id(scope.block), number(condition)
     if key in established:
       return
     established.add(key)
@@ -361,8 +404,8 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
       strides = tuple(expand(v, scope) for v in view.strides)
       invariant = not (local_references((shape, strides)) & scope.domain.bounds.keys())
       direct = scope.exact_activity and invariant
-      identity = geometry.number(scope.active) if direct else scope.domain
-      key = identity, tuple(map(geometry.number, shape)), tuple(map(geometry.number, strides))
+      identity = number(scope.active) if direct else scope.domain
+      key = identity, tuple(map(number, shape)), tuple(map(number, strides))
       if key in layout_checks:
         return
       layout_checks.add(key)
@@ -392,7 +435,7 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
         enters = prove(test, scope.domain)
         if enters is False:
           continue
-        independent = not (local_references(test) & scope.domain.bounds.keys())
+        independent = not (references(test) & scope.domain.bounds.keys())
         exact_activity = scope.exact_activity and (independent or enters is True)
         possible = I.literal(True)
         if enters is not True:
@@ -433,7 +476,7 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
           proof = prove(take, scope.domain)
           if proof is False:
             continue
-          independent = not (local_references(take) & scope.domain.bounds.keys())
+          independent = not (references(take) & scope.domain.bounds.keys())
           exact_activity = scope.exact_activity and (independent or proof is True)
           may_take = take if independent and proof is not True and (
             scope.exact_activity or effects.speculatable(take)
@@ -478,19 +521,25 @@ def preflight(region, catalog=None, *, available, abi_constants=None, streaming_
 
 @register_pass("cpu-plan-hardware", stage="cpu-memory", after="cpu-plan-register-programs")
 def plan_hardware(prepared, context):
+  with metadata_queries(context=context):
+    return _plan_hardware(prepared, context)
+
+
+def _plan_hardware(prepared, context):
   kernel = prepared.vectors.kernel
   constants = abi_metadata_constants(kernel)
   environment = context.environment
   plans = {}
   abi_facts = ValueFacts.from_kernel(kernel).bindings
   streaming_bytes = environment.vector_state.sme_bytes
+  metadata = _MetadataFolds(environment.operations, constants, streaming_bytes)
   if streaming_bytes is not None:
     for value in nodes(kernel.body):
       if isinstance(value, I.Expr) and value.op == "streaming_lanes":
         lanes = streaming_bytes // value.data.itemsize
         abi_facts["streaming_lanes", value.data] = IntegerFacts(lanes, lanes, 0, lanes)
 
-  scope = ScopedGeometry(kernel, abi_facts)
+  scope = ScopedGeometry.for_kernel(kernel, context, abi_facts)
 
   def instructions_only(region):
     # Ordinary stores still run the transpose and alias validation in the
@@ -529,8 +578,7 @@ def plan_hardware(prepared, context):
     for index, statement in enumerate(block.statements):
       if isinstance(statement, I.HardwareRegion):
         site = scope.at(block, index)
-        plan = preflight(statement, environment.operations, abi_constants=constants, streaming_bytes=streaming_bytes,
-                         facts=site.value_facts(abi_facts), available=available, ambient=site)
+        plan = _preflight(statement, metadata, facts=site.value_facts(abi_facts), available=available, ambient=site)
         if statement.kind == "sme":
           plan = replace(plan, instruction_views=tuple(instruction_views(statement.body)))
           if instructions_only(statement):

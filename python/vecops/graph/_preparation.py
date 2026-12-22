@@ -133,3 +133,45 @@ class GraphPreparation:
 
 def preparation_phase(scope, stage):
   return nullcontext() if scope is None else scope.phase(stage)
+
+
+class BindingCohorts:
+  """One ordered binding schedule and transport registry per preparation."""
+
+  def __init__(self, entries):
+    import torch.distributed as dist
+    self.backend = self.world = self.root = None
+    self.scopes = {}
+    self.counts = {}
+    if dist.is_initialized() and str(dist.get_backend()).lower() == 'vecops':
+      from vecops.distributed import backend
+      self.backend = backend()
+      self.world = dist.group.WORLD
+      if self.world is not None:
+        self.root = self._scope(self.world)
+        # Receiver-only captures may differ. Agree only the world sequence.
+        schedule = tuple((e['name'], len(e['captures'])) for e in entries
+                         if self._group(e) is self.world)
+        self.root.at(schedule).check('binding-schedule')
+
+  @staticmethod
+  def _group(entry):
+    return getattr(entry['options'].get('native_operators'), 'preparation_group', None)
+
+  def _scope(self, group):
+    if group not in self.scopes:
+      self.scopes[group] = GraphPreparation(group, ('prepared-model',))
+    return self.scopes[group]
+
+  def site(self, entry):
+    group = self._group(entry)
+    if group is None:
+      return None
+    key = group, entry['name']
+    occurrence = self.counts.get(key, 0)
+    self.counts[key] = occurrence + 1
+    return self._scope(group).at((entry['name'], occurrence))
+
+  def transports(self):
+    return tuple({t._routing_id: t for scope in self.scopes.values()
+                  for t in scope.transports()}.values())

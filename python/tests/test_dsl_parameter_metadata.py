@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import vecops
 import vecops.language as T
-from dsl_test_utils import assert_no_vec_mask_arrays, make_compiler
+from dsl_test_utils import assert_no_vec_mask_arrays, compute_body, make_compiler
 from vecops.language._compiler.backends.cpu.backend import CPUBackend
 
 
@@ -42,7 +42,7 @@ def metadata_template(*, grid=False, scratch=False, outlined=False):
         else:
           T.store(C, T.load(A) + offset)
         if not outlined:
-          offset += 1  # noqa: SIM113 -- exercise explicit loop-carried DSL state
+          offset += 1
         T.compiler_fence()
 
   return kernel
@@ -67,8 +67,7 @@ def test_entry_parameter_metadata_reads_once_and_uses_only_exact_raw_mapping(tar
     ),
     *(f"{name}.data()" for name in captured),
   }
-  entry = "void __vecops_dsl_resident_lane__" if "void __vecops_dsl_resident_lane__" in source else "void __kernel__"
-  execute = source.split(entry, 1)[1].split("\n}", 1)[0]
+  execute = compute_body(source)
   assert snapshot_map(execute) == snapshots
   assert all(execute.count(expression) == 1 for expression in snapshots.values() if ".template " in expression)
   # Runtime scalar arguments and induction/carried locals are not tensor
@@ -160,7 +159,8 @@ def test_only_planned_private_pointer_captures_materialize_at_entry():
   snapshots = snapshot_map(artifact.source)
   assert {value for value in snapshots.values() if value.endswith(".data()")} == {"A.data()", "C.data()"}
   assert "parameter_unused_data" not in artifact.source
-  assert "static_cast<std::int64_t>(unused.template size<0>())" in snapshots.values()
+  assert not any("unused." in value for value in snapshots.values())
+  assert "// vecops-data-arguments-v1 001" in artifact.source
   call = next(line for line in artifact.source.splitlines() if "vecops_dsl::private_call([" in line)
   assert "parameter_A_data" in call and "parameter_C_data" in call
 

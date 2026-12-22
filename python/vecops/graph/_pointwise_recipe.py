@@ -22,30 +22,9 @@ def policy_digest(policy):
   return hashlib.sha256(repr((1, policy)).encode()).hexdigest()
 
 
-def contract(tape, execution, parallelism, vector_token, borrow_outputs, native_donation, *,
-             registry=None, _resolved_policy=None):
-  policy = (_policy(parallelism, vector_token, borrow_outputs, native_donation, registry)
-            if _resolved_policy is None else _resolved_policy)
-  def arguments(instruction, name):
-    if name in {'vecops_comm::run','vecops_comm::consume'}:
-      from vecops.distributed._template import describe
-      return (describe(name,instruction.arguments[0]),*instruction.arguments[1:])
-    return instruction.arguments
-  schemas = {}
-  instructions = []
-  for instruction in tape.instructions:
-    function = instruction.function
-    if (row := schemas.get(function)) is None:
-      schema = function._schema
-      row = schemas[function] = (schema.name, str(schema))
-    name, schema_text = row
-    instructions.append((schema_text,arguments(instruction,name),instruction.result,instruction.matmul_precision))
-  # Tape ordinals are significant. Tensor table insertion order is not, and
-  # the persistent JSON envelope may sort those keys when saving a template.
-  tensors=[(key,x.metadata.shape,x.metadata.strides,x.metadata.dtype,x.metadata.device,
-            x.metadata.layout,x.metadata.storage_offset,x.storage_id,x.escapes)
-           for key,x in sorted(execution.tensors.items())]
-  return hashlib.sha256(repr((2, instructions, tensors, *policy)).encode()).hexdigest()
+def contract(program, policy):
+  return hashlib.sha256(repr((program, policy)).encode()).hexdigest()
+
 
 
 class _Binding:
@@ -72,13 +51,18 @@ def export(key, pointwise, inplace, collector=None):
     from vecops._installation import runtime_cache_identity
     from vecops._prepare_cache import export_native_manifest, export_requests
 
-    if (installation := runtime_cache_identity()) is not None:
-      try:
+    try:
+      installation = runtime_cache_identity()
+      if installation is not None:
         packet = export_requests(collector, native_only=True)
         if manifest := export_native_manifest(collector, packet):
           recipe['native'] = dict(generation=installation[3], packet=packet, manifest=manifest)
-      except (OSError, KeyError, ValueError, TypeError, RuntimeError, ImportError):
-        pass  # The logical recipe remains useful with ordinary preparation.
+      if 'native' not in recipe:
+        # The JIT has no generation manifest. Carry the checked source
+        # declarations so a new process can reopen the exact missing bridges.
+        recipe['declarations'] = export_requests(collector)
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError, ImportError):
+      pass  # An unexportable operator will be selected again on demand.
   return recipe
 
 
@@ -88,8 +72,28 @@ def _restore_native(payload, schemas):
   from vecops._prepare_cache import load_native_manifest
   from vecops import _schema_bridge as bridge
 
-  missing = {key for key in schemas if key not in bridge._registrations}
+  missing = {key for key in schemas if key not in bridge._registrations
+             or not bridge._registrations[key].materialized}
   if not missing:
+    return
+  if declarations := payload.get('declarations'):
+    import torch
+    from vecops._precompile import CompileRequestCollector, _load_cached_requests
+    from vecops._prepare_cache import restore_requests
+
+    collector, staged = CompileRequestCollector(), {}
+    restore_requests(collector, declarations, staged=staged)
+    if not missing <= staged.keys():
+      raise ValueError('incomplete pointwise declaration table')
+    selected = {key: staged[key] for key in missing}
+    for key, (_, registration, _) in selected.items():
+      schema = bridge._torch_schema(key[1], registration.kernel_def, spec_order=registration.spec_order)
+      if key[0] + '::' + schema != schemas[key]:
+        raise ValueError('pointwise source schema changed')
+    if _load_cached_requests(collector.requests, torch.get_num_threads()):
+      raise ValueError('pointwise artifact unavailable')
+    bridge.publish_restored_registrations(selected)
+    bridge._materialize(tuple(row[1] for row in selected.values()), build=False)
     return
   manifest = payload.get('native')
   if manifest is None or (installation := runtime_cache_identity()) is None:
